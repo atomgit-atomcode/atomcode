@@ -78,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Start</span><span>/</span><b>Configuration</b><em>10 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Start</span><span>/</span><b>Configuration</b><em>11 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="configuration">Configuration</h1>
       <p class="lede">AtomCode's config is TOML, supports any number of providers side by side, and lets you switch on the fly. This page explains every field and shows examples for common providers.</p>
@@ -324,6 +324,16 @@ base_url = "https://api.siliconflow.cn/v1"</code></pre>
 
       <h2 id="ui-keybindings">TUI shortcuts</h2>
       <p>Set <code>newline = ["alt+j", "ctrl+j"]</code> under <code>[ui.keybindings]</code> to customize newline chords. You can also search for “newline” in <code>/config</code> and record a chord or type its name. Changes apply immediately. See <a href="./keybindings.html#custom-newline">Custom newline shortcuts</a>.</p>
+
+      <h2 id="ui-titles">Session titles and suggested prompts</h2>
+      <p>Both are under <code>[ui]</code>, can be changed in <code>/config</code> (search “title” or “suggest”), and are on by default:</p>
+      <pre><code>[ui]
+ai_session_naming = true
+next_prompt_suggestions = true</code></pre>
+      <ul>
+        <li><code>ai_session_naming</code>: the model titles the session, one short request per session; off, the first message is cut short instead. A name you gave with <code>/rename</code> is never replaced, and <code>/retitle</code> makes a new one from the whole conversation.</li>
+        <li><code>next_prompt_suggestions</code>: after a turn, the empty input box suggests what to say next in grey; press <code>→</code> to take it. One short request per turn to the conversation’s own model, counted in <code>/cost</code>; off, nothing is requested.</li>
+      </ul>
 
       <h2 id="ui-footer">TUI status bar</h2>
       <p>Which fields the bottom status bar shows, in what order and in what colours, is set under <code>[ui.footer]</code>. The easier way is to search for “status bar” in <code>/config</code>; changes apply immediately:</p>

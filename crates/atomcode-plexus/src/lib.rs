@@ -58,7 +58,7 @@ pub mod realm;
 pub mod service;
 
 pub use app::{App, AuditFinding};
-pub use context::Context;
+pub use context::{Context, WeakContext};
 pub use error::{PlexusError, Result};
 pub use event::{BeforeWaterfall, Event, Listener, Mode, Next, Waterfall};
 pub use fiber::{Disposable, FiberId, FiberStatus};

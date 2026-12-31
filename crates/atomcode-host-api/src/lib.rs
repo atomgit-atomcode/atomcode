@@ -826,6 +826,12 @@ pub enum HostReply {
     /// started still runs says so ([`BackgroundJob::left_running`]).
     BackgroundJobs {
         jobs: Vec<BackgroundJob>,
+        /// The conversation goes on without the person: what its last turn left
+        /// running starts the next one. A front end then offers nothing to say
+        /// next. Which job that is, the host cannot always tell from the table
+        /// alone — a server started for good is in it too.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        goes_on: bool,
     },
     /// One background job, with more of its output than the list gives.
     BackgroundJobDetail {
@@ -2667,6 +2673,7 @@ mod tests {
                 // and only the detail carries output. A sample that filled it
                 // would contradict the contract the DTO documents.
                 HostReply::BackgroundJobs {
+                    goes_on: true,
                     jobs: vec![
                         background_job_sample(BackgroundJobState::Running, false, ""),
                         // `Killed` is the third state — the one `bash_kill`

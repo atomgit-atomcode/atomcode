@@ -50,7 +50,40 @@ pub struct Context {
     pub(crate) realm: RealmId,
 }
 
+/// A [`Context`] that keeps nothing alive.
+///
+/// A context holds its runtime, every plugin instance registered in it, and
+/// whatever those own — a file, a lock. Work that may outlive the tree (a
+/// request in flight when it stops) holds this instead and upgrades it for the
+/// moment it looks something up.
+#[derive(Clone)]
+pub struct WeakContext {
+    root: Weak<Root>,
+    fiber: FiberId,
+    realm: RealmId,
+}
+
+impl WeakContext {
+    /// The context, while its runtime still exists.
+    pub fn upgrade(&self) -> Option<Context> {
+        Some(Context {
+            root: self.root.upgrade()?,
+            fiber: self.fiber,
+            realm: self.realm,
+        })
+    }
+}
+
 impl Context {
+    /// See [`WeakContext`].
+    pub fn downgrade(&self) -> WeakContext {
+        WeakContext {
+            root: Arc::downgrade(&self.root),
+            fiber: self.fiber,
+            realm: self.realm,
+        }
+    }
+
     pub(crate) fn new(root: Arc<Root>) -> Self {
         Self {
             root,

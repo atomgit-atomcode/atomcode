@@ -591,6 +591,43 @@ pub enum TitleRequest {
     Retitle(SeqNo),
 }
 
+/// Whether a title asked for before `event` was committed no longer describes
+/// the session: the person named it meanwhile, or took back what the title was
+/// made from. `retitle`: the title was to describe the newest prompt too.
+fn outdates_title(event: &SessionEvent, retitle: bool) -> bool {
+    match event {
+        SessionEvent::Titled { user_set: true, .. }
+        | SessionEvent::Interrupted { undone: true, .. } => true,
+        SessionEvent::UserMessage { .. } => retitle,
+        SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
+        _ => false,
+    }
+}
+
+/// Whether a title made from the prompt at `asked_at` can still name the
+/// session `events` is the log of — what a title that comes back after its
+/// tree has ended is checked against ([`crate::seams::LateTitles`]).
+pub fn first_title_still_fits(events: &[LoggedEvent], asked_at: SeqNo) -> bool {
+    events.iter().all(|entry| {
+        !matches!(entry.event, SessionEvent::Titled { .. })
+            && (entry.seq <= asked_at || !outdates_title(&entry.event, false))
+    }) && events.iter().any(|entry| entry.seq == asked_at)
+}
+
+/// Commit the name the person chose. A screen may pin it as theirs, and no
+/// generated title replaces it.
+pub fn commit_chosen_title(ctx: &atomcode_plexus::Context, log: &SessionLog, title: String) {
+    commit(
+        ctx,
+        log,
+        SessionEvent::Titled {
+            turn: log.current_turn(),
+            title,
+            user_set: true,
+        },
+    );
+}
+
 /// Check and commit under the same reentrant publication lock as /rename.
 /// Both kinds of request expire on a retraction. Only an explicit retitle
 /// depends on the latest prompt and can supersede an existing name.
@@ -607,13 +644,9 @@ pub fn commit_generated_title(
         TitleRequest::Retitle(seq) => (seq, true),
     };
     let stale = log.read_after(seq, |events| {
-        events.iter().any(|entry| match &entry.event {
-            SessionEvent::Titled { user_set: true, .. }
-            | SessionEvent::Interrupted { undone: true, .. } => true,
-            SessionEvent::UserMessage { .. } => user_set,
-            SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
-            _ => false,
-        })
+        events
+            .iter()
+            .any(|entry| outdates_title(&entry.event, user_set))
     });
     if stale {
         return false;

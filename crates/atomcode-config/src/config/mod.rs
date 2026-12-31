@@ -1122,6 +1122,10 @@ pub struct UiConfig {
     /// Default on; off saves the side call it costs.
     #[serde(default = "default_true")]
     pub recap: bool,
+    /// After each turn, suggest what to say next in the empty input box. Default
+    /// on; off saves the model request each one costs.
+    #[serde(default = "default_true")]
+    pub next_prompt_suggestions: bool,
     /// Initial transcript layout budget in rows. Older history is measured
     /// progressively as the reader scrolls up. `None` selects a terminal-aware
     /// default; `Some(0)` disables the budget and lays out the full history.
@@ -1242,6 +1246,7 @@ impl Default for UiConfig {
             whats_new: true,
             festive: true,
             recap: true,
+            next_prompt_suggestions: true,
             history_replay_max_rows: None,
             truncate_resumed_history: true,
             brand_name: default_brand_name(),

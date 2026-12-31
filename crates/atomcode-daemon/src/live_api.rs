@@ -798,11 +798,6 @@ pub(crate) async fn run_chat_turn_v2(
         &user_text,
         &user_images,
     );
-    let naming_session_id = session_id.clone();
-    let naming_project_bucket = atomcode_capabilities::session::SessionManager::project_hash(
-        &runtime_cfg.working_dir,
-        &atomcode_coding::config::product_dirs_from_env(),
-    );
     let (runtime, coding_cfg) = match crate::kernel_runtime::start_chat_runtime(
         runtime_cfg,
         atomcode_coding::SessionMode::ExternalSnapshot {
@@ -1063,15 +1058,6 @@ pub(crate) async fn run_chat_turn_v2(
                     *buffer = snapshot.messages;
                 }
                 emit(event);
-            }
-            CodingRuntimeEvent::SessionNameSuggested { name } => {
-                if let Err(error) = crate::legacy_convert::apply_ai_catalog_name_in_project(
-                    &naming_project_bucket,
-                    &naming_session_id,
-                    &name,
-                ) {
-                    emit(CodingRuntimeEvent::ControllerWarning(t(Msg::WebSessionNamingFailed { error: &error.to_string() }).into_owned()));
-                }
             }
             CodingRuntimeEvent::RuntimeStopped(_) => {
                 send_chat_runtime_error(
@@ -1361,7 +1347,8 @@ pub(crate) enum LiveWireEvent {
     /// shows is no longer what the session holds; a new connection's snapshot is.
     #[serde(rename = "history_changed")]
     HistoryChanged,
-    /// AI auto-renamed a session (daemon AI namer). Carries `session_id` so a
+    /// A session has a new name: from its first prompt, a model, or a person in
+    /// any view. Carries `session_id` so a
     /// tab only updates its title when IT is viewing that session — the live
     /// broadcast reaches every subscribed tab, so an unscoped update would flip
     /// the title of tabs viewing other sessions.
@@ -1831,11 +1818,8 @@ impl NativeLiveWireProjector {
                     next_turn: change.next_turn,
                 }),
             },
-            crate::live_hub::LiveViewEvent::Runtime(Runtime::SessionNameSuggested { name }) => {
-                LiveWireEvent::SessionRenamed {
-                    session_id: self.session_id.clone(),
-                    name,
-                }
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::SessionNamed { session_id, name }) => {
+                LiveWireEvent::SessionRenamed { session_id, name }
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::PolicyInterventionResolved {
                 intervention_id,
@@ -4644,6 +4628,23 @@ mod tests {
         assert_eq!(json["type"], "queue_withdrawn");
         assert_eq!(json["client_input_id"], "web-2");
         assert_eq!(json["text"], "then this");
+    }
+
+    /// A page reads no log: a name given in the background or in the terminal
+    /// reaches it as this event, under the session it is the name of.
+    #[test]
+    fn a_new_session_name_crosses_the_live_wire() {
+        let named = atomcode_coding::CodingRuntimeEvent::SessionNamed {
+            session_id: "s1".into(),
+            name: "修复登录".into(),
+        };
+        let wire = NativeLiveWireProjector::default()
+            .project(crate::live_hub::LiveViewEvent::Runtime(named))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(wire).unwrap(),
+            serde_json::json!({ "type": "session_renamed", "session_id": "s1", "name": "修复登录" })
+        );
     }
 
     /// An `edit_file` result carries its `+N -M` on the wire; a failed edit and

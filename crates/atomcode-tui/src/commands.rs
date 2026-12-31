@@ -1044,7 +1044,7 @@ async fn work_list(
     control: &Arc<dyn atomcode_host_api::HostControl>,
 ) -> Result<Vec<atomcode_host_api::BackgroundJob>, String> {
     match control.call(HostCommand::BackgroundJobs).await {
-        Ok(HostReply::BackgroundJobs { jobs }) => Ok(jobs),
+        Ok(HostReply::BackgroundJobs { jobs, .. }) => Ok(jobs),
         Ok(other) => Err(t(Msg::HostSaidSomethingElse {
             reply: &format!("{other:?}"),
         })
@@ -9474,6 +9474,7 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(Ok(HostReply::BackgroundJobs {
+                goes_on: false,
                 jobs: vec![
                     atomcode_host_api::BackgroundJob {
                         job_id: "bg-1".into(),
@@ -9525,6 +9526,7 @@ mod tests {
         };
         host.replies.lock().unwrap().extend([
             Ok(HostReply::BackgroundJobs {
+                goes_on: false,
                 jobs: vec![job.clone()],
             }),
             Ok(HostReply::BackgroundJobDetail { job }),
@@ -9563,6 +9565,7 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(Ok(HostReply::BackgroundJobs {
+                goes_on: false,
                 jobs: vec![atomcode_host_api::BackgroundJob {
                     job_id: "bg-4".into(),
                     command: "cargo build\n  && cargo test".into(),
@@ -9588,6 +9591,7 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(Ok(HostReply::BackgroundJobs {
+                goes_on: false,
                 jobs: vec![atomcode_host_api::BackgroundJob {
                     job_id: "bg-5".into(),
                     command: "\x1b[32mcargo build\x1b[0m".into(),
@@ -9711,7 +9715,10 @@ mod tests {
         host.replies
             .lock()
             .unwrap()
-            .push_back(Ok(HostReply::BackgroundJobs { jobs: vec![] }));
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![],
+                goes_on: false,
+            }));
         let (app, _client, all) = following(&host);
         let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
         assert_eq!(said, t(Msg::WorkEmpty));
@@ -9825,6 +9832,7 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(Ok(HostReply::BackgroundJobs {
+                goes_on: false,
                 jobs: vec![atomcode_host_api::BackgroundJob {
                     job_id: "bg-3".into(),
                     command: "npm run dev &".into(),

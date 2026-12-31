@@ -3193,18 +3193,10 @@ impl HostControl for RuntimeControl {
                     .service::<atomcode_harness::seams::AgentsSvc>()
                     .and_then(|agents| agents.by_session(&session))
                     .ok_or(HostError::NotFound)?;
-                let log = agent.session();
-                let turn = log.current_turn();
-                atomcode_harness::session::commit(
+                atomcode_harness::session::commit_chosen_title(
                     agent.ctx(),
-                    &log,
-                    // The person named it: `/rename` is an explicit choice, so the
-                    // driver may pin it (a composer pill) as user-chosen.
-                    atomcode_harness::session::SessionEvent::Titled {
-                        turn,
-                        title,
-                        user_set: true,
-                    },
+                    &agent.session(),
+                    title,
                 );
                 Ok(HostReply::Done)
             }
@@ -3715,6 +3707,7 @@ impl HostControl for RuntimeControl {
             HostCommand::BackgroundJobs => {
                 let jobs = session_disk(|| Ok(list_jobs())).await?;
                 Ok(HostReply::BackgroundJobs {
+                    goes_on: self.handle.goes_on_by_itself(),
                     // The list is an index: it carries no output. That is the
                     // contract, so it is made here rather than left to the
                     // store happening to leave the field empty.

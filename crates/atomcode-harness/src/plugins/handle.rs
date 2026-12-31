@@ -2294,6 +2294,11 @@ fn attach(
         {
             let _ = out.send(AgentEvent::Fact(Box::new(committed.clone())));
         }
+        // Nor does it hear any other way what the session is called: the name is
+        // committed in the background, or by a front end beside it.
+        if opening_inputs && matches!(committed.event, SessionEvent::Titled { .. }) {
+            let _ = out.send(AgentEvent::Fact(Box::new(committed.clone())));
+        }
         let projected = projector.project_at(committed.seq, &committed.event);
         drop(projector);
         for event in projected {

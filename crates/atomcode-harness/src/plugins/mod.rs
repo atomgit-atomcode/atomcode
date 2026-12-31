@@ -28,6 +28,7 @@ pub mod skill_permissions;
 pub mod spec;
 pub mod subagent;
 pub mod team;
+mod title_text;
 pub mod todo_reminder;
 pub mod tool_exec;
 pub mod tools;

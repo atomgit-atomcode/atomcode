@@ -1010,6 +1010,12 @@ pub trait SessionPersistence: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Where a title that comes back after this tree has ended is kept.
+    /// `None`: it is dropped, and the session's next prompt asks again.
+    fn late_titles(&self) -> Option<Arc<dyn LateTitles>> {
+        None
+    }
+
     /// The headers of the sessions whose header names `parent` — what a resumed
     /// lead reads to bring its team back.
     async fn children(&self, _parent: &str) -> Result<Vec<crate::session::SessionHeader>, String> {
@@ -1256,6 +1262,17 @@ pub trait UserInterface: Send + Sync {
     fn show_qr(&self, _data: &str) {}
 }
 
+/// Keeps a title whose session's tree ended while the namer was answering — a
+/// web chat closes its tree as soon as the turn ends. Obtained while the tree
+/// stands and used after, so an implementation holds neither the session's log
+/// nor its lease: the session may be deleted or opened again meanwhile.
+pub trait LateTitles: Send + Sync {
+    /// `asked_at` is the prompt the title was made from. A title is not kept
+    /// for a prompt that was taken back since, for a session that has a name by
+    /// now, or for one that is gone.
+    fn keep(&self, session: &str, title: &str, asked_at: atomcode_kernel::session::SeqNo);
+}
+
 /// Naming a session. A seam because the cheap answer (the first prompt) and the
 /// good answer (a model call) are different trade-offs, not different quality
 /// levels of one implementation.
@@ -1269,7 +1286,8 @@ pub trait SessionTitle: Send + Sync {
     /// drifts, so a re-ask should read where it ended up. Implementations that
     /// only know how to name a first prompt keep the [`SessionTitle::title`]
     /// behaviour by default; the ones that can read the whole log override
-    /// this to name by the newest prompt.
+    /// this. The newest prompt alone is not what a session is about: it is as
+    /// often "go on" or "commit it".
     async fn retitle(&self, log: &SessionLog) -> Option<String> {
         self.title(log).await
     }

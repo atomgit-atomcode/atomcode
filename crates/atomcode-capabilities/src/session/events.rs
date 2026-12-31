@@ -140,7 +140,10 @@ fn first_prompt_in_prefix(
 }
 
 fn prompt_preview(text: &str) -> Option<String> {
-    let label: String = text
+    let words = crate::attachment_prompt::prompt_for_name(text);
+    let label: String = words
+        .as_deref()
+        .unwrap_or(text)
         .split(|ch: char| ch.is_whitespace() || ch.is_control())
         .filter(|word| !word.is_empty())
         .flat_map(|word| std::iter::once(' ').chain(word.chars()))
@@ -1150,6 +1153,7 @@ impl SessionManager {
                 meta.name = title.to_owned();
                 meta.user_renamed = user_set;
                 meta.ai_named |= !user_set;
+                meta.name_unlogged = false;
             }
         });
     }
@@ -1922,7 +1926,7 @@ impl SessionManager {
         self.refuse_newer(id)?;
         if self.is_event_session(id) {
             self.move_snapshot_files_aside(id)?;
-            self.record_chosen_name(lease);
+            self.record_unlogged_name(lease);
             return Ok(false);
         }
         self.convert(lease, self.load_native_session(id)?, None)?;
@@ -1968,7 +1972,7 @@ impl SessionManager {
         self.refuse_newer(id)?;
         if self.is_event_session(id) {
             self.move_snapshot_files_aside(id)?;
-            self.record_chosen_name(lease);
+            self.record_unlogged_name(lease);
             let (loaded, pending, log) = self.resume_event_session(lease, notes)?;
             return Ok((loaded, pending, Some(log)));
         }
@@ -2104,21 +2108,22 @@ impl SessionManager {
         self.move_snapshot_files_aside(id)
     }
 
-    /// Record in the log a name the index holds as the person's own but the log
-    /// never did — see [`missing_chosen_name`]. Once: after it the log holds it.
+    /// Record in the log a name only the index holds: one the person chose, or
+    /// one generated after its runtime had ended — see [`missing_name`]. Once:
+    /// after it the log holds it.
     ///
     /// Appended, not rewritten (`docs/adr/0024`), under the lease the opener
     /// holds, before anything replays the log. Best-effort: a session that
     /// cannot take the fact still opens, only without its name on the composer
     /// — what it did before this existed.
-    fn record_chosen_name(&self, lease: &SessionLease) {
+    fn record_unlogged_name(&self, lease: &SessionLease) {
         let id = lease.id();
-        // The index first: only a session the person named is worth reading the
+        // The index first: only a session with such a name is worth reading the
         // whole log for, and that is a handful — every other open costs nothing.
         let Ok(meta) = self.read_meta(id) else {
             return;
         };
-        if !meta.user_renamed {
+        if !meta.user_renamed && !meta.name_unlogged {
             return;
         }
         let Ok(events) = self.load_events(id) else {
@@ -2128,7 +2133,7 @@ impl SessionManager {
             .read_event_header(id)
             .map(|header| header.inherited)
             .unwrap_or(0);
-        let Some(titled) = missing_chosen_name(&meta, &events, inherited) else {
+        let Some(titled) = missing_name(&meta, &events, inherited) else {
             return;
         };
         let fact = LoggedEvent {
@@ -3178,21 +3183,23 @@ fn name_from_meta(meta: &SessionMeta, events: &[LoggedEvent]) -> Option<SessionE
     })
 }
 
-/// The `Titled` fact a log is missing when its index says the person named the
-/// session (`user_renamed`) and the log's own last name is not that one, chosen.
+/// The `Titled` fact a log is missing: its index says the person named the
+/// session (`user_renamed`) and the log's own last name is not that one, chosen;
+/// or a generated name came too late for the log (`name_unlogged`) and the log
+/// has none.
 ///
 /// How an index and its log come apart: a front end that renames by writing the
-/// index only (`SessionManager::rename`, the classic screen's `/rename`), while
+/// index only (`SessionManager::rename`, a page's rename of a closed session), while
 /// a screen that reads its session from the log — the name on its composer is
 /// the log's last `Titled` — sees none of it. `inherited` facts are a parent's:
 /// a fork's name is only the ones it committed itself.
-fn missing_chosen_name(
+fn missing_name(
     meta: &SessionMeta,
     events: &[LoggedEvent],
     inherited: usize,
 ) -> Option<SessionEvent> {
     let name = meta.name.trim();
-    if !meta.user_renamed || name.is_empty() {
+    if name.is_empty() || !(meta.user_renamed || meta.name_unlogged) {
         return None;
     }
     let last = events
@@ -3205,13 +3212,17 @@ fn missing_chosen_name(
             } => Some((title.trim(), *user_set)),
             _ => None,
         });
-    if last == Some((name, true)) {
+    let logged = match last {
+        Some(last) => !meta.user_renamed || last == (name, true),
+        None => false,
+    };
+    if logged {
         return None;
     }
     Some(SessionEvent::Titled {
         turn: last_turn(events),
         title: name.to_string(),
-        user_set: true,
+        user_set: meta.user_renamed,
     })
 }
 
@@ -6356,6 +6367,59 @@ mod tests {
         );
     }
 
+    /// A generated name that came back after its runtime had ended is in the
+    /// catalog at once, and in the log from the next open on — as a generated
+    /// name, so a later `/rename` still reads as the person's.
+    #[test]
+    fn a_name_that_came_late_reaches_the_log_on_the_next_open() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        assert!(manager.name_late("s1", " 修复登录 ").unwrap());
+        let meta = manager.read_meta("s1").unwrap();
+        assert_eq!(meta.name, "修复登录");
+        assert!(meta.ai_named && !meta.user_renamed && meta.name_unlogged);
+        assert!(titles(&manager, "s1").is_empty(), "the log was not touched");
+
+        manager.open_for_resume(&lease).unwrap();
+        assert_eq!(
+            titles(&manager, "s1"),
+            vec![("修复登录".to_string(), false)]
+        );
+        assert!(!manager.read_meta("s1").unwrap().name_unlogged);
+        manager.open_for_resume(&lease).unwrap();
+        assert_eq!(titles(&manager, "s1").len(), 1, "only once");
+
+        // Generated once: a second answer to the same question changes nothing.
+        assert!(!manager.name_late("s1", "另一个名字").unwrap());
+        assert_eq!(manager.read_meta("s1").unwrap().name, "修复登录");
+    }
+
+    #[test]
+    fn a_late_name_never_replaces_the_persons_or_brings_a_session_back() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        manager.rename("s1", "我的会话").unwrap();
+        assert!(!manager.name_late("s1", "修复登录").unwrap());
+        assert_eq!(manager.read_meta("s1").unwrap().name, "我的会话");
+
+        // Named by the person after the late name, before the next open.
+        let other = created(&manager, "s2");
+        manager.append_events(&other, &a_turn()).unwrap();
+        assert!(manager.name_late("s2", "修复登录").unwrap());
+        manager.rename("s2", "登录").unwrap();
+        manager.open_for_resume(&other).unwrap();
+        assert_eq!(titles(&manager, "s2"), vec![("登录".to_string(), true)]);
+
+        manager.delete(&lease).unwrap();
+        assert!(manager.name_late("s1", "修复登录").is_err());
+        assert!(
+            manager.read_meta("s1").is_err(),
+            "a deleted session stays deleted"
+        );
+    }
+
     /// A fork's name is the ones it committed itself: a user-set name among
     /// the parent's inherited facts does not count as the fork's.
     #[test]
@@ -6369,8 +6433,8 @@ mod tests {
         meta.name = "我的会话".into();
         meta.user_renamed = true;
         let inherited = vec![logged(1, 0, named("我的会话"))];
-        assert!(missing_chosen_name(&meta, &inherited, 0).is_none());
-        assert!(missing_chosen_name(&meta, &inherited, 1).is_some());
+        assert!(missing_name(&meta, &inherited, 0).is_none());
+        assert!(missing_name(&meta, &inherited, 1).is_some());
     }
 
     /// Making a log's conversation some other one appends facts and rewrites

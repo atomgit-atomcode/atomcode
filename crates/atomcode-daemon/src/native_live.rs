@@ -569,6 +569,20 @@ pub fn binding_in(session: &str) -> Option<LiveBinding> {
         .filter(|binding| binding.session_id == session)
 }
 
+/// Give the runtime this process runs `session` on, if it does, the name a
+/// person chose on a page. It commits the name to the live log, so the terminal
+/// and every other page show it now; a session that is not open here reads it
+/// from the index when it is opened. Returns whether a runtime took it.
+pub async fn name_session(session: &str, name: &str) -> bool {
+    let Some(binding) = binding_in(session) else {
+        return false;
+    };
+    match hub_of(&binding) {
+        Ok(hub) => hub.name_session(session, name).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Whether switching a page to `session` opens that very conversation although
 /// a runtime holds it: the runtime is this process's own. A lease only says
 /// "held", which a page would otherwise read as "open in another terminal".

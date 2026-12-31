@@ -1,6 +1,8 @@
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use atomcode_capabilities::session::{events::snapshot_of, StorageOwner};
+use atomcode_capabilities::session::{
+    events::snapshot_of, DetachedUsageRecorder, StorageOwner, UsageRecordingProvider,
+};
 use atomcode_coding::CommittedRecap;
 use atomcode_kernel::{event::StopReason, session::SessionEvent};
 use axum::{extract::State, Json};
@@ -34,6 +36,8 @@ pub(crate) async fn recap(
             input,
             model,
             working_dir,
+            manager,
+            session_id,
         } = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             read_turn(request)
@@ -59,7 +63,18 @@ pub(crate) async fn recap(
                     telemetry,
                 );
                 let config = crate::kernel_runtime::coding_config_from_runtime(&runtime);
-                crate::coding_provider_factory().build(&config, None).ok()
+                let provider = crate::coding_provider_factory().build(&config, None).ok()?;
+                // Paid like any other call, and `/cost` counts it.
+                Some(Arc::new(UsageRecordingProvider::new(
+                    provider,
+                    DetachedUsageRecorder::new(
+                        manager,
+                        session_id,
+                        &config.provider_name,
+                        &config.model,
+                    ),
+                ))
+                    as Arc<dyn atomcode_kernel::provider::LlmProvider>)
             })
             .await
             .ok()?
@@ -78,6 +93,9 @@ struct RecapTurn {
     input: CommittedRecap,
     model: Option<(String, String)>,
     working_dir: PathBuf,
+    /// Where the request goes on the bill.
+    manager: Arc<NativeSessionManager>,
+    session_id: String,
 }
 
 fn read_turn(request: RecapRequest) -> Option<RecapTurn> {
@@ -144,6 +162,8 @@ fn read_committed_turn(
         input,
         model,
         working_dir: meta.working_dir.into(),
+        manager: Arc::new(NativeSessionManager::with_root(manager.root())),
+        session_id: session_id.to_owned(),
     })
 }
 

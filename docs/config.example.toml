@@ -492,6 +492,11 @@ theme = "auto"
 # 0 表示完整历史订阅和布局，单个块可能超过预算。
 # 仅影响界面，不截断运行时会话；truncate_resumed_history = false 也禁用分页。
 # history_replay_max_rows = 5000
+# 会话标题由模型起（每个会话一次短请求）；false 时截取第一句话。
+# ai_session_naming = true
+# 回合结束后在空输入框里建议下一句（每回合一次短请求，走当前对话的模型，计入 /cost）；
+# false 时不再请求，也不提示清单里没做完的那一项。
+# next_prompt_suggestions = true
 
 # Custom gateway authentication (optional account-level HTTP headers):
 # [provider_accounts.company]

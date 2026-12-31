@@ -373,7 +373,7 @@ async fn a_sessions_cost_is_recorded_per_model_across_a_switch() {
 /// `[ui] ai_session_naming` 换的是**哪一个命名器挂上**,不是另起一个。
 ///
 /// 这个开关此前的全部效果是:运行时在回合末**自己再问一次模型**要名字,答案
-/// 走 `SessionNameSuggested` 事件 —— 而默认屏幕根本没接那条事件。于是它默认
+/// 走一条单独的运行时事件 —— 而默认屏幕根本没接那条事件。于是它默认
 /// 打开的情况下,每个会话白烧一次模型请求,屏幕上一个字都不会变。
 ///
 /// 现在它换的是填 `session-title` 那条缝的行。答案照旧作为一条 `Titled` 事实

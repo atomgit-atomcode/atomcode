@@ -4701,7 +4701,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebCompactCompletedWithoutResumableSessionSnapshot => {
             "compact completed without a resumable session snapshot".into()
         }
-        Msg::WebSessionNamingFailed { error } => format!("session naming failed: {error}").into(),
         Msg::WebCompactFailed { error } => format!("compact failed: {error}").into(),
         Msg::WebProviderReloadFailed { error } => format!("Could not switch the model: {error}").into(),
         Msg::WebProviderDeactivationFailed { error } => format!("Could not stop using this model: {error}").into(),
@@ -6644,7 +6643,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebSessionQueryMatchesMultipleDamagedCatalog { query } => format!("session query {query} matches multiple damaged catalog entries").into(),
         Msg::WebInvalidProjectBucket { project_bucket } => format!("invalid project bucket {project_bucket}").into(),
         Msg::WebSessionNotFound6 { project_bucket, id } => format!("session {project_bucket}/{id} not found").into(),
-        Msg::WebSessionRejectedUserRenameUnexpectedly { project_bucket, id } => format!("session {project_bucket}/{id} rejected a user rename unexpectedly").into(),
         Msg::WebNativeSessionIncompatibleOwner { id, owner } => format!("native-only session {id} has incompatible owner {owner}").into(),
         Msg::WebSessionChangedRepeatedlyDuringFullLegacy { id } => format!("session {id} changed repeatedly during full legacy import; retry").into(),
         Msg::WebNativeSnapshotMessageCountExceedsU32 => "native snapshot message count exceeds u32".into(),

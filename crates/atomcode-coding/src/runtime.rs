@@ -228,7 +228,11 @@ pub enum CodingRuntimeEvent {
         reason: ProviderUnavailableReason,
         forced: bool,
     },
-    SessionNameSuggested {
+    /// The session has a new name, whoever gave it: the first prompt, a model,
+    /// or the person. The log holds it already; this is for a view that does not
+    /// read the log.
+    SessionNamed {
+        session_id: String,
         name: String,
     },
     /// Ephemeral composer suggestion sampled after a naturally completed turn.
@@ -1904,8 +1908,10 @@ struct RuntimeResources {
 /// Never the side-call model (`llm-utility`): the recap reads the transcript,
 /// and that model may be another vendor's than the one the person chose to
 /// send this conversation to.
+///
+/// What it spends goes on the session's bill (`/cost`), apart from the turns.
 fn side_call_provider(runtime: &RuntimeResources) -> Option<Arc<dyn LlmProvider>> {
-    runtime
+    let provider = runtime
         .harness_providers
         .as_ref()
         .and_then(|slots| slots.current())
@@ -1919,7 +1925,17 @@ fn side_call_provider(runtime: &RuntimeResources) -> Option<Arc<dyn LlmProvider>
                 .provider_factory
                 .build(&runtime.config, session_id)
                 .ok()
-        })
+        })?;
+    // The one serving now, for the whole request: `/model` may swap the slot.
+    let provider = provider
+        .request_snapshot()
+        .map(|(provider, _)| provider)
+        .unwrap_or(provider);
+    Some(crate::parts::recorded_apart(
+        &runtime.parts,
+        &runtime.config,
+        &provider,
+    ))
 }
 
 /// The `/mcp` panel's rows for the tree mounted right now: every configured server
@@ -2643,6 +2659,8 @@ pub struct CodingRuntimeHandle {
     mcp_reconnecting: Arc<std::sync::atomic::AtomicBool>,
     /// See [`Self::awaits_background_job`].
     awaits_job: Arc<std::sync::atomic::AtomicBool>,
+    /// See [`Self::goes_on_by_itself`].
+    goes_on: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl fmt::Debug for CodingRuntimeHandle {
@@ -3274,6 +3292,32 @@ impl CodingRuntimeHandle {
             self.status().phase,
             RuntimePhase::ShuttingDown | RuntimePhase::Stopped | RuntimePhase::Failed
         ) && self.awaits_job.load(Ordering::Acquire)
+    }
+
+    /// Whether the conversation goes on without the person: what the last turn
+    /// left running will start the next one. A front end that offers something
+    /// to say next asks this first.
+    ///
+    /// Unlike [`Self::awaits_background_job`], a command that only outlived its
+    /// timeout stops counting after a while: it may be a server, and nothing it
+    /// does will answer the person.
+    pub fn goes_on_by_itself(&self) -> bool {
+        self.goes_on.load(Ordering::Acquire)
+    }
+
+    /// Record the name the person chose for `session` in its live log, so every
+    /// view of it changes. For a front end that is not on the harness: one that
+    /// is commits the fact itself.
+    pub async fn name_session(&self, session: String, name: String) -> Result<(), RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::NameSession {
+                session,
+                name,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
     /// Read the sequenced presentation view without waiting for an agent turn.
@@ -5115,6 +5159,7 @@ pub struct CodingRuntimeControlReceiver {
     stop: Arc<Mutex<CancellationToken>>,
     mcp_reconnecting: Arc<std::sync::atomic::AtomicBool>,
     awaits_job: Arc<std::sync::atomic::AtomicBool>,
+    goes_on: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Send a queued message on as an ordinary submit under its own receipt.
@@ -5229,6 +5274,17 @@ fn any_member_at_work(agents: &atomcode_harness::agent::Agents) -> bool {
     agents.list().iter().any(|agent| {
         agent.parent().is_some() && agent.status() != atomcode_harness::agent::AgentStatus::Idle
     })
+}
+
+/// Whether what the conversation left running starts its next turn: a background
+/// command the model will be called back for, or a team member still at work.
+fn goes_on(
+    runtime: Option<&RuntimeResources>,
+    jobs: &crate::background_jobs::BackgroundJobs,
+    wakes: bool,
+) -> bool {
+    (wakes && jobs.goal_waits_until().is_some())
+        || runtime.is_some_and(|runtime| members_at_work(runtime).is_some())
 }
 
 /// Hand the owner loop the same "not met" once `ready` is, unless the goal's work moves
@@ -5509,6 +5565,12 @@ pub enum CodingRuntimeControl {
         tell: bool,
         done: oneshot::Sender<Result<(), RuntimeError>>,
     },
+    /// See [`CodingRuntimeHandle::name_session`].
+    NameSession {
+        session: String,
+        name: String,
+        done: oneshot::Sender<Result<(), RuntimeError>>,
+    },
     PluginCommands {
         session: String,
         generation: u64,
@@ -5762,6 +5824,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
     let stop = Arc::new(Mutex::new(CancellationToken::new()));
     let mcp_reconnecting = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let awaits_job = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let goes_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let submit_tx = tx.downgrade();
     (
         CodingRuntimeHandle {
@@ -5774,6 +5837,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
             stop: Arc::clone(&stop),
             mcp_reconnecting: mcp_reconnecting.clone(),
             awaits_job: awaits_job.clone(),
+            goes_on: goes_on.clone(),
         },
         CodingRuntimeControlReceiver {
             rx,
@@ -5784,6 +5848,7 @@ pub fn coding_runtime_control_channel() -> (CodingRuntimeHandle, CodingRuntimeCo
             stop,
             mcp_reconnecting,
             awaits_job,
+            goes_on,
         },
     )
 }
@@ -6266,6 +6331,10 @@ fn spawn_runtime_owner_with_optional_agent(
             controls
                 .awaits_job
                 .store(wakes && background_jobs.pending(), Ordering::Release);
+            controls.goes_on.store(
+                goes_on(resources.as_ref(), &background_jobs, wakes),
+                Ordering::Release,
+            );
             if follow_up_epoch != generation {
                 follow_up_elapsed = std::time::Duration::ZERO;
                 follow_up_epoch = generation;
@@ -7351,7 +7420,8 @@ fn spawn_runtime_owner_with_optional_agent(
                         | CodingRuntimeControl::McpRows { .. } | CodingRuntimeControl::McpDetail { .. }
                         | CodingRuntimeControl::ToolCatalog { .. } | CodingRuntimeControl::ContextStats { .. }
                         | CodingRuntimeControl::Usage { .. } | CodingRuntimeControl::Snapshot { .. }
-                        | CodingRuntimeControl::PendingPolicyIntervention { .. }) => {
+                        | CodingRuntimeControl::PendingPolicyIntervention { .. }
+                        | CodingRuntimeControl::NameSession { .. }) => {
                         reject_runtime_control_with_error(control, &runtime_event_tx, CompactionInterruption::RuntimeUnavailable, RuntimeError::Busy);
                     }
                     Some(CodingRuntimeControl::Compact { generation: request_generation, focus }) => {
@@ -9358,7 +9428,6 @@ fn spawn_runtime_owner_with_optional_agent(
                             let lead = atomcode_harness::feed::Feed::find(&app.context(), &session)
                                 .filter(|agent| agent.parent().is_none()).ok_or(RuntimeError::Unavailable)?;
                             let provider = side_call_provider(runtime).ok_or(RuntimeError::Unavailable)?;
-                            let provider = provider.request_snapshot().map(|(p, _)| p).unwrap_or(provider);
                             Ok((provider, lead.session()))
                         })();
                         // A long history may be expensive to project. Only the
@@ -9392,6 +9461,19 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         }
                         let _ = done.send(Ok((provider, tasks)));
+                    }
+                    Some(CodingRuntimeControl::NameSession { session, name, done }) => {
+                        let lead = resources
+                            .as_ref()
+                            .and_then(live_root_agent)
+                            .filter(|agent| agent.session_id() == session);
+                        let _ = done.send(match lead {
+                            Some(agent) => {
+                                atomcode_harness::session::commit_chosen_title(agent.ctx(), &agent.session(), name);
+                                Ok(())
+                            }
+                            None => Err(RuntimeError::Unavailable),
+                        });
                     }
                     Some(CodingRuntimeControl::PluginCommands { generation: expected, session, done }) => {
                         let commands = (|| {
@@ -12854,26 +12936,26 @@ fn spawn_runtime_owner_with_optional_agent(
                                         }
                                     }
                                     active_turn = None;
+                                    // Not while the turn left something running that
+                                    // starts the next one: there is nothing for the
+                                    // person to say yet, and the end of that turn asks
+                                    // again.
                                     if completion_reason == StopReason::Stopped
                                         && resources.as_ref().is_some_and(|runtime| {
-                                            runtime.config.next_prompt_suggestions
+                                            runtime.config.suggests_next_prompt()
                                         })
+                                        && !goes_on(
+                                            resources.as_ref(),
+                                            &background_jobs,
+                                            resources.as_ref().is_some_and(|runtime| {
+                                                runtime.config.background_wakeups
+                                            }),
+                                        )
                                     {
                                         if let Some(task) = next_prompt_task.take() {
                                             task.abort();
                                         }
-                                        let provider = resources.as_ref().and_then(|runtime| {
-                                            let session_id = runtime
-                                                .parts
-                                                .session
-                                                .as_ref()
-                                                .map(|binding| binding.id.as_str());
-                                            runtime
-                                                .provider_factory
-                                                .build(&runtime.config, session_id)
-                                                .ok()
-                                        });
-                                        if let Some(provider) = provider {
+                                        if let Some(provider) = resources.as_ref().and_then(side_call_provider) {
                                             let tx = next_prompt_tx.clone();
                                             let messages = snapshot.messages.clone();
                                             let suggestion_generation = generation;
@@ -12930,6 +13012,11 @@ fn spawn_runtime_owner_with_optional_agent(
                                     main_retry_after_secs = retry_after_secs;
                                 }
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(event));
+                            }
+                            AgentEvent::Fact(fact) if matches!(fact.event, atomcode_kernel::session::SessionEvent::Titled { .. }) => {
+                                if let atomcode_kernel::session::SessionEvent::Titled { title, .. } = fact.event {
+                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::SessionNamed { session_id: fact.session, name: title });
+                                }
                             }
                             AgentEvent::Fact(fact) if matches!(fact.event, atomcode_kernel::session::SessionEvent::UserMessage { .. }) => {
                                 // Regular submissions already echo the original input
@@ -13419,6 +13506,10 @@ fn reject_runtime_control_with_error(
         // A stopping runtime has no catalog to describe or switch. Fail-closed
         // like every other awaited control.
         CodingRuntimeControl::PluginCommands { done, .. } => {
+            let _ = done.send(Err(error));
+        }
+        // The name is in the index already; the next open puts it in the log.
+        CodingRuntimeControl::NameSession { done, .. } => {
             let _ = done.send(Err(error));
         }
         CodingRuntimeControl::ToolCatalog { done, .. }

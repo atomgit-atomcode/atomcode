@@ -969,7 +969,7 @@ fn config_rows_for(cfg: &crate::CodingAgentConfig, runtime: bool) -> Result<Laye
     // 目录、`/resume` 列表和屏上的窗口标题读到的是同一个名字。
     //
     // **在这里而不是在运行时自己再起一个命名器。** 那正是此前的做法:回合末另
-    // 起一次模型请求,答案走 `SessionNameSuggested` 事件——而默认屏幕根本没接
+    // 起一次模型请求,答案走一条单独的运行时事件——而默认屏幕根本没接
     // 那条事件。于是这个开关的全部效果就是每个会话白烧一次模型请求,屏幕上一
     // 个字都不会变。一件事一个 owner,这里是那个 owner。
     if names_sessions_with_a_model(cfg) {

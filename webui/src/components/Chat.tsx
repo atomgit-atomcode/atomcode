@@ -396,9 +396,9 @@ interface ChatProps {
   /** 另一端（TUI /cd、worktree、其他 webui tab）切了工作目录：实时流送来 working_dir
    *  事件时上报新路径，供 App 更新 cwd 面包屑 + 侧栏目录过滤。 */
   onCwdChanged?: (dir: string) => void;
-  /** AI 自动命名了当前会话：实时流送来 session_renamed 事件时上报新名称，
-   *  供 App 更新顶部标题头，无需再发请求拉取会话列表。 */
-  onSessionRenamed?: (name: string) => void;
+  /** 会话有了新名字（模型起的，或在终端、别的页面改的）：实时流送来
+   *  session_renamed 事件时上报，供 App 更新标题头和侧栏那一行，无需重拉列表。 */
+  onSessionRenamed?: (id: string, name: string) => void;
   /** 上报是否处于落地（空对话）态，供 App 决定是否显示会话标题头。 */
   onLanding?: (landing: boolean) => void;
   /** What the session panel shows but only the conversation knows. */
@@ -2586,7 +2586,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // 查看的会话时才应用，否则会把别的会话的名字盖到当前标题头上。
     if (e.type === 'session_renamed') {
       if (e.session_id === liveSessionIdRef.current) {
-        onSessionRenamed?.(e.name);
+        onSessionRenamed?.(e.session_id, e.name);
       }
       return;
     }

@@ -78,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>开始</span><span>/</span><b>配置文件</b><em>22 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>开始</span><span>/</span><b>配置文件</b><em>23 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="配置文件">配置文件</h1>
       <p class="lede">AtomCode 的配置采用 TOML 格式,支持多个 provider 并行存在、随时切换。本页讲清每一个字段的含义和常见 provider 的示例配置。</p>
@@ -324,6 +324,16 @@ base_url = "https://api.siliconflow.cn/v1"</code></pre>
 
       <h2 id="ui-keybindings">TUI 快捷键</h2>
       <p>在 <code>[ui.keybindings]</code> 下设置 <code>newline = ["alt+j", "ctrl+j"]</code> 自定义换行组合键。也可在 <code>/config</code> 搜索“换行”，通过按键录入或手动填写配置，保存后立即生效。详见<a href="./keybindings.html#custom-newline">自定义换行快捷键</a>。</p>
+
+      <h2 id="ui-titles">会话标题与下一句建议</h2>
+      <p>都在 <code>[ui]</code> 下，也可在 <code>/config</code> 里搜索“命名”“建议”修改，默认都开启：</p>
+      <pre><code>[ui]
+ai_session_naming = true
+next_prompt_suggestions = true</code></pre>
+      <ul>
+        <li><code>ai_session_naming</code>：由模型给会话起标题，每个会话一次短请求；关闭后截取第一句话。<code>/rename</code> 起的名字不会被覆盖，<code>/retitle</code> 可按整段对话重新起。</li>
+        <li><code>next_prompt_suggestions</code>：回合结束后在空输入框里用灰字建议下一句，按 <code>→</code> 填入。每回合一次短请求，走当前对话的模型，用量计入 <code>/cost</code>；关闭后不再请求。</li>
+      </ul>
 
       <h2 id="ui-footer">TUI 状态栏</h2>
       <p>底部状态栏显示哪些字段、按什么顺序、用什么颜色，都在 <code>[ui.footer]</code> 下配置。更方便的做法是在 <code>/config</code> 里搜索“状态栏”，修改后立即生效：</p>

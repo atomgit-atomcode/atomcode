@@ -1732,6 +1732,15 @@ impl LiveViewHub {
             .map_err(|e| HubError::RuntimeRejected(e.to_string()))
     }
 
+    /// See [`crate::native_live::name_session`].
+    pub async fn name_session(&self, session: &str, name: &str) -> Result<(), HubError> {
+        self.bound_handle()?
+            .1
+            .name_session(session.to_owned(), name.to_owned())
+            .await
+            .map_err(|error| HubError::RuntimeRejected(error.to_string()))
+    }
+
     pub async fn set_mode(&self, mode: atomcode_coding::RuntimeMode) -> Result<(), HubError> {
         self.bound_handle()?
             .1

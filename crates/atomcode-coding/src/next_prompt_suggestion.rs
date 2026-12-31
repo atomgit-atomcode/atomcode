@@ -15,6 +15,8 @@ use atomcode_kernel::session::{Provenance, TracedMessage};
 use atomcode_kernel::stream::{ProviderError, StreamEvent};
 use futures::StreamExt;
 
+use crate::suggestion_text::sanitize_next_prompt_suggestion;
+
 const MAX_CONTEXT_CHARS: usize = 16_384;
 const MAX_MESSAGE_CHARS: usize = MAX_CONTEXT_CHARS / 2;
 const MAX_TOOL_ARGUMENT_CHARS: usize = 512;
@@ -880,53 +882,6 @@ pub(crate) fn is_structured_side_output(raw: &str) -> bool {
         .starts_with(['{', '['])
 }
 
-pub(crate) fn sanitize_next_prompt_suggestion(raw: &str) -> Option<String> {
-    if is_structured_side_output(raw) {
-        return None;
-    }
-    if raw
-        .chars()
-        .any(|character| matches!(character, '\n' | '\r' | '\t'))
-    {
-        return None;
-    }
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let suggestion = collapsed
-        .trim()
-        .trim_matches(|character| matches!(character, '"' | '\'' | '`' | '“' | '”'))
-        .trim();
-    let lower = suggestion.to_ascii_lowercase();
-    let char_count = suggestion.chars().count();
-    if char_count < 2
-        || char_count > 80
-        || matches!(lower.as_str(), "<none>" | "none" | "no suggestion")
-        || suggestion
-            .chars()
-            .any(|character| matches!(character, '?' | '？' | '!' | '！' | '`' | '*' | '#'))
-        || suggestion.ends_with(['.', '。', ';', '；'])
-        || lower.starts_with("suggestion:")
-        || lower.starts_with("next prompt:")
-        || [
-            "thanks",
-            "thank you",
-            "looks good",
-            "let me",
-            "i'll",
-            "i will",
-            "here's",
-        ]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return None;
-    }
-    let ascii_word_count = suggestion.split_ascii_whitespace().count();
-    if suggestion.is_ascii() && ascii_word_count > 12 {
-        return None;
-    }
-    Some(suggestion.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1359,32 +1314,6 @@ mod tests {
         assert!(records
             .iter()
             .any(|record| record["role"] == "user" && record["text"] == "继续"));
-    }
-
-    #[test]
-    fn sanitizer_accepts_concise_chinese_and_english_prompts() {
-        assert_eq!(
-            sanitize_next_prompt_suggestion("审计下代码改动"),
-            Some("审计下代码改动".into())
-        );
-        assert_eq!(
-            sanitize_next_prompt_suggestion("run the focused tests"),
-            Some("run the focused tests".into())
-        );
-    }
-
-    #[test]
-    fn sanitizer_rejects_meta_questions_and_multiline_output() {
-        for raw in [
-            "<none>",
-            "Suggestion: continue",
-            "下一步做什么？",
-            "looks good",
-            "继续\n然后提交",
-            "I will run the tests",
-        ] {
-            assert!(sanitize_next_prompt_suggestion(raw).is_none(), "{raw:?}");
-        }
     }
 
     #[test]

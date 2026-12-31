@@ -70,7 +70,6 @@ pub mod read_only;
 pub mod review_rows;
 pub mod runtime;
 pub mod session_store;
-pub mod session_title;
 pub mod team;
 mod team_progress;
 pub mod telemetry;
@@ -91,6 +90,7 @@ mod recap;
 pub use recap::CommittedRecap;
 mod skill_first;
 pub mod subagent_tiers;
+mod suggestion_text;
 mod todo;
 mod tool_intent;
 

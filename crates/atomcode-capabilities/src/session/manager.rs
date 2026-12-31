@@ -624,6 +624,11 @@ pub struct SessionMeta {
     /// `user_renamed` so a resumed session does not run the one-shot namer again.
     #[serde(default)]
     pub ai_named: bool,
+    /// `name` came back after the runtime that asked for it had ended, so the
+    /// log holds no `Titled` fact for it yet. The next open records one
+    /// ([`SessionManager::name_late`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_unlogged: bool,
     /// Durable storage authority. Missing on pre-S2 metadata, which must be
     /// resolved under the session lease instead of guessed by readers.
     #[serde(default)]
@@ -688,6 +693,7 @@ impl SessionMeta {
             id,
             user_renamed: false,
             ai_named: false,
+            name_unlogged: false,
             owner: StorageOwner::Unconfirmed,
             import_info: None,
             fork_info: None,
@@ -762,7 +768,9 @@ impl SessionMeta {
             suffix == session_id
                 || (suffix.len() >= 10 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
         });
-        name == "default" || generated_session_name || strip_leading_image_markers(name) != name
+        name == "default"
+            || generated_session_name
+            || crate::attachment_prompt::strip_leading_image_markers(name) != name
     }
 
     /// Replace an untouched placeholder with the first real user prompt.
@@ -780,9 +788,7 @@ impl SessionMeta {
                     && !message.synthetic
                     && !crate::reminder::is_system_reminder(&message.text)
             })
-            .find_map(|message| {
-                crate::attachment_prompt::user_prompt(strip_leading_image_markers(&message.text))
-            })
+            .find_map(|message| crate::attachment_prompt::prompt_for_name(&message.text))
         else {
             return;
         };
@@ -804,25 +810,6 @@ impl SessionMeta {
         if !name.is_empty() {
             self.name = name.to_string();
         }
-    }
-}
-
-/// Remove only TUI-generated image attachment markers from the beginning of a
-/// prompt. Other bracketed user text (`[workspace]`, Markdown, tags) is content.
-fn strip_leading_image_markers(mut text: &str) -> &str {
-    loop {
-        let trimmed = text.trim_start();
-        let Some(marker) = trimmed.strip_prefix("[Image #") else {
-            return trimmed;
-        };
-        let Some(close) = marker.find(']') else {
-            return trimmed;
-        };
-        let number = &marker[..close];
-        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-            return trimmed;
-        }
-        text = &marker[close + 1..];
     }
 }
 
@@ -3604,6 +3591,8 @@ impl SessionManager {
         };
         meta.created_at = now_ms;
         meta.updated_at = now_ms;
+        // The parent's to record. A copy is named by its own prompts.
+        meta.name_unlogged = false;
         meta.owner = StorageOwner::Native;
         meta.import_info = None;
         meta.fork_info = Some(ForkInfo {
@@ -4985,6 +4974,31 @@ impl SessionManager {
         self.update_meta(id, |meta| {
             meta.name = name.to_string();
             meta.user_renamed = true;
+            meta.name_unlogged = false;
+        })
+    }
+
+    /// Keep a generated name that came back after its session's runtime ended.
+    ///
+    /// Only the index is written: the log belongs to whoever holds the lease,
+    /// and taking it here would make the session look open while the person goes
+    /// on with it. The next open, which holds the lease, records the name in the
+    /// log. A name the person gave, or one already generated, stands. Returns
+    /// whether the name was taken.
+    pub fn name_late(&self, id: &str, name: &str) -> SessionResult<bool> {
+        let name = name.trim();
+        let taken = |meta: &SessionMeta| meta.user_renamed || meta.ai_named;
+        if name.is_empty() || taken(&self.read_meta(id)?) {
+            return Ok(false);
+        }
+        self.update_meta(id, |meta| {
+            if taken(meta) {
+                return false;
+            }
+            meta.name = name.to_string();
+            meta.ai_named = true;
+            meta.name_unlogged = true;
+            true
         })
     }
 

@@ -5806,9 +5806,6 @@ pub enum Msg<'a> {
         error: &'a str,
     },
     WebCompactCompletedWithoutResumableSessionSnapshot,
-    WebSessionNamingFailed {
-        error: &'a str,
-    },
     WebCompactFailed {
         error: &'a str,
     },
@@ -8241,10 +8238,6 @@ pub enum Msg<'a> {
         project_bucket: &'a str,
     },
     WebSessionNotFound6 {
-        project_bucket: &'a str,
-        id: &'a str,
-    },
-    WebSessionRejectedUserRenameUnexpectedly {
         project_bucket: &'a str,
         id: &'a str,
     },

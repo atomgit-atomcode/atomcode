@@ -241,6 +241,10 @@ impl KeybindingEditor {
 /// [`STATUS_DOT`] is; no row at all is this build's default, on.
 pub const RECAP: &str = "ui.recap";
 
+/// The id of the setting that decides whether a finished turn is followed by a
+/// suggestion of what to say next. No row at all is on.
+pub const SUGGESTIONS: &str = "ui.next_prompt_suggestions";
+
 /// The id of the setting that decides whether the holiday decoration
 /// (`crate::festive`) is drawn on its dates. No row at all is on.
 pub const FESTIVE: &str = "ui.festive";

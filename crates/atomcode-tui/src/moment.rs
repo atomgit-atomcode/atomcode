@@ -1300,6 +1300,16 @@ impl Moment {
             .is_none_or(|row| row.value == "true")
     }
 
+    /// Whether the empty input box may offer what to say next
+    /// (`ui.next_prompt_suggestions`), on the terms [`Moment::recap_on`] keeps.
+    pub fn suggestions_on(&self) -> bool {
+        self.settings
+            .rows()
+            .iter()
+            .find(|row| row.id == crate::settings::SUGGESTIONS)
+            .is_none_or(|row| row.value == "true")
+    }
+
     /// The holiday decoration in force now (`crate::festive`): its dates, unless
     /// `ui.festive` is off. A host with no wall clock has none. One asked for by
     /// name ([`Moment::festive_preview`]) wins over both.

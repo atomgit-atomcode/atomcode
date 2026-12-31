@@ -2424,6 +2424,32 @@ pub(crate) fn mcp_storage(
     storage
 }
 
+/// `provider`, with what it spends on this session's bill apart from the turns
+/// (`detached_model_usage`): for a request the primary loop does not make. The
+/// bare provider when the session is not stored.
+pub(crate) fn recorded_apart(
+    parts: &CodingParts,
+    cfg: &CodingAgentConfig,
+    provider: &Arc<dyn LlmProvider>,
+) -> Arc<dyn LlmProvider> {
+    let Some(session) = &parts.session else {
+        return provider.clone();
+    };
+    let mut recorder = atomcode_capabilities::session::DetachedUsageRecorder::new(
+        session.manager.clone(),
+        &session.id,
+        &cfg.provider_name,
+        &cfg.model,
+    );
+    if let Some(status) = parts.snapshot_persistence_status() {
+        recorder = recorder.with_persistence_status(status);
+    }
+    Arc::new(atomcode_capabilities::session::UsageRecordingProvider::new(
+        provider.clone(),
+        recorder,
+    ))
+}
+
 /// Fill the providers this capability graph's own sub-agents run on, for `cfg`'s
 /// model: the reviewer's and the subagent host tier's slots, the fast/capable tier
 /// cells and the named-model resolver — each billed to this session's detached
@@ -2447,24 +2473,7 @@ pub(crate) fn wire_side_providers(
     // on_model_response), so without this their token spend is invisible. The host loop's
     // PRIMARY provider stays bare below: the TelemetryHook already meters it, and wrapping
     // it too would double-count. `None` ⇒ telemetry off ⇒ the bare provider (zero overhead).
-    let out_of_loop_provider: Arc<dyn LlmProvider> = match &parts.session {
-        Some(session) => {
-            let mut recorder = atomcode_capabilities::session::DetachedUsageRecorder::new(
-                session.manager.clone(),
-                &session.id,
-                &cfg.provider_name,
-                &cfg.model,
-            );
-            if let Some(status) = parts.snapshot_persistence_status() {
-                recorder = recorder.with_persistence_status(status);
-            }
-            Arc::new(atomcode_capabilities::session::UsageRecordingProvider::new(
-                provider.clone(),
-                recorder,
-            ))
-        }
-        None => provider.clone(),
-    };
+    let out_of_loop_provider = recorded_apart(parts, cfg, provider);
     let metered_provider: Arc<dyn LlmProvider> = match &cfg.telemetry {
         Some(tel) => Arc::new(crate::telemetry::MeteredProvider::new(
             out_of_loop_provider.clone(),

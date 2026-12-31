@@ -4987,7 +4987,7 @@ async fn watch_background_jobs(
             control.call(HostCommand::BackgroundJobs),
         )
         .await;
-        let Ok(Ok(HostReply::BackgroundJobs { jobs })) = reply else {
+        let Ok(Ok(HostReply::BackgroundJobs { jobs, .. })) = reply else {
             // A missed query does not say that the running jobs have stopped.
             continue;
         };
@@ -5019,7 +5019,10 @@ async fn shell_job_status_updates_while_the_conversation_is_idle() {
                 .unwrap()
                 .pop_front()
                 .unwrap_or(Ok(Vec::new()))
-                .map(|jobs| HostReply::BackgroundJobs { jobs })
+                .map(|jobs| HostReply::BackgroundJobs {
+                    jobs,
+                    goes_on: false,
+                })
         }
 
         fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
@@ -9038,16 +9041,12 @@ impl Tui {
 
         {
             let m = self.host.moment.read().expect("moment poisoned");
-            // Work this conversation started is still running: the turn ended to
-            // wait for it, and its result starts the next turn on its own (the
-            // live line says `等待 N 个…完成`). Telling the person to continue
-            // would have them restart what is already coming.
-            if m.suggestion.is_some()
+            if !m.suggestions_on()
+                || m.suggestion.is_some()
                 || !m.input.is_empty()
                 || m.secret.is_some()
                 || m.autonomy.is_some()
-                || m.working_members() > 0
-                || m.bg.working_for(&m.lead) > 0
+                || goes_on_by_itself(&m)
             {
                 return false;
             }
@@ -9066,17 +9065,47 @@ impl Tui {
                 crate::modules::todo::plan_items(&screen.events),
             )
         };
-        let next = items
+        let Some(next) = items
             .iter()
             .find(|item| item.status == TodoStatus::InProgress)
-            .or_else(|| items.iter().find(|item| item.status == TodoStatus::Pending));
-        if let Some(next) = next {
-            let title = crate::text::one_line(&next.content);
-            if !title.is_empty() {
-                let text = t_verbatim(Msg::ComposerContinueTodo { title: &title });
-                return took_suggestion(&self.host.moment, &session, &text);
-            }
+            .or_else(|| items.iter().find(|item| item.status == TodoStatus::Pending))
+        else {
+            return false;
+        };
+        let title = crate::text::one_line(&next.content);
+        if title.is_empty() {
+            return false;
         }
+        let text = t_verbatim(Msg::ComposerContinueTodo { title: &title }).into_owned();
+        let Some(control) = self.client.control() else {
+            return took_suggestion(&self.host.moment, &session, &text);
+        };
+        // A command the turn left running is known to the host only, and the
+        // figure beside the input box is up to a second old.
+        let host = self.host.clone();
+        let keys = self.wake.lock().expect("wake poisoned").clone();
+        tokio::spawn(async move {
+            let asked = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                control.call(HostCommand::BackgroundJobs),
+            );
+            if matches!(
+                asked.await,
+                Ok(Ok(HostReply::BackgroundJobs { goes_on: true, .. }))
+            ) {
+                return;
+            }
+            // The model's own suggestion may have come first, and is the better one.
+            let first = {
+                let m = host.moment.read().expect("moment poisoned");
+                m.suggestion.is_none()
+            };
+            if first && took_suggestion(&host.moment, &session, &text) {
+                if let Some(keys) = keys {
+                    let _ = keys.send(Wake::Fact);
+                }
+            }
+        });
         false
     }
 
@@ -14274,6 +14303,14 @@ fn last_turn_was_cut_off(events: &[atomcode_kernel::session::LoggedEvent]) -> bo
         .unwrap_or(false)
 }
 
+/// Whether work this conversation started is still running: the turn ended to
+/// wait for it, and its result starts the next turn on its own (the live line
+/// says `等待 N 个…完成`). Telling the person to continue would have them restart
+/// what is already coming.
+fn goes_on_by_itself(m: &crate::moment::Moment) -> bool {
+    m.working_members() > 0 || m.bg.working_for(&m.lead) > 0
+}
+
 pub fn took_suggestion(
     moment: &std::sync::RwLock<crate::moment::Moment>,
     session: &str,
@@ -14284,7 +14321,7 @@ pub fn took_suggestion(
     if m.viewing != session && m.lead != session {
         return false;
     }
-    if !m.input.is_empty() || m.turn_started.is_some() {
+    if !m.input.is_empty() || m.turn_started.is_some() || goes_on_by_itself(&m) {
         return false;
     }
     let text = crate::text::one_line(text);
@@ -15681,11 +15718,151 @@ mod suggestion_tests {
         assert!(!super::last_turn_was_cut_off(&log(&events)));
     }
 
+    /// The facts of a turn that writes a one-item task list and ends.
+    fn todo_facts(turn: u64, status: &str) -> Vec<atomcode_kernel::event::AgentEvent> {
+        use atomcode_kernel::event::{AgentEvent, StopReason};
+        use atomcode_kernel::session::{Committed, SessionEvent};
+        let call_id = format!("todo-{turn}");
+        [
+            SessionEvent::AssistantMessage {
+                turn,
+                round: 0,
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![atomcode_kernel::tool::ToolCall {
+                    id: call_id.clone(),
+                    name: "todowrite".into(),
+                    arguments: format!(
+                        r#"{{"todos":[{{"content":"add tests","status":"{status}"}}]}}"#
+                    ),
+                }],
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            },
+            SessionEvent::ToolResultLogged {
+                turn,
+                round: 0,
+                call_id,
+                content: "ok".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+            SessionEvent::TurnEnd {
+                turn,
+                stop: StopReason::Stopped,
+                error: None,
+            },
+        ]
+        .into_iter()
+        .zip((turn - 1) * 4 + 1..)
+        .map(|(event, seq)| {
+            AgentEvent::Fact(Box::new(Committed {
+                session: "lead".into(),
+                seq,
+                at: 0,
+                event,
+            }))
+        })
+        .collect()
+    }
+
+    /// What the suggestion is after a turn that leaves an open task, when the
+    /// host says whether the conversation goes on by itself, and `before` was
+    /// done to the screen first.
+    async fn offered(goes_on: bool, before: impl FnOnce(&mut Moment)) -> Option<String> {
+        use atomcode_host_api::{HostCommand, HostControl, HostError, HostEvent, HostReply};
+        use tokio::sync::mpsc;
+        struct Jobs(bool);
+        #[async_trait::async_trait]
+        impl HostControl for Jobs {
+            async fn call(&self, command: HostCommand) -> Result<HostReply, HostError> {
+                Ok(match command {
+                    HostCommand::BackgroundJobs => HostReply::BackgroundJobs {
+                        jobs: Vec::new(),
+                        goes_on: self.0,
+                    },
+                    _ => HostReply::Done,
+                })
+            }
+            fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+                mpsc::unbounded_channel().1
+            }
+        }
+        let (host, tui) = super::assemble(crate::surface::Headless::new(100, 24));
+        tui.client.follow("lead");
+        tui.client.connect(
+            mpsc::unbounded_channel().0,
+            std::sync::Arc::new(Jobs(goes_on)),
+        );
+        for fact in todo_facts(1, "pending") {
+            tui.on_event(fact);
+        }
+        {
+            let mut m = host.moment.write().unwrap();
+            m.lead = "lead".into();
+            m.viewing = "lead".into();
+            m.turn_open = true;
+            before(&mut m);
+        }
+        tui.on_event(atomcode_kernel::event::AgentEvent::TurnComplete {
+            reason: atomcode_kernel::event::StopReason::Stopped,
+            turn: Some(1),
+            provider_failure: None,
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let m = host.moment.read().unwrap();
+        m.suggestion.clone()
+    }
+
+    /// A command the turn left running starts the next turn by itself: "go on
+    /// with the open task" would restart what is already coming.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_open_todo_is_not_offered_while_the_conversation_goes_on_by_itself() {
+        let hint = super::t(super::Msg::ComposerContinueTodo { title: "add tests" });
+        assert_eq!(offered(true, |_| {}).await, None);
+        assert_eq!(offered(false, |_| {}).await.as_deref(), Some(hint.as_ref()));
+        // Typed since: the words are the person's.
+        assert_eq!(offered(false, |m| m.input = "我自己".into()).await, None);
+    }
+
+    /// `[ui] next_prompt_suggestions = false` is both suggestions: the model's,
+    /// which the runtime then never asks for, and the one from the task list.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_open_todo_is_not_offered_when_suggestions_are_off() {
+        let set = |value: &str| {
+            crate::settings::SettingsView::new(vec![crate::settings::SettingRow {
+                id: crate::settings::SUGGESTIONS.into(),
+                label: String::new(),
+                value: value.into(),
+                kind: crate::settings::SettingKind::Boolean,
+                applies: crate::settings::Applies::Immediately,
+            }])
+        };
+        assert_eq!(offered(false, |m| m.settings = set("false")).await, None);
+        assert!(offered(false, |m| m.settings = set("true")).await.is_some());
+    }
+
+    /// The model's suggestion is held to the same: a team member still working
+    /// brings its answer back by itself.
+    #[test]
+    fn a_guess_is_not_shown_while_a_member_still_works() {
+        let moment = idle("lead");
+        let member = |activity| crate::moment::MemberNow {
+            name: "scout".into(),
+            session: "lead/scout".into(),
+            activity,
+            ..Default::default()
+        };
+        moment.write().unwrap().members = vec![member(crate::moment::Activity::Working)];
+        assert!(!took_suggestion(&moment, "lead", "跑一下测试"));
+        moment.write().unwrap().members = vec![member(crate::moment::Activity::Idle)];
+        assert!(took_suggestion(&moment, "lead", "跑一下测试"));
+    }
+
     #[test]
     fn a_live_completion_offers_the_open_todo_without_waiting_for_the_model() {
         use atomcode_kernel::event::{AgentEvent, StopReason};
         use atomcode_kernel::session::{Committed, SessionEvent};
-        use atomcode_kernel::tool::ToolCall;
 
         let (host, tui) = super::assemble(crate::surface::Headless::new(100, 24));
         tui.client.follow("lead");
@@ -15697,45 +15874,8 @@ mod suggestion_tests {
         };
 
         for (turn, status) in [(1, "pending"), (2, "completed")] {
-            let seq = (turn - 1) * 4;
-            let call_id = format!("todo-{turn}");
-            let facts = [
-                SessionEvent::AssistantMessage {
-                    turn,
-                    round: 0,
-                    text: String::new(),
-                    reasoning: String::new(),
-                    tool_calls: vec![ToolCall {
-                        id: call_id.clone(),
-                        name: "todowrite".into(),
-                        arguments: format!(
-                            r#"{{"todos":[{{"content":"add tests","status":"{status}"}}]}}"#
-                        ),
-                    }],
-                    reasoning_blocks: Vec::new(),
-                    meta: None,
-                },
-                SessionEvent::ToolResultLogged {
-                    turn,
-                    round: 0,
-                    call_id,
-                    content: "ok".into(),
-                    is_error: false,
-                    images: Vec::new(),
-                },
-                SessionEvent::TurnEnd {
-                    turn,
-                    stop: StopReason::Stopped,
-                    error: None,
-                },
-            ];
-            for (index, event) in facts.into_iter().enumerate() {
-                tui.on_event(AgentEvent::Fact(Box::new(Committed {
-                    session: "lead".into(),
-                    seq: seq + index as u64 + 1,
-                    at: 0,
-                    event,
-                })));
+            for fact in todo_facts(turn, status) {
+                tui.on_event(fact);
             }
 
             // Applying persisted facts alone must not display a suggestion.
@@ -15756,7 +15896,7 @@ mod suggestion_tests {
                 );
                 tui.on_event(AgentEvent::Fact(Box::new(Committed {
                     session: "lead".into(),
-                    seq: seq + 4,
+                    seq: turn * 4,
                     at: 0,
                     event: SessionEvent::Interrupted { turn, undone: true },
                 })));

@@ -337,7 +337,10 @@ mod tests {
             | C::StopGoal { .. }
             | C::PauseGoal { .. }
             | C::StartLoop { .. }
-            | C::StopLoop { .. } => Heard::AlreadyAFact,
+            | C::StopLoop { .. }
+            // The name is a fact in the log; it is for the person's list of
+            // sessions, not for the model.
+            | C::NameSession { .. } => Heard::AlreadyAFact,
             // Credentials are never told; the model it leaves is told by the
             // reassemble that follows a sign-in.
             C::DeactivateProvider { .. } => Heard::Nothing,

@@ -570,6 +570,7 @@ fn convert_legacy_session_with_diagnostic(
         name: session.name.clone(),
         user_renamed: session.user_renamed,
         ai_named: session.ai_named,
+        name_unlogged: false,
         owner: StorageOwner::Legacy,
         import_info: None,
         fork_info: None,
@@ -1751,29 +1752,7 @@ pub fn rename_catalog_session_in_project(
         project_bucket,
         id,
         new_name,
-        false,
-    )?
-    .ok_or_else(|| {
-        anyhow::anyhow!(pt(PMsg::WebSessionRejectedUserRenameUnexpectedly {
-            project_bucket: &project_bucket.to_string(),
-            id: &id.to_string()
-        }))
-    })
-}
-
-pub fn apply_ai_catalog_name_in_project(
-    project_bucket: &str,
-    id: &str,
-    new_name: &str,
-) -> anyhow::Result<bool> {
-    Ok(rename_catalog_session_in_project_root(
-        &SessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
-        project_bucket,
-        id,
-        new_name,
-        true,
-    )?
-    .is_some())
+    )
 }
 
 fn rename_catalog_session_in_project_root(
@@ -1781,8 +1760,7 @@ fn rename_catalog_session_in_project_root(
     project_bucket: &str,
     id: &str,
     new_name: &str,
-    ai: bool,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<String> {
     validate_project_bucket(project_bucket)?;
     let scan = SessionManager::scan_catalog(sessions_root);
     report_catalog_diagnostics(&scan.diagnostics);
@@ -1806,7 +1784,7 @@ fn rename_catalog_session_in_project_root(
                     }))
                 })
         })?;
-    rename_catalog_entry_in_root(sessions_root, entry, new_name, ai)
+    rename_catalog_entry_in_root(sessions_root, entry, new_name)
 }
 
 /// Delete every persisted representation of a session under the same active-session
@@ -2003,8 +1981,7 @@ fn rename_catalog_entry_in_root(
     sessions_root: &std::path::Path,
     entry: &atomcode_capabilities::session::CatalogEntry,
     new_name: &str,
-    ai: bool,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<String> {
     use atomcode_capabilities::session::CatalogPresence;
 
     let manager = SessionManager::with_root(sessions_root.join(&entry.project_bucket));
@@ -2024,27 +2001,9 @@ fn rename_catalog_entry_in_root(
         cutover_lease = Some(lease);
         outcome.meta
     };
-    if ai {
-        let old_name = manager.update_meta(&entry.id, |meta| {
-            if !atomcode_coding::session_title::should_accept_ai_name(
-                meta.user_renamed,
-                meta.ai_named,
-            ) {
-                return None;
-            }
-            let old_name = std::mem::replace(&mut meta.name, new_name.to_string());
-            meta.ai_named = true;
-            meta.updated_at = atomcode_capabilities::session::now_ms();
-            Some(old_name)
-        })?;
-        drop(cutover_lease);
-        return Ok(old_name);
-    } else {
-        manager.rename(&entry.id, new_name)?;
-    }
-    let old_name = meta.name;
+    manager.rename(&entry.id, new_name)?;
     drop(cutover_lease);
-    Ok(Some(old_name))
+    Ok(meta.name)
 }
 
 fn optional_store<T>(result: SessionResult<T>) -> anyhow::Result<Option<T>> {
@@ -4078,11 +4037,8 @@ mod tests {
             origin: Default::default(),
         };
 
-        let old = rename_catalog_entry_in_root(dir.path(), &entry, "chosen", false).unwrap();
-        assert_eq!(old.as_deref(), Some(entry.name.as_str()));
-        assert!(rename_catalog_entry_in_root(dir.path(), &entry, "ai", true)
-            .unwrap()
-            .is_none());
+        let old = rename_catalog_entry_in_root(dir.path(), &entry, "chosen").unwrap();
+        assert_eq!(old, entry.name);
         let renamed = manager.read_meta(id).unwrap();
         assert_eq!(renamed.name, "chosen");
         assert!(renamed.user_renamed);
@@ -4117,10 +4073,9 @@ mod tests {
         }
 
         let old =
-            rename_catalog_session_in_project_root(dir.path(), first_bucket, id, "chosen", false)
-                .unwrap();
+            rename_catalog_session_in_project_root(dir.path(), first_bucket, id, "chosen").unwrap();
 
-        assert_eq!(old.as_deref(), Some("first"));
+        assert_eq!(old, "first");
         assert_eq!(
             SessionManager::with_root(dir.path().join(first_bucket))
                 .read_meta(id)
@@ -4135,17 +4090,6 @@ mod tests {
                 .name,
             "second"
         );
-
-        let applied =
-            rename_catalog_session_in_project_root(dir.path(), second_bucket, id, "ai name", true)
-                .unwrap();
-        assert_eq!(applied.as_deref(), Some("second"));
-        let second = SessionManager::with_root(dir.path().join(second_bucket))
-            .read_meta(id)
-            .unwrap();
-        assert_eq!(second.name, "ai name");
-        assert!(second.ai_named);
-        assert!(!second.user_renamed);
     }
 
     #[test]
@@ -4752,7 +4696,7 @@ mod tests {
             origin: Default::default(),
         };
 
-        rename_catalog_entry_in_root(dir.path(), &entry, "native-name", false).unwrap();
+        rename_catalog_entry_in_root(dir.path(), &entry, "native-name").unwrap();
 
         let manager = SessionManager::with_root(&project);
         let meta = manager.read_meta(id).unwrap();

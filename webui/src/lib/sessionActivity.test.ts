@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pollSessionActivity, sessionActivityBadge } from './sessionActivity.ts';
+import { mergeSessionActivity, pollSessionActivity, sessionActivityBadge } from './sessionActivity.ts';
 
 function harness() {
   const tasks: (() => void)[] = [];
@@ -79,4 +79,23 @@ test('waiting takes precedence for both the current and an external active turn'
   assert.equal(sessionActivityBadge('running', false, false), 'running');
   assert.equal(sessionActivityBadge('open', false, true), undefined);
   assert.equal(sessionActivityBadge('open', false, false), 'open');
+});
+
+test('a scan takes over what a session is called and whether it runs, and nothing else', () => {
+  const row = (id: string, project_hash: string, name: string) => ({
+    id, project_hash, name, working_dir: '/w', created_at: 1, updated_at: 1, message_count: 1,
+  });
+  const rows = [row('a', 'one', '第一句话'), row('b', 'one', '写测试'), row('a', 'two', '另一个项目')];
+  const scan = (name: string) => [{ ...rows[0], name, updated_at: 9 }];
+
+  assert.equal(mergeSessionActivity(rows, 'one', scan('第一句话')), rows, 'nothing changed: the same array');
+  const named = mergeSessionActivity(rows, 'one', scan('修复登录'));
+  assert.equal(named[0].name, '修复登录');
+  assert.equal(named[0].updated_at, 1, 'the order of the rows depends on it');
+  assert.equal(named[1], rows[1], 'a row the scan does not hold stays');
+  assert.equal(named[2], rows[2], 'the same id in another project is another session');
+
+  const running = mergeSessionActivity(named, 'one', [{ ...named[0], activity: 'running' as const }]);
+  assert.equal(running[0].activity, 'running');
+  assert.equal(mergeSessionActivity(running, 'one', [named[0]])[0].activity, undefined, 'and stops');
 });

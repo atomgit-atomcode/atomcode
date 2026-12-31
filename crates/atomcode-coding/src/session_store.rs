@@ -66,6 +66,25 @@ pub(crate) struct Store {
     delegated: Mutex<HashMap<String, Delegated>>,
 }
 
+/// Takes a title that came back after the tree had ended. It holds the store
+/// and not the lease: whoever opens or deletes the session next finds it free.
+struct LateTitles(Arc<SessionManager>);
+
+impl atomcode_harness::seams::LateTitles for LateTitles {
+    fn keep(&self, session: &str, title: &str, asked_at: u64) {
+        let id = storage_id(session);
+        let fits = self.0.load_events(&id).is_ok_and(|events| {
+            atomcode_harness::session::first_title_still_fits(&events, asked_at)
+        });
+        // Best effort, like the title itself: the next prompt asks again.
+        if fits {
+            if let Err(error) = self.0.name_late(&id, title) {
+                tracing::debug!(%error, "a title that came late was not kept");
+            }
+        }
+    }
+}
+
 struct Delegated {
     last_extension: Option<String>,
     agent_id: atomcode_harness::agent::AgentId,
@@ -346,6 +365,10 @@ impl SessionPersistence for Store {
             .events_path(&self.session.store.resolve_storage_id(session_id).ok()?)
             .ok()
             .map(|path| path.display().to_string())
+    }
+
+    fn late_titles(&self) -> Option<Arc<dyn atomcode_harness::seams::LateTitles>> {
+        Some(Arc::new(LateTitles(self.session.store.clone())))
     }
 
     /// The runtime created the session's log, header and all, when it opened

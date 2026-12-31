@@ -597,6 +597,15 @@ pub static SETTINGS: &[SettingSpec] = &[
         ApplyPolicy::ImmediateUi,
     ),
     bool_setting(
+        "ui.next_prompt_suggestions",
+        &["ui", "next_prompt_suggestions"],
+        "Suggest what to say next",
+        "回合结束后建议下一句",
+        // i18n-exempt: a catalog row carries both languages, and what is typed to find it
+        &["suggestion", "prompt", "建议", "提示"],
+        ApplyPolicy::AgentReassemble,
+    ),
+    bool_setting(
         "ui.whats_new",
         &["ui", "whats_new"],
         "Tell what's new after an upgrade",
@@ -864,6 +873,7 @@ impl SettingSpec {
             "ui.whats_new" => config.ui.whats_new.to_string(),
             "ui.festive" => config.ui.festive.to_string(),
             "ui.recap" => config.ui.recap.to_string(),
+            "ui.next_prompt_suggestions" => config.ui.next_prompt_suggestions.to_string(),
             "ui.truncate_resumed_history" => (config.ui.truncate_resumed_history
                 && config.ui.history_replay_max_rows != Some(0))
             .to_string(),
@@ -2098,6 +2108,7 @@ model = "model-a"
             "subagent.max_rounds",
             "team.max_members",
             "ui.ai_session_naming",
+            "ui.next_prompt_suggestions",
             "datalog.enabled",
             "lsp.enabled",
             "lsp.auto_detect",

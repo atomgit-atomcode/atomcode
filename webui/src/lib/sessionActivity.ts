@@ -1,10 +1,33 @@
-import type { SessionActivity } from '../api';
+import type { SessionActivity, SessionMeta, SessionMetaWithProject } from '../api';
 
 /** Waiting is a more specific state than an accepted, still-active turn. */
 export function sessionActivityBadge(activity: SessionActivity | undefined, running: boolean, active: boolean): SessionActivity | undefined {
   if (activity === 'waiting') return 'waiting';
   if (running || activity === 'running') return 'running';
   return !active && activity === 'open' ? 'open' : undefined;
+}
+
+/**
+ * What another front end changed about the rows of one project: whether the
+ * session runs, and what it is called (a title arrives in the background, a
+ * terminal renames). Nothing else is taken over, so rows never jump. The same
+ * array comes back when nothing changed.
+ */
+export function mergeSessionActivity(
+  current: SessionMetaWithProject[], hash: string, list: SessionMeta[],
+): SessionMetaWithProject[] {
+  const read = new Map(list.map((session) => [session.id, session]));
+  let changed = false;
+  const next = current.map((session) => {
+    const now = session.project_hash === hash ? read.get(session.id) : undefined;
+    if (!now) return session;
+    const { activity, opens_in_place, in_terminal, unread, name } = now;
+    if (activity === session.activity && opens_in_place === session.opens_in_place
+      && in_terminal === session.in_terminal && unread === session.unread && name === session.name) return session;
+    changed = true;
+    return { ...session, activity, opens_in_place, in_terminal, unread, name };
+  });
+  return changed ? next : current;
 }
 
 /** At most one scan in flight. Teardown aborts it and rejects late results. */

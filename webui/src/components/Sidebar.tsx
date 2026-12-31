@@ -24,7 +24,7 @@ import { RenameDialog, DeleteDialog } from './SessionDialogs';
 import { useAuth } from './LoginButton';
 import { mergeOptimisticSession } from '../lib/sessionList';
 import { sessionMessagesToMarkdownLines } from '../lib/historyMessages';
-import { pollSessionActivity, sessionActivityBadge } from '../lib/sessionActivity';
+import { mergeSessionActivity, pollSessionActivity, sessionActivityBadge } from '../lib/sessionActivity';
 import { sidebarRelativeTime } from '../lib/sidebarTime';
 import {
   loadSidebarViewMode,
@@ -68,6 +68,8 @@ interface SidebarProps {
   projectHash?: string;
   /** Called after a session is renamed (id + new name). */
   onSessionRenamed?: (id: string, name: string) => void;
+  /** A name the live stream just announced: its row takes it without a reload. */
+  announcedName?: { id: string; name: string } | null;
   /** Called after a session is deleted. */
   onSessionDeleted?: (id: string) => void;
   /** Which of the main column's own pages is open, and how to open one. */
@@ -280,6 +282,7 @@ export function Sidebar({
   cwd,
   projectHash,
   onSessionRenamed,
+  announcedName,
   onSessionDeleted,
   page = null,
   onOpenPage,
@@ -403,6 +406,9 @@ export function Sidebar({
   // flat 模式的全局列表成功加载过才允许跳过作用域切换的重载：加载失败时保留
   // 「下次切换即重试」的路径。
   const flatLoadedRef = useRef(false);
+  // For the poll below, which outlives a change of session.
+  const openSession = useRef({ id: activeSessionId, report: onActiveSessionMeta });
+  openSession.current = { id: activeSessionId, report: onActiveSessionMeta };
 
   function replaceProjectSessions(hash: string, list: SessionMetaWithProject[]) {
     setSessions((current) => [
@@ -566,8 +572,8 @@ export function Sidebar({
   }, [reloadKey, viewMode, projectHash]);
 
   // A session another runtime holds — a TUI in another terminal — starts and
-  // ends turns without telling this page. Re-read the activity of the open
-  // groups' rows (only that field, so rows never jump or flash a spinner).
+  // ends turns, and gets a name, without telling this page. Re-read just that
+  // for the open groups' rows, so they never jump or flash a spinner.
   useEffect(() => {
     if (viewMode !== 'workspace' || collapsed) return;
     const hashes = [...expandedProjects].filter((hash) => loadedProjects.has(hash));
@@ -578,19 +584,9 @@ export function Sidebar({
       hidden: () => document.hidden,
       load: listProjectSessions,
       apply: (hash, list) => {
-        const activity = new Map(list.map((session) => [session.id, session]));
-        setSessions((current) => {
-          let changed = false;
-          const next = current.map((session) => {
-            if (session.project_hash !== hash || !activity.has(session.id)) return session;
-            const now = activity.get(session.id);
-            if (now?.activity === session.activity && now?.opens_in_place === session.opens_in_place
-              && now?.in_terminal === session.in_terminal && now?.unread === session.unread) return session;
-            changed = true;
-            return { ...session, activity: now?.activity, opens_in_place: now?.opens_in_place, in_terminal: now?.in_terminal, unread: now?.unread };
-          });
-          return changed ? next : current;
-        });
+        setSessions((current) => mergeSessionActivity(current, hash, list));
+        const open = list.find((session) => session.id === openSession.current.id);
+        if (open) openSession.current.report?.({ ...open, project_hash: hash });
       },
       schedule: (task, delay) => {
         const run = () => {
@@ -608,6 +604,13 @@ export function Sidebar({
       },
     });
   }, [viewMode, collapsed, expandedProjects, loadedProjects]);
+
+  useEffect(() => {
+    if (!announcedName) return;
+    const { id, name } = announcedName;
+    setSessions((current) => current.some((session) => session.id === id && session.name !== name)
+      ? current.map((session) => session.id === id ? { ...session, name } : session) : current);
+  }, [announcedName]);
 
   // A real project switch makes the new working directory the sole expanded
   // group. Other projects remain visible as collapsed peer rows.

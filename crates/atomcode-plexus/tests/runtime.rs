@@ -747,3 +747,19 @@ async fn strict_start_still_refuses_to_come_up_half_wired() {
     // The row is still remembered, so a host that chooses to continue can.
     assert_eq!(app.pending().len(), 1);
 }
+
+/// What a request still in flight holds when its tree is gone: a full context
+/// keeps the runtime and every plugin instance in it, a weak one nothing.
+#[tokio::test]
+async fn a_weak_context_reaches_a_running_tree_and_keeps_none_alive() {
+    let (mut app, _) = app_with_sink("[[insert]]\nname = \"greeter-polite\"\n");
+    app.start().await.unwrap();
+    let ctx = app.context();
+    let weak = ctx.downgrade();
+    let greeter = weak.upgrade().and_then(|ctx| ctx.service::<GreeterSvc>());
+    assert_eq!(greeter.unwrap().greet("you"), "Good evening, you.");
+    drop(app);
+    assert!(weak.upgrade().is_some(), "a clone of the context holds it");
+    drop(ctx);
+    assert!(weak.upgrade().is_none());
+}

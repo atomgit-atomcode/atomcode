@@ -227,6 +227,8 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sessionListVersion, setSessionListVersion] = useState(0);
+  // The last name the live stream announced, for its row in the sidebar.
+  const [announcedName, setAnnouncedName] = useState<{ id: string; name: string } | null>(null);
   const [teamPanelHost, setTeamPanelHost] = useState<HTMLDivElement | null>(null);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   // 表头会话菜单改用 fixed 定位，避免被祖先 overflow/层叠裁剪；记录锚点坐标。
@@ -853,6 +855,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         onOpenSettings={(section) => setSettingsSection(section)}
         onOpenPackages={runtimePackages ? () => leavePage(openPackages) : undefined}
         reloadKey={sessionListVersion}
+        announcedName={announcedName}
         optimisticSession={optimisticSession}
         onActiveSessionMeta={handleActiveSessionMeta}
         cwd={cwd}
@@ -1063,7 +1066,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             continueSession={continueSession}
             onContinued={() => setContinueSession(null)}
             onForkSession={handleForkSession}
-            onSessionRenamed={(name) => setActiveSession((prev) => prev ? { ...prev, name } : prev)}
+            onSessionRenamed={(id, name) => {
+              setActiveSession((prev) => prev ? { ...prev, name } : prev);
+              setAnnouncedName({ id, name });
+            }}
             onOpenPackages={runtimePackages ? openPackages : undefined}
           />
           </ErrorBoundary>

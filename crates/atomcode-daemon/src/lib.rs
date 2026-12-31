@@ -5227,6 +5227,7 @@ async fn rename_session(
     daemon_scope(&state, session_uuid, client_mode, || async move {
         match rename_session_file(&hash, &id, &req.name) {
             Ok(()) => {
+                native_live::name_session(&id, &req.name).await;
                 state_clone.telemetry.track(Event::UseCommand {
                     type_: "rename".into(),
                     success: Some(true),
@@ -6759,7 +6760,7 @@ impl ChatRuntimeProjector {
             | CodingRuntimeEvent::Reconfigured { .. }
             | CodingRuntimeEvent::ProviderChanged { .. }
             | CodingRuntimeEvent::ProviderUnavailable { .. }
-            | CodingRuntimeEvent::SessionNameSuggested { .. }
+            | CodingRuntimeEvent::SessionNamed { .. }
             | CodingRuntimeEvent::SessionChanged(_)
             | CodingRuntimeEvent::WorkingDirectoryChanged(_)
             | CodingRuntimeEvent::GoalChanged(_)

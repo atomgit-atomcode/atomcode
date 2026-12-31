@@ -147,6 +147,8 @@ pub struct CodingAgentConfig {
     /// drivers only project the resulting neutral event. Default false so
     /// headless/daemon/ACP paths do not incur a hidden model request before they
     /// implement the corresponding UI. The interactive TUI opts in explicitly.
+    /// Whether the person wants them is `[ui] next_prompt_suggestions`, read from
+    /// the configuration this carries ([`Self::suggests_next_prompt`]).
     pub next_prompt_suggestions: bool,
     /// Whether this driver stays attached after a turn ends and shows the turn a
     /// background completion starts, so the model may end its response instead of
@@ -1358,6 +1360,16 @@ pub fn resolve_turn_max_rounds(configured: u32, env: Option<&str>) -> u32 {
 }
 
 impl CodingAgentConfig {
+    /// Whether to ask the model for a next prompt after a turn: the driver shows
+    /// one, and the person has not turned it off.
+    pub fn suggests_next_prompt(&self) -> bool {
+        self.next_prompt_suggestions
+            && self
+                .subagent_config
+                .as_deref()
+                .is_none_or(|config| config.ui.next_prompt_suggestions)
+    }
+
     /// The window compaction pressure is measured against: the model's budget
     /// when it has one, never more than what it can physically hold.
     pub fn compaction_window(&self) -> u32 {

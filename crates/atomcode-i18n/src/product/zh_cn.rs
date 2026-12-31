@@ -4045,7 +4045,6 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             format!("模型已切换，但保存为默认失败：{error}").into()
         }
         Msg::WebCompactCompletedWithoutResumableSessionSnapshot => "压缩完成，但没有可恢复的会话快照".into(),
-        Msg::WebSessionNamingFailed { error } => format!("会话命名失败：{error}").into(),
         Msg::WebCompactFailed { error } => format!("压缩失败：{error}").into(),
         Msg::WebProviderReloadFailed { error } => format!("没能切换模型：{error}").into(),
         Msg::WebProviderDeactivationFailed { error } => format!("没能停用当前模型：{error}").into(),
@@ -5682,7 +5681,6 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::WebSessionQueryMatchesMultipleDamagedCatalog { query } => format!("会话 {query} 对应多个已损坏的目录项").into(),
         Msg::WebInvalidProjectBucket { project_bucket } => format!("项目标识 {project_bucket} 无效").into(),
         Msg::WebSessionNotFound6 { project_bucket, id } => format!("找不到会话 {project_bucket}/{id}").into(),
-        Msg::WebSessionRejectedUserRenameUnexpectedly { project_bucket, id } => format!("会话 {project_bucket}/{id} 没有接受改名").into(),
         Msg::WebNativeSessionIncompatibleOwner { id, owner } => format!("会话 {id} 的归属 {owner} 不匹配").into(),
         Msg::WebSessionChangedRepeatedlyDuringFullLegacy { id } => format!("导入旧会话期间，会话 {id} 多次变化，请重试").into(),
         Msg::WebNativeSnapshotMessageCountExceedsU32 => "会话快照的消息数量过多".into(),
