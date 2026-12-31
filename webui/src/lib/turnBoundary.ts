@@ -6,6 +6,10 @@ interface TurnRow {
   replyId?: string;
   parts?: readonly unknown[];
   archiveKey?: string;
+  turnId?: number;
+  /** Known while it streams: sent into the turn under way, or opening one. */
+  joinsTurn?: boolean;
+  retainedHistory?: boolean;
 }
 
 /** Replies that opened a turn nobody typed: a finished background command woke
@@ -36,6 +40,34 @@ export function selfStartedTurns(messages: readonly TurnRow[]): Set<number> {
     // An empty row answered nothing: a message sent into a turn that ended first
     // waits there, and the next reply is still the answer to it.
     if (!parts || parts.length > 0 || archiveKey) previous = index;
+  });
+  return result;
+}
+
+/** Messages sent into a turn that was running. They are part of it: it has one
+ * process, one time and one answer, however often the person spoke in between.
+ *
+ * Stored history gives them the turn's ID. Live they are marked as they come, for
+ * the server names no turn with them; one that came too late to be taken in opens
+ * the next turn, whose reply is then marked as nobody's. */
+export function joinedMessages(messages: readonly TurnRow[]): Set<number> {
+  const selfStarted = selfStartedTurns(messages);
+  const result = new Set<number>();
+  let opener: TurnRow | undefined;
+  let begun = false;
+  /** The first joined message that nothing has answered yet. */
+  let waiting = -1;
+  messages.forEach((message, index) => {
+    if (message.role === 'assistant') {
+      if (selfStarted.has(index)) { opener = undefined; begun = false; }
+      if (message.selfStarted && waiting >= 0) { result.delete(waiting); opener = messages[waiting]; }
+      if (!message.parts || message.parts.length > 0 || message.archiveKey) { begun = true; waiting = -1; }
+    } else if (message.role === 'user' && !message.retainedHistory) {
+      if (begun && (message.joinsTurn ?? (message.turnId != null && message.turnId === opener?.turnId))) {
+        result.add(index);
+        if (waiting < 0) waiting = index;
+      } else { opener = message; begun = true; waiting = -1; }
+    }
   });
   return result;
 }

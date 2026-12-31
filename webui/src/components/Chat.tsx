@@ -20,7 +20,8 @@ import { TaskSpecifications } from './TaskSpecifications';
 import { ApiCallError, RelayRejectedError, sessionNotConnected, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
-import { hasProcessRow, processSummary, processView, turnProcesses, type ProcessChoice, type ProcessView, type TurnProcess } from '../lib/turnProcess';
+import { hasProcessRow, lastWords, processSummary, processView, turnProcesses, type ProcessChoice, type ProcessView, type TurnProcess } from '../lib/turnProcess';
+import { joinedMessages } from '../lib/turnBoundary';
 import { SessionBrowse } from './SessionBrowse';
 import { FestiveBanner } from './FestiveBanner';
 import { LandingRuntimes } from './LandingRuntimes';
@@ -32,7 +33,7 @@ import { TodoGuidanceSources } from './TodoGuidanceSources';
 import type { ConversationInfo } from './SessionInfo';
 import { nextContextSummary } from '../lib/contextSummaries';
 import { groupedTimelinePage } from '../lib/groupedTimeline.ts';
-import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, segmentMessages, speaks, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
+import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, rowsInView, segmentMessages, speaks, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
 import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/useTimelineMessages';
 import { loadAfterSessionSwitch, readHistoryPage, type InitialHistoryState } from '../lib/sessionSwitch';
 import { detectSlashMenuQuery, type SlashMenuItem } from '../lib/slashCommands';
@@ -220,6 +221,8 @@ interface Message {
   ts?: number;
   /** The server turn opened by this user input, when acknowledged. */
   turnId?: number;
+  /** Sent into the turn under way, as it was seen live (see `joinedMessages`). */
+  joinsTurn?: boolean;
   /** Browser-local correlation for an optimistic /live submission. Never persisted. */
   pendingSteerId?: string;
   /** Correlates the optimistic messages for a /chat request through timeline archiving. */
@@ -1075,7 +1078,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const timelineScrollbarDragRef = useRef(false);
   const timelineIgnoreScrollRef = useRef(0);
   const timelineTouchRef = useRef<number | null>(null);
-  const timelineAnchorRef = useRef<{ index: number; top: number; start: number; before: boolean } | null>(null);
+  const timelineAnchorRef = useRef<{ index: number; top: number; start: number | null; before: boolean } | null>(null);
+  /** Where the page itself put the reader after bringing in another one. */
+  const timelinePlacedRef = useRef<number | null>(null);
   const [activeNavIndex, setActiveNavIndex] = useState(0);
   const [navHighlight, setNavHighlight] = useState<number | null>(null);
   const navFlashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1087,6 +1092,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   const scrollRestorationRef = useRef<ReturnType<typeof createScrollRestoration> | null>(null);
   const [showJumpBtn, setShowJumpBtn] = useState(false);
+  const moreBelow = useRef<() => boolean>(() => true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [coarsePointer, setCoarsePointer] = useState(hasCoarsePointer);
   const slashRef = useRef<HTMLDivElement>(null);
@@ -1779,7 +1785,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setShowJumpBtn(!navigationFollow);
       return;
     }
-    const atBottom = (timelineStart !== null && range.end < messages.length)
+    // An earlier page keeps what was being read in place, which can be the very
+    // end of it. Nobody went back down: that took the page away again.
+    const placed = timelinePlacedRef.current !== null && Math.abs(el.scrollTop - timelinePlacedRef.current) < 1;
+    const atBottom = placed || (timelineStart !== null && range.end < messages.length)
       || (historyDisplay.active && !historyDisplay.showLive) ? false : scrollRestorationRef.current
       ? scrollRestorationRef.current.onScroll()
       : (el.clientHeight > 0 ? el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_SLACK : null);
@@ -1787,19 +1796,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (!atBottom && timelineStart === null) setTimelineStart(timeline.windowStart);
     if (atBottom && timelineStart !== null && range.end >= messages.length) setTimelineStart(null);
     atBottomRef.current = atBottom;
-    setShowJumpBtn((v) => (v === !atBottom ? v : !atBottom));
+    setShowJumpBtn(!atBottom && moreBelow.current());
   };
   // A conversation opens at its latest message, wherever the one before it was
   // being read. Emptying the view tells nobody: one left at its very top does not
   // scroll, so its arrow stayed over the loading page and the next conversation
   // opened at its beginning.
   const openAtLatest = () => {
+    timelinePlacedRef.current = null;
     scrollRestorationRef.current?.interact();
     atBottomRef.current = true;
     setShowJumpBtn(false);
   };
   const scrollToBottom = (behavior: ScrollBehavior = 'auto') => {
-    timelineIgnoreScrollRef.current = performance.now() + 800; timelineAnchorRef.current = null;
+    timelineIgnoreScrollRef.current = performance.now() + 800; timelineAnchorRef.current = null; timelinePlacedRef.current = null;
     setTimelineStart(null);
     navScrollIntent.current.interact();
     setHistoryTarget(null); setHistoryReset(value => value + 1);
@@ -2377,7 +2387,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       const index = current.findIndex(message => message.role === 'user' && message[key] === inputId);
       if (index < 0 || current[index].turnId === turnId) return current;
       const next = current.slice();
-      next[index] = { ...current[index], turnId };
+      // Only a message that opened a turn is given its ID.
+      next[index] = { ...current[index], turnId, joinsTurn: false };
       return next;
     });
   }
@@ -2697,11 +2708,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         }
         // Append the peer's user message + empty assistant placeholder
         cancelInitialHistory();
+        // The server names no turn with a message the running one took in. A
+        // replay opens with that turn's own message, before any reply here.
+        const joinsTurn = wasRunning && replies.current !== undefined && e.turn_id == null;
         const reply = replies.start(e.client_input_id ?? randomId());
         const now = Date.now();
         setMessages((prev) => [
           ...prev,
-          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id, pendingSteerId: e.client_input_id },
+          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id, joinsTurn, pendingSteerId: e.client_input_id },
           { role: 'assistant', parts: [], replyId: reply.id, pendingSteerId: e.client_input_id },
         ]);
         break;
@@ -4156,6 +4170,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           parts: [{ kind: 'text', text }],
           images: images.length ? images : undefined,
           ts: now,
+          joinsTurn: steering,
           pendingSteerId: pendingSteer.id,
           turnAnchorId,
         },
@@ -5210,12 +5225,23 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const processes = turnProcesses(messages, busy);
   const viewOf = (process: TurnProcess) => searchTrim || !hasProcessRow(process) ? 'all'
     : processView(process, processChoice(`${activeIdRef.current ?? sessionId}/${process.key}`));
-  const timeline = groupedTimelinePage(messages, limits.mounted, timelineStart, limits.pageBytes, processes, viewOf, isCard);
+  const pageAt = (start: number | null) => groupedTimelinePage(messages, limits.mounted, start, limits.pageBytes,
+    processes, viewOf, isCard, rowsInView(limits.mounted, window.innerHeight));
+  const timeline = pageAt(timelineStart);
   const range = timeline.range;
   const page = useTimelinePage(messages,
     historyDisplay.showLive ? timeline.indexes.filter(index => index >= liveFrom) : [], readTimelineMessage,
     `${sessionId}/${sessionGenerationRef.current}`);
   const visibleMessages = page.items.filter((item): item is { msg: Message; origIdx: number } => item.msg !== undefined);
+  /** The message at one end of the view, which has to stay where it is. */
+  function rowInView(viewport: HTMLElement, first: boolean) {
+    const line = viewport.getBoundingClientRect().top;
+    const rows = page.items.map(item => ({ index: item.origIdx, box: matchRefs.current[item.origIdx]?.isConnected
+      ? matchRefs.current[item.origIdx]!.getBoundingClientRect() : undefined }))
+      .filter(row => row.box && row.box.bottom > line && row.box.top < line + viewport.clientHeight);
+    const row = first ? rows[0] : rows[rows.length - 1];
+    return row && { index: row.index, top: row.box!.top };
+  }
   function showTimelinePage(start: number | null, preserve = false) {
     if (historyDisplay.active) {
       setHistoryTarget(null); setHistoryReset(value => value + 1);
@@ -5225,13 +5251,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const viewport = scrollRef.current;
     const before = start !== null && start < range.start;
     if (preserve && viewport) {
-      const line = viewport.getBoundingClientRect().top;
-      const candidates = page.items.map(item => ({ index: item.origIdx, node: matchRefs.current[item.origIdx] }))
-        .filter(item => item.node?.isConnected && item.node.getBoundingClientRect().bottom > line
-          && item.node.getBoundingClientRect().top < line + viewport.clientHeight);
-      const anchor = before ? candidates[0] : candidates[candidates.length - 1];
-      if (anchor?.node) timelineAnchorRef.current = { index: anchor.index, top: anchor.node.getBoundingClientRect().top,
-        start: groupedTimelinePage(messages, limits.mounted, start, limits.pageBytes, processes, viewOf, isCard).range.start, before };
+      const row = rowInView(viewport, before);
+      if (row) timelineAnchorRef.current = { ...row, start, before };
     } else timelineAnchorRef.current = null;
     timelineIgnoreScrollRef.current = performance.now() + 500;
     setTimelineStart(start);
@@ -5240,14 +5261,23 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useLayoutEffect(() => {
     const anchor = timelineAnchorRef.current;
     const viewport = scrollRef.current;
-    if (!anchor || page.loading || anchor.start !== range.start || !viewport) return;
+    if (!anchor || page.loading || anchor.start !== timelineStart || !viewport) return;
     const node = matchRefs.current[anchor.index];
     viewport.scrollTop = node?.isConnected ? viewport.scrollTop + node.getBoundingClientRect().top - anchor.top
       : anchor.before ? Math.max(0, viewport.scrollHeight - viewport.clientHeight) : 0;
-    timelineScrollRef.current = viewport.scrollTop;
+    timelineScrollRef.current = timelinePlacedRef.current = viewport.scrollTop;
     timelineIgnoreScrollRef.current = performance.now() + 500;
     timelineAnchorRef.current = null;
   }, [range.start, range.end, timelineStart, page.loading]);
+  // The arrow is for what is below. Over the end of the conversation it led nowhere.
+  moreBelow.current = () => {
+    const el = scrollRef.current;
+    return range.end < messages.length || (historyDisplay.active && !historyDisplay.showLive)
+      || !el || el.scrollHeight - el.scrollTop - el.clientHeight > BOTTOM_SLACK;
+  };
+  useEffect(() => {
+    if (!atBottomRef.current) setShowJumpBtn(moreBelow.current());
+  }, [messages, tokens, queued.length, range.start, range.end, page.loading, processExpanded, processDetail, historyDisplay]);
   async function loadServerHistory(retry = false) {
     const id = activeIdRef.current;
     const cursor = serverHistory.cursor;
@@ -5264,11 +5294,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (controller.signal.aborted || generation !== sessionGenerationRef.current || activeIdRef.current !== id) return;
       const older = segmentMessages(sessionMessagesToDisplay(detail.messages, false));
       const viewport = scrollRef.current;
-      const node = matchRefs.current[range.start];
-      if (viewport && node?.isConnected) timelineAnchorRef.current = {
-        index: range.start + older.length, top: node.getBoundingClientRect().top,
-        start: older.length + range.start, before: true,
-      };
+      const row = viewport && rowInView(viewport, true);
+      if (row) timelineAnchorRef.current = { index: row.index + older.length, top: row.top,
+        start: older.length + timeline.windowStart, before: true };
       atBottomRef.current = false;
       setTimelineStart(older.length + timeline.windowStart);
       setMessages(current => [...older, ...current]);
@@ -5288,14 +5316,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (page.loading || (historyDisplay.active && !historyDisplay.showLive) || performance.now() < timelineIgnoreScrollRef.current) return;
     const viewport = scrollRef.current;
     if (!viewport) return;
-    if (direction < 0 && viewport.scrollTop <= 80 && range.start > liveFrom) {
-      showTimelinePage(adjacentTimelineStart(messages, range, -1, limits.mounted, limits.pageBytes, liveFrom), true);
+    if (direction > 0 && !atBottomRef.current && !moreBelow.current()) {
+      // At the end already, so nothing scrolls to say that the reader came back.
+      navScrollIntent.current.interact();
+      recomputeAtBottom();
+    } else if (direction < 0 && viewport.scrollTop <= 80 && range.start > liveFrom) {
+      // Half a window on from the edge: the page itself may be far longer than one.
+      const edge = { start: range.start, end: Math.min(range.end, range.start + limits.mounted) };
+      showTimelinePage(adjacentTimelineStart(messages, edge, -1, limits.mounted, limits.pageBytes, liveFrom), true);
     } else if (direction < 0 && viewport.scrollTop <= 80 && range.start === 0) {
       void loadServerHistory();
     } else if (direction > 0 && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 80 && range.end < messages.length) {
-      // From the window itself: the page may reach far back from it for what was said.
-      let next = adjacentTimelineStart(messages, { start: timeline.windowStart, end: range.end }, 1, limits.mounted, limits.pageBytes);
-      const candidate = groupedTimelinePage(messages, limits.mounted, next, limits.pageBytes, processes, viewOf, isCard);
+      const edge = { start: Math.max(timeline.windowStart, range.end - limits.mounted), end: range.end };
+      let next = adjacentTimelineStart(messages, edge, 1, limits.mounted, limits.pageBytes);
+      const candidate = pageAt(next);
       // An overlap inside the same collapsed group cannot advance the page.
       if (candidate.range.end <= range.end && candidate.range.start <= range.start) next = range.end;
       showTimelinePage(next, true);
@@ -5353,8 +5387,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const turnTailAnchors = useMemo(() => {
     const anchors = new Map<number,string>();
     let call: string | undefined;
+    const joined = joinedMessages(messages);
     for (const [i,message] of messages.entries()) {
-      if (message.role === 'user') call = undefined;
+      if (message.role === 'user' && !joined.has(i)) call = undefined;
       for (const part of message.parts) if (part.kind === 'tool') call = part.tool.id;
       if (call && message.role === 'assistant') anchors.set(i,call);
     }
@@ -5392,6 +5427,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
   function interactWithTimeline(event: Event) {
     processReadIntent.current = true;
+    timelinePlacedRef.current = null;
     if (timelineStart === null && !atBottomRef.current) setTimelineStart(timeline.windowStart);
     if (event.type === 'pointerdown') {
       timelineScrollbarDragRef.current = event.target === scrollRef.current
@@ -5417,10 +5453,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // Reading older messages must not close the inline history window.
   }
   function releaseNavigationFollow() {
+    timelinePlacedRef.current = null;
     navScrollIntent.current.interact();
     scrollRestorationRef.current?.interact();
     atBottomRef.current = false;
-    setShowJumpBtn(true);
+    setShowJumpBtn(moreBelow.current());
   }
   function navigateNode(node: HTMLElement) {
     timelineIgnoreScrollRef.current = performance.now() + 800;
@@ -5457,7 +5494,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
   useEffect(() => {
     setHistoryTarget(null); setHistoryReset(value => value + 1); setHistoryDisplay({ active: false, showLive: true, liveStart: 0 });
-    setTimelineStart(null); timelineAnchorRef.current = null; timelineScrollRef.current = 0;
+    setTimelineStart(null); timelineAnchorRef.current = null; timelinePlacedRef.current = null; timelineScrollRef.current = 0;
     setNavHighlight(null); setActiveNavIndex(0); navScrollIntent.current.interact();
     return () => { if (navFlashTimer.current) clearTimeout(navFlashTimer.current); };
   }, [navigationScope]);
@@ -6371,10 +6408,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             const timeLabel = formatMsgTime(msg.ts);
             const isActiveSearchMatch = origIdx === navHighlight || (searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false);
 
+            // The row of a turn stands above all of it, so above a message sent into
+            // it when that is the first thing of it here.
+            const process = processes.get(origIdx);
+            const processKey = process ? `${activeIdRef.current ?? sessionId}/${process.key}` : '';
+            const hasRow = process && hasProcessRow(process) && !searchTrim
+              && (!process.foldable || visibleIndexes.has(process.last));
+            const view = hasRow ? viewOf(process) : 'all';
+            const toggle = hasRow && firstVisible.get(process.key) === origIdx
+              ? <TurnProcessToggle process={process} expanded={view === 'all'}
+                  onToggle={() => setProcessExpanded(prev => ({ ...prev, [processKey]: view !== 'all' }))} /> : null;
+
             if (msg.role === 'user') {
               return (
-                <UserMessageView
-                  key={origIdx}
+                <Fragment key={origIdx}>{toggle}<UserMessageView
                   msg={msg}
                   searchRef={setMatchRef}
                   timeLabel={timeLabel}
@@ -6388,7 +6435,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                     if (msg.images?.length) restoreImages(msg.images);
                     requestAnimationFrame(() => textareaRef.current?.focus());
                   }}
-                />
+                /></Fragment>
               );
             }
 
@@ -6415,20 +6462,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // copy/time controls and system notices remain transparent.
             const isLastInTurn = assistantTurnEnds[origIdx] === true;
 
-            const process = processes.get(origIdx);
-            const processKey = process ? `${activeIdRef.current ?? sessionId}/${process.key}` : '';
-            const hasRow = process && hasProcessRow(process) && !searchTrim
-              && (!process.foldable || visibleIndexes.has(process.last));
-            const view = hasRow ? viewOf(process) : 'all';
-            const toggle = hasRow && firstVisible.get(process.key) === origIdx
-              ? <TurnProcessToggle process={process} expanded={view === 'all'}
-                  onToggle={() => setProcessExpanded(prev => ({ ...prev, [processKey]: view !== 'all' }))} /> : null;
-            if (view === 'answer' && process && origIdx !== process.last) {
+            const wordsOnly = view === 'answer' && process && origIdx === process.before && origIdx !== process.last;
+            if (view === 'answer' && process && origIdx !== process.last && !wordsOnly) {
               return <Fragment key={origIdx}>{toggle}</Fragment>;
             }
-            const finalOnly = process && (view === 'answer' || (origIdx === process.last && !timeline.processIndexes.has(origIdx)));
+            const finalOnly = !wordsOnly && process && (view === 'answer' || (origIdx === process.last && !timeline.processIndexes.has(origIdx)));
             const summary = finalOnly ? processSummary(msg) : undefined;
-            const displayMessage = summary ? { ...msg, parts: summary.hasAnswer ? msg.parts.slice(summary.finalStart) : [] } : msg;
+            const displayMessage = wordsOnly ? { ...msg, parts: lastWords(msg.parts) } : summary ? { ...msg, parts: summary.hasAnswer ? msg.parts.slice(summary.finalStart) : [] } : msg;
             return (
               <Fragment key={origIdx}>{toggle}<AssistantMessageView
                 msg={isLastInTurn && process?.retryDiagnostics ? { ...displayMessage, retryDiagnostics: process.retryDiagnostics } : displayMessage}
@@ -6751,8 +6791,6 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
       const ref = (el: HTMLElement | null) => { refs.current[index] = el; };
       // This reader only prepends older pages, so distance from the tail stays stable.
       const key = messages.length - index;
-      if (msg.role === 'user') return <UserMessageView key={key} msg={msg} searchRef={ref}
-        timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} />;
       const process = processes.get(index);
       const processKey = process ? String(messages.length - process.last) : '';
       const hasRow = process && hasProcessRow(process);
@@ -6760,8 +6798,12 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
       const toggle = hasRow && process.first === index
         ? <TurnProcessToggle process={process} expanded={view === 'all'}
             onToggle={() => setExpanded(previous => ({ ...previous, [processKey]: view !== 'all' }))} /> : null;
-      if (view === 'answer' && process && index !== process.last) return <Fragment key={key}>{toggle}</Fragment>;
-      const display = view === 'answer' && process ? { ...msg, parts: process.finalParts } : msg;
+      if (msg.role === 'user') return <Fragment key={key}>{toggle}<UserMessageView msg={msg} searchRef={ref}
+        timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} /></Fragment>;
+      const wordsOnly = view === 'answer' && process && index === process.before && index !== process.last;
+      if (view === 'answer' && process && index !== process.last && !wordsOnly) return <Fragment key={key}>{toggle}</Fragment>;
+      const display = wordsOnly ? { ...msg, parts: lastWords(msg.parts) }
+        : view === 'answer' && process ? { ...msg, parts: process.finalParts } : msg;
       return <Fragment key={key}>{toggle}<AssistantMessageView msg={display}
         turnKey={process?.key ?? String(key)}
         isLast={index === messages.length - 1 || index === current.assistant} busy={executing} lastIdx={messages.length - 1}

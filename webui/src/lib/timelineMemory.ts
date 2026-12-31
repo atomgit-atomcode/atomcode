@@ -1,5 +1,5 @@
 import type { MsgPart } from './toolRows';
-import { selfStartedTurns } from './turnBoundary.ts';
+import { joinedMessages, selfStartedTurns } from './turnBoundary.ts';
 
 /** Display segments, not runtime messages. Splitting never changes the session log. */
 export interface TimelineMessage {
@@ -8,6 +8,8 @@ export interface TimelineMessage {
   ts?: number;
   replyId?: string;
   selfStarted?: boolean;
+  turnId?: number;
+  joinsTurn?: boolean;
   pendingSteerId?: string;
   retryDiagnostics?: string[];
   archiveKey?: string;
@@ -60,17 +62,24 @@ export function speaks(message: TimelineMessage, isCard: (toolName: string) => b
     ? part.tool.status === 'waiting_approval' || isCard(part.tool.name) : Boolean(part.text.trim()));
 }
 
+/** How many rows fill the window whatever they hold: none is lower than 32
+ * pixels, and a turn jumped to has some of the page above it. */
+export function rowsInView(size: number, height: number): number {
+  return Math.max(size, Math.ceil(height / 32) + Math.ceil(size / 3));
+}
+
 export function timelineRange(count: number, size: number, start: number | null) {
   const from = start === null ? Math.max(0, count - size) : Math.max(0, Math.min(start, Math.max(0, count - 1)));
   return { start: from, end: Math.min(count, from + size) };
 }
 
 export function assistantTurnRange(messages: readonly TimelineMessage[], index: number) {
-  const selfStarted = selfStartedTurns(messages);
+  const selfStarted = selfStartedTurns(messages), joined = joinedMessages(messages);
+  const opens = (at: number) => messages[at].role === 'user' && !joined.has(at);
   let start = index;
-  while (start > 0 && messages[start - 1].role !== 'user' && !selfStarted.has(start)) start -= 1;
+  while (start > 0 && !opens(start - 1) && !selfStarted.has(start)) start -= 1;
   let end = index + 1;
-  while (end < messages.length && messages[end].role !== 'user' && !selfStarted.has(end)) end += 1;
+  while (end < messages.length && !opens(end) && !selfStarted.has(end)) end += 1;
   return { start, end };
 }
 

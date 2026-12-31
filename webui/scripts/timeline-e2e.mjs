@@ -333,7 +333,8 @@ try {
       await page.waitForTimeout(550); await page.mouse.wheel(0, -300);
     }
     await until(async () => await page.getByText('step 999', { exact: true }).count() === 0);
-    assert.ok(await page.locator('.timeline-message').count() <= 13);
+    // The window, what fills the view on either side of it, and the prompt.
+    assert.ok(await page.locator('.timeline-message').count() <= 12 + 2 * (31 - 12) + 1);
     // A hundred rounds of steps later, the last words are still there.
     await until(() => clients.size > 0);
     const quiet = [{ role: 'user', content: 'Quiet task', created_at: 1700000000000 }, { role: 'assistant', content: 'said before the steps' },

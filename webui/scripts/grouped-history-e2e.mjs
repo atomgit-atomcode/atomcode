@@ -45,10 +45,13 @@ const browser=await e2eLaunch({executablePath:process.env.CONTEXT_BROWSER??'/App
 const emit=event=>{for(const client of clients)client.write(`data: ${JSON.stringify(event)}\n\n`);};
 const errors=[];
 try {
-  full.splice(0,full.length,...Array.from({length:3},(_,group)=>[
+  // More turns than a page holds. Three of any length are on one page together.
+  const LAST=59;
+  const steps=group=>group?20:300;
+  full.splice(0,full.length,...Array.from({length:LAST+1},(_,group)=>[
     {role:'user',content:`GROUP_REQUEST_${group}`,source_seq:group*1000+2,created_at:1700000000000+group*10000},
-    {role:'assistant',content:`GROUP_PROCESS_${group}`,tool_calls:Array.from({length:300},(_,index)=>({id:`tool-${group}-${index}`,name:'read',arguments:'{}'}))},
-    ...Array.from({length:300},(_,index)=>({role:'tool',content:'',tool_result:{call_id:`tool-${group}-${index}`,success:true,summary:'ok'}})),
+    {role:'assistant',content:`GROUP_PROCESS_${group}`,tool_calls:Array.from({length:steps(group)},(_,index)=>({id:`tool-${group}-${index}`,name:'read',arguments:'{}'}))},
+    ...Array.from({length:steps(group)},(_,index)=>({role:'tool',content:'',tool_result:{call_id:`tool-${group}-${index}`,success:true,summary:'ok'}})),
     {role:'assistant',content:`GROUP_FINAL_${group}`,created_at:1700000004000+group*10000},
   ]).flat());
   for(const width of [1200,390]) {
@@ -56,10 +59,11 @@ try {
     page.on('pageerror',error=>errors.push(error.message));
     await page.addInitScript(()=>{localStorage.setItem('atomcode.sidebar.view.v1','flat');localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1');});
     await page.goto(`http://127.0.0.1:${server.address().port}/?sync=1&session=${id}`);
-    await page.getByText('GROUP_FINAL_2',{exact:true}).waitFor();
-    await page.getByText('GROUP_REQUEST_2',{exact:true}).waitFor();
+    await page.getByText(`GROUP_FINAL_${LAST}`,{exact:true}).waitFor();
+    await page.getByText(`GROUP_REQUEST_${LAST}`,{exact:true}).waitFor();
     assert.equal(await page.locator('.tool-body').count(),0);
     const viewport=page.locator('.messages-container');
+    const asks=()=>viewport.evaluate(el=>[...el.querySelectorAll('.user-message-wrapper')].map(n=>Number(n.innerText.match(/GROUP_REQUEST_(\d+)/)[1])));
     // Browser/layout corrections must not navigate to another history page.
     const beforeLayout = await page.locator('.user-message-wrapper').first().innerText();
     await viewport.evaluate(el => {
@@ -79,7 +83,9 @@ try {
     }
     await page.getByText('GROUP_REQUEST_0',{exact:true}).waitFor();
     await page.getByText('GROUP_FINAL_0',{exact:true}).waitFor();
-    assert.match(await page.locator('.turn-nav-node.is-active').getAttribute('aria-label'),/GROUP_REQUEST_0/,'navigation follows the displayed page even when it does not overflow');
+    // What was being read stays in place when the earlier page joins it.
+    await viewport.evaluate(el=>el.scrollTop=0); await page.waitForTimeout(200);
+    assert.match(await page.locator('.turn-nav-node.is-active').getAttribute('aria-label'),/GROUP_REQUEST_0/,'navigation follows the displayed page');
     assert.equal(await page.locator('.tool-body').count(),0,'archived completed groups stay collapsed');
     const toggle=page.locator('.turn-process-toggle').first();
     assert.equal(await toggle.getAttribute('aria-expanded'),'false');
@@ -90,12 +96,12 @@ try {
     await page.getByText('GROUP_FINAL_0',{exact:true}).waitFor();
     await toggle.click(); await page.waitForTimeout(300);
     assert.equal(await page.locator('.tool-body').count(),0);
-    for(let attempt=0;attempt<20 && await page.getByText('GROUP_FINAL_2',{exact:true}).count()===0;attempt++) {
+    for(let attempt=0;attempt<20 && await page.getByText(`GROUP_FINAL_${LAST}`,{exact:true}).count()===0;attempt++) {
       await viewport.evaluate(el=>el.scrollTop=el.scrollHeight);
       await viewport.hover(); await page.mouse.wheel(0,1000); await page.waitForTimeout(600);
     }
-    await page.getByText('GROUP_REQUEST_2',{exact:true}).waitFor();
-    await page.getByText('GROUP_FINAL_2',{exact:true}).waitFor();
+    await page.getByText(`GROUP_REQUEST_${LAST}`,{exact:true}).waitFor();
+    await page.getByText(`GROUP_FINAL_${LAST}`,{exact:true}).waitFor();
     // Keyboard navigation works, but an editor inside the timeline cannot page it.
     await viewport.evaluate(el => {
       el.tabIndex = 0;
@@ -103,27 +109,30 @@ try {
       input.id = 'timeline-editor-fixture'; el.append(input); input.focus();
     });
     await page.keyboard.press('PageUp'); await page.waitForTimeout(650);
-    await page.getByText('GROUP_REQUEST_2',{exact:true}).waitFor();
+    await page.getByText(`GROUP_REQUEST_${LAST}`,{exact:true}).waitFor();
     await viewport.evaluate(el => { el.querySelector('#timeline-editor-fixture').remove(); el.focus(); });
-    for(let attempt=0;attempt<20 && await page.getByText('GROUP_REQUEST_1',{exact:true}).count()===0;attempt++) {
+    for(let attempt=0;attempt<20 && await page.getByText(`GROUP_REQUEST_${LAST}`,{exact:true}).count();attempt++) {
       await viewport.evaluate(el=>el.scrollTop=0);
       await page.keyboard.press('PageUp'); await page.waitForTimeout(650);
     }
-    await page.getByText('GROUP_REQUEST_1',{exact:true}).waitFor();
+    assert.equal(await page.getByText(`GROUP_REQUEST_${LAST}`,{exact:true}).count(),0,'PageUp pages back');
+    await viewport.evaluate(el=>el.scrollTop=el.scrollHeight);
     await viewport.focus(); await page.keyboard.press('PageDown'); await page.waitForTimeout(650);
-    await page.getByText('GROUP_REQUEST_2',{exact:true}).waitFor();
+    await page.getByText(`GROUP_REQUEST_${LAST}`,{exact:true}).waitFor();
+    let first=(await asks())[0];
+    assert.ok(first>1,'still not the first page');
     if (width < 600) {
       const cdp = await page.context().newCDPSession(page);
       const box = await viewport.boundingBox();
       const point = {x:box.x+box.width/2,y:box.y+80};
-      for(let attempt=0;attempt<20 && await page.getByText('GROUP_REQUEST_1',{exact:true}).count()===0;attempt++) {
+      for(let attempt=0;attempt<20 && (await asks())[0]>=first;attempt++) {
         await viewport.evaluate(el=>el.scrollTop=0);
         await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
         await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{...point,y:point.y+200}]});
         await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await page.waitForTimeout(650);
       }
-      await page.getByText('GROUP_REQUEST_1',{exact:true}).waitFor();
+      assert.ok((await asks())[0]<first,'a touch pages back');
       await cdp.detach();
     } else {
       // Exercise the browser's native scrollbar, including mouse release.
@@ -135,7 +144,7 @@ try {
       });
       await page.waitForTimeout(650);
       const box = await viewport.boundingBox();
-      for(let attempt=0;attempt<2 && await page.getByText('GROUP_REQUEST_1',{exact:true}).count()===0;attempt++) {
+      for(let attempt=0;attempt<2 && (await asks())[0]>=first;attempt++) {
         await viewport.evaluate(el=>el.scrollTop=el.scrollHeight);
         await page.waitForTimeout(100);
         await page.mouse.move(box.x+box.width-8,box.y+box.height-30);
@@ -144,7 +153,7 @@ try {
         await page.waitForTimeout(100);
         await page.mouse.up(); await page.waitForTimeout(650);
       }
-      await page.getByText('GROUP_REQUEST_1',{exact:true}).waitFor();
+      assert.ok((await asks())[0]<first,'dragging the scrollbar pages back');
       const beforeRelease = await page.locator('.user-message-wrapper').first().innerText();
       await viewport.evaluate(el => el.querySelector('#scrollbar-fixture')?.remove());
       await page.waitForTimeout(650);
@@ -266,6 +275,55 @@ try {
   await joined.waitForTimeout(200);
   assert.equal(await joined.locator('.turn-nav-node.is-active').getAttribute('data-turn-index'),'3','archived highlight cannot override the live bottom');
   await joined.close();
+  // Turns of steps alone draw one row each. However many steps they hold, the
+  // turns after one are on the page below it, not an empty screen under the arrow.
+  const unanswered=(turns,steps)=>Array.from({length:turns},(_,turn)=>[
+    {role:'user',content:`STEPS_REQUEST_${turn}`,source_seq:turn*1000+2,created_at:1700000000000+turn*10000},
+    ...Array.from({length:steps},(_,step)=>[
+      {role:'assistant',content:'',tool_calls:[{id:`step-${turn}-${step}`,name:'read',arguments:'{}'}],created_at:1700000004000+turn*10000},
+      {role:'tool',content:'',tool_result:{call_id:`step-${turn}-${step}`,success:true,summary:'ok'}},
+    ]).flat(),
+  ]).flat();
+  navigationRecords=[];
+  for(const [width,height,turns] of [[1290,640,6],[1290,1300,60],[390,800,60]]) {
+    full.splice(0,full.length,...unanswered(turns,53));
+    const page=await browser.newPage({viewport:{width,height}});
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.addInitScript(()=>{localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1');});
+    await page.goto(`http://127.0.0.1:${server.address().port}/?sync=1&session=${id}`);
+    await page.getByText(`STEPS_REQUEST_${turns-1}`,{exact:true}).waitFor();
+    await page.waitForTimeout(600);
+    const viewport=page.locator('.messages-container');
+    const look=()=>viewport.evaluate(el=>{
+      const box=el.getBoundingClientRect(), rows=[...el.querySelectorAll('.user-message-wrapper,.turn-process-toggle')].map(n=>n.getBoundingClientRect());
+      return {first:Number(el.querySelector('.user-message-wrapper').innerText.match(/STEPS_REQUEST_(\d+)/)[1]),
+        above:rows[0].top-box.top, below:box.bottom-rows[rows.length-1].bottom,
+        end:el.scrollHeight-el.scrollTop-el.clientHeight, arrow:!!document.querySelector('.jump-to-bottom')};
+    });
+    let seen=await look();
+    assert.ok(seen.above<0,`${width}x${height}: the page opens full, ${JSON.stringify(seen)}`);
+    assert.equal(seen.arrow,false);
+    for(let attempt=0;attempt<40 && !(seen.first===0 && seen.above>0);attempt++) {
+      const before=seen.first;
+      await viewport.evaluate(el=>el.scrollTop=0); await viewport.hover();
+      await page.mouse.wheel(0,-300); await page.waitForTimeout(600); seen=await look();
+      assert.ok(seen.first<=before,'reading back never lands further on');
+      assert.ok(seen.below<120 && seen.arrow,`${width}x${height}: no blank below while more follows, ${JSON.stringify(seen)}`);
+    }
+    assert.equal(seen.first,0,'the first turn is reached');
+    for(let attempt=0;attempt<40 && seen.arrow;attempt++) {
+      await viewport.evaluate(el=>el.scrollTop=el.scrollHeight); await viewport.hover();
+      await page.mouse.wheel(0,300); await page.waitForTimeout(600); seen=await look();
+      assert.ok(seen.end<=2 || seen.below<120,`${width}x${height}: ${JSON.stringify(seen)}`);
+    }
+    assert.equal(seen.arrow,false,'the arrow goes away at the end');
+    await page.getByText(`STEPS_REQUEST_${turns-1}`,{exact:true}).waitFor();
+    if(width>600) {
+      await page.locator('.turn-nav-node').nth(1).click(); await page.waitForTimeout(1500); seen=await look();
+      assert.ok(seen.below<120 && seen.arrow,`a turn jumped to has the next ones below it, ${JSON.stringify(seen)}`);
+    }
+    await page.close();
+  }
   assert.deepEqual(errors,[]);
   console.log('PASS: mobile/desktop groups, stable layout, bounded expansion, wheel/keyboard/touch/scrollbar pagination');
 } finally { await browser.close(); await new Promise(resolve=>server.close(resolve)); }

@@ -7,6 +7,7 @@ export interface NavigationMessage {
   retainedHistory?: boolean;
   images?: readonly unknown[];
   pendingSteerId?: string;
+  joinsTurn?: boolean;
 }
 export interface TurnNavigationItem {
   key: string;
@@ -18,7 +19,11 @@ export interface TurnNavigationItem {
   assistant: string;
   retained: boolean;
   pending: boolean;
+  /** It came while this page was open, so its time is by the clock of the page. */
+  seenLive?: boolean;
 }
+/** How far that clock may be from the one of the record. */
+const CLOCK_SLACK_MS = 5000;
 export function navigationSummary(text: string, limit = 160): string {
   const plain = text.trimStart().slice(0, Math.max(512, limit * 8)).replace(/\s+/g, ' ').trim();
   return plain.length > limit ? `${plain.slice(0, limit)}…` : plain;
@@ -54,7 +59,8 @@ export function deriveTurnNavigation(messages: readonly NavigationMessage[], pen
     if (message.role === 'user') {
       turns.push({ ts: message.ts, turnId: message.turnId, key: `message-${index}`, messageIndex: index, endIndex: index,
         user: textOf(message), assistant: '', retained: !!message.retainedHistory,
-        pending: message.pendingSteerId !== undefined && pendingIds.has(message.pendingSteerId) });
+        pending: message.pendingSteerId !== undefined && pendingIds.has(message.pendingSteerId),
+        ...(message.joinsTurn === undefined ? {} : { seenLive: true }) });
     } else if (turns.length) {
       const turn = turns[turns.length - 1];
       turn.endIndex = index;
@@ -149,6 +155,17 @@ export function mergeTurnNavigation<T extends ArchivedNavigationTurn>(records: r
     let matches = byId.get(record.turn_id) ?? (record.started_at != null ? byTime.get(record.started_at) : undefined);
     if (!matches?.length && !record.user_truncated && counts.get(text) === 1) {
       matches = (byText.get(text) ?? []).filter(index => record.started_at == null || items[index].ts == null);
+    }
+    // The server names no turn with what was typed in the terminal.
+    if (!matches?.length && record.started_at != null) {
+      matches = items.flatMap((item, index) => item.seenLive && item.turnId == null && item.user === text && !covered.has(index)
+        && Math.abs((item.ts ?? 0) - record.started_at!) <= CLOCK_SLACK_MS ? [index] : []).slice(0, 1);
+    }
+    // Messages sent into the running turn carry its ID too. The record is of the first.
+    if (matches && matches.length > 1) {
+      const opener = matches.find(index => record.started_at != null && items[index].ts === record.started_at)
+        ?? matches.find(index => items[index].user === text);
+      matches = opener === undefined ? [] : [opener];
     }
     const live = !record.undone && matches?.length === 1 && !covered.has(matches[0]) ? matches[0] : -1;
     if (live >= 0) covered.add(live);

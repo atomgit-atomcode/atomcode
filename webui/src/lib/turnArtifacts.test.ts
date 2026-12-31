@@ -169,3 +169,16 @@ test('file changes bind by live ID or unique restored time and never by repeated
   ]);
   assert.deepEqual([...files], [[1, a], [2, a], [4, b]]);
 });
+
+test('a message sent into a running turn leaves its files with the whole turn', () => {
+  const tool = (id: string, path: string) => ({ role: 'assistant' as const, parts: [{ kind: 'tool' as const,
+    tool: { id, name: 'write_file', args: JSON.stringify({ file_path: path }), status: 'done' as const, output: 'ok' } }] });
+  const user = (turnId: number) => ({ role: 'user' as const, parts: [], turnId });
+  const messages = [user(1), tool('a', '/w/a.md'), user(1), tool('b', '/w/b.md'), user(2), tool('c', '/w/c.md')];
+  const measured = (path: string): TurnFiles => ({ status: 'measured', files: [{ path, additions: 1, deletions: 0, binary: false }] });
+  const first = measured('a.md'), second = measured('c.md');
+  const files = filesByAssistantIndex(messages, [{ turn_id: 1, undone: false, file_changes: first }, { turn_id: 2, undone: false, file_changes: second }]);
+  assert.deepEqual([...files], [[1, first], [3, first], [5, second]]);
+  const artifacts = artifactsByAssistantIndex(messages);
+  assert.deepEqual([1, 3, 5].map(index => artifacts.get(index)!.map(artifact => artifact.label)), [['a.md', 'b.md'], ['a.md', 'b.md'], ['c.md']]);
+});

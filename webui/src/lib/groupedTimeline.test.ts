@@ -108,10 +108,73 @@ test('leaving the bottom freezes the bounded window without dropping recent conv
     assert.deepEqual(frozen.indexes, latest.indexes);
     assert.deepEqual(frozen.range, latest.range);
     assert.deepEqual(frozen.processIndexes, latest.processIndexes);
-    // Server history prepends shift indexes; they must not replace the current window either.
+    // Server history prepends shift indexes; it joins the current page and replaces nothing of it.
     const older: ProcessMessage[] = [{ role: 'user', parts: [] }, { role: 'assistant', parts: [] }];
     const prepended = [...older, ...messages];
     const shifted = groupedTimelinePage(prepended, size, latest.windowStart + older.length, budget, turnProcesses(prepended), folded);
-    assert.deepEqual(shifted.indexes, latest.indexes.map(index => index + older.length));
+    assert.deepEqual(shifted.indexes.filter(index => index >= older.length), latest.indexes.map(index => index + older.length));
+  }
+});
+
+const said = (text: string): ProcessMessage => ({ role: 'assistant', parts: [{ kind: 'text', text }] });
+const asked = (text: string): ProcessMessage => ({ role: 'user', parts: [{ kind: 'text', text }] });
+const step = (id: string): ProcessMessage => ({ role: 'assistant', parts: [{ kind: 'tool',
+  tool: { id, name: 'read', args: '{}', status: 'done' } }] });
+/** Turns as a person leaves them: many steps, most of them without an answer. */
+const work = (...turns: [steps: number, answered: boolean][]) => turns.flatMap(([steps, answered], turn) => [
+  asked(`ask ${turn}`), ...Array.from({ length: steps }, (_, index) => step(`${turn}-${index}`)), ...(answered ? [said(`answer ${turn}`)] : [])]);
+const asksOf = (messages: ProcessMessage[], indexes: number[]) =>
+  indexes.filter(index => messages[index].role === 'user').map(index => (messages[index].parts[0] as { text: string }).text);
+
+test('steps that are away do not keep the turns around them off the page', () => {
+  const messages = work([19, false], [53, false], [2, false], [15, true], [40, false], [30, true]);
+  const processes = turnProcesses(messages);
+  const all = Array.from({ length: 6 }, (_, turn) => `ask ${turn}`);
+  // Opened at the end, and jumped to at any of its turns.
+  for (const start of [null, 0, 12, 20, 70, 95, 130]) {
+    const page = groupedTimelinePage(messages, 32, start, 1024 * 1024, processes, folded);
+    assert.deepEqual(asksOf(messages, page.indexes), all, `from ${start}`);
+    assert.deepEqual(page.range, { start: 0, end: messages.length });
+  }
+  // With the steps asked for they are what the page is full of.
+  assert.deepEqual(asksOf(messages, groupedTimelinePage(messages, 32, 20, 1024 * 1024, processes, () => 'all').indexes), ['ask 1']);
+});
+test('a filled page is bounded in rows and in bytes on each side', () => {
+  const messages = work(...Array.from({ length: 200 }, (): [number, boolean] => [20, false]));
+  const processes = turnProcesses(messages);
+  const page = groupedTimelinePage(messages, 32, 2000, 1024 * 1024, processes, folded);
+  const shown = asksOf(messages, page.indexes).length;
+  assert.ok(shown >= 20 && shown <= 40, `${shown} turns`);
+  assert.ok(page.range.start > 0 && page.range.end < messages.length);
+  for (const index of page.indexes) assert.ok(index >= page.range.start || messages[index].role === 'user');
+  const small = groupedTimelinePage(messages, 32, 2000, 2048, processes, folded);
+  assert.ok(small.indexes.length < page.indexes.length);
+});
+test('steps that were asked for never exceed the window', () => {
+  const messages = work([200, false], [3, false], [200, false]), processes = turnProcesses(messages);
+  for (const start of [null, 100, 195, 203]) for (const rows of [31, 33, 40]) {
+    const page = groupedTimelinePage(messages, 12, start, 1024 * 1024, processes, () => 'all', undefined, rows);
+    assert.ok(page.indexes.filter(index => messages[index].role === 'assistant').length <= 12, `from ${start}: ${page.indexes.length}`);
+  }
+});
+test('what arrives at the end does not push out what is being read further up', () => {
+  const before = work(...Array.from({ length: 40 }, (): [number, boolean] => [20, false]));
+  const latest = groupedTimelinePage(before, 32, null, 1024 * 1024, turnProcesses(before), folded);
+  const after = [...before, ...work(...Array.from({ length: 40 }, (): [number, boolean] => [1, true]))];
+  const kept = groupedTimelinePage(after, 32, latest.windowStart, 1024 * 1024, turnProcesses(after), folded);
+  assert.ok(latest.indexes.every(index => kept.indexes.includes(index)));
+});
+test('a folded turn keeps what the person said in between, and what they said it to', () => {
+  const tools = (name: string, count: number, text = ''): ProcessMessage[] => Array.from({ length: count }, (_, index) => ({ role: 'assistant' as const, parts: [
+    ...(index === 0 && text ? [{ kind: 'text' as const, text }] : []),
+    { kind: 'tool' as const, tool: { id: `${name}${index}`, name: 'read', args: '{}', status: 'done' as const } }] }));
+  const user = (text: string, turnId: number): ProcessMessage => ({ role: 'user', ts: turnId, turnId, parts: [{ kind: 'text', text }] });
+  const messages = [user('ask', 1), ...tools('a', 50, 'looking'), user('stuck?', 1), ...tools('b', 40, 'no'), user('and now?', 1), ...tools('c', 30),
+    { role: 'assistant' as const, ts: 9, parts: [{ kind: 'text' as const, text: 'answer' }] }];
+  const processes = turnProcesses(messages);
+  for (const start of [null, 0, 60]) {
+    const page = groupedTimelinePage(messages, 12, start, 1024 * 1024, processes, folded);
+    assert.deepEqual(page.indexes, [0, 1, 51, 92, messages.length - 1]);
+    assert.deepEqual(page.range, { start: 0, end: messages.length });
   }
 });
