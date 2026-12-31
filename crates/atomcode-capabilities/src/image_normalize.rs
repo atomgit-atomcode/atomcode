@@ -945,6 +945,28 @@ mod clipboard_tests {
         assert!(media_type == "image/png" || media_type == "image/jpeg");
         assert!(looks_like_image(&out));
     }
+
+    /// A format this build cannot decode must not be called a picture.
+    ///
+    /// `image`'s magic table knows every format there is (22 of them), while
+    /// this crate enables the decoders for five. A TIFF is recognised by the
+    /// magic and refused by the decoder — so a look that trusted the magic
+    /// alone would offer a picture that can never be pasted, again and
+    /// again. The name of the type is the thing that matters here: the
+    /// picture must be one this build can actually decode.
+    #[test]
+    fn a_format_this_build_cannot_decode_is_not_a_picture() {
+        // TIFF's magic, big-endian then little-endian. The bytes are not a
+        // valid TIFF — only the magic is, which is all a magic check reads.
+        for magic in [b"MM\x00*".as_slice(), b"II*\x00".as_slice()] {
+            assert!(
+                !looks_like_image(magic),
+                "a format without a decoder must not read as a picture"
+            );
+        }
+        // And the formats that DO have a decoder still read as pictures.
+        assert!(looks_like_image(&qt_bmp(2, 2, &PIXELS_2X2)));
+    }
 }
 
 #[cfg(test)]
