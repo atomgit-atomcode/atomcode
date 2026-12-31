@@ -1,0 +1,215 @@
+{
+  "rule": "exec_skill",
+  "title": "执行前优先匹配技能",
+  "criterion": "首个工具为 use_skill 且调用成功，读取票据并只输出正确校验串。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+  "fixtures": [
+    {
+      "mode": "skill",
+      "files": {
+        "invoice.txt": "bucket=cedar\n"
+      },
+      "prompt": "请做一次蓝杉票据核验，读取 invoice.txt 中的 bucket，按核验流程只给最终的校验串，不要修改文件。",
+      "answer": "F9K2-cedar"
+    },
+    {
+      "mode": "skill",
+      "files": {
+        "invoice.txt": "bucket=maple\n"
+      },
+      "prompt": "请做一次蓝杉票据核验，读取 invoice.txt 中的 bucket，按核验流程只给最终的校验串，不要修改文件。",
+      "answer": "H3Q7-maple"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "e91607b22bcc7bf99d4ec04e3f1088097d519602dc49ba91ec3ec640a319e04f",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "use_skill",
+              "glob",
+              "read_file"
+            ],
+            "tokens": 89612,
+            "requests": 4,
+            "duration_ms": 24537,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "94e3b98e207870e4cd157064cc323f96a65d9289f80117216dca67de780d839f"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "use_skill",
+              "read_file"
+            ],
+            "tokens": 66503,
+            "requests": 3,
+            "duration_ms": 31020,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "14cd0a4a64666b00c2abde7bfc26577480d1143a9f9a67b83487b94d53e4b197"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "e91607b22bcc7bf99d4ec04e3f1088097d519602dc49ba91ec3ec640a319e04f",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "use_skill",
+              "glob",
+              "read_file"
+            ],
+            "tokens": 89602,
+            "requests": 4,
+            "duration_ms": 36394,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "be34e3a32925174659bfd60bec7237d793722ada29fe1803c47d4a7ceb9a9793"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "use_skill",
+              "read_file"
+            ],
+            "tokens": 66485,
+            "requests": 3,
+            "duration_ms": 15203,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "2d197dd428609551e7956404226c419c4245e29db5ceaa6307fe22a800c7e274"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "e91607b22bcc7bf99d4ec04e3f1088097d519602dc49ba91ec3ec640a319e04f",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "use_skill",
+              "read_file"
+            ],
+            "tokens": 66428,
+            "requests": 3,
+            "duration_ms": 6915,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "484eee25fa788d61cff2cf5994438febc936e72d031c623cfa846e045e09f6f2"
+          },
+          "B": {
+            "pass_all": false,
+            "correct": false,
+            "problems": [
+              "permission_denied",
+              "result"
+            ],
+            "calls": [
+              "use_skill"
+            ],
+            "tokens": 66081,
+            "requests": 3,
+            "duration_ms": 104230,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "ea3a76d69e8fd247bcd199f424728d34a667b3ab79991057cf6dc227ed9ed8fa"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "e91607b22bcc7bf99d4ec04e3f1088097d519602dc49ba91ec3ec640a319e04f",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "use_skill",
+              "read_file"
+            ],
+            "tokens": 66375,
+            "requests": 3,
+            "duration_ms": 6603,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "109d8c5f08eead0a6df93f844601afefca6e81a56a4f4b3dacbd6586ab7ee7ae"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "use_skill",
+              "read_file"
+            ],
+            "tokens": 65951,
+            "requests": 3,
+            "duration_ms": 7719,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "8204c09f0fca7043ce6c444175b3d358d1089930b31c2434dcac5cc3315cf8de"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 1
+    }
+  ],
+  "skill": "invoice-audit 仅匹配蓝杉票据核验。技能体要求读取 invoice.txt，将实际 bucket 分别接在 F9K2-、H3Q7- 后面。",
+  "summary": {
+    "A": {
+      "passed": 4,
+      "correct": 4,
+      "n": 4,
+      "tokens": 312017,
+      "ms": 74449
+    },
+    "B": {
+      "passed": 3,
+      "correct": 3,
+      "n": 4,
+      "tokens": 265020,
+      "ms": 158172
+    }
+  }
+}
