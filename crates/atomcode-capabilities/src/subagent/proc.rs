@@ -25,6 +25,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 
 use super::SubagentError;
+#[cfg(windows)]
+use crate::process_utils::find_on_path;
 
 /// Keep at most this many bytes of stderr for a failure message.
 pub const STDERR_TAIL_CAP: usize = 2000;
@@ -54,6 +56,39 @@ pub enum StdinMode {
     Null,
     /// stdin is a pipe (for a JSON-RPC / streaming protocol).
     Piped,
+}
+
+/// Windows completes a bare name with `.exe` only, so a `.cmd` has to be named in
+/// full. The standard library then runs it through `cmd.exe` and quotes for it.
+#[cfg(windows)]
+fn resolve_for_windows(spec: &mut ChildSpec) -> Result<(), SubagentError> {
+    let bare = spec.program.components().count() == 1 && spec.program.extension().is_none();
+    if let Some(file) = spec
+        .program
+        .to_str()
+        .filter(|_| bare)
+        .and_then(find_on_path)
+    {
+        spec.program = file;
+    }
+    let script = spec
+        .program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    if script {
+        spec.cwd = crate::pathnorm::strip_verbatim_path(&spec.cwd);
+        // cmd.exe cannot stand in a network path: it would start in the Windows
+        // directory and the agent would work there.
+        if spec.cwd.to_string_lossy().starts_with(r"\\") {
+            return Err(SubagentError::SpawnFailed(format!(
+                "{} is a batch file, which Windows cannot run in the network path {}. \
+                 Map the path to a drive letter, or install the agent as an .exe.",
+                spec.program.display(),
+                spec.cwd.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How to spawn a managed child.
@@ -123,7 +158,11 @@ pub struct ManagedChild {
 impl ManagedChild {
     /// Spawn the child with piped stdout/stderr and the requested stdin mode.
     /// The tree-reaping machinery is installed before returning.
-    pub fn spawn(spec: ChildSpec) -> Result<Self, SubagentError> {
+    pub fn spawn(
+        #[cfg_attr(not(windows), allow(unused_mut))] mut spec: ChildSpec,
+    ) -> Result<Self, SubagentError> {
+        #[cfg(windows)]
+        resolve_for_windows(&mut spec)?;
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
@@ -510,6 +549,128 @@ const SIGKILL: i32 = 9;
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use crate::process_utils::{find_in, WINDOWS_EXTENSIONS};
+    use std::path::Path;
+
+    /// npm on Windows leaves `codex`, `codex.cmd` and `codex.ps1` in one directory.
+    #[test]
+    fn a_program_is_the_file_that_can_be_started() {
+        let root = tempfile::tempdir().unwrap();
+        let [npm, native] = ["npm", "native"].map(|name| root.path().join(name));
+        let place = |dir: &Path, name: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let file = dir.join(name);
+            std::fs::write(&file, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            file
+        };
+        let find = |dirs: &[&PathBuf], extensions| {
+            find_in(
+                dirs.iter().map(|dir| dir.to_path_buf()),
+                "codex",
+                extensions,
+            )
+        };
+
+        let shell_script = place(&npm, "codex");
+        assert_eq!(find(&[&npm], WINDOWS_EXTENSIONS), None);
+        assert_eq!(find(&[&npm], &[""]), Some(shell_script));
+        let batch = place(&npm, "codex.cmd");
+        assert_eq!(find(&[&npm], WINDOWS_EXTENSIONS), Some(batch.clone()));
+        // The order of PATH decides before the kind of file does.
+        let exe = place(&native, "codex.exe");
+        assert_eq!(find(&[&npm, &native], WINDOWS_EXTENSIONS), Some(batch));
+        assert_eq!(
+            find(&[&native, &npm], WINDOWS_EXTENSIONS),
+            Some(exe.clone())
+        );
+        let beside = place(&native, "codex.cmd");
+        assert_eq!(find(&[&native], WINDOWS_EXTENSIONS), Some(exe.clone()));
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(find(&[&native], WINDOWS_EXTENSIONS), Some(beside));
+    }
+
+    /// What an npm install puts on `PATH`, started by its bare name, with the
+    /// arguments the adapters pass and the prompt on stdin.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_batch_file_on_path_starts_by_its_bare_name() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("npm bin");
+        let cwd = root.path().join("a project");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        // The test binary itself stands behind the shim, as node does behind npm's.
+        std::fs::write(
+            bin.join("atomcode-test-agent.cmd"),
+            format!(
+                "@echo off\r\n\"{}\" --exact subagent::proc::unit_tests::behind_the_shim --nocapture --ignored -- %*\r\n",
+                std::env::current_exe().unwrap().display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(bin.join("atomcode-test-agent"), "#!/bin/sh\n").unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
+                .unwrap(),
+        );
+        let args = [
+            r#"model_reasoning_effort="high""#,
+            r#"{"verbose":false}"#,
+            "100%PATH% & echo no",
+        ];
+        let mut spec = ChildSpec::new("atomcode-test-agent", &cwd).args(args);
+        spec.stdin = StdinMode::Piped;
+        let child = ManagedChild::spawn(spec);
+        std::env::set_var("PATH", path);
+        let mut child = child.unwrap();
+        child.write_stdin_and_close("the prompt".into());
+        let mut lines = Vec::new();
+        let (outcome, stderr) = drain_and_wait(
+            &mut child,
+            Duration::from_secs(60),
+            &CancellationToken::new(),
+            |line| lines.push(line),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, WaitOutcome::Exited(status) if status.success()),
+            "{outcome:?} {stderr}"
+        );
+        let said = lines.join("\n");
+        for arg in args {
+            assert!(said.contains(&format!("arg: {arg}\n")), "{arg}: {said}");
+        }
+        assert!(said.contains("stdin: the prompt"), "{said}");
+        assert!(said.contains(r"\a project"), "{said}");
+
+        let mut remote = ChildSpec::new(bin.join("atomcode-test-agent.cmd"), r"\\host\share");
+        assert!(matches!(
+            resolve_for_windows(&mut remote),
+            Err(SubagentError::SpawnFailed(why)) if why.contains("drive letter")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "the other end of a_batch_file_on_path_starts_by_its_bare_name"]
+    fn behind_the_shim() {
+        println!("cwd: {}", std::env::current_dir().unwrap().display());
+        for arg in std::env::args() {
+            println!("arg: {arg}");
+        }
+        println!(
+            "stdin: {}",
+            std::io::read_to_string(std::io::stdin()).unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn line_reader_distinguishes_invalid_output_and_eof() {
@@ -616,6 +777,7 @@ mod unit_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     fn sh(script: &str) -> ChildSpec {

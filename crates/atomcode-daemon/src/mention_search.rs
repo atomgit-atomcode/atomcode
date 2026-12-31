@@ -29,33 +29,47 @@ impl MentionSearchCache {
     }
 
     pub(crate) fn search(&self, root: &Path, token: &str, own: &str) -> Vec<Entry> {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let index = {
-            let mut roots = self.roots.lock().unwrap_or_else(|error| error.into_inner());
-            let position = roots
-                .iter()
-                .position(|item| item.root == root && item.own == own);
-            let item = match position {
-                Some(position) => roots.remove(position).unwrap(),
-                None => CachedRoot {
-                    index: Arc::new(Mutex::new(FileIndex::new(root.clone(), own))),
-                    root,
-                    own: own.to_owned(),
-                },
-            };
-            let index = item.index.clone();
-            roots.push_back(item);
-            while roots.len() > self.capacity {
-                roots.pop_front();
-            }
-            index
-        };
         let (scope, filter) = split_token(token);
-        let matches = index
+        self.index(root, own)
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .filter_blocking(&scope, &filter);
-        matches
+            .filter_blocking(&scope, &filter)
+    }
+
+    /// Entries whose own name matches, from the same index.
+    pub(crate) fn find_named(
+        &self,
+        root: &Path,
+        query: &str,
+        own: &str,
+        limit: usize,
+    ) -> Vec<Entry> {
+        self.index(root, own)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .find_named_blocking(query, limit)
+    }
+
+    fn index(&self, root: &Path, own: &str) -> Index {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let mut roots = self.roots.lock().unwrap_or_else(|error| error.into_inner());
+        let position = roots
+            .iter()
+            .position(|item| item.root == root && item.own == own);
+        let item = match position {
+            Some(position) => roots.remove(position).unwrap(),
+            None => CachedRoot {
+                index: Arc::new(Mutex::new(FileIndex::new(root.clone(), own))),
+                root,
+                own: own.to_owned(),
+            },
+        };
+        let index = item.index.clone();
+        roots.push_back(item);
+        while roots.len() > self.capacity {
+            roots.pop_front();
+        }
+        index
     }
 }
 

@@ -1,25 +1,26 @@
 //! Public setup error type shared by setup callers.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum SetupError {
     // ── Lock ──
-    #[error("Setup is already running (PID {pid} @ {host}, started {start_time}). Use --force to override.")]
+    #[error("{}", pt(PMsg::CapSetupAlreadyRunning { pid: &.pid.to_string(), host: &.host, start_time: &.start_time }))]
     LockHeld {
         pid: u32,
         start_time: String,
         host: String,
     },
 
-    #[error("Setup lock io error: {0}")]
+    #[error("{}", pt(PMsg::CapSetupLockIo { error: &.0.to_string() }))]
     LockIo(#[source] std::io::Error),
 
     // ── Catch-all wrapper ──
-    #[error("Unexpected io error: {0}")]
+    #[error("{}", pt(PMsg::CapSetupUnexpectedIo { error: &.0.to_string() }))]
     Io(#[from] std::io::Error),
 
-    #[error("Unexpected error: {0}")]
+    #[error("{}", pt(PMsg::CapSetupUnexpected { error: &.0.to_string() }))]
     Other(#[from] anyhow::Error),
 }
 

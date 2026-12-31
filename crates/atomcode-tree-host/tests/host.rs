@@ -382,7 +382,10 @@ async fn this_host_says_it_has_no_execution_mode_rather_than_guessing_one() {
                 session: session.clone(),
             })
             .await,
-        Ok(HostReply::Mode { mode: None }),
+        Ok(HostReply::Mode {
+            temporary_project_access: false,
+            mode: None
+        }),
         "a host with no mode must say so, not report `ask`"
     );
     assert_eq!(

@@ -23,7 +23,7 @@ use super::reasoning::{
 };
 use super::retry::{self, RetryPolicy};
 use super::sign::{RequestSigner, RequestSigningError};
-use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
+use super::{tool_args_too_large_message, MAX_RESPONSE_TOOL_ARG_BYTES};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -87,6 +87,16 @@ fn url_host(url: &str) -> &str {
         .map(|(_userinfo, host)| host)
         .unwrap_or(host_port);
     host_port.split(':').next().unwrap_or(host_port)
+}
+
+/// OpenAI deprecated max_tokens for Chat Completions. Other gateways may
+/// require it even for the same model ID, so choose by endpoint, not model.
+pub(super) fn chat_output_limit_field(base_url: &str) -> &'static str {
+    if url_host(base_url).eq_ignore_ascii_case("api.openai.com") {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    }
 }
 
 // Chat and Responses share these endpoint-specific controls. Keep the
@@ -306,7 +316,7 @@ pub struct OpenAiCompatConfig {
     /// the model's config. Reported through [`LlmProvider::effort_levels`] so a
     /// menu can offer exactly what the model supports.
     pub effort_levels: Vec<String>,
-    /// Where `ATOMCODE_WIRE_DUMP=1` writes the exact request bodies (the host
+    /// Where `ATOMCODE_WIRE_DUMP=1` writes sensitive request diagnostics (the host
     /// passes `<user tree>/wire-dump`). `None` ⇒ no dump even with the switch on.
     pub wire_dump_dir: Option<std::path::PathBuf>,
 }
@@ -402,13 +412,11 @@ pub struct OpenAiCompatProvider {
     /// provider's life — a `/session` switch rebuilds the provider, never re-binds.
     /// Unset ⇒ header omitted (session-less sub-agent / summary).
     session_id: std::sync::OnceLock<String>,
-    /// Set once this provider's gateway has rejected a `reasoning_effort` value
-    /// with a 400 (e.g. SenseNova accepts low/medium/high/xhigh/none but NOT the
-    /// `max` that DeepSeek's own API takes). After that, the field is stripped
-    /// up front for the rest of the session so every subsequent turn doesn't
-    /// re-trigger the same 400. Session-scoped: a `/session` switch rebuilds the
-    /// provider and resets this.
+    /// Set only when the gateway explicitly rejects the parameter itself.
+    /// An invalid level must leave other levels available.
     effort_unsupported: std::sync::atomic::AtomicBool,
+    /// Remember an explicit max_tokens rejection for this endpoint/model only.
+    use_completion_limit: std::sync::atomic::AtomicBool,
     /// The name this server was last heard streaming thinking under, which is
     /// the name the next request hands it back under where the policy lets it
     /// vary (`Preserve`; see [`ReasoningField`]).
@@ -439,6 +447,12 @@ impl OpenAiCompatProvider {
         // Apply the session's rejection to the final wire field.
         if effort_known_unsupported {
             body.as_object_mut().unwrap().remove("reasoning_effort");
+        }
+        if self
+            .use_completion_limit
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            switch_to_completion_limit(&mut body);
         }
         body
     }
@@ -475,6 +489,7 @@ impl OpenAiCompatProvider {
             url,
             session_id: std::sync::OnceLock::new(),
             effort_unsupported: std::sync::atomic::AtomicBool::new(false),
+            use_completion_limit: std::sync::atomic::AtomicBool::new(false),
             reasoning_field: std::sync::Arc::default(),
         })
     }
@@ -820,7 +835,7 @@ impl SwappableClient {
                     && cfg.http.is_none()
                     && cfg.https.is_none()
             }) {
-                tracing::info!("代理路由已更新，正在直连（本地代理恢复后会自动重新使用）");
+                tracing::info!("proxy route changed: connecting directly (the local proxy is used again once it is back)");
             } else {
                 tracing::info!("network proxy route refreshed; connection pool rebuilt");
             }
@@ -852,6 +867,10 @@ impl LlmProvider for OpenAiCompatProvider {
 
     fn context_window(&self) -> u32 {
         self.cfg.context_window
+    }
+
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.cfg.max_tokens
     }
 
     /// The same flag `format_messages` degrades on, so what a front end is told
@@ -904,9 +923,8 @@ impl LlmProvider for OpenAiCompatProvider {
             &self.cfg.model,
             &body,
         );
-        // Serialize once and reuse the exact bytes across retries (hence `.body()`
-        // with an explicit content-type rather than re-serializing via `.json()`).
-        let body_bytes = super::request_size::serialize(&self.url, &body)?;
+        // Reuse the exact bytes unless the gateway requires a different limit field.
+        let mut body_bytes = super::request_size::serialize(&self.url, &body)?;
 
         let mut timing = super::latency::Latency::new();
         timing.mark("request_start");
@@ -942,7 +960,12 @@ impl LlmProvider for OpenAiCompatProvider {
         let resp = match open_stream(
             &client,
             &url,
-            &body_bytes,
+            OpenBody::Chat {
+                json: body,
+                bytes: &mut body_bytes,
+                provider: self,
+                prefer_no_thinking: options.prefer_no_thinking,
+            },
             &signer,
             &api_key,
             &session_id,
@@ -957,22 +980,6 @@ impl LlmProvider for OpenAiCompatProvider {
             Ok(r) => {
                 timing.mark("response_headers");
                 r
-            }
-            // Gateway rejected `reasoning_effort`. Remember it for the session
-            // (next send strips the field up front → succeeds) and surface one
-            // actionable error instead of the raw `field ReasoningEffort invalid`.
-            // Guarded on `!effort_known_unsupported` so we never loop: once the
-            // field is stripped, any further 400 is a different problem.
-            // A request-local downgrade must never disable effort for subsequent turns.
-            Err(e)
-                if !options.prefer_no_thinking
-                    && !effort_known_unsupported
-                    && is_reasoning_effort_rejection(&e) =>
-            {
-                self.effort_unsupported
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                timing.open_failed(&e);
-                return Err(effort_unsupported_error());
             }
             Err(e) => {
                 timing.open_failed(&e);
@@ -1121,7 +1128,7 @@ impl LlmProvider for OpenAiCompatProvider {
                                     }
                                 }
                                 if let Ok(fresh) =
-                                    open_stream(&client, &url, &body_bytes, &signer, &api_key, &session_id, &policy, rate_limit_retry_owner, request_recovery.as_ref(), open_timeout).instrument(request_span.clone()).await
+                                    open_stream(&client, &url, OpenBody::Fixed(&body_bytes), &signer, &api_key, &session_id, &policy, rate_limit_retry_owner, request_recovery.as_ref(), open_timeout).instrument(request_span.clone()).await
                                 {
                                     stream_attempt += 1;
                                     resp = fresh;
@@ -1344,17 +1351,132 @@ fn fresh_credential_rejected_error(code: u16, body: &str, bearer: Option<&str>) 
     }
 }
 
+fn switch_to_completion_limit(body: &mut Value) -> bool {
+    let Some(limit) = body.as_object_mut().and_then(|b| b.remove("max_tokens")) else {
+        return false;
+    };
+    body["max_completion_tokens"] = limit;
+    true
+}
+
+/// Only the initial Chat Completions OPEN may renegotiate the field. Responses
+/// and stream reopens always reuse the bytes of the original accepted format.
+pub(super) enum OpenBody<'a> {
+    Fixed(&'a [u8]),
+    ResponsesWithEffort {
+        bytes: &'a [u8],
+        effort_unsupported: &'a std::sync::atomic::AtomicBool,
+    },
+    Chat {
+        json: Value,
+        bytes: &'a mut Vec<u8>,
+        provider: &'a OpenAiCompatProvider,
+        prefer_no_thinking: bool,
+    },
+}
+
+impl OpenBody<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Fixed(bytes) | Self::ResponsesWithEffort { bytes, .. } => bytes,
+            Self::Chat { bytes, .. } => bytes,
+        }
+    }
+
+    // Classify the original error before the provider's param is flattened
+    // into a display message. A summary's local override never changes chat.
+    pub(super) fn handle_bad_request(&self, envelope: Option<&Value>, message: &mut String) {
+        let (flag, fields): (_, &[&str]) = match self {
+            Self::Chat {
+                json,
+                provider,
+                prefer_no_thinking,
+                ..
+            } => {
+                if provider.cfg.model == "gpt-6.3-astra"
+                    && url_host(&provider.url).eq_ignore_ascii_case("api.openai.com")
+                    && json.get("tools").is_some()
+                    && (message.to_ascii_lowercase().contains("tool")
+                        || message.contains("reasoning_effort"))
+                {
+                    message.push('\n');
+                    message.push_str(&atomcode_config::i18n::t(
+                        atomcode_config::i18n::Msg::ProviderNeedsResponses {
+                            model: "GPT-6.3 Astra",
+                        },
+                    ));
+                    return;
+                }
+                if *prefer_no_thinking || json.get("reasoning_effort").is_none() {
+                    return;
+                }
+                (&provider.effort_unsupported, &["reasoning_effort"])
+            }
+            Self::ResponsesWithEffort {
+                effort_unsupported, ..
+            } => (*effort_unsupported, &["reasoning", "reasoning.effort"]),
+            Self::Fixed(_) => return,
+        };
+        if let Some(data) = envelope {
+            let error = data
+                .get("error")
+                .or_else(|| data.get("detail"))
+                .unwrap_or(data);
+            if rejects_parameter(error, fields) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                message.push('\n');
+                message.push_str(&atomcode_config::i18n::t(
+                    atomcode_config::i18n::Msg::ProviderEffortUnsupported,
+                ));
+            }
+        }
+    }
+
+    fn try_completion_limit(&mut self, envelope: Option<&Value>) -> Result<bool, ProviderError> {
+        let Self::Chat {
+            json,
+            bytes,
+            provider,
+            ..
+        } = self
+        else {
+            return Ok(false);
+        };
+        let Some(error) = envelope.and_then(|v| v.get("error")) else {
+            return Ok(false);
+        };
+        // Some proxies drop error.param. Require the explicit replacement
+        // instruction as well as the code; never retry a numeric budget error.
+        let message = error["message"].as_str().unwrap_or_default();
+        if error["code"] != "unsupported_parameter"
+            || error["param"].as_str().is_some_and(|p| p != "max_tokens")
+            || !message.contains("'max_tokens'")
+            || !message.contains("Use 'max_completion_tokens' instead")
+            || !switch_to_completion_limit(json)
+        {
+            return Ok(false);
+        }
+        **bytes = super::request_size::serialize(&provider.url, json)?;
+        // A subsequent 5xx may return control to the native retry owner.
+        // Its next OPEN must not spend another attempt on the rejected field.
+        provider
+            .use_completion_limit
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let cfg = &provider.cfg;
+        super::record_request_diagnostics(cfg.wire_dump_dir.as_deref(), &cfg.model, json);
+        Ok(true)
+    }
+}
+
 /// Open one chat/completions stream, retrying the OPEN (transient status /
 /// transport) per `policy`. Builds the request fresh each attempt so a signer
 /// (if any) re-auths with a new nonce/timestamp. Returns the live `Response` on
 /// a 2xx, or a terminal `ProviderError`. Shared by the initial open and the
-/// mid-stream re-open so both paths behave identically. `pub(crate)`: the
-/// Responses-API adapter reuses the identical open/retry/idle semantics — only
-/// the URL and body bytes differ.
-pub(crate) async fn open_stream(
+/// mid-stream re-open. The Responses adapter shares this loop with a fixed body.
+pub(super) async fn open_stream(
     client: &SwappableClient,
     url: &str,
-    body_bytes: &[u8],
+    body: OpenBody<'_>,
     signer: &Option<std::sync::Arc<dyn RequestSigner>>,
     api_key: &str,
     session_id: &str,
@@ -1369,7 +1491,7 @@ pub(crate) async fn open_stream(
         open_stream_attempts(
             client,
             url,
-            body_bytes,
+            body,
             signer,
             api_key,
             session_id,
@@ -1382,10 +1504,24 @@ pub(crate) async fn open_stream(
     .await
 }
 
+/// Signing may refresh the login first: file locks and a blocking request of
+/// several seconds, which must not hold up an async thread.
+async fn sign_off_thread(
+    signer: &std::sync::Arc<dyn RequestSigner>,
+    body: &[u8],
+) -> Result<super::SignedAuth, RequestSigningError> {
+    let (signer, body) = (signer.clone(), body.to_vec());
+    tokio::task::spawn_blocking(move || signer.sign(&body))
+        .await
+        .map_err(|error| {
+            RequestSigningError::SigningFailed(format!("request signing task failed: {error}"))
+        })?
+}
+
 async fn open_stream_attempts(
     client: &SwappableClient,
     url: &str,
-    body_bytes: &[u8],
+    mut body: OpenBody<'_>,
     signer: &Option<std::sync::Arc<dyn RequestSigner>>,
     api_key: &str,
     session_id: &str,
@@ -1399,37 +1535,71 @@ async fn open_stream_attempts(
     let mut tls12_probe = false;
     let mut auth_recovery_attempted = false;
     let mut fresh_credential_resent = false;
-    let mut first_wire_attempt = true;
+    let mut replay_reason = None;
+    let can_replay = |standalone| {
+        request_recovery.map_or(standalone, |budget| {
+            let state = budget.snapshot();
+            state.attempts < state.max_attempts
+        })
+    };
     loop {
-        // The caller reserved the first OPEN at its provider boundary. The
-        // bounded authentication replay below is an additional wire attempt.
-        if !first_wire_attempt {
-            if let Some(budget) = request_recovery {
-                let state = budget.try_attempt().map_err(retry::recovery_exhausted)?;
-                tracing::info!(
-                    attempt = state.attempts,
-                    max_attempts = state.max_attempts,
-                    reason = "authentication_replay",
-                    "shared provider attempt started"
-                );
-            }
+        // The caller reserved the first OPEN. All replays share its allowance.
+        if let (Some(reason), Some(budget)) = (replay_reason, request_recovery) {
+            let state = budget.try_attempt().map_err(retry::recovery_exhausted)?;
+            tracing::info!(
+                attempt = state.attempts,
+                max_attempts = state.max_attempts,
+                reason,
+                "shared provider attempt started"
+            );
         }
-        first_wire_attempt = false;
+        replay_reason = Some("authentication_replay");
         // Take the CURRENT client each attempt: a transport-error retry below
         // rebuilds it, so the retried attempt gets a fresh (empty) pool.
         let http = client.for_request().await?;
+        let body_bytes = body.bytes();
         let mut req = http
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body_bytes.to_vec());
         let signed_auth = match signer {
             Some(signer) => {
-                let auth = signer.sign(body_bytes).map_err(|error| ProviderError {
-                    retryable: false,
-                    message: error.to_string(),
-                    code: Some(error.code().to_string()),
-                    ..Default::default()
-                })?;
+                let auth = match sign_off_thread(signer, body_bytes).await {
+                    Ok(auth) => auth,
+                    Err(RequestSigningError::RecoveryTransient(message)) => {
+                        tracing::warn!(
+                            phase = "request_signing",
+                            attempt,
+                            "credentials could not be refreshed for now"
+                        );
+                        if attempt < policy.max_attempts {
+                            tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(ProviderError {
+                            retryable: true,
+                            message,
+                            code: Some("authentication_refresh_transient".to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    // The login ran out and its refresh was turned down before
+                    // anything was sent: the same thing to do about it as when the
+                    // gateway says so, and the same words for it.
+                    Err(RequestSigningError::ReauthenticationRequired(why)) => {
+                        tracing::warn!(phase = "request_signing", %why, "the login has expired");
+                        return Err(authentication_expired_error(401));
+                    }
+                    Err(error) => {
+                        return Err(ProviderError {
+                            retryable: false,
+                            message: error.to_string(),
+                            code: Some(error.code().to_string()),
+                            ..Default::default()
+                        })
+                    }
+                };
                 req = req.bearer_auth(auth.bearer.as_deref().unwrap_or(api_key));
                 for (name, value) in &auth.headers {
                     req = req.header(name.as_str(), value.as_str());
@@ -1491,10 +1661,7 @@ async fn open_stream_attempts(
                 }
                 return Err(ProviderError {
                     retryable: true,
-                    message: format!(
-                        "open failed: 等待模型服务响应头超过 {}",
-                        retry::format_wait(open_timeout)
-                    ),
+                    message: retry::headers_late_message(open_timeout),
                     code: Some(atomcode_kernel::stream::OPEN_TIMEOUT_CODE.to_string()),
                     ..Default::default()
                 });
@@ -1559,11 +1726,7 @@ async fn open_stream_attempts(
                                 // valid token for a moment. One resend, and only
                                 // if the shared allowance still has an attempt:
                                 // running out must not hide this 401.
-                                let attempt_left = request_recovery.map_or(true, |budget| {
-                                    let state = budget.snapshot();
-                                    state.attempts < state.max_attempts
-                                });
-                                if !fresh_credential_resent && attempt_left {
+                                if !fresh_credential_resent && can_replay(true) {
                                     fresh_credential_resent = true;
                                     tokio::time::sleep(FRESH_CREDENTIAL_WAIT).await;
                                     continue;
@@ -1596,8 +1759,19 @@ async fn open_stream_attempts(
                     // OpenAI `error` object. GLM returns top-level `{"code","message"}`.
                     let detail = extract_error_detail(&text);
                     let envelope = serde_json::from_str::<serde_json::Value>(&text).ok();
+                    if code == 400
+                        && can_replay(attempt < policy.max_attempts)
+                        && body.try_completion_limit(envelope.as_ref())?
+                    {
+                        tracing::info!(
+                            "gateway requires max_completion_tokens; retrying chat request"
+                        );
+                        replay_reason = Some("completion_limit");
+                        attempt += 1;
+                        continue;
+                    }
                     let provider_code = envelope.as_ref().and_then(provider_error_code);
-                    let message = match (
+                    let mut message = match (
                         matches!(code, 404 | 405),
                         names_a_missing_model(&detail, provider_code.as_deref()),
                     ) {
@@ -1609,6 +1783,9 @@ async fn open_stream_attempts(
                     };
                     if code == 400 && text.trim().is_empty() {
                         return Err(ProviderError::empty_bad_request(message));
+                    }
+                    if code == 400 {
+                        body.handle_bad_request(envelope.as_ref(), &mut message);
                     }
                     return Err(ProviderError {
                         retryable: retry::is_retryable_status(code),
@@ -1890,7 +2067,7 @@ fn build_request_body(
     body.insert("stream_options".into(), json!({ "include_usage": true }));
 
     if let Some(mt) = options.max_tokens.or(cfg.max_tokens) {
-        body.insert("max_tokens".into(), json!(mt));
+        body.insert(chat_output_limit_field(&cfg.base_url).into(), json!(mt));
     }
     if let Some(t) = options.temperature {
         body.insert("temperature".into(), json!(t));
@@ -2081,31 +2258,65 @@ pub fn reason_effort_applicable(model: &str) -> bool {
     super::reasoning::deepseek_thinking_v4_plus(&model)
 }
 
-/// True when an OPEN failure is a 400 specifically complaining about
-/// `reasoning_effort`. Gateways hosting DeepSeek-V4 don't agree on the value
-/// enum — DeepSeek's own API takes `max`, but SenseNova's returns
-/// `field ReasoningEffort invalid, should be one of: low, medium, high, xhigh,
-/// none`. Matched narrowly (400 + the field name in either casing) so an
-/// unrelated 400 is never misrouted into the effort-strip path.
-fn is_reasoning_effort_rejection(e: &ProviderError) -> bool {
-    e.http_status == Some(400) && {
-        let m = e.message.to_ascii_lowercase();
-        m.contains("reasoning_effort") || m.contains("reasoningeffort")
+/// A rejected value, an incompatible combination, or a missing reasoning
+/// history item says nothing about support for the parameter itself.
+fn rejects_parameter(error: &Value, fields: &[&str]) -> bool {
+    let code = error["code"].as_str();
+    if matches!(code, Some("unsupported_value" | "invalid_value")) {
+        return false;
     }
-}
-
-/// The actionable error shown once when a gateway rejects `reasoning_effort`.
-/// The turn fails, but [`OpenAiCompatProvider::effort_unsupported`] is set so the
-/// user's next send strips the field and succeeds.
-fn effort_unsupported_error() -> ProviderError {
-    ProviderError {
-        retryable: false,
-        message: "当前模型/网关不支持「强度」(reasoning_effort) 设置，已为本会话自动禁用——请重新发送。\
-                  (Provider rejected reasoning_effort; auto-disabled for this session — resend to continue.)"
-            .to_string(),
-        http_status: Some(400),
-        ..Default::default()
+    if let Some(param) = error["param"].as_str() {
+        if !fields.contains(&param) {
+            return false;
+        }
+        if matches!(code, Some("unsupported_parameter" | "unknown_parameter")) {
+            return true;
+        }
     }
+    // Some compatible endpoints send just a message, or only that. Match the subject of
+    // the rejection, never a field mentioned in an explanation or example.
+    let message = error["message"].as_str().or_else(|| error.as_str());
+    let message = message.unwrap_or_default().trim().to_ascii_lowercase();
+    // What is said before the name of a parameter nobody knows, and after it.
+    const BEFORE: &[&str] = &[
+        "unsupported parameter",
+        "unknown parameter",
+        "unrecognized parameter",
+        "unrecognized request argument supplied",
+        "unrecognized request argument",
+        "argument not supported on this model",
+        "argument not supported with this model",
+        "unknown field",
+        "unrecognized field",
+    ];
+    const AFTER: &[&str] = &[
+        "not supported",
+        "is not supported",
+        "is not supported with this model",
+        "is not supported by this model",
+        "is not supported for this model",
+        "extra inputs are not permitted",
+    ];
+    let before = BEFORE
+        .iter()
+        .find_map(|words| message.strip_prefix(words))
+        .or_else(|| {
+            let (_, after) = message.split_once(" does not support ")?;
+            let after = after.strip_prefix("the ").unwrap_or(after);
+            after.strip_prefix("parameter")
+        });
+    let quotes = ['\'', '"', '`'];
+    let subject = before.unwrap_or(&message);
+    let subject = subject.trim_start_matches([':', ' ']);
+    let subject = subject.trim_start_matches(quotes);
+    fields.iter().any(|field| {
+        let Some(rest) = subject.strip_prefix(field) else {
+            return false;
+        };
+        let rest = rest.trim_start_matches(quotes).trim_end_matches('.');
+        let explained = rest.trim_start_matches([':', ' ']);
+        AFTER.contains(&explained) || (before.is_some() && rest.is_empty())
+    })
 }
 
 /// Build Kimi's `thinking` request-body object from the two flat config fields. `None`
@@ -2325,7 +2536,10 @@ fn json_error_retry(body: &str) -> (bool, Option<u16>) {
 // SSE decoding (unit-testable, no network)
 // ---------------------------------------------------------------------------
 
-const MAX_TOOL_CALL_DELTAS: usize = 20000;
+/// Fragments one reply's tool calls may come in. A guard against a stream that never
+/// ends, above what a real one needs: a server that sends token by token passes 20,000
+/// with one long file. Its size is limited on its own.
+const MAX_TOOL_CALL_DELTAS: usize = 400_000;
 
 /// Upper bound on a streamed tool-call `index`. The index pads `tool_calls` up to
 /// its value, so an out-of-range one from a buggy/malicious server (e.g.
@@ -2381,6 +2595,8 @@ struct SseDecoder {
     /// neither `index` nor `id` (a bare argument continuation from a gateway that
     /// omits both) appends to the call it is continuing rather than to slot 0.
     last_tool_idx: usize,
+    /// The slot of each `index` that was used again for another call.
+    moved_slots: Vec<(usize, usize)>,
     /// Reasoning that arrived in the content channel, for a model whose serving
     /// layer has no reasoning parser configured. Per decoder, so an unclosed
     /// block cannot reach the next response — see [`InlineThink`].
@@ -2411,10 +2627,40 @@ impl SseDecoder {
             seen_finish: false,
             tool_call_delta_count: 0,
             last_tool_idx: 0,
+            moved_slots: Vec::new(),
             think: super::reasoning::InlineThink::new(),
             content_marker: super::content_marker::ContentMarker::default(),
             heard: None,
         }
+    }
+
+    /// Where the call a delta names by `index` is kept.
+    fn slot_of(&self, index: usize) -> usize {
+        self.moved_slots
+            .iter()
+            .find(|(moved, _)| *moved == index)
+            .map_or(index, |(_, slot)| *slot)
+    }
+
+    /// Whether `delta` opens a call of its own although `slot` already holds one: some
+    /// gateways number every parallel call 0, each sent whole. Put together by the
+    /// number alone they were one call with several calls' arguments in a row, under
+    /// the last one's name. A new id is not enough to go by — others give every
+    /// fragment of one call a new one — so the call before must also be complete.
+    fn is_another_call(&self, slot: usize, delta: &DeltaToolCall) -> bool {
+        let Some((id, _, arguments)) = self.tool_calls.get(slot) else {
+            return false;
+        };
+        let names_one = delta
+            .function
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
+            .is_some_and(|name| !name.is_empty());
+        let other_id = delta
+            .id
+            .as_deref()
+            .is_some_and(|new| !new.is_empty() && !id.is_empty() && new != id);
+        names_one && other_id && serde_json::from_str::<serde::de::IgnoredAny>(arguments).is_ok()
     }
 
     /// Assign once, after assembly: the resulting ID is then shared by execution,
@@ -2612,20 +2858,12 @@ impl SseDecoder {
             return out;
         }
         self.done = true;
-        tracing::warn!(
-            error_origin = "missing_stream_terminal",
-            "provider stream diagnostic"
-        );
         if let Some(usage) = self.last_usage.take() {
             out.push(StreamEvent::Usage(usage));
         }
-        out.push(StreamEvent::Error(ProviderError {
-            message: "模型响应流在完成前结束（缺少 finish_reason 或 [DONE]），已保留收到的内容。"
-                .into(),
-            code: Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE.into()),
-            retryable: false,
-            ..Default::default()
-        }));
+        out.push(StreamEvent::Error(retry::ended_unfinished(
+            "finish_reason / [DONE]",
+        )));
         out
     }
 
@@ -2855,15 +3093,15 @@ impl SseDecoder {
                 "stop" | "tool_calls" | "function_call" | "length" => None,
                 "content_filter" => Some((
                     "content_filter",
-                    "模型输出被内容过滤中断，未将不完整响应标记为完成。",
+                    atomcode_config::i18n::Msg::ProviderOutputFiltered,
                 )),
                 _ => Some((
                     "unsupported_finish_reason",
-                    "模型返回了无法确认成功的结束原因，未将不完整响应标记为完成。",
+                    atomcode_config::i18n::Msg::ProviderFinishUnknown,
                 )),
             };
             if let Some((code, message)) = failure {
-                out.extend(self.fail_incomplete(code, message));
+                out.extend(self.fail_incomplete(code, &atomcode_config::i18n::t(message)));
                 return;
             }
         }
@@ -2910,7 +3148,9 @@ impl SseDecoder {
                 if self.tool_call_delta_count >= MAX_TOOL_CALL_DELTAS {
                     out.extend(self.fail_incomplete(
                         "tool_call_delta_limit",
-                        "工具调用片段超过保护上限，已中止响应，未执行不完整的工具调用。",
+                        &atomcode_config::i18n::t(
+                            atomcode_config::i18n::Msg::ProviderToolDeltasTooMany,
+                        ),
                     ));
                     return;
                 }
@@ -2923,7 +3163,18 @@ impl SseDecoder {
                 // call whose arguments were several calls concatenated. A delta with
                 // neither index nor id is a bare continuation of the most recent.
                 let idx = if let Some(i) = tc.index {
-                    i as usize
+                    let slot = self.slot_of(i);
+                    if self.is_another_call(slot, &tc) {
+                        if self.tool_calls.len() >= MAX_TOOL_CALLS {
+                            continue;
+                        }
+                        let slot = self.tool_calls.len();
+                        self.moved_slots.retain(|(index, _)| *index != i);
+                        self.moved_slots.push((i, slot));
+                        slot
+                    } else {
+                        slot
+                    }
                 } else if let Some(id) = tc.id.as_deref().filter(|s| !s.is_empty()) {
                     match self.tool_calls.iter().position(|e| e.0 == id) {
                         Some(pos) => pos,
@@ -2963,7 +3214,7 @@ impl SseDecoder {
                     if total > self.max_tool_arg_bytes {
                         out.extend(self.fail_incomplete(
                             "tool_call_arguments_too_large",
-                            TOOL_ARGS_TOO_LARGE_MESSAGE,
+                            &tool_args_too_large_message(),
                         ));
                         return;
                     }
@@ -3776,6 +4027,93 @@ mod tests {
         assert!(local.message.contains("auth store unavailable"));
     }
 
+    /// Fails to sign `failures` times, then signs.
+    struct FlakySigner {
+        failures: usize,
+        calls: AtomicUsize,
+        error: RequestSigningError,
+    }
+
+    #[async_trait]
+    impl RequestSigner for FlakySigner {
+        fn sign(&self, _body: &[u8]) -> Result<SignedAuth, RequestSigningError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.failures {
+                return Err(self.error.clone());
+            }
+            Ok(SignedAuth {
+                bearer: Some("signed".to_string()),
+                ..Default::default()
+            })
+        }
+    }
+
+    async fn open_with_flaky_signer(
+        failures: usize,
+        error: RequestSigningError,
+    ) -> (Option<ProviderError>, usize, usize) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n", "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        let signer = std::sync::Arc::new(FlakySigner {
+            failures,
+            calls: AtomicUsize::new(0),
+            error,
+        });
+        let mut cfg =
+            OpenAiCompatConfig::new("unused", format!("{}/v1", server.uri()), "test-model");
+        cfg.request_signer = Some(signer.clone());
+        cfg.retry = RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let opened = OpenAiCompatProvider::new(cfg)
+            .unwrap()
+            .chat_stream(&[Message::user("hi")], &[], &ChatOptions::default())
+            .await;
+        let sent = server.received_requests().await.unwrap().len();
+        (opened.err(), signer.calls.load(Ordering::SeqCst), sent)
+    }
+
+    #[tokio::test]
+    async fn an_outage_while_refreshing_the_login_is_retried_and_a_refusal_is_not() {
+        let outage = || RequestSigningError::RecoveryTransient("broker unavailable".to_string());
+        let (error, signed, sent) = open_with_flaky_signer(2, outage()).await;
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!((signed, sent), (3, 1));
+
+        let (error, signed, sent) = open_with_flaky_signer(usize::MAX, outage()).await;
+        let error = error.expect("the outage outlasted the attempts");
+        assert!(error.retryable);
+        assert_eq!(
+            error.code.as_deref(),
+            Some("authentication_refresh_transient")
+        );
+        assert_eq!((signed, sent), (3, 0));
+
+        let refused = RequestSigningError::CredentialsUnavailable("log in first".to_string());
+        let (error, signed, sent) = open_with_flaky_signer(usize::MAX, refused).await;
+        let error = error.expect("a refusal is final");
+        assert!(!error.retryable);
+        assert_eq!(error.code.as_deref(), Some("authentication_unavailable"));
+        assert_eq!((signed, sent), (1, 0));
+
+        // An expired login says so however it was found out.
+        let expired =
+            RequestSigningError::ReauthenticationRequired("Failed to refresh token".to_string());
+        let (error, signed, sent) = open_with_flaky_signer(usize::MAX, expired).await;
+        let error = error.expect("a refusal is final");
+        assert!(!error.retryable);
+        assert_eq!(error.code.as_deref(), Some("authentication_expired"));
+        assert_eq!(error.message, authentication_expired_error(401).message);
+        assert_eq!((signed, sent), (1, 0));
+    }
+
     async fn open_failure_request_count(
         owner: atomcode_kernel::provider::RateLimitRetryOwner,
         budgeted: bool,
@@ -3932,7 +4270,7 @@ mod tests {
         let response = open_stream(
             &client,
             &url,
-            b"{}",
+            OpenBody::Fixed(b"{}"),
             &None,
             "test",
             "",
@@ -4819,6 +5157,155 @@ mod tests {
                 assert!(m.get("reasoning").is_none(), "{field:?}: {m}");
             }
         }
+    }
+
+    #[test]
+    fn chat_output_limit_uses_the_endpoint_and_preserves_the_selected_budget() {
+        for (base, official) in [
+            ("https://api.openai.com/v1", true),
+            ("https://API.OPENAI.COM:443/v1/", true),
+            ("https://api.openai.com.example/v1", false),
+            ("https://api.openai.com@other.example/v1", false),
+            ("https://gateway.example/api.openai.com", false),
+            ("https://api.deepseek.com/v1", false),
+        ] {
+            let mut cfg = OpenAiCompatConfig::new("key", base, "gpt-6.3-astra");
+            for (configured, requested) in
+                [(None, None), (Some(32000), None), (Some(32000), Some(512))]
+            {
+                cfg.max_tokens = configured;
+                let body = build_request_body(
+                    &cfg.model,
+                    &[],
+                    &[],
+                    &ChatOptions {
+                        max_tokens: requested,
+                        ..Default::default()
+                    },
+                    &cfg,
+                    ReasoningPolicy::Exclude,
+                    ReasoningField::ReasoningContent,
+                );
+                let expected = requested.or(configured).map(Value::from);
+                assert_eq!(
+                    body.get("max_completion_tokens"),
+                    expected.as_ref().filter(|_| official),
+                    "{base}"
+                );
+                assert_eq!(
+                    body.get("max_tokens"),
+                    expected.as_ref().filter(|_| !official),
+                    "{base}"
+                );
+                assert!(body.get("max_output_tokens").is_none());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn chat_output_limit_gateway_switches_only_on_explicit_rejection_with_budget() {
+        // Keep virtual time still while wiremock handles real loopback I/O.
+        let clock = tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        let rejection = json!({"error": {
+            "type":"invalid_request_error", "code":"unsupported_parameter", "param":"max_tokens",
+            "message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."
+        }});
+        let other_field = json!({"error": {
+            "code":"unsupported_parameter", "param":"temperature",
+            "message":"Unsupported parameter: temperature"
+        }});
+        let invalid_limit = json!({"error": {
+            "code":"invalid_value", "param":"max_tokens", "message":"max_tokens exceeds model limit"
+        }});
+        for (status, error, attempts, expected) in [
+            (400, rejection.clone(), Some(3), 2),
+            (400, rejection.clone(), Some(1), 1),
+            (400, rejection.clone(), None, 1),
+            (403, rejection.clone(), Some(2), 1),
+            (400, other_field, Some(2), 1),
+            (400, invalid_limit, Some(2), 1),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(error))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            // A transient error after the switch sends control back to the
+            // native retry owner, with just one attempt left.
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(503))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    "text/event-stream",
+                )).mount(&server).await;
+            let mut cfg = OpenAiCompatConfig::new("k", server.uri(), "alias");
+            cfg.max_tokens = Some(32000);
+            cfg.retry = RetryPolicy::none();
+            let provider = OpenAiCompatProvider::new(cfg).unwrap();
+            provider.client.skip_auto_proxy();
+            let options = ChatOptions {
+                request_recovery: attempts.map(|n| {
+                    let budget = atomcode_kernel::provider::RequestRecoveryBudget::new(
+                        n,
+                        Duration::from_secs(60),
+                    );
+                    budget.try_attempt().unwrap();
+                    budget
+                }),
+                ..Default::default()
+            };
+            let input = [Message::user("keep max_tokens in the prompt")];
+            let response = provider.chat_stream(&input, &[], &options).await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), expected);
+            if let Some(budget) = &options.request_recovery {
+                assert_eq!(budget.snapshot().attempts as usize, expected);
+            }
+            if expected == 1 {
+                assert_eq!(response.err().unwrap().http_status, Some(status));
+                continue;
+            }
+            assert_eq!(response.err().unwrap().http_status, Some(503));
+            let mut first: Value = requests[0].body_json().unwrap();
+            assert_eq!(
+                first.as_object_mut().unwrap().remove("max_tokens"),
+                Some(json!(32000))
+            );
+            first["max_completion_tokens"] = json!(32000);
+            assert_eq!(requests[1].body_json::<Value>().unwrap(), first);
+
+            // The next OPEN must not spend its last attempt on the rejected field.
+            options
+                .request_recovery
+                .as_ref()
+                .unwrap()
+                .try_attempt()
+                .unwrap();
+            let stream = provider.chat_stream(&input, &[], &options).await.unwrap();
+            let events: Vec<_> = stream.collect().await;
+            assert!(events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(s) if s == "ok")));
+            let sent = server.received_requests().await.unwrap();
+            assert_eq!(sent[2].body_json::<Value>().unwrap(), first);
+            let next = ChatOptions {
+                max_tokens: Some(512),
+                ..Default::default()
+            };
+            let body = provider.request_body(&input, &[], &next, false);
+            assert_eq!(body["max_completion_tokens"], 512);
+            assert!(body.get("max_tokens").is_none());
+        }
+        clock.abort();
     }
 
     #[test]
@@ -6292,6 +6779,59 @@ mod tests {
         assert_eq!(calls[1].name, "b");
     }
 
+    /// A gateway that numbers every parallel call 0 and sends each of them whole.
+    #[test]
+    fn sse_parallel_tool_calls_that_share_an_index_stay_apart() {
+        let mut d = SseDecoder::new();
+        let mut ev = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read_file","arguments":"{\"file_path\":\"one\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            ev.extend(d.feed(format!("data: {chunk}\n\n").as_bytes()));
+        }
+        let calls: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall(c) => {
+                    Some((c.id.as_str(), c.name.as_str(), c.arguments.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("a", "read_file", r#"{"file_path":"one"}"#),
+                ("b", "bash", r#"{"command":"ls"}"#),
+            ]
+        );
+    }
+
+    /// One call whose every fragment comes under a new id is still one call.
+    #[test]
+    fn sse_a_new_id_on_each_fragment_does_not_split_a_call() {
+        let mut d = SseDecoder::new();
+        let mut ev = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"bash","arguments":"\"ls\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            ev.extend(d.feed(format!("data: {chunk}\n\n").as_bytes()));
+        }
+        let calls: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall(c) => Some(c.arguments.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [r#"{"command":"ls"}"#]);
+    }
+
     /// A gateway that omits `index` but sends `id` on each delta: the calls must
     /// split by `id`, not collapse into one corrupt call whose arguments are
     /// several calls concatenated (the old `unwrap_or(0)`).
@@ -6817,7 +7357,7 @@ mod tests {
         // dropped (redundant, and this short form folds into the summary line).
         assert_eq!(
             friendly_http_error(402, "Insufficient Balance"),
-            "账户余额不足（HTTP 402）"
+            "The account balance is not sufficient (HTTP 402)"
         );
         // 403 is NOT necessarily auth: AtomGit also uses it for session-concurrency
         // conflicts. Preserve the structured reason instead of inventing an API-key error.
@@ -6830,11 +7370,11 @@ mod tests {
         );
         assert_eq!(
             friendly_http_error(403, "user has no codingplan"),
-            "CodingPlan 未领取或已失效（HTTP 403）。请运行 /login 重新登录并领取 CodingPlan。"
+            "No CodingPlan is active on this account (HTTP 403). Run /login to sign in again and claim one."
         );
         assert_eq!(
             friendly_http_error(403, "USER HAS NO CODINGPLAN"),
-            "CodingPlan 未领取或已失效（HTTP 403）。请运行 /login 重新登录并领取 CodingPlan。"
+            "No CodingPlan is active on this account (HTTP 403). Run /login to sign in again and claim one."
         );
         // 401 KEEPS its detail (unlike 402): `invalid_api_key` and
         // `invalid_client_signature` both arrive as 401 and need opposite fixes,
@@ -6844,23 +7384,23 @@ mod tests {
                 401,
                 "[invalid_request_error/invalid_api_key] Incorrect API key provided."
             ),
-            "API key 未授权或已失效（HTTP 401）：[invalid_request_error/invalid_api_key] Incorrect API key provided."
+            "The API key is not authorised or no longer valid (HTTP 401): [invalid_request_error/invalid_api_key] Incorrect API key provided."
         );
         assert_eq!(
             friendly_http_error(
                 401,
                 "[authentication_error/invalid_client_signature] bad signature"
             ),
-            "API key 未授权或已失效（HTTP 401）：[authentication_error/invalid_client_signature] bad signature"
+            "The API key is not authorised or no longer valid (HTTP 401): [authentication_error/invalid_client_signature] bad signature"
         );
         // Empty / whitespace-only body: bare headline, no dangling separator.
         assert_eq!(
             friendly_http_error(401, ""),
-            "API key 未授权或已失效（HTTP 401）"
+            "The API key is not authorised or no longer valid (HTTP 401)"
         );
         assert_eq!(
             friendly_http_error(401, "   "),
-            "API key 未授权或已失效（HTTP 401）"
+            "The API key is not authorised or no longer valid (HTTP 401)"
         );
         // 429 is NOT wrapped (kernel rate-limit path owns it — must keep the
         // literal `HTTP 429: ` prefix so `rate_limit_server_message` can strip it).
@@ -7056,9 +7596,12 @@ mod tests {
     #[test]
     fn tool_fragment_limit_is_enforced_within_one_chunk() {
         let mut decoder = SseDecoder::new();
+        decoder.tool_call_delta_count = MAX_TOOL_CALL_DELTAS - 2;
         let fragment =
             json!({"index": 0, "id": "c1", "function": {"name": "bash", "arguments": " "}});
-        let events = decoder.feed(line(json!({"choices": [{"delta": {"tool_calls": vec![fragment; MAX_TOOL_CALL_DELTAS + 1]}}]})).as_bytes());
+        let events = decoder.feed(
+            line(json!({"choices": [{"delta": {"tool_calls": vec![fragment; 3]}}]})).as_bytes(),
+        );
         assert_eq!(decoder.tool_call_delta_count, MAX_TOOL_CALL_DELTAS);
         assert!(events
             .iter()
@@ -7104,22 +7647,15 @@ mod tests {
     fn sse_degenerate_stream_exceeding_hard_limit() {
         let mut d = SseDecoder::new();
         let mut ev = Vec::new();
-        // Send a tool call delta 20000 times.
-        // On the 20001-th time, it should terminate.
+        // The last fragment the limit allows, then one more.
         let delta_chunk = line(
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"w","arguments":"x"}}]}}]}),
         );
         let delta_bytes = delta_chunk.as_bytes();
-        for _ in 0..20000 {
-            ev.extend(d.feed(delta_bytes));
-            if d.done {
-                break;
-            }
-        }
-        // At this point, tool_call_delta_count should be exactly 20000. It hasn't terminated yet.
+        d.tool_call_delta_count = MAX_TOOL_CALL_DELTAS - 1;
+        ev.extend(d.feed(delta_bytes));
         assert!(!d.done);
 
-        // The 20001-st chunk should trigger early termination.
         ev.extend(d.feed(delta_bytes));
         assert!(d.done);
         assert!(matches!(ev.last().unwrap(), StreamEvent::Error(_)));
@@ -7831,35 +8367,156 @@ mod tests {
 
     // ---- reasoning_effort 400 self-heal (b2) ----
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn effort_value_and_tool_errors_preserve_the_server_reason_and_other_levels() {
+        // Keep virtual time still while wiremock handles real loopback I/O.
+        let clock = tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        let server = MockServer::start().await;
+        let mut cfg = OpenAiCompatConfig::new("k", server.uri(), "gpt-6.3-astra");
+        cfg.supports_reasoning_effort = true;
+        let provider = OpenAiCompatProvider::new(cfg).unwrap();
+        provider.client.skip_auto_proxy();
+        for (effort, code, param, message) in [
+            (
+                Some(ReasoningEffort::Max),
+                "unsupported_value",
+                "reasoning_effort",
+                "Unsupported value: 'reasoning_effort' does not support 'max'. Use 'xhigh'.",
+            ),
+            (
+                None,
+                "unsupported_parameter",
+                "reasoning_effort",
+                "Unsupported parameter: 'reasoning_effort' is not supported with this model.",
+            ),
+            (
+                Some(ReasoningEffort::High),
+                "unsupported_parameter",
+                "tools",
+                "Unsupported parameter: 'tools' is not supported with this reasoning_effort.",
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                    "error": {"type":"invalid_request_error", "code":code, "param":param, "message":message}
+                })))
+                .up_to_n_times(1)
+                .mount(&server).await;
+            let options = ChatOptions {
+                reasoning_effort: effort,
+                ..Default::default()
+            };
+            let err = provider
+                .chat_stream(&[Message::user("hi")], &[], &options)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.code.as_deref(), Some(code));
+            assert!(err.message.contains(message), "{}", err.message);
+            assert!(!provider
+                .effort_unsupported
+                .load(std::sync::atomic::Ordering::Relaxed));
+        }
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(
+            sent[0].body_json::<Value>().unwrap()["reasoning_effort"],
+            "max"
+        );
+        assert!(sent[1]
+            .body_json::<Value>()
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none());
+        assert_eq!(
+            sent[2].body_json::<Value>().unwrap()["reasoning_effort"],
+            "high"
+        );
+        clock.abort();
+    }
+
     #[test]
-    fn is_reasoning_effort_rejection_matches_only_the_field_400() {
-        let mk = |code: u16, msg: &str| ProviderError {
-            retryable: false,
-            message: msg.into(),
-            http_status: Some(code),
-            code: None,
-            retry_after_secs: None,
-        };
-        // Real SenseNova shape.
-        assert!(is_reasoning_effort_rejection(&mk(
-            400,
-            "HTTP 400: field ReasoningEffort invalid, should be one of: low, medium, high, xhigh, none"
-        )));
-        // snake_case variant.
-        assert!(is_reasoning_effort_rejection(&mk(
-            400,
-            "HTTP 400: reasoning_effort not supported"
-        )));
-        // Unrelated 400 must NOT be misrouted into the effort-strip path.
-        assert!(!is_reasoning_effort_rejection(&mk(
-            400,
-            "HTTP 400: invalid api key"
-        )));
-        // Right text but not a 400 (e.g. a 500 that echoes the field) must not match.
-        assert!(!is_reasoning_effort_rejection(&mk(
-            500,
-            "reasoning_effort invalid"
-        )));
+    fn astra_chat_tool_rejection_suggests_responses_without_disabling_effort() {
+        for (base, official) in [
+            ("https://api.openai.com/v1", true),
+            ("https://example.org/v1", false),
+        ] {
+            let cfg = OpenAiCompatConfig::new("k", base, "gpt-6.3-astra");
+            let provider = OpenAiCompatProvider::new(cfg).unwrap();
+            let mut bytes = Vec::new();
+            let body = OpenBody::Chat {
+                json: json!({"tools":[{"type":"function"}], "reasoning_effort":"max"}),
+                bytes: &mut bytes,
+                provider: &provider,
+                prefer_no_thinking: false,
+            };
+            let mut message = "HTTP 400: tools not supported".to_owned();
+            body.handle_bad_request(
+                Some(&json!({"error":{"param":"tools", "code":"unsupported_parameter"}})),
+                &mut message,
+            );
+            assert!(message.starts_with("HTTP 400: tools not supported"));
+            assert_eq!(message.contains("openai-responses"), official);
+            assert!(!provider
+                .effort_unsupported
+                .load(std::sync::atomic::Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn only_a_parameter_rejection_disables_effort() {
+        let rejected = |error| rejects_parameter(&error, &["reasoning_effort"]);
+        assert!(rejected(
+            json!({"message":"reasoning_effort not supported"})
+        ));
+        assert!(rejected(
+            json!({"message":"Unsupported parameter: 'reasoning_effort' is not supported with this model."})
+        ));
+        assert!(rejected(
+            json!({"code":"unsupported_parameter","param":"reasoning_effort"})
+        ));
+        assert!(!rejected(
+            json!({"code":"unsupported_value","param":"reasoning_effort","message":"reasoning_effort not supported"})
+        ));
+        assert!(!rejected(
+            json!({"code":"unsupported_parameter","param":"temperature","message":"reasoning_effort not supported"})
+        ));
+        assert!(!rejected(
+            json!({"message":"field ReasoningEffort invalid, should be one of: low, medium, high, xhigh, none"})
+        ));
+        // As other gateways say it, some with nothing but the text.
+        for message in [
+            "Unrecognized request argument supplied: reasoning_effort",
+            "Argument not supported on this model: reasoning_effort",
+            "Unknown parameter: 'reasoning_effort'.",
+            "reasoning_effort: Extra inputs are not permitted",
+            "Model grok-3 does not support parameter reasoning_effort.",
+            "This model does not support the parameter `reasoning_effort`",
+        ] {
+            assert!(rejected(json!({ "message": message })), "{message}");
+            assert!(rejected(json!(message)), "{message}");
+            assert!(
+                rejected(json!({"param": "reasoning_effort", "code": null, "message": message})),
+                "{message}"
+            );
+        }
+        for message in [
+            "Unsupported parameter: 'temperature' is not supported when reasoning_effort is set.",
+            "Unknown parameter: reasoning_effort_budget",
+            "reasoning_effort: Input should be 'low', 'medium' or 'high'",
+            "Unsupported parameter: reasoning_effort 'max', use one of low, medium, high",
+            "This model does not support tools with reasoning_effort",
+        ] {
+            assert!(!rejected(json!({ "message": message })), "{message}");
+        }
+        assert!(!rejects_parameter(
+            &json!({"message": "Unknown parameter: 'reasoning.summary'."}),
+            &["reasoning", "reasoning.effort"]
+        ));
     }
 
     /// Read a full HTTP request (headers + Content-Length body) and return it as
@@ -7912,7 +8569,7 @@ mod tests {
             // #1: request carries reasoning_effort → gateway 400s rejecting it.
             let (mut s1, _) = listener.accept().unwrap();
             bodies_w.lock().unwrap().push(read_req_full(&mut s1));
-            let err = r#"{"error":{"message":"field ReasoningEffort invalid, should be one of: low, medium, high, xhigh, none","type":"invalid_request_error","code":"3"}}"#;
+            let err = r#"{"error":{"message":"reasoning_effort not supported","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_parameter"}}"#;
             s1.write_all(
                 format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err.len(), err)
                     .as_bytes(),
@@ -7950,19 +8607,12 @@ mod tests {
             .err()
             .expect("first open should fail on the effort 400");
         assert!(
-            err.message.contains("强度")
-                || err
-                    .message
-                    .to_ascii_lowercase()
-                    .contains("reasoning_effort"),
-            "must surface the actionable effort message, got: {}",
+            err.message.contains("now off for this session"),
+            "{}",
             err.message
         );
-        assert!(
-            !err.message.contains("field ReasoningEffort invalid"),
-            "raw gateway text must be replaced: {}",
-            err.message
-        );
+        assert!(err.message.contains("reasoning_effort not supported"));
+        assert_eq!(err.code.as_deref(), Some("unsupported_parameter"));
 
         // Call 2: SAME Max options → effort stripped up front → 200 succeeds.
         let stream = provider

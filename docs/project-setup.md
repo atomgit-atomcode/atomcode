@@ -2,7 +2,7 @@
 
 TUI 中运行 `/setup` 查看当前项目的能力清单。检查复用项目技术栈扫描，列出 ast-grep、代码项目可选的 Context7，以及 Rust、Python、JavaScript/TypeScript、Java、Go 的原生 LSP 配置情况。它不会启动语言服务器、连接 MCP 或调用模型。
 
-首次在识别到的代码项目显示欢迎区时，会提示可用 `/setup` 检查能力。提示按项目、推荐项及推荐版本记录；依赖清单的小改动不会重复提示。新增适用推荐可再次提示。`/setup skip` 记录当前推荐已知晓；`/setup` 或 `/setup --force` 随时重新检查。这个记录独立于种子安装状态。
+启动时不会主动提示；需要时运行 `/setup`，每次都会重新检查。
 
 ## TUI
 
@@ -23,7 +23,6 @@ atomcode setup --install ast-grep
 atomcode setup --install ast-grep --yes
 atomcode setup --install context7
 atomcode setup --install context7 --yes
-atomcode setup --skip
 ```
 
 不带 `--yes` 的 `--install` 只展示计划，不执行。CLI 裸 `atomcode setup` 保留种子 skill 安装，并补充能力报告。`--force` 保留强制重装种子的既有语义；与 `--check` 一起使用时仅重新检查。可用全局 `--config` 指定要检查的设置文件。

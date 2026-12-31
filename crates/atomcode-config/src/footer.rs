@@ -5,6 +5,7 @@
 //! written. What each field shows and how the row fits a narrow terminal is
 //! the TUI's (`atomcode-tui/src/modules/status.rs`).
 
+use crate::i18n::{t, Msg};
 /// Every field the status row knows, in the order `/config` lists them.
 pub const SEGMENTS: &[&str] = &[
     "mode",
@@ -94,10 +95,11 @@ pub fn parse_color(value: &str) -> Result<FooterColor<'_>, String> {
             return Ok(FooterColor::Rgb(byte(0), byte(2), byte(4)));
         }
     }
-    Err(format!(
-        "unknown colour `{value}`: use auto, {}, 0-255 or #rrggbb",
-        ROLES.join(", ")
-    ))
+    Err(t(Msg::ConfigUnknownColourUseAutoRrggbb {
+        value: &value.to_string(),
+        roles: &ROLES.join(", ").to_string(),
+    })
+    .into_owned())
 }
 
 /// Read a field list, `mode, model, cwd`: known ids, each once.
@@ -106,13 +108,17 @@ pub fn parse_segments(input: &str) -> Result<Vec<String>, String> {
     for id in input.split(',').map(str::trim).filter(|id| !id.is_empty()) {
         let id = id.to_ascii_lowercase();
         if !SEGMENTS.contains(&id.as_str()) {
-            return Err(format!(
-                "unknown status field `{id}`: expected {}",
-                SEGMENTS.join(", ")
-            ));
+            return Err(t(Msg::ConfigUnknownStatusFieldExpected {
+                id: &id.to_string(),
+                segments: &SEGMENTS.join(", ").to_string(),
+            })
+            .into_owned());
         }
         if out.contains(&id) {
-            return Err(format!("status field `{id}` is listed twice"));
+            return Err(t(Msg::ConfigStatusFieldListedTwice {
+                id: &id.to_string(),
+            })
+            .into_owned());
         }
         out.push(id);
     }
@@ -125,17 +131,25 @@ pub fn parse_colors(input: &str) -> Result<Vec<(String, String)>, String> {
     let mut out: Vec<(String, String)> = Vec::new();
     for pair in input.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let Some((id, color)) = pair.split_once('=') else {
-            return Err(format!("expected field=colour, got `{pair}`"));
+            return Err(t(Msg::ConfigExpectedFieldColourGot {
+                pair: &pair.to_string(),
+            })
+            .into_owned());
         };
         let id = id.trim().to_ascii_lowercase();
         if id != SEPARATOR && !SEGMENTS.contains(&id.as_str()) {
-            return Err(format!(
-                "unknown status field `{id}`: expected {SEPARATOR} or {}",
-                SEGMENTS.join(", ")
-            ));
+            return Err(t(Msg::ConfigUnknownStatusFieldExpected2 {
+                id: &id.to_string(),
+                separator: &SEPARATOR.to_string(),
+                segments: &SEGMENTS.join(", ").to_string(),
+            })
+            .into_owned());
         }
         if out.iter().any(|(seen, _)| *seen == id) {
-            return Err(format!("status field `{id}` is coloured twice"));
+            return Err(t(Msg::ConfigStatusFieldColouredTwice {
+                id: &id.to_string(),
+            })
+            .into_owned());
         }
         parse_color(color)?;
         out.push((id, color.trim().to_string()));

@@ -1,7 +1,11 @@
 //! `trace_chain` — shortest call chain between two symbols (BFS, ≤10 hops). `Safe`.
 
-use super::index::{CodeIndex, IndexLimits};
-use super::{canonical, display_path, err, not_indexed, ok};
+use super::graph::CodeGraph;
+use super::index::CodeIndex;
+use super::{
+    display_path, err, find_symbols, from_graph, in_several_files, narrow_by_file, not_indexed, ok,
+    CALLS_NOTE,
+};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -24,7 +28,7 @@ struct Args {
     from: String,
     to: String,
     /// Path suffix that picks one of several same-named symbols.
-    #[serde(default)]
+    #[serde(default, alias = "file_path", alias = "path")]
     file: Option<String>,
 }
 
@@ -43,10 +47,15 @@ impl Tool for TraceChainTool {
             "properties": {
                 "from": { "type": "string", "description": "Source symbol name" },
                 "to": { "type": "string", "description": "Target symbol name" },
-                "file": { "type": "string", "description": "Optional path suffix (e.g. \"src/db.rs\") that picks one of several same-named symbols. Required when a name is ambiguous." }
+                "file": { "type": "string", "description": "Optional path suffix (e.g. \"src/db.rs\") that picks one of several same-named symbols, at either end. Required when a name is ambiguous." }
             },
             "required": ["from", "to"]
         })
+    }
+    /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
+    /// execution) and allowed in plan mode.
+    fn read_only_hint(&self) -> bool {
+        true
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let a: Args = match serde_json::from_str(args) {
@@ -57,54 +66,47 @@ impl Tool for TraceChainTool {
         let root = ctx.working_dir.clone();
         let (from, to) = (a.from.clone(), a.to.clone());
         let file = a.file.clone();
-        tokio::task::spawn_blocking(move || render(&index, &root, &from, &to, file.as_deref()))
-            .await
-            .unwrap_or_else(|_| err("trace_chain: task failed"))
+        tokio::task::spawn_blocking(move || {
+            from_graph("trace_chain", &index, &root, |g, root| {
+                render(g, root, &from, &to, file.as_deref())
+            })
+        })
+        .await
+        .unwrap_or_else(|_| err("trace_chain: task failed"))
     }
 }
 
-/// Local alias so all three trace tools narrow through the one shared implementation.
-fn narrow<'a>(
-    nodes: Vec<&'a super::graph::SymbolNode>,
-    file: Option<&str>,
-) -> Vec<&'a super::graph::SymbolNode> {
-    super::narrow_by_file(nodes, file)
-}
-
-fn render(index: &CodeIndex, root: &Path, from: &str, to: &str, file: Option<&str>) -> ToolResult {
-    let g = match index.get_limited(root, &IndexLimits::default()) {
-        Ok(g) => g,
-        Err(e) => return err(format!("trace_chain: {}", e)),
-    };
-    let croot = canonical(root);
-    let root: &Path = &croot;
+fn render(g: &CodeGraph, root: &Path, from: &str, to: &str, file: Option<&str>) -> ToolResult {
     let filter = file.map(str::trim).filter(|f| !f.is_empty());
-    let from_matches = narrow(g.find_by_name(from), filter);
-    let to_matches = narrow(g.find_by_name(to), filter);
+    let mut from_matches = find_symbols(g, from, None);
+    let mut to_matches = find_symbols(g, to, None);
     if from_matches.is_empty() {
-        return err(match filter {
-            Some(f) => format!(
-                "Source symbol '{from}' not found in code graph under '{f}' — the index covers {} \
-(only the working directory is indexed).",
-                root.display()
-            ),
-            None => not_indexed("trace_chain", "Source", from, root),
-        });
+        return err(not_indexed("trace_chain", "Source", from, root));
     }
     if to_matches.is_empty() {
-        return err(match filter {
-            Some(f) => format!(
-                "Target symbol '{to}' not found in code graph under '{f}' — the index covers {} \
-(only the working directory is indexed).",
-                root.display()
-            ),
-            None => not_indexed("trace_chain", "Target", to, root),
-        });
+        return err(not_indexed("trace_chain", "Target", to, root));
+    }
+    if filter.is_some() {
+        // A chain leads from one file to another: `file` is about the end it fits.
+        let mut fits = false;
+        for side in [&mut from_matches, &mut to_matches] {
+            let narrowed = narrow_by_file(side.clone(), filter);
+            if !narrowed.is_empty() {
+                (*side, fits) = (narrowed, true);
+            }
+        }
+        if !fits {
+            return err(format!(
+                "trace_chain: neither '{from}' nor '{to}' is defined in a file that ends with \
+                 '{}'.",
+                filter.unwrap_or_default()
+            ));
+        }
     }
     // Two same-named symbols in different files: answering with the first one found
     // is a guess presented as a fact (the smoke run reported a chain that crossed
     // files). Refuse and list the candidates so the caller can pass `file`.
-    if filter.is_none() && (from_matches.len() > 1 || to_matches.len() > 1) {
+    if filter.is_none() && (in_several_files(&from_matches) || in_several_files(&to_matches)) {
         let mut out = String::from(
             "trace_chain: several symbols share these names — pass \"file\" (a path suffix) to disambiguate:\n",
         );
@@ -112,42 +114,51 @@ fn render(index: &CodeIndex, root: &Path, from: &str, to: &str, file: Option<&st
             if hits.len() > 1 {
                 for n in hits.iter().take(5) {
                     out.push_str(&format!(
-                        "  {label} {} ({:?}) — {}\n",
+                        "  {label} {} ({:?}) — {}:{}\n",
                         n.name,
                         n.kind,
-                        display_path(&n.file, root)
+                        display_path(&n.file, root),
+                        n.start_line
                     ));
                 }
             }
         }
         return err(out);
     }
-    for from_sym in &from_matches {
-        for to_sym in &to_matches {
-            if let Some(path) = g.shortest_path(from_sym.id, to_sym.id) {
-                let mut out = format!(
-                    "Call chain from '{from}' to '{to}' ({} hops):\n",
-                    path.len().saturating_sub(1)
-                );
-                for (i, sid) in path.iter().enumerate() {
-                    if let Some(node) = g.node(*sid) {
-                        let arrow = if i == 0 { "" } else { "→ " };
-                        out.push_str(&format!(
-                            "  {}{} ({:?}) — {}\n",
-                            arrow,
-                            node.name,
-                            node.kind,
-                            display_path(&node.file, root)
-                        ));
-                    }
-                }
-                return ok(out);
-            }
+    let shortest = from_matches
+        .iter()
+        .flat_map(|from| to_matches.iter().map(move |to| (from.id, to.id)))
+        .filter_map(|(from, to)| g.shortest_path(from, to))
+        .min_by_key(Vec::len);
+    let Some(path) = shortest else {
+        return ok(format!(
+            "No call chain found from '{from}' to '{to}' (max 10 hops).\n{CALLS_NOTE}"
+        ));
+    };
+    let mut out = format!(
+        "Call chain from '{from}' to '{to}' ({} hops):\n",
+        path.len().saturating_sub(1)
+    );
+    for (i, node) in path.iter().filter_map(|id| g.node(*id)).enumerate() {
+        out.push_str(&format!(
+            "  {}{} ({:?}) — {}:{}\n",
+            if i == 0 { "" } else { "→ " },
+            node.name,
+            node.kind,
+            display_path(&node.file, root),
+            node.start_line
+        ));
+    }
+    // Which of several is meant was not said for both ends.
+    for (name, side) in [(from, &from_matches), (to, &to_matches)] {
+        if in_several_files(side) {
+            out.push_str(&format!(
+                "[{} symbols are named '{name}'; this is the shortest chain between any of them.]\n",
+                side.len()
+            ));
         }
     }
-    ok(format!(
-        "No call chain found from '{from}' to '{to}' (max 10 hops)."
-    ))
+    ok(out)
 }
 
 #[cfg(test)]
@@ -238,6 +249,46 @@ mod tests {
         assert!(
             r.content.contains("file"),
             "the error must point at the `file` filter: {}",
+            r.content
+        );
+    }
+
+    /// `file` cannot tell apart what one file has, nor has a chain only one file.
+    #[tokio::test]
+    async fn a_chain_is_found_when_a_name_is_not_unique() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(d.path().join(name), text).unwrap();
+        write(
+            "a.rs",
+            "fn main() { A::new(); }\nimpl A { fn new() { open(); } }\nimpl B { fn new() {} }\n",
+        );
+        write("b.rs", "fn main() {}\n");
+        write("db.rs", "fn open() {}\n");
+        let index = Arc::new(CodeIndex::new(&crate::product_dirs::test_dirs()));
+        let trace = |args: serde_json::Value| {
+            let tool = TraceChainTool::new(index.clone());
+            let ctx = ctx(d.path());
+            async move { tool.execute(&args.to_string(), &ctx).await }
+        };
+        for args in [
+            json!({"from": "new", "to": "open"}),
+            json!({"from": "A::new", "to": "db.open"}),
+            json!({"from": "main", "to": "open", "file": "a.rs"}),
+            json!({"from": "main", "to": "open", "file_path": "db.rs"}),
+        ] {
+            let r = trace(args.clone()).await;
+            assert!(
+                !r.is_error && r.content.contains("→ open (Function) — db.rs:1"),
+                "{args}: {}",
+                r.content
+            );
+        }
+        let r = trace(json!({"from": "main", "to": "open", "file": "c.rs"})).await;
+        assert!(r.is_error && r.content.contains("neither"), "{}", r.content);
+        let r = trace(json!({"from": "Other::new", "to": "open"})).await;
+        assert!(
+            r.is_error && r.content.contains("not found"),
+            "{}",
             r.content
         );
     }

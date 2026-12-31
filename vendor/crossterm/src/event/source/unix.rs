@@ -40,6 +40,11 @@ use std::{
 // it began, whatever is still arriving.
 #[derive(Debug, Default)]
 pub(crate) struct Parser {
+    // Never keep the query alive on behalf of a surface that has gone away.
+    pub(crate) late: Option<(
+        Instant,
+        std::sync::Weak<parking_lot::Mutex<crate::event::read::Replies>>,
+    )>,
     buffer: Vec<u8>,
     internal_events: VecDeque<InternalEvent>,
     deadline: Option<Instant>,
@@ -50,6 +55,12 @@ pub(crate) struct Parser {
 }
 
 impl Parser {
+    pub(crate) fn reply_started(&self) -> bool {
+        self.buffer == b"\x1b"
+            || self.buffer.starts_with(b"\x1b]")
+            || self.buffer.starts_with(b"\x1b_")
+    }
+
     const ESC_WAIT: Duration = Duration::from_millis(30);
     const OSC_WAIT: Duration = Duration::from_secs(1);
     const OSC_LIMIT: usize = 256;
@@ -216,6 +227,13 @@ impl Parser {
                             parse_color(payload)
                         };
                         if let Some(event) = event {
+                            if let Some((deadline, sink)) = &self.late {
+                                if let Some(sink) = sink.upgrade().filter(|_| now < *deadline) {
+                                    sink.lock().record(&event);
+                                } else {
+                                    self.late = None;
+                                }
+                            }
                             self.internal_events.push_back(event);
                         }
                     }

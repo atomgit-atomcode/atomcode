@@ -1,4 +1,5 @@
 //! Content approval for npm bundles installed in the AtomCode DSH profile.
+use atomcode_i18n::product::{t, Msg};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ fn validate_name(name: &str) -> Result<()> {
             .is_some_and(|(scope, package)| valid_part(scope) && valid_part(package)),
         None => valid_part(name),
     };
-    ensure!(valid && name.len() <= 214, "invalid npm package name");
+    ensure!(valid && name.len() <= 214, t(Msg::CapInvalidNpmPackageName));
     Ok(())
 }
 
@@ -43,8 +44,9 @@ pub fn install_runtime(dirs: &ProductDirs) -> Result<()> {
     let manager = super::dsh_distribution::ensure_installed(dirs)?;
     ensure!(
         manager.with_file_name("main.mjs").is_file(),
-        "Incomplete DSH runtime at {}",
-        runtime_lib(dirs).display()
+        t(Msg::CapIncompleteDshRuntime {
+            dirs: &runtime_lib(dirs).display().to_string()
+        })
     );
     Ok(())
 }
@@ -57,9 +59,9 @@ pub fn profile(dirs: &ProductDirs) -> PathBuf {
 pub fn lock_for_activation(dirs: &ProductDirs) -> Result<std::fs::File> {
     // A pending writer drains current readers before admitting another scan.
     let change = profile_lock_file(dirs, "change.lock")?;
-    fs2::FileExt::try_lock_shared(&change).context("DSH profile is being changed")?;
+    fs2::FileExt::try_lock_shared(&change).context(t(Msg::CapDshProfileBeingChanged))?;
     let file = profile_lock_file(dirs, "activation.lock")?;
-    fs2::FileExt::try_lock_shared(&file).context("DSH profile is being changed")?;
+    fs2::FileExt::try_lock_shared(&file).context(t(Msg::CapDshProfileBeingChanged))?;
     Ok(file)
 }
 
@@ -70,15 +72,16 @@ struct ChangeLease {
 
 fn lock_for_change(dirs: &ProductDirs) -> Result<ChangeLease> {
     let change = profile_lock_file(dirs, "change.lock")?;
-    wait_for_exclusive(&change, Duration::from_secs(5)).context("DSH profile is being changed")?;
+    wait_for_exclusive(&change, Duration::from_secs(5))
+        .context(t(Msg::CapDshProfileBeingChanged))?;
     let file = profile_lock_file(dirs, "activation.lock")?;
     // Activation includes hashing the selected packages and a sidecar handshake
     // that can itself take up to ten seconds.
     wait_for_exclusive(&file, Duration::from_secs(20))
-        .context("DSH profile is being loaded or changed")?;
+        .context(t(Msg::CapDshProfileBeingLoadedChanged))?;
     let next = profile_revision(dirs)?
         .checked_add(1)
-        .context("DSH profile revision exhausted")?;
+        .context(t(Msg::CapDshProfileRevisionExhausted))?;
     crate::fs::atomic_write(
         &dirs.user().join("dsh/revision"),
         &next.to_le_bytes(),
@@ -88,7 +91,7 @@ fn lock_for_change(dirs: &ProductDirs) -> Result<ChangeLease> {
     // Wait for every prior process generation to quit before modifying its files.
     let live = profile_lock_file(dirs, "live.lock")?;
     wait_for_exclusive(&live, Duration::from_secs(5))
-        .context("DSH sidecar still holds the old profile")?;
+        .context(t(Msg::CapDshSidecarStillHoldsOldProfile))?;
     Ok(ChangeLease {
         _activation: file,
         _change: change,
@@ -117,7 +120,7 @@ pub fn profile_revision(dirs: &ProductDirs) -> Result<u64> {
             bytes
                 .try_into()
                 .ok()
-                .context("invalid DSH profile revision")?,
+                .context(t(Msg::CapInvalidDshProfileRevision))?,
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e.into()),
@@ -162,7 +165,7 @@ fn collect(
             names.extend(
                 value
                     .as_object()
-                    .context("invalid npm dependencies")?
+                    .context(t(Msg::CapInvalidNpmDependencies))?
                     .keys(),
             );
         }
@@ -231,15 +234,15 @@ fn hash_with(
     let modules = root
         .join("node_modules")
         .canonicalize()
-        .context("DSH profile has no installed packages")?;
+        .context(t(Msg::CapDshProfileNoInstalledPackages))?;
     let package = modules
         .join(name)
         .canonicalize()
-        .context("DSH bundle is not installed")?;
+        .context(t(Msg::CapDshBundleNotInstalled))?;
     let manifest: Value = serde_json::from_slice(&std::fs::read(package.join("package.json"))?)?;
     ensure!(
         manifest["name"] == name && manifest["dsh"]["bundle"].is_object(),
-        "installed package is not the requested DSH bundle"
+        t(Msg::CapInstalledPackageNotRequestedDshBundle)
     );
     let mut graph = BTreeMap::new();
     collect(&modules, &package, &mut graph, observe)?;
@@ -279,11 +282,14 @@ pub fn web_client_with_digest(dirs: &ProductDirs, name: &str) -> Result<(String,
             .pointer("/dsh/profile/bundles")
             .and_then(Value::as_array)
             .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(name))),
-        "bundle is not selected"
+        t(Msg::CapBundleNotSelected)
     );
     let modules = root.join("node_modules").canonicalize()?;
     let package = modules.join(name).canonicalize()?;
-    ensure!(package.starts_with(&modules), "bundle escapes profile");
+    ensure!(
+        package.starts_with(&modules),
+        t(Msg::CapBundleEscapesProfile)
+    );
     let manifest_bytes = std::fs::read(package.join("package.json"))?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
     ensure!(
@@ -292,28 +298,28 @@ pub fn web_client_with_digest(dirs: &ProductDirs, name: &str) -> Result<(String,
                 .pointer("/dsh/client/platform")
                 .and_then(Value::as_str)
                 == Some("web"),
-        "bundle has no web client"
+        t(Msg::CapBundleNoWebClient)
     );
     let export = &manifest["exports"]["./client"];
     let path = export
         .as_str()
         .or_else(|| export["default"].as_str())
-        .context("missing client export")?;
+        .context(t(Msg::CapMissingClientExport))?;
     let relative = Path::new(
         path.strip_prefix("./")
-            .context("expected package-local client export")?,
+            .context(t(Msg::CapExpectedPackageLocalClientExport))?,
     );
     ensure!(
         !relative.as_os_str().is_empty()
             && relative
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_))),
-        "invalid client export path"
+        t(Msg::CapInvalidClientExportPath)
     );
     let source = package.join(relative).canonicalize()?;
     ensure!(
         source.starts_with(&package) && source.is_file(),
-        "client export escapes bundle"
+        t(Msg::CapClientExportEscapesBundle)
     );
     let bytes = std::fs::read(source)?;
     let mut manifest_ok = false;
@@ -340,7 +346,7 @@ pub fn web_client_with_digest(dirs: &ProductDirs, name: &str) -> Result<(String,
                 &format!("dsh:{name}"),
                 &hash
             ),
-        "web client has no current content approval"
+        t(Msg::CapWebClientNoCurrentContentApproval)
     );
     Ok((String::from_utf8(bytes)?, hash))
 }
@@ -355,7 +361,7 @@ fn profile_names(dirs: &ProductDirs) -> Result<Vec<String>> {
     let Some(names) = manifest.pointer("/dsh/profile/bundles") else {
         return Ok(Vec::new());
     };
-    serde_json::from_value(names.clone()).context("invalid DSH profile bundle list")
+    serde_json::from_value(names.clone()).context(t(Msg::CapInvalidDshProfileBundleList))
 }
 
 /// Package identifiers that may be shown without importing code or evaluating trust.
@@ -426,7 +432,7 @@ fn trust_version(dirs: &ProductDirs, name: &str, expected: Option<&str>) -> Resu
     let digest = content_hash(dirs, name)?;
     ensure!(
         expected.is_none_or(|expected| expected == digest),
-        "The installed package changed. Refresh the plugin list."
+        t(Msg::CapInstalledPackageChangedRefreshPluginList)
     );
     hook_trust::trust(dirs.user(), &format!("dsh:{name}"), &digest)?;
     Ok(digest)
@@ -453,7 +459,7 @@ pub fn remember_policy(dirs: &ProductDirs, policy: &RequiredPolicy) -> Result<()
     validate_name(&policy.package)?;
     ensure!(
         matches!(policy.role.as_str(), "pre" | "execute" | "post" | "step"),
-        "unsupported DSH policy role"
+        t(Msg::CapUnsupportedDshPolicyRole)
     );
     let bytes = serde_json::to_vec(policy)?;
     let path = policy_package_dir(dirs, &policy.package)
@@ -508,7 +514,7 @@ fn change_model_access(
     let digest = content_hash(dirs, name)?;
     ensure!(
         expected.is_none_or(|expected| expected == digest),
-        "The installed package changed. Refresh the plugin list."
+        t(Msg::CapInstalledPackageChangedRefreshPluginList)
     );
     ensure!(
         hook_trust::is_trusted(
@@ -516,7 +522,7 @@ fn change_model_access(
             &format!("dsh:{name}"),
             &digest
         ),
-        "Trust the installed DSH package before allowing model access"
+        t(Msg::CapTrustInstalledDshPackageBeforeAllowing)
     );
     hook_trust::trust(dirs.user(), &key, &digest)
 }
@@ -581,8 +587,9 @@ fn run_manager(
     };
     anyhow::ensure!(
         manager.is_file(),
-        "DSH package manager is missing from {}",
-        manager.display()
+        t(Msg::CapDshPackageManagerMissing {
+            manager: &manager.display().to_string()
+        })
     );
     let _lease = matches!(operation, "install" | "uninstall")
         .then(|| lock_for_change(dirs))
@@ -599,12 +606,14 @@ fn run_manager(
         .arg(spec)
         .args(approved_builds)
         .output()
-        .context("start DSH package manager with Node 24.9 or newer")?;
+        .context(t(Msg::CapStartDshPackageManagerNodeNewer))?;
     anyhow::ensure!(
         output.status.success(),
-        "DSH {operation} failed ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        t(Msg::CapDshFailed {
+            operation: &operation.to_string(),
+            status: &output.status.to_string(),
+            stderr: &String::from_utf8_lossy(&output.stderr).trim().to_string()
+        })
     );
     if operation == "uninstall" {
         revoke(dirs, spec.trim())?;

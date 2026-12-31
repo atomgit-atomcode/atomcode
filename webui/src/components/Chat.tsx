@@ -1,14 +1,15 @@
 import { BEFORE_REPAIR, saveRelayDraft, takeRelayDraft } from '../lib/relayDraft';
+import { ask } from '../lib/ask';
 import { hasRelayPairing, relayRouteTag, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
-import {connectConversationStop, watchConversationStop} from '../lib/dshShortcuts';
-import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
+import {connectConversationStop, conversationStopOwner, watchConversationStop} from '../lib/dshShortcuts';
+import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, useIsToolCard, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
 import { PromptHistory, promptHistoryDirection } from '../lib/promptHistory';
 import { useComposerToolbarHold } from '../lib/composerFocus';
 import { ConnectionStatus } from './ConnectionStatus';
 import { HistoryLoading } from './HistoryLoading';
 import { TurnArtifactsCard } from './TurnArtifactsCard';
-import { MessageImages } from './MessageImages';
+import { MessageImages, PendingImages } from './MessageImages';
 import { displayHistoryUser, displayImageMarkers } from '../lib/historyMessages';
 import { preservedHistoryPrefix } from '../lib/historyPaging';
 import { GoalRecoveryStatus } from './GoalRecoveryStatus';
@@ -16,23 +17,25 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, RelayRejectedError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
+import { ApiCallError, RelayRejectedError, sessionNotConnected, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
-import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
+import { hasProcessRow, processSummary, processView, turnProcesses, type ProcessChoice, type ProcessView, type TurnProcess } from '../lib/turnProcess';
 import { SessionBrowse } from './SessionBrowse';
 import { FestiveBanner } from './FestiveBanner';
 import { LandingRuntimes } from './LandingRuntimes';
 import { BrowseActivityStatus } from './BrowseActivityStatus';
 import { browseActiveTurn } from '../lib/browseTurn';
-import { StreamTextFlush } from '../lib/streamTextFlush';
+import { appendReplyText, ReplyStream, replyNotice, withoutPendingInputs, withoutSend } from '../lib/replyStream';
+import { BrandMark } from './BrandMark';
 import { TodoGuidanceSources } from './TodoGuidanceSources';
+import type { ConversationInfo } from './SessionInfo';
 import { nextContextSummary } from '../lib/contextSummaries';
 import { groupedTimelinePage } from '../lib/groupedTimeline.ts';
-import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, segmentMessages, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
+import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, segmentMessages, speaks, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
 import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/useTimelineMessages';
-import { loadAfterSessionSwitch } from '../lib/sessionSwitch';
-import { detectSlashMenuQuery } from '../lib/slashCommands';
+import { loadAfterSessionSwitch, readHistoryPage, type InitialHistoryState } from '../lib/sessionSwitch';
+import { detectSlashMenuQuery, type SlashMenuItem } from '../lib/slashCommands';
 import { useSkills, refreshSkills, invalidateSkills } from '../skills';
 import type { LiveGoalProgress, LiveLoopProgress, SessionActivity, VoiceCapabilities } from '../api';
 // Task 13 — Chat view with streaming rendering
@@ -63,10 +66,10 @@ import type { LiveGoalProgress, LiveLoopProgress, SessionActivity, VoiceCapabili
 // 我们愿意根据再审意见继续优化。
 
 import { rankSessionReferences, sessionReferenceToken } from '../lib/sessionReferences';
-import { sessionReferenceCandidates } from '../api';
+import { sessionReferenceCandidates, setDefaultModel } from '../api';
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, postLiveMode, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
+import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, RunningModeUnchanged, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
 import {
   parseSlashCommand,
   buildCommandMap,
@@ -79,13 +82,15 @@ import { resolvePendingAfterDecision } from '../lib/pendingPermission';
 import { handBackDraft, OwnQueued, tabStorage } from '../lib/liveQueueHandBack';
 import { fileToImageData, MAX_RAW_BYTES } from '../lib/imageAttach';
 import { isDuplicateTrailingNotice } from '../lib/notices';
-import { beginModeSwitch, completeModeSwitch, failModeSwitch, initModeState, modeForQueuedPrompt } from '../lib/modeSwitch';
+import { ModeRequests, beginModeSwitch, completeModeSwitch, failModeSwitch, initModeState, modeForQueuedPrompt } from '../lib/modeSwitch';
 import { Markdown } from './Markdown';
 import { isRetainedHistoryUserMessage } from '../lib/historyMessages';
 import { CompactionHistory } from './CompactionHistory';
 import { historyMessages } from '../lib/inlineHistory';
 import { TurnNavRail } from './TurnNavRail';
 import { getSessionTranscript, type TranscriptTurn } from '../api';
+import { goalRoundKey, goalRoundOpening } from '../lib/goalRound';
+import { connectEscapeStop } from '../lib/escapeStop';
 import { deriveTurnNavigation, createTurnNavigationIntent, turnAtReadingSpan } from '../lib/turnNavigation';
 import { ModelSelector } from './ModelSelector';
 import { mayFollowModelDefault, type RuntimeModelIdentity } from '../lib/modelIdentity';
@@ -106,7 +111,7 @@ import {
   takeVoiceText,
 } from '../lib/androidHost';
 import { VoiceFallbackDialog } from './VoiceFallbackDialog';
-import { useT } from '../settings';
+import { useProcessDetail, useSettings, useT } from '../settings';
 import type { MsgKey } from '../i18n';
 import {
   applyAtMentionSelection,
@@ -114,7 +119,10 @@ import {
   ensureActiveDescendantVisible,
   splitAtToken,
 } from '../lib/atMention';
-import { completedToolPatch, settlePendingToolParts, toolIntent, toolResultStatus, updateToolProgress, upsertToolPart, type ToolRow, type MsgPart } from '../lib/toolRows';
+import { appendToolOutput, completedToolPatch, historyToolPatch, historyToolRow, settlePendingToolParts, toolIntent, updateToolProgress, upsertToolPart, type ToolRow, type MsgPart } from '../lib/toolRows';
+import { groupToolRuns, NO_RUNS, shouldShowToolRow, type ToolRuns } from '../lib/toolRuns';
+import { ToolRun } from './ToolRun';
+import { ToolTypeIcon } from './ToolIcon';
 import { backgroundPresentation, groupEmptyPolls, type PollGroups } from '../lib/backgroundTools';
 import { commitTodoCall, todoToolDetail, type TodoTitles } from '../lib/todoToolDetail';
 import {
@@ -138,6 +146,7 @@ import {
   chatRecoveryPolicy,
   classifyChatDone,
   createLiveLifecycleState,
+  incompleteReason,
   isCurrentChatStream,
   liveDetachDisposition,
   liveSessionSwitchDisposition,
@@ -166,14 +175,26 @@ import {
 import { createScrollRestoration } from '../lib/scrollRestoration';
 import { hasCoarsePointer, shouldSendComposerOnEnter } from '../lib/composerKeyboard';
 import { randomId } from '../lib/randomId';
+import { historyAboveTurn } from '../lib/historyMerge';
 import { QueuedCards } from './QueuedCards';
-import { completedTurnStats, formatTurnDuration, formatTurnTokens, turnCacheHit } from '../lib/turnStats';
+import { Notice } from './Notice';
+import { SkeletonConversation, WorkingMark } from './Loading';
+import { ArrowDown, ArrowUp, ChatIcon, ChevronDown, CloseIcon, CompressIcon, CopyIcon, DiffIcon, FileIcon, FolderIcon, InfoIcon, ListIcon, ReviewIcon, ShieldIcon, SparklesIcon, SuccessIcon, SyncIcon, TargetIcon, TerminalIcon, UndoIcon, WarningIcon, PuzzleIcon } from './icons';
+import { copyToClipboard } from '../lib/clipboard';
+import { showToast } from '../lib/toast';
+import { completedTurnStats, formatTurnDuration, formatTurnTime, formatTurnTokens, turnCacheHit, turnTokensReported } from '../lib/turnStats';
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
 import { filesByAssistantIndex, recordedArtifacts, type TurnFiles, artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
 
 import { visibleWebSources, webSourceUpdate, webSourceUpdates, webSourcesByTurnEnd, type WebSource, type WebSourceUpdate } from '../lib/webSources';
 
 interface Message {
+  /** The browser-local assistant placeholder, stable through timeline splits. */
+  replyId?: string;
+  /** The reply to no message: the turn started by itself (see `selfStartedTurns`). */
+  selfStarted?: boolean;
+  /** How long such a turn ran; others count from their message. */
+  turnDuration?: number;
   retryDiagnostics?: string[];
   turnStop?: string;
   recapKey?: string;
@@ -215,7 +236,7 @@ interface QueuedMessage {
   approvalMode?: ApprovalMode;
 }
 
-/** Concatenate all text segments (error-detection, skill-title, etc.). */
+/** Concatenate only the authored text, excluding tools and diagnostics. */
 function messageText(m: Message): string {
   return m.parts.reduce((acc, p) => (p.kind === 'text' ? acc + p.text : acc), '');
 }
@@ -255,7 +276,7 @@ function formatMsgTime(ts: number | undefined, compact = false): string {
 /** Format all parts of a message as readable text (including tool calls and their
  *  output), matching what is displayed on the page. Used by the copy button to
  *  copy the full visible content of an assistant turn. */
-function messageFullText(m: Message): string {
+function messageFullText(m: Message, t: ReturnType<typeof useT>): string {
   const lines: string[] = [];
   for (const p of m.parts) {
     if (p.kind === 'text') {
@@ -265,8 +286,8 @@ function messageFullText(m: Message): string {
       lines.push(`🔧 ${displayToolName(tool.name)}`);
       const detail = formatToolDetail(tool.name, tool.args);
       if (detail) lines.push(`   ${detail}`);
-      if (tool.args) lines.push(`   参数: ${tool.args}`);
-      if (tool.output) lines.push(`   输出: ${tool.output}`);
+      if (tool.args) lines.push(`   ${t('tool.args')}: ${tool.args}`);
+      if (tool.output) lines.push(`   ${t(tool.outputIsSummary ? 'tool.outputSummary' : 'tool.output')}: ${tool.output}`);
     } else if (p.kind === 'notice') {
       lines.push(p.text);
     } else if (p.kind === 'rate_limited') {
@@ -279,6 +300,11 @@ function messageFullText(m: Message): string {
 /** Whether a message contains any tool segments. */
 function messageHasTools(m: Message): boolean {
   return m.parts.some((p) => p.kind === 'tool');
+}
+
+/** An error's own sentence; without the `Error:` that `String` puts before it. */
+function failureMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 // A disconnected relay does not change which runtime owns the conversation.
@@ -295,11 +321,6 @@ const IMAGE_REJECTED = 'Image input rejected: ';
 /** Raw-size cap before we even try to decode; anything below is downscaled, not
  *  rejected (a phone photo is 3–8 MB and must still be attachable). */
 const MAX_RAW_MB = Math.round(MAX_RAW_BYTES / (1024 * 1024));
-
-/** Build a displayable data URL from an ImageData. */
-function imageDataUrl(img: ImageData): string {
-  return `data:${img.media_type};base64,${img.data}`;
-}
 
 /**
  * 去掉 daemon 为「非视觉主模型」注入的图片识别（VL）标注块——它只是给盲文本模型读图的
@@ -327,6 +348,7 @@ interface PermissionRequestEvent {
   approval_id?: string;
   arguments: unknown;
   allow_all_bash?: boolean;
+  once?: boolean;
   project_rule?: { rule: string; file: string };
 }
 
@@ -376,8 +398,11 @@ interface ChatProps {
   onSessionRenamed?: (name: string) => void;
   /** 上报是否处于落地（空对话）态，供 App 决定是否显示会话标题头。 */
   onLanding?: (landing: boolean) => void;
+  /** What the session panel shows but only the conversation knows. */
+  onConversationInfo?: (info: ConversationInfo) => void;
   /** 侧栏「技能」菜单选中的技能：变化时把 `/name ` 插入输入框。 */
   skillInsert?: { name: string; seq: number } | null;
+  onOpenPage: (page: 'skills' | 'mcp') => void;
   /** A scoped new-task request. Prefill only; never submits or writes a task. */
   composerInsert?: { text: string; seq: number; sessionId: string } | null;
   /** 打开插件页：落地区「还差 N 个基础运行时」的唯一入口。 */
@@ -556,7 +581,12 @@ function queueMenuChange(session:string, change:(signal:AbortSignal) => Promise<
   return pending;
 }
 
-export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, skillInsert, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
+const SLASH_ICONS: Record<string, typeof ReviewIcon> = {
+  review: ReviewIcon, compact: CompressIcon, plan: ListIcon, build: ShieldIcon, goal: TargetIcon, diff: DiffIcon,
+  undo: UndoIcon, fork: CopyIcon, context: InfoIcon, memory: ChatIcon, skills: SparklesIcon, mcp: PuzzleIcon,
+};
+
+export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, skillInsert, onOpenPage, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
   const t = useT();
   const [compactTimeline, setCompactTimeline] = useState(() => window.matchMedia('(max-width: 767px)').matches);
   const limits = timelineLimits(compactTimeline);
@@ -609,6 +639,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const composingRef = useRef(false);
   const [busy, setBusyState] = useState(false);
   const [goalProgress, setGoalProgress] = useState<LiveGoalProgress | null>(null);
+  const goalRef = useRef<LiveGoalProgress | null>(null);
+  const goalRoundRef = useRef<string | null>(null);
   const [goalSampledAt, setGoalSampledAt] = useState(0);
   const [loopProgress, setLoopProgress] = useState<LiveLoopProgress | null>(null);
   const [loopSampledAt, setLoopSampledAt] = useState(0);
@@ -622,7 +654,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     session: string; generation: number; sync: boolean;
   } | null>(null);
   function setBusy(next: boolean) {
-    if (!next) setModelPhase('waiting');
+    if (!next) {
+      setModelPhase('waiting');
+      setChatTurnMode(null);
+    }
     if (next) setCancelledTurn(null);
     // SSE callbacks and composer events can occur before Preact commits the
     // next render. Keep the ref authoritative synchronously so an active
@@ -665,7 +700,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       && (!syncRef.current || pendingSteersRef.current.length === 0)
       && (elapsed >= 120_000 || recapTurn.current.away || document.hidden)
       ? `${session}/${turnId}` : undefined;
-    stampLastAssistantCompletion(ts, stopReason, session, recapKey);
+    stampLastAssistantCompletion(ts, stopReason, session, recapKey, stats?.duration_ms);
     if (!recapKey || !session || !turnId) return;
     const generation = sessionGenerationRef.current;
     void getTurnRecap(session, turnId).then(text => {
@@ -759,20 +794,59 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     pendingSteersRef.current = next;
     setPendingSteersState(next);
   }
-  function restorePendingSteers(includeSubmitting = true) {
+  // What this tab sent last, by id: while a hook judges a message the model
+  // does not have it yet, and a stop still hands it back.
+  const sentRef = useRef(new Map<string, { text: string; images: ImageData[] }>());
+  function rememberSent(id: string, sent: { text: string; images: ImageData[] }) {
+    sentRef.current.set(id, sent);
+    for (const old of [...sentRef.current.keys()].slice(0, -8)) sentRef.current.delete(old);
+  }
+  // The message a stop handed back, until the end of the turn it had opened.
+  const withdrawnSendRef = useRef<{ text: string; images: ImageData[] } | null>(null);
+
+  /** The model never got message `id`: it leaves the conversation, also on a
+   *  page that did not send it. */
+  function withdrawSend(id: string) {
+    const own = sentRef.current.get(id);
+    if (!own && replies.current?.id !== id) return;
+    sentRef.current.delete(id);
+    pendingSelfEchoRef.current = pendingSelfEchoRef.current.filter((pending) => pending.id !== id);
+    setPendingSteers((pending) => pending.filter((item) => item.id !== id));
+    if (replies.current?.id === id) replies.finish();
+    setMessages((prev) => withoutSend(prev, id));
+    withdrawnSendRef.current = own ?? { text: '', images: [] };
+    if (!busyRef.current) returnWithdrawnSend();
+  }
+
+  /** Its words go back to the composer, ahead of what was written after them,
+   *  and there is nothing to continue. */
+  function returnWithdrawnSend(after = '') {
+    const back = withdrawnSendRef.current;
+    if (!back) return;
+    withdrawnSendRef.current = null;
+    setCancelledTurn(null);
+    setTurnStats(null);
+    if (!back.text && !back.images.length) return;
+    restoreDraft(back.text, back.images);
+    // Queued messages are handed back later and are newer.
+    handedBackHeadRef.current = [back.text, after].filter(Boolean).join('\n');
+  }
+
+  function restorePendingSteers(includeSubmitting = true): string {
     const pending = pendingSteersRef.current.filter(
       (item) => includeSubmitting || item.confirmed,
     );
-    if (pending.length === 0) return;
+    if (pending.length === 0) return '';
     const draft = pendingSteersToDraft(pending);
     const pendingIds = new Set(pending.map((item) => item.id));
-    setMessages((current) => current.filter((message) => !(
-      message.pendingSteerId !== undefined && pendingIds.has(message.pendingSteerId)
-    )));
+    replies.flush();
+    const continuingId = busyRef.current ? replies.current?.id : undefined;
+    setMessages(current => withoutPendingInputs(current, pendingIds, continuingId));
     setInput((current) => [draft.text, current].filter(Boolean).join('\n'));
     restoreImages(draft.images);
     setPendingSteers((current) => current.filter((item) => !pendingIds.has(item.id)));
     pushCommandNotice(t('chat.steerRecovered'));
+    return draft.text;
   }
   const [tokens, setTokens] = useState<TokenUsage | null>(null);
   const [runtimeCompression, setCompression] = useState<{ since: number; utilization?: number } | null>(null);
@@ -801,7 +875,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (next.notice) pushCommandNotice(t('context.summaryRecorded', { count: next.count! }), true);
   }
 
-  const [processExpanded, setProcessExpanded] = useState<Record<string, boolean>>({});
+  const [processExpanded, setProcessExpanded] = useState<Record<string, ProcessChoice>>({});
+  const processDetail = useProcessDetail();
+  const processChoice = (key: string) => processExpanded[key] ?? processDetail === 'detailed';
+  // Read when a turn ends, by a stream older than the last change of the setting.
+  const stepsListed = useRef(false);
+  stepsListed.current = processDetail === 'detailed';
   const processReadIntent = useRef(false);
   const [turnStats, setTurnStats] = useState<TurnStats | null>(null);
   const [historyHint, setHistoryHint] = useState<string | null>(null);
@@ -809,17 +888,38 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // assistant transcript. Replacing this value also deduplicates repeated
   // failures for the same session/path.
   const [persistenceWarning, setPersistenceWarning] = useState<string | null>(null);
-  // 正在拉取某会话历史：用于抑制落地页，避免切到「有内容的会话」时先闪一下落地页。
-  const [loading, setLoading] = useState(sessionId != null);
+  // The first read is independent of older-page errors and /chat/active discovery.
+  const [initialHistory, setInitialHistory] = useState<InitialHistoryState>(
+    sessionId ? 'metadata' : 'ready',
+  );
+  // Metadata can fail to resolve (deleted session, transient resolve failure):
+  // bound the loading skeleton instead of leaving it up forever.
+  const metadataUnresolved = initialHistory === 'metadata' && sessionId !== null
+    && !(activeSession && activeSession.id === sessionId && activeSession.project_hash);
+  const [metadataTimedOut, setMetadataTimedOut] = useState(false);
+  useEffect(() => {
+    if (!metadataUnresolved || restoring) {
+      setMetadataTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setMetadataTimedOut(true), 3000);
+    return () => window.clearTimeout(timer);
+  }, [metadataUnresolved, restoring]);
+  const metadataUnavailable = metadataUnresolved && !restoring && metadataTimedOut;
   const [provider, setProvider] = useState<string | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<{
     provider: string;
     effort: string | null;
   } | null>(null);
   const providerRef = useRef<string | null>(null);
+  const confirmedProviderRef = useRef<string | null>(null);
+  const providerIntentRef = useRef(0);
   const [currentTurnModel, setCurrentTurnModel] = useState<RuntimeModelIdentity | null>(null);
   const currentTurnModelRef = useRef<RuntimeModelIdentity | null>(null);
   const modelSwitchRequest = useRef(0);
+  const latestProviderSelectionRef = useRef<string | null>(null);
+  const defaultModelSaveRef = useRef<Promise<void>>(Promise.resolve());
+  const liveProviderQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [modelNotice, setModelNotice] = useState('');
   useEffect(() => {
     if (!modelNotice) return;
@@ -840,13 +940,23 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const followDefaultProvider = useCallback((name: string) => {
     if (mayFollowModelDefault(providerPinnedRef.current, runtimeModelRef.current, syncRef.current || busyRef.current)) {
       providerRef.current = name;
+      confirmedProviderRef.current = name;
       setProvider(name);
     }
   }, []);
-  // Only the untouched initial state may be replaced by the startup GET.
-  // A switch or live update creates a new state even if it returns to Build.
   const [modeState, setModeState] = useState(() => initModeState('build'));
-  const initialModeState = useRef(modeState);
+  // A queued prompt may have frozen a different mode. Show that turn's
+  // actual approval mode without changing the selection for future prompts.
+  const [chatTurnMode, setChatTurnMode] = useState<ApprovalMode | null>(null);
+  const [modeRequests] = useState(() => new ModeRequests());
+  const liveMode = useRef<{ generation: number; mode: ApprovalMode } | null>(null);
+
+  function observeLiveMode(mode: ApprovalMode) {
+    liveMode.current = { generation: sessionGenerationRef.current, mode };
+    setModeState(state => state.pendingMode
+      ? { ...state, confirmedMode: mode }
+      : initModeState(mode));
+  }
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [attachments, setAttachments] = useState<DraftAttachment<ImageData>[]>([]);
   const pendingImages = useMemo(() => attachments.map(entry => entry.value), [attachments]);
@@ -926,6 +1036,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const [todoPreview, setTodoPreview] = useState<TodoItem[] | null>(null);
   const [todoPanelVisible, setTodoPanelVisibleState] = useState(false);
   const todoPanelVisibleRef = useRef(false);
+  // An undo is not a run: nothing else says the context use beside it changed.
+  const [undoRevision, setUndoRevision] = useState(0);
+  useEffect(() => {
+    onConversationInfo?.({ sessionId, provider, undoRevision, todos: todoPanelVisible ? todoPreview ?? todoItems : [] });
+  }, [sessionId, provider, undoRevision, todoPanelVisible, todoPreview, todoItems]);
   const todoVisibilityCacheRef = useRef<Map<string, boolean>>(new Map());
   const todoItemsRef = useRef<TodoItem[]>([]);
   const todoCacheRef = useRef<Map<string, TodoItem[]>>(new Map());
@@ -941,15 +1056,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const abortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef<string | null>(null);
   const liveAbortRef = useRef<AbortController | null>(null);
-  // Streaming reply text reaches the transcript at a fixed rate (one update per
-  // window) instead of once per SSE fragment: Markdown re-parses and re-sanitizes
-  // the whole reply on every render, so per-fragment commits made parsing cost
-  // follow the model's chunking. Flushed before every non-text event and at
-  // stream end; discarded when the transcript it was headed for is replaced.
-  const streamTextRef = useRef<StreamTextFlush | null>(null);
-  if (streamTextRef.current === null) {
-    streamTextRef.current = new StreamTextFlush((text) => appendToLastAssistant(text));
-  }
   const [liveTurnRevision, setLiveTurnRevision] = useState(0);
   const liveLifecycleRef = useRef(createLiveLifecycleState());
   // Wall-clock of the last byte received on the /live stream (any event OR the
@@ -988,10 +1094,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // 当前 Chat 正在显示的会话 id。用于区分「外部切换会话(需重置+加载历史)」
   // 与「本次新建会话首条消息完成后自己拿到的 id(不应重置)」。
   const activeIdRef = useRef<string | null>(null);
+  // A URL session starts out indistinguishable from a blank chat until its id
+  // resolves. Keep the draft through that lookup and the render before the
+  // switch effect starts /chat/active. The transcript itself need not be ready.
+  const awaitingSession = restoring || activeIdRef.current !== sessionId;
   // Distinguish async work from A -> B -> A session switches. Comparing only
   // the session id would let the first A's late active-check/cancel result
   // mutate the replacement A view.
   const sessionGenerationRef = useRef(0);
+  const [replies] = useState(() => new ReplyStream(
+    () => syncRef.current ? liveAbortRef.current?.signal : sessionGenerationRef.current,
+    (id, text) => setMessages(current => appendReplyText(current, id, text)),
+  ));
   const renderedSessionIdRef = useRef(sessionId);
   if (renderedSessionIdRef.current !== sessionId) {
     // Advance during render, before a passive effect can abort the old reader.
@@ -1056,6 +1170,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     };
   }, [sessionId, sync, busy, wantsIdleMenu, modeState.confirmedMode, sync || busy ? slashOpen : false]);
   const browserCatalog = useDshBrowserCatalog();
+  const isCard = useIsToolCard(sessionId);
   const [popup, setPopup] = useState<(CommandOverlay & {draft:ComposerDraft; session:string; sync:boolean; generation:number; command:PluginCommand}) | null>(null);
   const activePopup = popup && popup.draft === draft && popup.session === sessionId && popup.sync === sync &&
     !attachments.length && popup.generation === sessionGenerationRef.current &&
@@ -1101,6 +1216,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
   const switchReadyRef = useRef<{ id: string; generation: number; ready: Promise<boolean> } | null>(null);
   const historyAbortRef = useRef<AbortController | null>(null);
+  /** The first message sent while the conversation was still being read: what
+   *  the read brings goes above it (`turnAnchorId`). */
+  const historyTailRef = useRef<string | null>(null);
+  function cancelInitialHistory() {
+    historyAbortRef.current?.abort();
+    historyTailRef.current = null;
+    setInitialHistory('ready');
+  }
   useEffect(() => () => { historyAbortRef.current?.abort(); serverHistoryRequest.current?.abort(); }, []);
   // Cache of session messages, used to preserve in-progress streaming turns when switching sessions.
   const messageCacheRef = useRef<Map<string, Message[]>>(new Map());
@@ -1128,6 +1251,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // 查看的就是这个实时会话时才把输出渲染进画布——否则用户从侧栏打开了别的历史会话，
   // 实时输出会串进错误页面、且刷新即消失（刷新会按真实会话重载）。
   const liveSessionIdRef = useRef<string | null>(null);
+  /** This page left the stream's session with a turn under way, or let its
+   *  events pass while another was shown: the canvas misses part of it. */
+  const liveGapRef = useRef(false);
   // 是否已为「当前会话」上报过乐观侧栏条目。每次切换/新建会话时复位，
   // 避免同一会话第二条消息（尤其 sync 路径本地不落消息）重复上报、改写标题。
   const optimisticFiredRef = useRef(false);
@@ -1138,13 +1264,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // Turns are serialized (hub `turn_active`), so the next `user` echo after a send
   // is this tab's own; a peer's message (different text, or after the ref clears)
   // still appends normally.
-  const pendingSelfEchoRef = useRef<Array<{ id: string; text: string }>>([]);
+  // `dropped`: a snapshot replaced the conversation before the echo came, and
+  // with it the bubble shown on send, so the echo has to put the message back.
+  const pendingSelfEchoRef = useRef<Array<{ id: string; text: string; dropped?: boolean }>>([]);
   // Artifact (code block) streaming: the daemon's ArtifactDetector strips fenced
   // code blocks from TextDelta and emits them as artifact_start / content / end.
-  // These refs accumulate the language tag and code body for each artifact so
-  // artifact_end can reconstruct the original markdown code block.
-  const artifactLangRef = useRef('');
-  const artifactBufRef = useRef('');
+  // Whether the code so far stops mid-line, so the closing fence needs its own.
+  const artifactLineOpenRef = useRef(false);
   const todoTitlesRef = useRef<TodoTitles>(new Map());
   const pendingTodoCallsRef = useRef<Map<string, { name: string; args: string }>>(new Map());
 
@@ -1259,13 +1385,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   // 切换/恢复会话时重置画布并加载历史。依赖 project_hash：刷新后 sessionId 先于
-  // 元数据就绪，此时只显示提示；待 App 从会话列表回填 project_hash，本 effect 因
+  // 元数据就绪，此时只显示加载骨架；待 App 从会话列表回填 project_hash，本 effect 因
   // 依赖变化重跑，再真正拉取历史。
   useEffect(() => {
     // 会话 id 变化（外部切换 / 新建按钮）才重置画布。本 Chat 自建会话首条消息完成后
     // sessionId 变成自己的 id（activeIdRef 已同步），不重置，以免清空刚看到的对话。
     if (sessionId !== activeIdRef.current) {
-      prePlanModel.current = null;
       setCurrentTurnModel(null);
       currentTurnModelRef.current = null;
       modelSwitchRequest.current++;
@@ -1292,6 +1417,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           return;
         }
       }
+      replies.discard();
+      if (syncRef.current && prevId && prevId === liveSessionIdRef.current && !liveSwitch.allowed) liveGapRef.current = true;
       const detachedRequestId = requestIdRef.current;
       const detachedController = abortRef.current;
       if (prevId && messagesRef.current.length > 0) {
@@ -1303,6 +1430,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // With a terminal the session left keeps its runtime, and its queue.
       if (syncRef.current && terminalView !== null) ownQueued.leave();
       historyAbortRef.current?.abort();
+      historyTailRef.current = null;
       activeIdRef.current = sessionId;
       todoTitlesRef.current.clear();
       resetTodoBatch(true, false);
@@ -1311,6 +1439,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       loadedForRef.current = null;
       optimisticFiredRef.current = false;
       pendingSelfEchoRef.current = [];
+      sentRef.current.clear();
+      withdrawnSendRef.current = null;
       // An existing session stays send-locked until `/chat/active` proves it
       // has no detached operation. Its canonical id is already a safe stop
       // alias, including while the discovery request is pending or unavailable.
@@ -1338,12 +1468,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       turnStartedAtRef.current = null;
       disposeNotifications();
       setBusy(false);
-      setQueued([]);
+      // Only this page has them, and the session left cannot take them now.
+      const queueLeft = returnQueued();
       setLiveApprovals([]);
       setUserInputReq(null);
       setPolicyIntervention(null);
       onPermissionResolved?.(null);
 
+      openAtLatest();
       const cached = sessionId ? messageCacheRef.current.get(sessionId) : undefined;
       if (cached && cached.length > 0) {
         const cachedTodos = sessionId ? todoCacheRef.current.get(sessionId) : undefined;
@@ -1360,7 +1492,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       const carried = noticeAfterSwitchRef.current?.sessionId === sessionId
         ? noticeAfterSwitchRef.current.text : null;
       noticeAfterSwitchRef.current = null;
-      setSessionSwitchNotice(carried);
+      // A new chat is blank first and has its id a moment later: still the same move.
+      setSessionSwitchNotice(current => carried ?? (queueLeft ? t('chat.queueLeft')
+        : prevId === null && current === t('chat.queueLeft') ? current : null));
       if (carried !== t('browse.switchBusy')) setSwitchRetryTarget(null);
 
       // bot review P2: 切换会话时重置搜索状态,避免残留关键词过滤新会话、matchIdx 超界致计数错乱。
@@ -1373,16 +1507,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setTurnStats(null);
       setHistoryHint(null);
       setPersistenceWarning(null);
-      // 切到一个有 id 的会话 → 进入「加载中」，先抑制落地页（避免闪屏）；
-      // 无 id（新建）则不加载、直接落地。
-      setLoading(sessionId != null && !cached);
+      setInitialHistory(sessionId ? 'metadata' : 'ready');
       // sync 模式：本端切到另一个会话时，请后端打开它。本窗口显示的正是 TUI 当前
       // 会话、且没有别的窗口也在同步时，TUI 一起切过去；否则在旁边另起运行时，
       // TUI 和别的窗口都不动。
       // 不会回环：远端 session_switched 事件的 handler 会先把 activeIdRef 设为该 id，
       // 故由广播回流引起的 sessionId 变化进不来这个分支（条件已不成立），不会再次广播。
       if (sync && sessionId) {
-        if (!carried) setSessionSwitchNotice(t('sync.switching'));
         const observedBeforeSwitch = liveSessionObservationRef.current;
         const epoch = syncEpoch.current;
         const ready = postLiveSwitchSession(sessionId, terminalFollow().leads() ? 'when_free' : undefined)
@@ -1399,13 +1530,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               return false;
             }
             if (result.ok) {
-              if (!carried) setSessionSwitchNotice(null);
               // The stream open here announces the switch only if its own
               // session's runtime moved. Otherwise it stays with the session
               // left behind, and nothing said here would ever show (#1905).
               const streaming = liveSessionIdRef.current;
               if (streaming !== sessionId && (!result.movedFrom || result.movedFrom !== streaming)) {
                 setLiveQueue([]);
+                startLiveStream();
+              } else if (streaming === sessionId && liveGapRef.current) {
+                // Back on the session the open stream shows (a refused switch,
+                // or a click straight back). A new snapshot, with the running
+                // turn replayed after it, brings what was not drawn meanwhile.
                 startLiveStream();
               }
               return true;
@@ -1460,11 +1595,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             setSync(false);
             setBusy(false);
             setQueued([]);
-            setSessionSwitchNotice(t('sync.switchFailed', { error: String(error) }));
-            reportFailure(t('sync.switchFailed', { error: String(error) }));
-            loadedForRef.current = null;
-            setLoading(false);
-            return false;
+            const why = t('sync.switchFailed', { error: error instanceof Error ? error.message : String(error) });
+            setSessionSwitchNotice(why);
+            reportFailure(why);
+            // The page stays on this session, on its own: its history still
+            // loads and the check for a running turn still ends, or the
+            // composer would wait for it forever.
+            return true;
           });
         switchReadyRef.current = { id: sessionId, generation: switchGeneration, ready };
       }
@@ -1479,24 +1616,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
     const projectHash = activeSession?.project_hash;
     if (!projectHash || (activeSession && activeSession.id !== sessionId)) {
-      // 还没拿到对齐的 project_hash / activeSession：先给「继续会话」提示，等其到位再由本 effect 重跑加载。
-      setHistoryHint(t('chat.continueSession', { id: sessionId.slice(0, 8) }));
-      setLoading(false);
+      setInitialHistory('metadata');
       return;
     }
 
     // 标记已为该会话发起加载，避免并发/重复。
     loadedForRef.current = sessionId;
-    const cached = messageCacheRef.current.get(sessionId);
-    if (!cached) {
-      setLoading(true);
-    }
     const loadId = sessionId;
     const loadGeneration = sessionGenerationRef.current;
     const loadRecoveryRevision = chatRecoveryRevision.current;
-    const historyController = new AbortController();
-    historyAbortRef.current?.abort();
-    historyAbortRef.current = historyController;
     const pendingSwitch = switchReadyRef.current;
     const accepted = pendingSwitch?.id === loadId && pendingSwitch.generation === loadGeneration
       ? pendingSwitch.ready : undefined;
@@ -1536,65 +1664,67 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
         if (nextHint) setHistoryHint(nextHint);
       });
-    loadAfterSessionSwitch(accepted,
-      () => !historyController.signal.aborted && activeIdRef.current === loadId
-        && sessionGenerationRef.current === loadGeneration,
-      () => Promise.allSettled([getSessionPage(projectHash, loadId, historyController.signal)]))
-      .then((results) => {
-        if (!results || historyController.signal.aborted) return;
-        const [sessionResult] = results;
-        // Generation also covers A -> B -> A; id equality alone is insufficient.
-        if (
-          activeIdRef.current !== loadId ||
-          sessionGenerationRef.current !== loadGeneration
-        ) return;
-
-        let nextHint: string | null = null;
-        if (sessionResult.status === 'fulfilled' && sessionResult.value && Array.isArray(sessionResult.value.messages)) {
-          setServerHistory({ session: loadId, cursor: sessionResult.value.history_older, baseline: sessionResult.value.history_older });
-          updateSummaryCount(sessionResult.value.summary_count);
-          const currentCached = messageCacheRef.current.get(loadId);
-          const cachedTodos = todoCacheRef.current.get(loadId);
-          const cachedTodoVisibility = todoVisibilityCacheRef.current.get(loadId);
-          // Convert loaded messages to display format (reuses sessionMessagesToDisplay).
-          const loaded = restoreSessionMessages(sessionResult.value);
-
-          if (currentCached && currentCached.length > 0) {
-            // If the loaded messages from the backend are shorter than the cached messages,
-            // it means the backend task is still running or hasn't saved yet.
-            // Keep the cached messages and do not overwrite them with stale backend history.
-            if (sessionResult.value.history_seed || sessionResult.value.history_older || loaded.length >= (messageCacheCountRef.current.get(loadId) ?? currentCached.length)) {
-              setMessages(loaded);
-              messageCacheRef.current.delete(loadId);
-              messageCacheCountRef.current.delete(loadId);
-            } else {
-              // `sessionMessagesToDisplay` also projects Todo state. If the
-              // persisted transcript loses to our longer local cache, restore
-              // the matching local Todo projection as well; otherwise the
-              // canvas and task card would represent different revisions.
-              restoreTodoTitles(currentCached);
-              if (cachedTodos) replaceTodoItems(cachedTodos);
-              if (cachedTodoVisibility !== undefined) {
-                setTodoPanelVisible(cachedTodoVisibility);
-              }
-            }
-          } else if (loaded.length > 0) {
-            // A newly loaded session starts at the bottom regardless of prior scroll state.
-            atBottomRef.current = true;
-            setMessages(loaded);
-          }
-        } else {
-          loadedForRef.current = null;
-          nextHint = t('chat.continueSession', { id: loadId.slice(0, 8) });
-        }
-
-
-        setHistoryHint(nextHint);
-        setLoading(false);
-      });
+    void readInitialHistory(projectHash, loadId, accepted);
     // A fork may resolve its metadata later within the same project bucket.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, activeSession?.id, activeSession?.project_hash]);
+
+  // Retry only the display read. The switch and operation discovery have their
+  // own lifecycles and must not be repeated by a history button.
+  async function readInitialHistory(projectHash: string, id: string, accepted?: Promise<boolean>) {
+    const generation = sessionGenerationRef.current;
+    const controller = new AbortController();
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = controller;
+    const current = () => !controller.signal.aborted && activeIdRef.current === id
+      && sessionGenerationRef.current === generation;
+    const cached = messageCacheRef.current.get(id);
+    // A cached conversation keeps its canvas while the refresh runs; only a
+    // cold read may cover it with the loading skeleton.
+    setInitialHistory(cached?.length ? 'ready' : 'loading');
+    const result = await loadAfterSessionSwitch(accepted, current,
+      () => readHistoryPage(() => getSessionPage(projectHash, id, controller.signal), Boolean(cached?.length)));
+    if (!current() || !result) return;
+    setInitialHistory(result.state);
+    if (result.state !== 'ready') {
+      if (loadedForRef.current === id) loadedForRef.current = null;
+      return;
+    }
+    const { detail } = result;
+    loadedForRef.current = id;
+    setServerHistory({ session: id, cursor: detail.history_older, baseline: detail.history_older });
+    updateSummaryCount(detail.summary_count);
+    const cachedTodos = todoCacheRef.current.get(id);
+    const cachedVisibility = todoVisibilityCacheRef.current.get(id);
+    const tail = historyTailRef.current;
+    const tailFrom = tail ? messagesRef.current.findIndex(message => message.turnAnchorId === tail) : -1;
+    if (tail && tailFrom >= 0) {
+      historyTailRef.current = null;
+      // The turn under way has a newer plan than the read, once it touched it.
+      const plansHere = messagesRef.current.slice(tailFrom).some(message =>
+        message.parts.some(part => part.kind === 'tool' && isTodoTool(part.tool.name)));
+      const above = restoreSessionMessages(detail, !plansHere);
+      setMessages(current => historyAboveTurn(above, current, tail));
+      messageCacheRef.current.delete(id);
+      messageCacheCountRef.current.delete(id);
+      return;
+    }
+    const loaded = restoreSessionMessages(detail);
+    // A shorter, unpaged backend transcript can lag behind a running turn.
+    // Keep the local messages and the matching Todo projection together.
+    if (cached?.length && !detail.history_seed && !detail.history_older
+        && loaded.length < (messageCacheCountRef.current.get(id) ?? cached.length)) {
+      restoreTodoTitles(cached);
+      if (cachedTodos) replaceTodoItems(cachedTodos);
+      if (cachedVisibility !== undefined) setTodoPanelVisible(cachedVisibility);
+    } else if (loaded.length || cached?.length) {
+      if (!cached?.length) atBottomRef.current = true;
+      replies.discard();
+      setMessages(loaded);
+      messageCacheRef.current.delete(id);
+      messageCacheCountRef.current.delete(id);
+    }
+  }
 
   // Only retry a failed discovery read. Lost submissions and failed stops
   // have different semantics and still require explicit reconciliation.
@@ -1659,6 +1789,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     atBottomRef.current = atBottom;
     setShowJumpBtn((v) => (v === !atBottom ? v : !atBottom));
   };
+  // A conversation opens at its latest message, wherever the one before it was
+  // being read. Emptying the view tells nobody: one left at its very top does not
+  // scroll, so its arrow stayed over the loading page and the next conversation
+  // opened at its beginning.
+  const openAtLatest = () => {
+    scrollRestorationRef.current?.interact();
+    atBottomRef.current = true;
+    setShowJumpBtn(false);
+  };
   const scrollToBottom = (behavior: ScrollBehavior = 'auto') => {
     timelineIgnoreScrollRef.current = performance.now() + 800; timelineAnchorRef.current = null;
     setTimelineStart(null);
@@ -1669,10 +1808,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     scrollRestorationRef.current?.interact();
     atBottomRef.current = true;
     setShowJumpBtn(false);
-    // Completion stats belong to the previous turn. Clear them as soon as a
-    // new message is actually delivered so stale data is never shown while
-    // the next turn is running or after an early transport failure.
-    setTurnStats(null);
     const el = scrollRef.current;
     const generation = sessionGenerationRef.current;
     if (el) requestAnimationFrame(() => {
@@ -1778,22 +1913,32 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // component unmounts while sync is on.
   useEffect(() => () => {
     syncEpoch.current++;
+    replies.discard();
+    requestIdRef.current = null;
     finishRelaySwitch();
     liveAbortRef.current?.abort();
     if (reconnectTimerRef.current !== null) clearTimeout(reconnectTimerRef.current);
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    getApprovalMode()
-      .then((current) => {
-        if (!cancelled) {
-          setModeState(state => state === initialModeState.current ? initModeState(current) : state);
-        }
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
+  // A real navigation increments the generation, including A -> B -> A.
+  // /chat assigning an id to our first turn keeps the same generation and mode.
+  const modeGeneration = sessionGenerationRef.current;
+  const syncSession = sync ? sessionId : null;
+  useLayoutEffect(() => {
+    prePlanModel.current = null;
+    setChatTurnMode(null);
+    if (!sync) liveMode.current = null;
+    const observed = liveMode.current;
+    const initial = initModeState(observed?.generation === modeGeneration ? observed.mode : 'build');
+    setModeState(initial);
+    if ((!sync || syncSession) && observed?.generation !== modeGeneration) {
+      void modeRequests.load(() => getApprovalMode(sessionId, !sync), mode => {
+        if (sessionGenerationRef.current !== modeGeneration || syncRef.current !== sync) return;
+        setModeState(state => state === initial ? initModeState(mode) : state);
+      }).catch(() => {}); // Retain Build until a selection or an authoritative snapshot.
+    }
+    return () => modeRequests.invalidate();
+  }, [modeGeneration, sync, syncSession]);
 
   // 斜杠菜单：点击外部关闭
   useEffect(() => {
@@ -1929,6 +2074,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // subscription would re-deliver every turn event (duplicate tool rows, double
     // token counts). startLiveStream is reachable from mount, toggleSync, and
     // session_switched — without this, those overlap into N concurrent streams.
+    replies.flush();
+    liveGapRef.current = false;
     liveAbortRef.current?.abort();
     if (reconnectTimerRef.current !== null) {
       clearTimeout(reconnectTimerRef.current);
@@ -1952,6 +2099,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // Superseded by a newer stream (session switch / manual toggle / watchdog)
       // — that one owns reconnection now.
       if (controller.signal.aborted) return;
+      replies.flush();
       // A connection that stayed up a while was healthy → reset the backoff so a
       // later idle-death starts fresh. A connect that dies immediately keeps
       // escalating, so a broken/flapping daemon backs off and eventually falls
@@ -1972,18 +2120,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         offlineAttempts = 0;
       }
       if (error instanceof SseEventTooLargeError || attempt > 6) {
+        const message = t('sync.reconnectFailed');
+        pushReplyNotice(error instanceof SseEventTooLargeError ? message + ' ' + error.message : message, 'error');
         stopLiveStream();
         liveLifecycleRef.current = createLiveLifecycleState();
         restorePendingSteers();
         setSync(false);
         setCompacting(false);
         setBusy(false);
-        setQueued([]);
+        returnQueued();
         setLiveApprovals([]);
         setUserInputReq(null);
-        const message = t('sync.reconnectFailed');
         setHistoryHint(message);
-        pushNoticeToLastAssistant(error instanceof SseEventTooLargeError ? message + ' ' + error.message : message);
         return;
       }
       const delay = Math.min(1000 * 2 ** ((offline ? offlineAttempts : attempt) - 1), 15000);
@@ -2022,6 +2170,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   function stopLiveStream(detaching = false) {
+    replies.finish();
     syncEpoch.current++;
     // Manual detach still needs the standalone history and active-chat checks.
     finishRelaySwitch(detaching ? activeIdRef.current ?? undefined : undefined);
@@ -2126,20 +2275,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         const parts: MsgPart[] = [];
         if (msg.content) parts.push({ kind: 'text', text: msg.content });
         for (const tc of msg.tool_calls ?? []) {
-          const args = tc.arguments || tc.display || '';
-          parts.push({
-            kind: 'tool',
-            tool: {
-              id: tc.id,
-              name: tc.name,
-              args,
-              detail: formatToolDetail(tc.name, args, todoTitles),
-              intent: toolIntent(args),
-              status: 'done',
-            },
-          });
-          const part = parts[parts.length - 1];
-          if (part.kind === 'tool') displayTools.set(tc.id, part.tool);
+          const tool = historyToolRow(tc);
+          const { args } = tool;
+          tool.detail = formatToolDetail(tc.name, args, todoTitles);
+          parts.push({ kind: 'tool', tool });
+          displayTools.set(tc.id, tool);
           pendingTodoCalls.set(tc.id, { name: tc.name, args });
           if (isTodoTool(tc.name)) {
             orderedTodoCalls.push({ id: tc.id, name: tc.name, args });
@@ -2151,7 +2291,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         const result = msg.tool_result;
         const tool = displayTools.get(result.call_id);
         if (tool) {
-          Object.assign(tool, completedToolPatch(result.success, result.summary, result.images, undefined, result.diff_stats));
+          Object.assign(tool, historyToolPatch(result, msg.content));
           tool.webSource = webSourceUpdate(tool.name, tool.args, msg.content ?? '', result.success);
           const pending = pendingTodoCalls.get(result.call_id);
           if (pending && isTodoTool(pending.name)) {
@@ -2197,9 +2337,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     messages: SessionMessage[];
     history_seed?: SessionMessage[];
     todo_state?: TodoItem[];
-  }): Message[] {
-    const loaded = sessionMessagesToDisplay(data.messages, !data.history_seed, data.todo_state);
-    if (data.history_seed) sessionMessagesToDisplay(data.history_seed, true, data.todo_state);
+  }, projectState = true): Message[] {
+    const loaded = sessionMessagesToDisplay(data.messages, projectState && !data.history_seed, data.todo_state);
+    if (projectState && data.history_seed) sessionMessagesToDisplay(data.history_seed, true, data.todo_state);
     return loaded;
   }
 
@@ -2243,6 +2383,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   }
 
   function onLiveEvent(e: LiveWireEvent) {
+    // The live-only cases below bypass handleEvent, including idle, approvals,
+    // diagnostics and the next input. A snapshot replaces the entire tail.
+    if (e.type === 'snapshot') replies.discard();
+    else if (e.type !== 'text') replies.flush();
     if (e.type === 'loop_changed') {
       recapAutonomy.current.loop = e.active;
       setLoopSampledAt(Date.now());
@@ -2253,6 +2397,19 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       recapAutonomy.current.goal = e.active;
       setGoalSampledAt(Date.now());
       setGoalProgress(e);
+      // The bar leaves with the goal, so say how it ended. A cancel was asked for here.
+      if (goalRef.current?.active && !e.active && e.terminal && e.terminal !== 'cancelled') {
+        const text = t(e.terminal === 'met' ? 'goal.met' : 'goal.ended', { reason: e.last_reason || e.condition || '' });
+        // After the reply, or after whatever command notice followed it.
+        setMessages(prev => {
+          const last = prev[prev.length - 1];
+          const part = { kind: 'notice' as const, text };
+          return last?.role === 'assistant'
+            ? [...prev.slice(0, -1), { ...last, parts: [...last.parts, part] }]
+            : [...prev, { role: 'system', parts: [part], ts: Date.now() }];
+        });
+      }
+      goalRef.current = e;
       return;
     }
     // snapshot：确立实时会话 id 并把视图切到它（连上即对齐）。
@@ -2265,7 +2422,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       promptHistoryRef.current.reset();
       promptHistoryRevision.current++;
       liveSessionObservationRef.current++;
-      historyAbortRef.current?.abort();
+      cancelInitialHistory();
       serverHistoryRequest.current?.abort();
       serverHistoryRequest.current = null;
       setServerHistoryLoading(false);
@@ -2276,9 +2433,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       updateSummaryCount(e.summary_count);
       setCompacting(false);
       setLiveSnapshotReady(true);
-      setLoading(false);
       setGoalSampledAt(Date.now());
       setGoalProgress(e.goal ?? null);
+      goalRef.current = e.goal ?? null;
+      // The snapshot already holds the round under way, unless it came first.
+      if (e.goal && e.messages.length) goalRoundRef.current = goalRoundKey(e.goal);
       setLoopSampledAt(Date.now());
       setLoopProgress(e.loop_progress ?? null);
       liveSessionIdRef.current = e.session_id || null;
@@ -2311,11 +2470,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       // A new session starts at the bottom. Reconnection to the same session
       // must preserve whether the reader was following or inspecting history.
-      if (e.session_id && isNewSession) {
-        scrollRestorationRef.current?.interact();
-        atBottomRef.current = true;
-        setShowJumpBtn(false);
-      }
+      if (e.session_id && isNewSession) openAtLatest();
       // A persisted snapshot does not carry live activity. Replay emits the
       // authoritative input/state observations immediately after it; only those
       // may restore `busy`. In particular, a history ending in a user message can
@@ -2327,13 +2482,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       const lifecycle = reduceLiveLifecycle(liveLifecycleRef.current, { type: 'snapshot' });
       liveLifecycleRef.current = lifecycle.state;
       const restored = restoreLiveSnapshot(loaded);
+      for (const pending of pendingSelfEchoRef.current) pending.dropped = true;
       setMessages(restored.messages.length > 0 ? restored.messages : []);
       // A reconnect can replace the transcript even for the same session.
       // Its snapshot cannot confirm that the last turn is still interrupted.
       setCancelledTurn(null);
       setBusy(restored.running);
       if (queueDisposition.discardQueued) {
-        setQueued([]);
+        returnQueued();
         pushCommandNotice(t('sync.reconnectTerminalUnknown'));
       }
       setLiveApprovals([]);
@@ -2343,10 +2499,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (e.provider) rememberRuntimeModel({ provider: e.provider, model: e.model });
       if (e.provider && !providerPinnedRef.current) {
         providerRef.current = e.provider;
+        confirmedProviderRef.current = e.provider;
         setProvider(e.provider);
       }
       // 同步当前审批模式，让新 tab 显示正确的模式 pill（含别的 tab 切成的 Auto/Plan）。
-      if (e.mode) setModeState(initModeState(e.mode));
+      if (e.mode) observeLiveMode(e.mode);
       // 把稳定的 session_id 告知 App，接入侧边栏历史 + URL 刷新恢复。
       // 与 /chat 的 'done' 事件同路径：activeIdRef + loadedForRef 标记，
       // 避免 App 回填 project_hash 时触发重复加载覆盖当前画布。
@@ -2367,6 +2524,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (hasRelayPairing()) modelSwitchRequest.current++;
       rememberRuntimeModel({ provider: e.provider, model: e.model });
       providerRef.current = e.provider;
+      confirmedProviderRef.current = e.provider;
       setProvider(e.provider);
       providerPinnedRef.current = false;
       return;
@@ -2396,9 +2554,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       return;
     }
-    // 审批模式切换是进程级（另一 tab / 未来 TUI）→ 始终同步 pill。
+    // The previous stream can still be alive while a sidebar switch is
+    // awaiting its receipt. Its mode cannot confirm the new page's choice.
     if (e.type === 'mode') {
-      setModeState(initModeState(e.mode));
+      if (syncRef.current && liveSessionIdRef.current === activeIdRef.current
+          && activeIdRef.current === renderedSessionIdRef.current) observeLiveMode(e.mode);
       return;
     }
     // 工作目录切换是进程级（另一端 /cd），与查看哪个会话无关 → 不门控，始终上报
@@ -2418,9 +2578,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
     // 会话切换：另一端（webui 新建对话 / TUI /session）创建了新会话，
     // 本端跟随切换——更新 session id 并重置画布。
-    // 不设置 loadedForRef：让 Chat useEffect 在 activeSession 到位后
-    // 正常走 getSession 加载（空）历史并清除 historyHint；
-    // 否则 loadedForRef 会阻止加载，导致 historyHint 永远不被清除。
+    // 等待匹配的元数据再加载历史；若实时快照先到，直接采用快照。
     // 重启 SSE 连接以取得新会话的 authoritative snapshot 和 replay window。
     if (e.type === 'session_switched') {
       liveSessionObservationRef.current++;
@@ -2441,8 +2599,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (noticeAfterSwitchRef.current?.text === t('browse.switchBusy')) {
         noticeAfterSwitchRef.current = null;
       }
-      setSessionSwitchNotice(current =>
-        current === t('browse.switchBusy') || current === t('sync.switching') ? null : current);
+      setSessionSwitchNotice(current => current === t('browse.switchBusy') ? null : current);
       setSwitchRetryTarget(null);
       liveSessionIdRef.current = e.session_id;
       // 本端正是发起此次切换的视图（侧栏切到已存在会话→postLiveSwitchSession→广播
@@ -2459,9 +2616,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         onSessionId(e.session_id);
         todoTitlesRef.current.clear();
         resetTodoBatch(true, false);
-        streamTextRef.current?.discard();
+        replies.discard();
+        openAtLatest();
         setMessages([]);
-        setLoading(true);
+        historyAbortRef.current?.abort();
+        historyTailRef.current = null;
+        loadedForRef.current = null;
+        setInitialHistory('metadata');
         // bot review P2: 切换会话时重置搜索状态,避免残留关键词过滤新会话、matchIdx 超界致计数错乱。
         setSearch('');
         setMatchIdx(0);
@@ -2488,10 +2649,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       activeIdRef.current &&
       activeIdRef.current !== liveSessionIdRef.current
     ) {
+      liveGapRef.current = true;
       return;
     }
 
     switch (e.type) {
+      case 'history_changed':
+        // An undo in the terminal. The snapshot of a new connection replaces
+        // the messages here; the context use beside them is read again.
+        setUndoRevision(value => value + 1);
+        startLiveStream();
+        break;
+
       case 'user': {
         const wasRunning = liveLifecycleRef.current.running;
         if (!wasRunning) {
@@ -2509,8 +2678,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         });
         liveLifecycleRef.current = lifecycle.state;
         setBusy(lifecycle.state.running);
-        // A message this tab queued was taken by a turn: no longer ours to hand back.
-        if (e.client_input_id) ownQueued.delete(e.client_input_id);
+        // A message this tab queued is not waiting any more. A stop may still
+        // overtake it, like any message just sent.
+        const taken = e.client_input_id ? ownQueued.take(e.client_input_id) : undefined;
+        if (taken) rememberSent(e.client_input_id!, taken);
         // Dedup THIS tab's own echo: we already optimistically appended it on send
         // (leaving the landing page instantly). Consume the marker and skip the
         // re-append; a peer's message still falls through and renders.
@@ -2519,15 +2690,19 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           : e.turn_id == null && pendingSelfEchoRef.current[0]?.text === e.text ? 0 : -1;
         if (ownEchoIndex >= 0) {
           const [echo] = pendingSelfEchoRef.current.splice(ownEchoIndex, 1);
-          if (e.turn_id) bindNavigationTurn('pendingSteerId', echo.id, e.turn_id);
-          break;
+          if (!echo.dropped) {
+            if (e.turn_id) bindNavigationTurn('pendingSteerId', echo.id, e.turn_id);
+            break;
+          }
         }
         // Append the peer's user message + empty assistant placeholder
+        cancelInitialHistory();
+        const reply = replies.start(e.client_input_id ?? randomId());
         const now = Date.now();
         setMessages((prev) => [
           ...prev,
-          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id },
-          { role: 'assistant', parts: [] },
+          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id, pendingSteerId: e.client_input_id },
+          { role: 'assistant', parts: [], replyId: reply.id, pendingSteerId: e.client_input_id },
         ]);
         break;
       }
@@ -2555,6 +2730,24 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           setSessionSwitchNotice(current => current === t('browse.switchBusy') ? null : current);
           setSwitchRetryTarget(null);
         }
+        if (e.running) {
+          const goal = goalRef.current;
+          const opened = goalRoundRef.current;
+          const round = goal?.active && goal.control_id ? goalRoundKey(goal) : null;
+          if (round) goalRoundRef.current = round;
+          // A replay or autonomous round can start without a user echo. Give
+          // it a destination of its own, never the last completed history row.
+          if (!replies.current || (round && opened && round !== opened)) {
+            cancelInitialHistory();
+            const reply = replies.start(randomId());
+            setMessages(prev => {
+              const opening = goalRoundOpening(goal, opened, prev);
+              return [...prev,
+                ...(opening?.prompt ? [{ role: 'user' as const, parts: [{ kind: 'text' as const, text: opening.prompt }], ts: Date.now() }] : []),
+                { role: 'assistant' as const, parts: [], replyId: reply.id, selfStarted: !opening?.prompt }];
+            });
+          }
+        }
         if (e.running) setTurnStats(null);
         else if (terminal) setTurnStats(completedTurnStats(e.stats, e.stop_reason));
         if (terminal) {
@@ -2566,9 +2759,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // buffer (agent.rs Cancel/Shutdown), so a leftover steer is NOT
             // re-run. Recover its text to the composer instead of stranding the
             // optimistic bubble with no re-run to fill it.
-            restorePendingSteers(false);
-            setQueued([]);
-            pushNoticeToLastAssistant(t('chat.incomplete', { msg: terminal.detail }));
+            const steers = restorePendingSteers(false);
+            returnQueued();
+            pushIncompleteNotice(e.stop_reason, terminal.detail);
+            returnWithdrawnSend(steers);
           } else {
             // Normal completion: the kernel re-runs any steer that did not fold
             // as the next turn (agent.rs leftover-steer drain), so drop the
@@ -2577,7 +2771,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // the input. Unconfirmed steers keep their marker; their in-flight
             // receipt lands as `release` (terminal now consumed) and drops it.
             setPendingSteers((pending) => pending.filter((item) => !item.confirmed));
+            returnWithdrawnSend();
           }
+          replies.finish();
           setLiveApprovals((pending) => pending.filter((request) => request.session_scoped));
           setUserInputReq((current) => retainContinuedUserInput(current, !terminal.discardQueued));
           if (e.stop_reason !== 'policy_denied') setPolicyIntervention(null);
@@ -2611,7 +2807,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // The turn before it did not finish by itself: back to the composer,
         // never run. Only this tab's own; the tab that queued it restores it,
         // with the words and pictures the runtime held.
-        if (!ownQueued.has(e.client_input_id)) break;
+        if (!ownQueued.has(e.client_input_id)) {
+          withdrawSend(e.client_input_id);
+          break;
+        }
         // A runtime left and come back to remembers the words, not the pictures.
         const own = ownQueued.take(e.client_input_id);
         withdrawnRef.current.push({ text: e.text, images: e.images.length ? e.images : own?.images ?? [] });
@@ -2632,7 +2831,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           message: e.message,
         });
         liveLifecycleRef.current = lifecycle.state;
-        pushNoticeToLastAssistant(t('chat.error', { msg: lifecycle.diagnostic ?? e.message }));
+        pushError(lifecycle.diagnostic ?? e.message);
         break;
       }
       case 'permission_request': {
@@ -2730,7 +2929,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           liveLifecycleRef.current.running || busyRef.current,
         );
         if (!detach.allowed) {
-          pushNoticeToLastAssistant(t('sync.stopBeforeDetach'));
+          pushReplyNotice(t('sync.stopBeforeDetach'));
           return prev;
         }
       }
@@ -2783,43 +2982,28 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     });
   }
 
-  function appendToLastAssistant(content: string) {
-    setMessages((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.role !== 'assistant') return prev;
-      const parts = last.parts.slice();
-      const tail = parts[parts.length - 1];
-      if (tail && tail.kind === 'text') {
-        // Continue the current text run.
-        parts[parts.length - 1] = { kind: 'text', text: tail.text + content };
-      } else {
-        // First text, or text after a tool → start a new text segment so the
-        // chronological order (…tool → text…) is preserved.
-        parts.push({ kind: 'text', text: content });
-      }
-      return [...prev.slice(0, -1), { ...last, parts }];
-    });
-  }
-
   /** Stamp the assistant when the turn actually finishes. The optimistic
    *  placeholder intentionally has no clock, keeping reply completion distinct
    *  from the user's submission time. */
-  function stampLastAssistantCompletion(ts = Date.now(), stopReason?: string, scope = activeIdRef.current, recapKey?: string) {
+  function stampLastAssistantCompletion(ts = Date.now(), stopReason?: string, scope = activeIdRef.current,
+    recapKey?: string, turnDuration?: number) {
+    const replyId = replies.current?.id;
+    if (!replyId) return;
     const viewport = scrollRef.current;
     const readingProcess = processReadIntent.current && viewport
       && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > BOTTOM_SLACK;
     if (!atBottomRef.current || readingProcess) {
       const groups = turnProcesses(messagesRef.current);
       const group = groups.get(messagesRef.current.length - 1);
-      if (group) setProcessExpanded(prev => ({ ...prev, [`${scope}/${group.key}`]: true }));
+      const key = `${scope}/${group?.key}`;
+      if (group) setProcessExpanded(prev => (prev[key] ?? stepsListed.current) === true ? prev : { ...prev, [key]: 'words' });
     }
     processReadIntent.current = false;
     setMessages((prev) => {
       for (let index = prev.length - 1; index >= 0; index -= 1) {
-        if (prev[index].role !== 'assistant') continue;
+        if (prev[index].role !== 'assistant' || prev[index].replyId !== replyId) continue;
         const next = prev.slice();
-        next[index] = { ...next[index], ts: next[index].ts ?? ts, turnStop: stopReason ?? next[index].turnStop, parts: settlePendingToolParts(next[index].parts) };
+        next[index] = { ...next[index], ts: next[index].ts ?? ts, turnStop: stopReason ?? next[index].turnStop, turnDuration, parts: settlePendingToolParts(next[index].parts) };
         if (recapKey) next[index].recapKey = recapKey;
         return next;
       }
@@ -2829,25 +3013,27 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   // 命令输出以独立 system 消息追加进转录，与 assistant 消息分离。
   // 若流式 assistant 回复正在进行（busy），把 notice 插到它之前，
-  // 确保 appendToLastAssistant 始终以真正的 assistant 气泡为最后一条。
+  // 让流式正文和工具更新的目标气泡留在末尾。
   // A failure the person has to see. The history hint alone is drawn only over
   // an empty conversation, and a synced page always carries the terminal's —
   // so a refused send used to flash its bubble and vanish without a word.
   function reportFailure(text: string) {
     setHistoryHint(text);
-    pushCommandNotice(text);
+    pushCommandNotice(text, false, 'error');
   }
 
   /** `/chat` queue after a turn that did not finish by itself: the words go
-   *  back to the composer (issue #1909), never run and never dropped. */
-  function returnQueued() {
+   *  back to the composer (issue #1909), never run and never dropped. Whether
+   *  there were any. */
+  function returnQueued(): boolean {
     const pending = queuedRef.current;
-    if (pending.length === 0) return;
+    if (pending.length === 0) return false;
     setQueued([]);
     restoreDraft(
       pending.map((item) => item.text).join('\n'),
       pending.flatMap((item) => item.images ?? []),
     );
+    return true;
   }
 
   /** Put the queued messages the runtime handed back into the composer at
@@ -2885,10 +3071,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       );
       if (receipt.disposition !== 'queued') {
         // Nothing to wait for any more: it went out now, echoed by the server
-        // like any message. A turn of its own is past handing back; a steer
-        // into a turn another send opened first is not until the model takes
-        // it (its echo), so its words stay ours until then.
-        if (receipt.disposition === 'started') ownQueued.delete(id);
+        // like any message, and like any message a stop may still overtake it. A
+        // steer into a turn another send opened first is not echoed until the
+        // model takes it, so it stays with the queued ones until then.
+        if (receipt.disposition === 'started') {
+          const own = ownQueued.take(id);
+          if (own) rememberSent(id, own);
+        }
         setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
       }
     } catch (error) {
@@ -2909,7 +3098,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       if (restoreRejectedImage(error, text, images)) return;
       restoreDraft(text, images);
-      reportFailure(t('chat.connError', { msg: String(error) }));
+      reportFailure(failureMessage(error));
     } finally {
       setQueueSending((count) => count - 1);
     }
@@ -2942,7 +3131,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         text: input, images: pendingImages, routeTag, session: owned ? sessionId : null,
         uncertain: attachError === t('sync.deliveryUnknown'),
       } : previousDraft;
-      if (value && !saveRelayDraft(value) && !window.confirm(t('sync.discardConfirm'))) event.preventDefault();
+      if (value && !saveRelayDraft(value)) (event as CustomEvent<Promise<boolean>[]>).detail.push(ask({ title: t('auth.relay.pair'),
+        body: t('sync.discardConfirm'), confirmLabel: t('auth.relay.pair'), cancelLabel: t('common.cancel') }));
     };
     window.addEventListener(BEFORE_REPAIR, save);
     return () => window.removeEventListener(BEFORE_REPAIR, save);
@@ -2971,7 +3161,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (!images.length || !message.startsWith(IMAGE_REJECTED)) return false;
     restoreDraft(text, images);
     const reason = message.slice(IMAGE_REJECTED.length);
-    if (reason === 'no vision model configured') {
+    // The daemon answers in its own language, which need not be this page's.
+    if (reason === 'no vision model configured' || reason === '没有配置识图模型') {
       setAttachError(t('attach.visionRequired'));
     } else {
       setAttachError(t('attach.visionFailed', { reason }));
@@ -3004,7 +3195,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     setAttachError(t(images.length ? 'attach.requestTooLarge' : 'chat.requestTooLarge'));
   }
 
-  function pushCommandNotice(text: string, contextSummary = false) {
+  function pushCommandNotice(text: string, contextSummary = false, tone?: 'error') {
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       const insertBeforeBusyAssistant = !!(last && last.role === 'assistant' && busyRef.current);
@@ -3014,9 +3205,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // (the reported "刷了一屏"). The run resets once real content follows, so a
       // genuine later repeat still shows.
       if (isDuplicateTrailingNotice(prev, text, insertBeforeBusyAssistant)) return prev;
-      const note: Message = { role: 'system', parts: [{ kind: 'notice', text }], ts: Date.now(), contextSummary };
+      const note: Message = { role: 'system', parts: [{ kind: 'notice', text, tone }], ts: Date.now(), contextSummary };
       // Keep an in-flight streaming assistant reply as the last element so
-      // appendToLastAssistant still targets IT, not this notice.
+      // tool and text updates still target the current assistant.
       if (insertBeforeBusyAssistant) {
         return [...prev.slice(0, -1), note, last];
       }
@@ -3032,13 +3223,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (!projectHash) return;
     const generation = sessionGenerationRef.current;
     const liveObservation = liveSessionObservationRef.current;
+    const replyRevision = replies.revision;
     try {
       const detail = await getSessionPage(projectHash, id, signal);
       if (!signal?.aborted && activeIdRef.current === id
           && sessionGenerationRef.current === generation
-          && liveSessionObservationRef.current === liveObservation) {
+          && liveSessionObservationRef.current === liveObservation
+          && replies.revision === replyRevision && !busyRef.current) {
+        cancelInitialHistory();
         setServerHistory({ session: id, cursor: detail.history_older, baseline: detail.history_older });
         updateSummaryCount(detail.summary_count);
+        replies.discard();
         setMessages(restoreSessionMessages(detail));
       }
     } catch { /* refresh failure is non-fatal; the notice still gives feedback */ }
@@ -3053,91 +3248,161 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
    *  mode after the backend round-trip completes (used by slash commands to
    *  emit a notice with the ACTUAL confirmed mode, not the requested one). */
   function switchMode(m: ApprovalMode, onConfirmed?: (confirmed: ApprovalMode) => void) {
-    if (modeState.pendingMode) return;
-    const nextState = beginModeSwitch(modeState, m);
-    if (nextState === modeState) return;
+    const beforeMode = chatTurnMode ?? modeState.confirmedMode;
+    const current = chatTurnMode ? { ...modeState, displayMode: chatTurnMode } : modeState;
+    const nextState = beginModeSwitch(current, m);
+    if (nextState === current) return;
+    const session = sessionId;
+    if (session && session !== activeIdRef.current) {
+      pushCommandNotice(t('modeBindings.noSession'));
+      return;
+    }
+    if (!sync && busyRef.current && !session) {
+      pushCommandNotice(t('modeBindings.runningUnchanged'));
+      return;
+    }
     if (hasRelayPairing()) modelSwitchRequest.current++;
     setModeState(nextState);
-    const beforeMode = modeState.displayMode;
     const selectedBefore = providerRef.current;
     const knownEffort = reasoningEffort?.provider === selectedBefore ? reasoningEffort.effort : undefined;
-    const switchGeneration = sessionGenerationRef.current;
-    void (async () => {
-      const beforeEffort = knownEffort !== undefined ? knownEffort
-        : (!sync && selectedBefore ? (await getModels()).find(model => model.provider === selectedBefore)?.reasoning_effort ?? null : null);
-      // Sync mode: this tab's own session, so the mode never lands on another
-      // conversation — the terminal's included — that happens to be the live view.
-      const result = await postModeSelection(m, {independent:!sync, previous_mode:beforeMode, running:busyRef.current,
-        ...(sync && activeIdRef.current ? {session_id:activeIdRef.current} : {}),
-        ...(selectedBefore?{current_model:{model:selectedBefore,reasoning_effort:beforeEffort}}:{}),
-        ...(prePlanModel.current?{return_model:prePlanModel.current}:{})});
-      return {result,beforeEffort};
-    })()
-      .then(({result,beforeEffort}) => {
-        if(switchGeneration!==sessionGenerationRef.current)return;
-        if(!sync && result.selection) {
-          if(m==='plan'&&selectedBefore)prePlanModel.current={model:selectedBefore,reasoning_effort:beforeEffort};
-          providerRef.current=result.selection.model; setProvider(result.selection.model); providerPinnedRef.current=true;
-          setReasoningEffort({provider:result.selection.model,effort:result.selection.reasoning_effort});
-
+    const generation = sessionGenerationRef.current;
+    let sentRequest: string | null = null;
+    void modeRequests.change(
+      () => generation === sessionGenerationRef.current && sync === syncRef.current
+        && session === renderedSessionIdRef.current && (!session || session === activeIdRef.current),
+      async () => knownEffort !== undefined ? knownEffort
+        : (!sync && selectedBefore ? (await getModels()).find(model => model.provider === selectedBefore)?.reasoning_effort ?? null : null),
+      beforeEffort => {
+        const running = busyRef.current;
+        const request = requestIdRef.current;
+        if (!sync && running && (!session || !request || request === session)) {
+          throw new RunningModeUnchanged();
         }
-        if(result.selection)pushCommandNotice(t('modeBindings.changed',{mode:result.mode,model:result.selection.model,effort:result.selection.reasoning_effort??t('effort.default')}));
-        if(beforeMode==='plan')prePlanModel.current=null;
-        setModeState((cur) => completeModeSwitch(cur, result.mode));
+        sentRequest = !sync && running ? request : null;
+        return postModeSelection(m, {
+          independent: !sync, previous_mode: beforeMode, running, persist: m !== 'bypass',
+          ...(session ? {session_id: session} : {}),
+          ...(!sync && running && request ? {request_id: request} : {}),
+          ...(selectedBefore ? {current_model: {model: selectedBefore, reasoning_effort: beforeEffort}} : {}),
+          ...(prePlanModel.current ? {return_model: prePlanModel.current} : {}),
+        });
+      },
+      (result, beforeEffort) => {
+        if (!sync && result.selection) {
+          if (result.mode === 'plan' && selectedBefore) prePlanModel.current = {model: selectedBefore, reasoning_effort: beforeEffort};
+          providerRef.current = result.selection.model;
+          setProvider(result.selection.model);
+          providerPinnedRef.current = true;
+          confirmedProviderRef.current = result.selection.model;
+          setReasoningEffort({provider: result.selection.model, effort: result.selection.reasoning_effort});
+        }
+        if (result.warning) pushCommandNotice(t('modeBindings.notKept', {error: result.warning}));
+        if (result.selection) pushCommandNotice(t('modeBindings.changed', {mode: result.mode, model: result.selection.model, effort: result.selection.reasoning_effort ?? t('effort.default')}));
+        if (result.mode === 'bypass') setModelNotice(t('modeBindings.autoSessionOnly'));
+        // Saved for every other place atomcode starts, not for this page alone.
+        else if (!result.warning) setModelNotice(t('modeBindings.savedAsDefault', { mode: t(`mode.${result.mode}`) }));
+        if (beforeMode === 'plan') prePlanModel.current = null;
+        if (!sync && sentRequest && sentRequest === requestIdRef.current && busyRef.current) setChatTurnMode(result.mode);
+        setModeState(cur => completeModeSwitch(cur, result.mode));
         onConfirmed?.(result.mode);
+      },
+      error => {
+        setModeState(cur => failModeSwitch(cur));
+        pushCommandNotice(error instanceof RunningModeUnchanged
+          ? t('modeBindings.runningUnchanged') : t('modeBindings.failed', {error: String(error)}));
+      },
+    );
+  }
+
+  /** Queue a default-model write behind earlier selections so the latest choice wins. */
+  function queueDefaultModelSave(name: string, generation: number, epoch: number) {
+    const save = defaultModelSaveRef.current
+      .catch(() => {})
+      .then(() => {
+        if (latestProviderSelectionRef.current !== name) return;
+        return setDefaultModel(name);
       })
-      .catch((error) => {
-        if(switchGeneration!==sessionGenerationRef.current)return;
-        setModeState((cur) => failModeSwitch(cur));
-        pushCommandNotice(t('modeBindings.failed',{error:String(error)}));
-      });
+      .then(() => {});
+    defaultModelSaveRef.current = save.catch(() => {});
+    void save.catch(error => {
+      if (latestProviderSelectionRef.current !== name
+          || generation !== sessionGenerationRef.current
+          || epoch !== syncEpoch.current) return;
+      pushCommandNotice(t('cmd.model.notKept', { error: String(error) }));
+    });
   }
 
   /** Switch the active provider and notify the backend when in sync mode. */
   function switchProvider(name: string) {
     if (modeState.pendingMode) { pushCommandNotice(t('modeBindings.switching')); return; }
     setModelNotice('');
+    latestProviderSelectionRef.current = name;
+    const intent = ++providerIntentRef.current;
+    const switchGeneration = sessionGenerationRef.current;
+    const switchEpoch = syncEpoch.current;
     const remote = sync && hasRelayPairing();
     // Keep the last confirmed model visible during relay retries. A subsequent
     // selection must never roll back to an earlier, rejected optimistic value.
     providerPinnedRef.current = !remote;
     if (!sync) {
       providerRef.current = name;
+      confirmedProviderRef.current = name;
       setProvider(name);
+      queueDefaultModelSave(name, switchGeneration, switchEpoch);
       void getModeModels().then(info => {
         const binding = info.bindings[modeState.displayMode === 'plan' ? 'plan' : 'build'];
         if(binding.model || binding.reasoning_effort)pushCommandNotice(t('modeBindings.temporaryNotice'));
       }).catch(() => {});
       return;
     }
-    const previous = provider;
-    const request = ++modelSwitchRequest.current;
-    const generation = sessionGenerationRef.current;
+    const generation = switchGeneration;
     if (!remote) {
       providerRef.current = name;
       setProvider(name);
     }
-    const epoch = syncEpoch.current;
-    const current = () => request === modelSwitchRequest.current && generation === sessionGenerationRef.current
-      && epoch === syncEpoch.current && syncRef.current && (remote || providerRef.current === name);
+    const epoch = switchEpoch;
+    const current = () => intent === providerIntentRef.current
+      && generation === sessionGenerationRef.current
+      && epoch === syncEpoch.current && syncRef.current;
+    let relayAttempt = 0;
     // Only these explicit relay rejections happen before forwarding. Never
     // replay a POST after an ambiguous network failure or a newer selection.
     async function select() {
+      if (!current()) return;
+      const attempt = ++modelSwitchRequest.current;
+      relayAttempt = attempt;
       for (const delay of [250, 750]) {
         try {
           return await postLiveProvider(name, sessionId);
         } catch (error) {
           if (!(error instanceof RelayRejectedError)) throw error;
           await new Promise(resolve => window.setTimeout(resolve, delay));
-          if (!current()) return;
+          if (!current() || attempt !== modelSwitchRequest.current) return;
         }
       }
       return postLiveProvider(name, sessionId);
     }
-    void select().then((res) => {
-      if (!res || !current()) return;
+    const queued = liveProviderQueueRef.current
+      .catch(() => {})
+      .then(() => select());
+    liveProviderQueueRef.current = queued.then(() => {}, () => {});
+    void queued.then((res) => {
+      if (!res) return;
+      const sameScope = switchGeneration === sessionGenerationRef.current
+        && switchEpoch === syncEpoch.current && syncRef.current;
+      const relayVersionCurrent = !remote || relayAttempt === modelSwitchRequest.current
+        || providerRef.current === name;
+      if (res.ok && sameScope && relayVersionCurrent) confirmedProviderRef.current = name;
+      if (res.ok && res.warning
+          && latestProviderSelectionRef.current === name
+          && relayVersionCurrent
+          && switchGeneration === sessionGenerationRef.current
+          && switchEpoch === syncEpoch.current) {
+        pushCommandNotice(t('cmd.model.notKept', { error: res.warning }));
+      }
+      if (!current()) return;
       if (res.ok) {
-        if (remote) {
+        if (sameScope && relayVersionCurrent) {
           providerRef.current = name;
           setProvider(name);
         }
@@ -3145,22 +3410,24 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       // Rejected (e.g. a turn is running): undo the optimistic selection and unpin
       // so the selector resumes following the runtime's authoritative model.
-      if (!remote) {
-        providerRef.current = previous;
-        setProvider(previous);
+      const confirmed = confirmedProviderRef.current;
+      if (confirmed) {
+        providerRef.current = confirmed;
+        setProvider(confirmed);
       }
       providerPinnedRef.current = false;
       pushCommandNotice(res.activeTurn ? t('cmd.model.syncBusy') : (res.error ?? t('cmd.model.syncBusy')));
     }).catch((error) => {
       if (!current()) return;
-      if (!remote) {
-        providerRef.current = previous;
-        setProvider(previous);
+      const confirmed = confirmedProviderRef.current;
+      if (confirmed) {
+        providerRef.current = confirmed;
+        setProvider(confirmed);
       }
       providerPinnedRef.current = false;
       if (error instanceof RelayRejectedError) setModelNotice(t('cmd.model.rejected'));
       else if (relayUnavailable(error)) setModelNotice(t('cmd.model.unconfirmed'));
-      else reportFailure(t('chat.connError', { msg: String(error) }));
+      else reportFailure(failureMessage(error));
     });
   }
 
@@ -3258,8 +3525,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
         });
       },
+      openPage: onOpenPage,
       notice: (text) => pushCommandNotice(text),
       submitPrompt: (text) => {
+        if (busyRef.current && syncRef.current) { void queueLive(text, []); return; }
         if (busyRef.current) {
           setQueued((q) => [
             ...q,
@@ -3331,7 +3600,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             if (generation !== sessionGenerationRef.current) return;
             pushCommandNotice(arg.trim().startsWith('history') ? value.prompt ?? '' : value.execution_id ? t('cmd.followup.new', {id:value.execution_id, spec:JSON.stringify(value.new_session, null, 2)}) : value.prompt !== null ? t('cmd.followup.pending', {prompt:value.prompt}) : t(arg.trim()==='clear' ? 'cmd.followup.cleared' : 'cmd.followup.none'));
           } catch (error) {
-            if (generation === sessionGenerationRef.current) pushCommandNotice(t('chat.connError',{msg:String(error)}));
+            if (generation === sessionGenerationRef.current) pushCommandNotice(failureMessage(error));
           }
           return;
         }
@@ -3371,7 +3640,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 }
               } catch (e) {
                 if (commandGeneration === sessionGenerationRef.current) {
-                  pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) }));
+                  pushCommandNotice(failureMessage(e));
                 }
               } finally {
                 if (commandGeneration === sessionGenerationRef.current) setCompactCommand(false);
@@ -3397,12 +3666,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             });
           } catch (e) {
             if (isCompact && commandGeneration !== sessionGenerationRef.current) return;
-            pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) }));
+            pushCommandNotice(failureMessage(e));
             return;
           }
           if (isCompact && commandGeneration !== sessionGenerationRef.current) return;
           if (res.kind === 'error') { pushCommandNotice(res.message); return; }
           if (res.kind === 'undo') {
+            if (res.undone > 0) setUndoRevision(value => value + 1);
             if (res.undone > 0 && sessionId) await reloadSessionTranscript(sessionId);
             pushCommandNotice(res.undone > 0 ? t('cmd.undo.done', { n: res.undone }) : t('cmd.undo.none'));
             return;
@@ -3410,7 +3680,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           if (res.kind === 'remember') { pushCommandNotice(res.text ?? t('cmd.remember.done', { scope: res.scope })); return; }
           if (res.kind === 'quality') { pushCommandNotice(res.text); return; }
           if (res.kind === 'memory_action') { pushCommandNotice(res.text); return; }
-          if (res.kind === 'forget') { pushCommandNotice(t('cmd.forget.done', { n: res.removed.length })); return; }
+          if (res.kind === 'forget') { pushCommandNotice(res.text ?? t('cmd.forget.done', { n: res.removed.length })); return; }
           if (res.kind === 'memory') {
             if (res.text !== undefined) { pushCommandNotice(res.text); return; }
             const lines = [...res.global.map((e) => `[global] ${e}`), ...res.project.map((e) => `[project] ${e}`), ...(res.local ?? []).map((e) => `[local] ${e}`)];
@@ -3463,19 +3733,33 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       t,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, modeState, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, draft.owner, cwd, activeSession, provider, messages.length, goalProgress],
+    [t, modeState, chatTurnMode, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, draft.owner, cwd, activeSession, provider, messages.length, goalProgress],
   );
 
-  // Append a non-fatal advisory as its OWN notice part (never merged into a text run,
-  // never styled as an error). Mirrors appendToLastAssistant's last-assistant guard.
-  function pushNoticeToLastAssistant(text: string) {
-    setMessages((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.role !== 'assistant') return prev;
-      const parts: MsgPart[] = [...last.parts, { kind: 'notice', text }];
-      return [...prev.slice(0, -1), { ...last, parts }];
+  function pushReplyNotice(text: string, tone: 'error' | 'warning' | 'info' = 'info', reason?: string,
+    saidAlready: (messages: Message[]) => boolean = () => false) {
+    replies.flush();
+    const update = replyNotice(replies.current, { kind: 'notice', text, tone, reason });
+    if (update) setMessages(previous => saidAlready(previous) ? previous : update(previous));
+  }
+
+  function pushError(message: string) {
+    const text = sessionHeldElsewhere(message) ? t('chat.sessionInUse') : t('chat.error', { msg: message });
+    pushReplyNotice(text, 'error', message);
+  }
+
+  function pushIncompleteNotice(stopReason: string | undefined, detail: string) {
+    // Nothing was generated, and the words are back in the composer.
+    if (withdrawnSendRef.current) return;
+    // The row of a turn that did something already says it was stopped.
+    if (stopReason === 'cancelled') pushReplyNotice(t('chat.stoppedByUser'), 'info', undefined, messages => {
+      const turn = turnProcesses(messages).get(messages.length - 1);
+      return Boolean(turn && hasProcessRow(turn));
     });
+    else {
+      const why = incompleteReason(stopReason, detail, Boolean(replies.current?.errors.size));
+      if (why) pushReplyNotice(t('chat.incomplete', { msg: 'key' in why ? t(why.key) : why.text }), 'warning', detail);
+    }
   }
 
   function pushRateLimitedToLastAssistant(text: string) {
@@ -3483,7 +3767,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
       if (last.role !== 'assistant') return prev;
-      const parts: MsgPart[] = [...last.parts, { kind: 'rate_limited', text }];
+      // Each retry reports again; the newest one is the state worth showing.
+      const kept = last.parts[last.parts.length - 1]?.kind === 'rate_limited' ? last.parts.slice(0, -1) : last.parts;
+      const parts: MsgPart[] = [...kept, { kind: 'rate_limited', text }];
       return [...prev.slice(0, -1), { ...last, parts }];
     });
   }
@@ -3505,30 +3791,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     });
   }
 
-  function appendToolOutput(chunk: string) {
-    setMessages((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.role !== 'assistant') return prev;
-      // Append to the most recent tool segment's output.
-      let idx = -1;
-      for (let i = last.parts.length - 1; i >= 0; i--) {
-        if (last.parts[i].kind === 'tool') {
-          idx = i;
-          break;
-        }
-      }
-      if (idx < 0) return prev;
-      const parts = last.parts.slice();
-      const tp = parts[idx] as { kind: 'tool'; tool: ToolRow };
-      parts[idx] = {
-        kind: 'tool',
-        tool: { ...tp.tool, output: (tp.tool.output ?? '') + chunk },
-      };
-      return [...prev.slice(0, -1), { ...last, parts }];
-    });
-  }
-
   function addToolToLastAssistant(tool: ToolRow) {
     setMessages((prev) => {
       if (prev.length === 0) return prev;
@@ -3544,7 +3806,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   function handleEvent(event: SSEEvent) {
     // Buffered reply text must land on screen before whatever follows it: tool
     // rows, approval cards, artifacts and terminals all keep their order.
-    if (event.type !== 'text') streamTextRef.current?.flush();
+    if (event.type !== 'text' && event.type !== 'artifact_content') replies.flush();
     switch (event.type) {
       case 'context_compacting':
         setCompacting(event.active, event.elapsed_ms, event.utilization);
@@ -3555,12 +3817,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         setCompacting(false);
         updateSummaryCount(event.count, event.record);
         break;
+      case 'input_withdrawn':
+        if (requestIdRef.current) withdrawSend(requestIdRef.current);
+        break;
+
       case 'turn_started':
         notifyChatRuntimeChanged(activeIdRef.current);
         break;
       case 'runtime_info':
         rememberRuntimeModel({ provider: event.provider, model: event.model });
         providerRef.current = event.provider;
+        confirmedProviderRef.current = event.provider;
         setProvider(event.provider);
         break;
       case 'session_assigned':
@@ -3578,7 +3845,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
       case 'text':
         setModelPhase('replying');
-        streamTextRef.current?.push(event.content);
+        replies.push(event.content);
         break;
 
       case 'reasoning':
@@ -3606,18 +3873,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
 
       case 'tool_output':
-        appendToolOutput(event.chunk);
-        break;
-
       case 'tool_progress':
         setMessages((prev) => {
-          if (prev.length === 0) return prev;
           const last = prev[prev.length - 1];
-          if (last.role !== 'assistant') return prev;
-          return [
-            ...prev.slice(0, -1),
-            { ...last, parts: updateToolProgress(last.parts, event.id, event.progress) },
-          ];
+          if (last?.role !== 'assistant') return prev;
+          const parts = event.type === 'tool_output'
+            ? appendToolOutput(last.parts, event.chunk)
+            : updateToolProgress(last.parts, event.id, event.progress);
+          return parts === last.parts ? prev : [...prev.slice(0, -1), { ...last, parts }];
         });
         break;
 
@@ -3691,11 +3954,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           // input was composed under the assumption that this turn succeeded.
           // Never execute it automatically after an incomplete turn.
           returnQueued();
-          pushNoticeToLastAssistant(t('chat.incomplete', { msg: terminal.detail }));
+          pushIncompleteNotice(event.stop_reason, terminal.detail);
         }
         transitionChatRecovery({ type: 'authoritative_terminal' });
         setBusy(false);
         setTurnStats(completedTurnStats(event.stats, event.stop_reason));
+        returnWithdrawnSend();
         onPermissionResolved?.(null); // 回合结束：兜底清掉任何残留审批卡片
         setUserInputReq(null);
         if (event.stop_reason !== 'policy_denied') setPolicyIntervention(null);
@@ -3730,27 +3994,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         break;
 
       case 'error':
-        setCompacting(false);
-        stampLastAssistantCompletion(Date.now(), 'error');
-        resetTodoBatch(false);
-        // A session another atomcode holds says so in words, with what to do —
-        // not the session store's own line about leases.
-        appendToLastAssistant(
-          '\n\n' +
-            (sessionHeldElsewhere(event.message)
-              ? t('chat.sessionInUse')
-              : t('chat.error', { msg: event.message })),
-        );
-        transitionChatRecovery({ type: 'authoritative_terminal' });
-        setBusy(false);
-        returnQueued(); // 出错：排队消息退回输入框
-        onPermissionResolved?.(null);
-        setUserInputReq(null);
-        finishTurnNotification({
-          stopReason: 'error',
-          sessionId: activeIdRef.current ?? undefined,
-          message: event.message,
-        });
+        // A diagnostic can precede more output or an authoritative done.
+        pushError(event.message);
         break;
 
       case 'provider_retry':
@@ -3767,7 +4012,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       case 'warning':
         // 非致命提示（如"已自动压缩上下文"）：渲染成淡色 notice 行 —— 不染红、不并进
         // 回复文本、不结束回合（任务继续）。对齐 TUI 的黄色 "!" 提示。
-        pushNoticeToLastAssistant(t('chat.warning', { msg: event.message }));
+        pushReplyNotice(event.message, 'warning', event.message);
         break;
 
       case 'persistence_warning':
@@ -3792,7 +4037,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         const dur = durRaw ? t('chat.rateLimited.remaining', { dur: durRaw }) : '';
         let text: string;
         if (event.auto_resuming) {
-          text = t('chat.rateLimited.waiting', { secs: String(event.secs_until_reset ?? 0) });
+          text = event.secs_until_reset ? t('chat.rateLimited.waiting', { secs: String(event.secs_until_reset) }) : t('chat.rateLimited.retrying');
         } else if (!isCodingPlan) {
           // Generic 429 (external model / no CodingPlan window data): must NOT be
           // dressed up as a CodingPlan quota exhaustion. Surface the provider's OWN
@@ -3812,31 +4057,24 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // Artifact events: the daemon's ArtifactDetector strips fenced code blocks
       // (and HTML/SVG) from TextDelta and emits them as separate artifact_* events.
       // Without handling these, the code content is silently lost in the WebUI.
-      case 'artifact_start': {
-        artifactLangRef.current = event.language ?? '';
-        artifactBufRef.current = '';
+      // The fences the daemon stripped are put back as the block streams, so a
+      // long file is on screen while it is written and survives a stop halfway.
+      case 'artifact_start':
+        setModelPhase('replying');
+        artifactLineOpenRef.current = false;
+        replies.push('\n```' + (event.language ?? '') + '\n');
+        replies.flush();
         break;
-      }
-      case 'artifact_content': {
-        artifactBufRef.current += event.content;
+      case 'artifact_content':
+        if (!event.content) break;
+        artifactLineOpenRef.current = !event.content.endsWith('\n');
+        replies.push(event.content);
         break;
-      }
-      case 'artifact_end': {
-        const lang = artifactLangRef.current;
-        const code = artifactBufRef.current;
-        artifactLangRef.current = '';
-        artifactBufRef.current = '';
-        // Reconstruct the fenced code block so the Markdown renderer can process it.
-        // The daemon stripped the ``` fences; we put them back here.
-        const fence = '```';
-        const tag = lang ? fence + lang : fence;
-        // The detector's body already ends with the newline before the closing
-        // fence (find_code_fence_end returns line_start), so only add one if it's
-        // missing — otherwise the block renders with a spurious trailing blank line.
-        const body = code.endsWith('\n') ? code : code + '\n';
-        appendToLastAssistant('\n' + tag + '\n' + body + fence + '\n');
+      case 'artifact_end':
+        // The body already ends its own last line, except where the reply was cut.
+        replies.push((artifactLineOpenRef.current ? '\n' : '') + '```\n');
+        replies.flush();
         break;
-      }
 
       default:
         // Ignore tool_batch, etc.
@@ -3851,7 +4089,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     approvalMode: ApprovalMode = modeState.confirmedMode,
     onAccepted?: () => void,
   ): Promise<boolean> {
-    if (!chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
+    if (awaitingSession || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
       pushCommandNotice(t('chat.recoveryBlocked'));
       return false;
     }
@@ -3871,6 +4109,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setTimelineStart(null);
     }
     if (startsNewTurn) {
+      // A read still under way goes on, and puts the conversation above this turn.
+      historyTailRef.current ??= turnAnchorId ?? null;
+      setInitialHistory(state => state === 'metadata' ? 'ready' : state);
+      setTurnStats(null);
       setTodoPanelVisible(reduceTodoPanelVisibility(
         todoPanelVisibleRef.current,
         { type: 'user_input', hasOpenItems: todoItemsRef.current.some((item) => item.status !== 'completed') },
@@ -3905,6 +4147,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         confirmed: false,
       };
       pendingSelfEchoRef.current.push({ id: pendingSteer.id, text });
+      rememberSent(pendingSteer.id, { text, images });
+      const reply = replies.start(pendingSteer.id);
       setMessages((prev) => [
         ...prev,
         {
@@ -3915,7 +4159,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           pendingSteerId: pendingSteer.id,
           turnAnchorId,
         },
-        { role: 'assistant', parts: [], pendingSteerId: pendingSteer.id },
+        { role: 'assistant', parts: [], replyId: reply.id, pendingSteerId: pendingSteer.id },
       ]);
       // Register before the HTTP round-trip. A very fast round boundary can
       // emit `steered` on SSE before the submit response reaches this tab.
@@ -3943,6 +4187,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           // Follow the daemon's authoritative provider instead of leaving the
           // selector pinned to a model that never became active.
           providerRef.current = receipt.provider;
+          confirmedProviderRef.current = receipt.provider;
           setProvider(receipt.provider);
           providerPinnedRef.current = false;
           pushCommandNotice(t('cmd.model.syncBusy'));
@@ -3974,7 +4219,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           return true;
         }
         if (echoIndex >= 0) pendingSelfEchoRef.current.splice(echoIndex, 1);
-        setMessages((prev) => prev.filter((message) => message.pendingSteerId !== pendingSteer.id));
+        sentRef.current.delete(pendingSteer.id);
+        const continuingId = steering && busyRef.current ? replies.current?.id : undefined;
+        if (reply.id !== continuingId) replies.finish(reply);
+        setMessages(prev => withoutPendingInputs(prev, new Set([pendingSteer.id]), continuingId));
         setPendingSteers((pending) => pending.filter((item) => item.id !== pendingSteer.id));
         if (!steering) {
           setBusy(false);
@@ -3995,9 +4243,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           return false;
         }
         if (restoreRejectedImage(error, text, images)) return false;
-        if (steering) restoreDraft(text, images);
-        setQueued([]);
-        reportFailure(t('chat.connError', { msg: String(error) }));
+        returnQueued();
+        // No longer pending means its echo came: it was taken, and handed back it
+        // would be sent twice.
+        if (steering || echoIndex >= 0) restoreDraft(text, images);
+        reportFailure(failureMessage(error));
         return false;
       }
       // 消息发出后延迟刷新侧栏列表，给后端落盘时间；
@@ -4014,15 +4264,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     // done 事件中 onSessionId 会再刷一次确保更新。
     setTimeout(() => onLiveTurnDone?.(), 200);
 
-    // Push user message + empty assistant placeholder
+    // The turn now has its own explicit approval mode. A late startup GET
+    // must not claim a different mode while this request is running.
+    modeRequests.invalidate();
+    setChatTurnMode(approvalMode);
     const requestId = randomId();
+    rememberSent(requestId, { text, images });
+    const reply = replies.start(requestId);
     setMessages((prev) => [
       ...prev,
       {
         role: 'user', parts: [{ kind: 'text', text }], images: images.length ? images : undefined,
         ts: Date.now(), turnAnchorId, chatRequestId: requestId,
       },
-      { role: 'assistant', parts: [], chatRequestId: requestId },
+      { role: 'assistant', parts: [], replyId: reply.id, chatRequestId: requestId },
     ]);
 
     const controller = new AbortController();
@@ -4032,6 +4287,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     let keepStopAlias = false;
     let started = false;
     let imageRejected = false;
+    let diagnostic: string | undefined;
+    let completed = false;
     const requestedSessionId = sessionId;
 
     try {
@@ -4058,6 +4315,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               controller.signal.aborted,
             )
           ) {
+            if (completed || imageRejected) return;
             if (event.type === 'turn_started') {
               started = true;
               onAccepted?.();
@@ -4074,11 +4332,28 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               restoreRejectedImage(event.message, text, images);
               return;
             }
+            if (event.type === 'error') diagnostic = event.message;
+            if (event.type === 'done' || event.type === 'stopped') completed = true;
             handleEvent(event);
+            if (completed) replies.finish(reply);
           }
         },
         controller.signal,
       );
+      // /chat can close with only an error (e.g. failed admission). Preserve
+      // that existing failure path at EOF, never at the first diagnostic.
+      if (!completed && !imageRejected && diagnostic !== undefined && replies.current === reply) {
+        replies.flush();
+        setCompacting(false);
+        stampLastAssistantCompletion(Date.now(), 'error');
+        resetTodoBatch(false);
+        transitionChatRecovery({ type: 'authoritative_terminal' });
+        setBusy(false);
+        returnQueued();
+        onPermissionResolved?.(null);
+        setUserInputReq(null);
+        finishTurnNotification({ stopReason: 'error', sessionId: activeIdRef.current ?? undefined, message: diagnostic });
+      }
     } catch (err: unknown) {
       const stillCurrent = isCurrentChatStream(
         requestId,
@@ -4113,7 +4388,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         transitionChatRecovery({ type: 'active_check_succeeded', active: true });
         setMessages((prev) => prev.filter((message) => message.chatRequestId !== requestId));
         setBusy(false);
-        setQueued([]);
+        returnQueued();
         notificationTurnActiveRef.current = false;
         turnStartedAtRef.current = null;
         restoreDraft(text, images);
@@ -4126,8 +4401,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // busy state and prohibit sends/queue drain until recovery is explicit.
         keepStopAlias = true;
         transitionChatRecovery({ type: 'transport_lost' });
-        const msg = err instanceof Error ? err.message : String(err);
-        appendToLastAssistant('\n\n' + t('chat.connError', { msg }));
+        const msg = failureMessage(err);
+        pushReplyNotice(msg, 'error', msg);
       }
       if (stillCurrent) {
         setBusy(false);
@@ -4140,11 +4415,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         setPolicyIntervention(null);
       }
     } finally {
-      // Commit the tail of a stream that ended without a further event (cancel,
-      // transport loss); drop it only when this transcript was replaced, so
-      // buffered text can never surface in another conversation.
-      if (sessionGenerationRef.current === requestGeneration) streamTextRef.current?.flush();
-      else streamTextRef.current?.discard();
+      replies.finish(reply);
       if (abortRef.current === controller) {
         abortRef.current = null;
         setCompacting(false);
@@ -4164,7 +4435,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const text = input.trim();
     const images = pendingImages;
     if (!text && images.length === 0) return;
-    if ((sync && relayWaiting) || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) return;
+    if (awaitingSession || (sync && relayWaiting) || !chatRecoveryPolicy(chatRecoveryRef.current).allowSend) return;
 
     const parsed = parseSlashCommand(text);
     if (images.length > 0 && parsed?.name === 'goal') {
@@ -4182,7 +4453,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         setSlashOpen(false);
         setHistoryHint(null);
         void dispatchSlashCommand(text, slashCommandMap, slashHandlers)
-          .catch((e) => pushCommandNotice(t('chat.connError', { msg: e instanceof Error ? e.message : String(e) })));
+          .catch((e) => pushCommandNotice(failureMessage(e)));
         return;
       }
     }
@@ -4321,7 +4592,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => {
     if (
       busy ||
-      relayWaiting || compacting || queued.length === 0 ||
+      awaitingSession || relayWaiting || compacting || queued.length === 0 ||
       modeState.pendingMode ||
       !chatRecoveryPolicy(chatRecoveryRef.current).allowQueueDrain
     ) return;
@@ -4330,7 +4601,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     void deliver(next.text, next.images ?? [], next.approvalMode);
     // deliver 为组件内函数声明，闭包始终取最新渲染值；仅以 busy/queued 触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, relayWaiting, compacting, queued, modeState.pendingMode, chatRecovery]);
+  }, [busy, awaitingSession, relayWaiting, compacting, queued, modeState.pendingMode, chatRecovery]);
 
   function handleKeyDown(e: KeyboardEvent) {
     // Safari/WebKit and a few desktop IMEs can report keyCode=229 while
@@ -4346,11 +4617,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // Never below 0: on an empty list `length - 1` is -1, and the skills
         // arriving afterwards would leave Enter reading `mergedItems[-1]`.
         setSlashIndex((i) => Math.max(0, Math.min(i + 1, mergedItems.length - 1)));
+        keepInView(slashRef);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         setSlashIndex((i) => Math.max(i - 1, 0));
+        keepInView(slashRef);
         return;
       }
       if (e.key === 'Enter' && mergedItems.length > 0) {
@@ -4358,7 +4631,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // The list can change under the index (the skills land after the menu
         // opened), so the lit row is clamped into it rather than trusted.
         const at = Math.min(Math.max(slashIndex, 0), mergedItems.length - 1);
-        insertSkill(mergedItems[at].name);
+        pickSlashItem(mergedItems[at]);
         return;
       }
       if (e.key === 'Escape') {
@@ -4377,11 +4650,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setAtIndex((i) => Math.max(0, Math.min(i + 1, atRows.length - 1)));
+        keepInView(atRef);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
         setAtIndex((i) => Math.max(i - 1, 0));
+        keepInView(atRef);
         return;
       }
       // Enter/Tab：目录→进入，文件→选定。Tab 便于逐级深入。
@@ -4515,8 +4790,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
     } catch (error) {
       if (!stillCurrent()) return;
-      setQueued([]);
-      pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
+      returnQueued();
+      pushReplyNotice(t('chat.cancelFailed', { error: String(error) }), 'error');
       if (!sync) {
         // Keep an attached stream alive so a later authoritative terminal can
         // still recover it. A detached stream has no reattach path, so it stays
@@ -4527,6 +4802,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
   }
 
+  /** The arrow keys can move past the edge of a scrolling menu. */
+  function keepInView(menu: { current: HTMLElement | null }) {
+    requestAnimationFrame(() => menu.current?.querySelector('.active:not([role="tab"])')?.scrollIntoView({ block: 'nearest' }));
+  }
+  function pickSlashItem(item: SlashMenuItem) {
+    if (!item.page) return insertSkill(item.name);
+    // The page opens over the draft, which only loses the command itself.
+    const ta = textareaRef.current;
+    const pos = ta?.selectionStart ?? input.length;
+    const range = detectSlashMenuQuery(ta?.value ?? input, pos);
+    if (range) setInput(input.slice(0, range.start) + input.slice(pos), range.start);
+    setSlashOpen(false);
+    onOpenPage(item.page);
+  }
   // 从光标前的 / 替换为选中的技能名。
   function insertSkill(name: string) {
     const ta = textareaRef.current;
@@ -4661,8 +4950,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   function handleInput(e: Event) {
     const ta = e.target as HTMLTextAreaElement;
-    ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
     // 始终把 DOM 值镜像进 state（包括组合期的中间草稿）。textarea 保持受控
     // (value={input})，而 Preact 只在 state 与 DOM 值不同时才写回，因此：
     //   - 组合期 state 永远等于 DOM，写回不会发生，IME 预编辑缓冲不受干扰；
@@ -4689,7 +4976,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   function insertAtCursor(text: string, replaceSkill = false) {
     const ta = textareaRef.current;
     if (replaceSkill) {
-      setInput(text);
+      setInput(text, text.length);
     } else if (!ta) {
       setInput((v) => v + text);
     } else {
@@ -4878,6 +5165,37 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }
   }
 
+  // A file dropped anywhere on the page: without this the browser leaves for the
+  // file itself and takes the conversation view with it. Images go to the draft.
+  const [dropping, setDropping] = useState(false);
+  const dropImages = useRef(addImageFiles);
+  dropImages.current = addImageFiles;
+  const acceptsDrop = !browseSession;
+  useEffect(() => {
+    const files = (event: DragEvent) => !event.defaultPrevented && event.dataTransfer?.types.includes('Files');
+    const over = (event: DragEvent) => {
+      if (!files(event)) return;
+      event.preventDefault();
+      event.dataTransfer!.dropEffect = acceptsDrop ? 'copy' : 'none';
+      setDropping(acceptsDrop);
+    };
+    const leave = (event: DragEvent) => { if (!event.relatedTarget) setDropping(false); };
+    const drop = (event: DragEvent) => {
+      setDropping(false);
+      if (!files(event)) return;
+      event.preventDefault();
+      if (acceptsDrop) void dropImages.current(event.dataTransfer!.files);
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('dragleave', leave);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('dragleave', leave);
+      window.removeEventListener('drop', drop);
+    };
+  }, [acceptsDrop]);
+
   const lastIdx = messages.length - 1;
 
   // 会话内搜索: Cmd/Ctrl+F 呼出浮动搜索框,Esc/× 关闭;输入关键词改变字符背景并高亮,
@@ -4890,8 +5208,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // 不过滤时间线，而是展示完整消息流
   const liveFrom = historyDisplay.active ? historyDisplay.liveStart : 0;
   const processes = turnProcesses(messages, busy);
-  const timeline = groupedTimelinePage(messages, limits.mounted, timelineStart, limits.pageBytes, processes,
-    process => Boolean(searchTrim) || processExpanded[`${activeIdRef.current ?? sessionId}/${process.key}`] === true);
+  const viewOf = (process: TurnProcess) => searchTrim || !hasProcessRow(process) ? 'all'
+    : processView(process, processChoice(`${activeIdRef.current ?? sessionId}/${process.key}`));
+  const timeline = groupedTimelinePage(messages, limits.mounted, timelineStart, limits.pageBytes, processes, viewOf, isCard);
   const range = timeline.range;
   const page = useTimelinePage(messages,
     historyDisplay.showLive ? timeline.indexes.filter(index => index >= liveFrom) : [], readTimelineMessage,
@@ -4912,8 +5231,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           && item.node.getBoundingClientRect().top < line + viewport.clientHeight);
       const anchor = before ? candidates[0] : candidates[candidates.length - 1];
       if (anchor?.node) timelineAnchorRef.current = { index: anchor.index, top: anchor.node.getBoundingClientRect().top,
-        start: groupedTimelinePage(messages, limits.mounted, start, limits.pageBytes, processes,
-          process => Boolean(searchTrim) || processExpanded[`${activeIdRef.current ?? sessionId}/${process.key}`] === true).range.start, before };
+        start: groupedTimelinePage(messages, limits.mounted, start, limits.pageBytes, processes, viewOf, isCard).range.start, before };
     } else timelineAnchorRef.current = null;
     timelineIgnoreScrollRef.current = performance.now() + 500;
     setTimelineStart(start);
@@ -4975,9 +5293,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     } else if (direction < 0 && viewport.scrollTop <= 80 && range.start === 0) {
       void loadServerHistory();
     } else if (direction > 0 && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 80 && range.end < messages.length) {
-      let next = adjacentTimelineStart(messages, range, 1, limits.mounted, limits.pageBytes);
-      const candidate = groupedTimelinePage(messages, limits.mounted, next, limits.pageBytes, processes,
-        process => Boolean(searchTrim) || processExpanded[`${activeIdRef.current ?? sessionId}/${process.key}`] === true);
+      // From the window itself: the page may reach far back from it for what was said.
+      let next = adjacentTimelineStart(messages, { start: timeline.windowStart, end: range.end }, 1, limits.mounted, limits.pageBytes);
+      const candidate = groupedTimelinePage(messages, limits.mounted, next, limits.pageBytes, processes, viewOf, isCard);
       // An overlap inside the same collapsed group cannot advance the page.
       if (candidate.range.end <= range.end && candidate.range.start <= range.start) next = range.end;
       showTimelinePage(next, true);
@@ -5001,13 +5319,23 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       for (let i = start; i < end; i++) {
         if (snapshot[i].role !== 'assistant') continue;
         const full = await readTimelineMessage(snapshot[i]);
-        const text = messageFullText(full);
+        const text = messageFullText(full, t);
         if (text) parts.push(text);
       }
       return parts.join('\n\n');
     } finally { release(); }
   }
   const pollGroups = useMemo(() => groupEmptyPolls(searchTrim ? [] : visibleMessages.map(({ msg }) => msg)), [visibleMessages, searchTrim]);
+  const toolRuns = useMemo(() => {
+    if (searchTrim) return NO_RUNS;
+    const cuts = new Set<number>();
+    visibleMessages.forEach(({ origIdx }, index) => {
+      if (origIdx !== (index ? visibleMessages[index - 1].origIdx + 1 : 0)) cuts.add(index);
+    });
+    const end = visibleMessages[visibleMessages.length - 1];
+    if (end && end.origIdx !== messages.length - 1) cuts.add(visibleMessages.length);
+    return groupToolRuns(visibleMessages.map(({ msg }) => msg), tool => skippedStep(tool, pollGroups), cuts);
+  }, [visibleMessages, messages.length, searchTrim, pollGroups]);
   const turnWebSources = useMemo(() => webSourcesByTurnEnd(messages), [messages]);
   // 计算匹配的原始消息索引列表
   const timelineSearch = useTimelineSearch(messages, searchTrim, searchOpen,
@@ -5140,7 +5468,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (page.loading) return;
     const frame = requestAnimationFrame(updateActiveTurn);
     return () => cancelAnimationFrame(frame);
-  }, [navTurns, navigationScope, range.start, range.end, page.loading, processExpanded, searchTrim]);
+  }, [navTurns, navigationScope, range.start, range.end, page.loading, processExpanded, processDetail, searchTrim]);
 
   useEffect(() => {
     if (navHighlight === null || page.loading) return;
@@ -5189,14 +5517,34 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   // 落地态：对话为空就用 claude.ai 风格的居中落地页（无论是否已有 session id —
   // 新建会话、空的同步会话、空的历史会话都适用）。
-  // 抑制条件：正在拉历史（loading，避免切到有内容会话时闪屏）、restoring（刷新还原中）、
-  // 已有 historyHint（无法加载、提示去 TUI/磁盘续聊）。
+  // Failed reads keep the retry action on screen, even if metadata says zero messages.
+  const historyFailed = activeIdRef.current === sessionId && (initialHistory === 'failed' || initialHistory === 'cached');
   // Cover the render before the session-loading effect runs as well as the
   // relay's first snapshot, which may arrive well after the page has painted.
-  const awaitingConversation = Boolean(restoring) || loading
+  const awaitingMetadata = !metadataUnavailable && (Boolean(restoring) || initialHistory === 'metadata');
+  const awaitingConversation = awaitingMetadata || metadataUnavailable
+    || (initialHistory === 'loading' && messages.length === 0)
     || (sessionId !== null && activeIdRef.current !== sessionId)
     || (sync && !liveSnapshotReady);
-  const landing = messages.length === 0 && !historyHint && !awaitingConversation;
+  // A conversation just created has nothing to wait for: it stays on this page
+  // instead of flashing the other layout while its (empty) history loads.
+  const justCreated = !restoring && sessionId !== null && activeSession?.id === sessionId
+    && Boolean(activeSession.project_hash) && activeSession.message_count === 0;
+  // Nothing to read yet: the page shows only where the conversation will be.
+  const loadingConversation = messages.length === 0 && !historyHint && !historyFailed && !metadataUnavailable && awaitingConversation;
+  const landing = messages.length === 0 && !historyHint && !historyFailed && (!awaitingConversation || justCreated);
+  // The two layouts each mount a message box. Whoever is typing when they swap
+  // keeps the caret, or every further key would go nowhere.
+  const composer = textareaRef.current;
+  const caret = composer && document.activeElement === composer
+    ? [composer.selectionStart, composer.selectionEnd] as const : null;
+  useLayoutEffect(() => {
+    const next = textareaRef.current;
+    if (!caret || !next || document.activeElement === next) return;
+    next.focus({ preventScroll: true });
+    next.setSelectionRange(caret[0], caret[1]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [landing]);
 
   // 上报落地态给 App（决定是否显示会话标题头）。
   useEffect(() => {
@@ -5211,7 +5559,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     if (!skillInsert) return;
     if (lastSkillSeqRef.current === skillInsert.seq) return;
     lastSkillSeqRef.current = skillInsert.seq;
-    insertAtCursor(`/${skillInsert.name} `, true);
+    // The skill goes in front of what was already written, in place of one
+    // chosen before; the draft becomes what it is asked to do.
+    const draftText = (textareaRef.current?.value ?? input).replace(/^\/[^\s/]+(?:\s+|$)/, '');
+    insertAtCursor(`/${skillInsert.name} ${draftText}`, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [skillInsert]);
 
@@ -5257,7 +5608,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         });
       }
     } catch (error) {
-      if (!controller.signal.aborted && generation === sessionGenerationRef.current) setAttachError(/Unbound|RuntimeUnavailable/.test(String(error)) ? t('patch.connect') : t('patch.failed', {error:String(error)}));
+      if (!controller.signal.aborted && generation === sessionGenerationRef.current) setAttachError(sessionNotConnected(error) ? t('patch.connect') : t('patch.failed', {error:String(error)}));
     } finally {
       if (patchUpload.current === controller) { patchUpload.current = null; setPatchUploading(false); }
     }
@@ -5272,7 +5623,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // that cannot say what it would stop is worse than offering none.
   const stopSessionId = liveSessionIdRef.current;
   const discovering = chatRecovery === 'checking' || chatRecovery === 'discovery_failed';
-  const waitingForConnection = (sync && relayWaiting) || discovering;
+  const waitingForConnection = awaitingSession || (sync && relayWaiting) || discovering;
   const sendReady = recoveryPolicy.allowSend && !waitingForConnection;
   const canStop = (sync
     ? Boolean(stopSessionId)
@@ -5320,7 +5671,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     pluginCommands.some(command => command.instance === selection.command.instance && command.name === selection.command.name)
     ? selection.command.name : null);
   const claimAttachments = (submitting ? submitting.acceptsAttachments : selection?.command.acceptsAttachments) === true;
-  const inputDock = useMemo(() => sessionId && !awaitingConversation && !historyHint &&
+  const inputDock = useMemo(() => sessionId && !awaitingConversation && !historyHint && !historyFailed &&
     attachmentIds !== null && inputQueue !== null && (!pendingSteers.length || submitting) &&
     (!input || draft.owner === sessionId) && <SessionInputDock zone={{
       session:{sessionId, running:busy, blank:landing, hasMore:Boolean(serverHistory.cursor),
@@ -5330,13 +5681,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         ...(!busy && {pendingSubmissions:[], awaitingFirstTurn:false})},
       input:{draft:projectedDraft.text, draftRev:projectedDraft.revision, phase:submitting ? (submitting.name ? 'submitting' : 'sending') : claimedName ? 'claimed' : 'plain',
         ...(claimedName && {claim:{name:claimedName, token:'/'+claimedName+' ', attachments:claimAttachments}}), attachmentIds:submitting?.attachmentIds ?? attachmentIds, occurrences, queue:inputQueue},
-    }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
+    }} />, [sessionId, awaitingConversation, historyHint, historyFailed, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || previousDraft || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (dropping ? ' is-drop-target' : '') + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || (sync && liveQueue.length > 0) || pendingImages.length || previousDraft || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
-          items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
+          items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images, recovered: item.recovered }))}
+          draftBusy={busy || compacting || !!livePending || !!userInputReq}
           onSteer={(id) => void actOnLiveQueued(id, 'steer')}
           onRemove={(id) => void actOnLiveQueued(id, 'remove')}
         />
@@ -5358,47 +5710,21 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         />,
         document.body,
       )}
-      {previousDraft && <div class="input-attach-error" role="status">
-        <span>{t('sync.previousDraft')}</span>
-        <button type="button" class="btn-auth-retry" onClick={recoverPreviousDraft}>{t('sync.restoreDraft')}</button>
-        <button type="button" class="btn-auth-retry" onClick={() => setPreviousDraft(null)}>{t('sync.discardDraft')}</button>
-      </div>}
-      {patchUploading && <div class="input-attach-error" role="status">{t('patch.importing')}</div>}
+      {previousDraft && <Notice actions={<>
+        <button type="button" onClick={recoverPreviousDraft}>{t('sync.restoreDraft')}</button>
+        <button type="button" onClick={() => setPreviousDraft(null)}>{t('sync.discardDraft')}</button>
+      </>}>{t('sync.previousDraft')}</Notice>}
+      {patchUploading && <Notice>{t('patch.importing')}</Notice>}
       {attachError && (
-        <div class="input-attach-error" role="alert">
-          <span>{attachError}</span>
-          <button
-            class="input-attach-error-close"
-            onClick={() => setAttachError(null)}
-            aria-label={t('attach.dismissError')}
-          >
-            ×
-          </button>
-        </div>
+        <Notice tone="error" onDismiss={() => setAttachError(null)}>{attachError}</Notice>
       )}
-      {pendingImages.length > 0 && (
-        <div class="input-thumbs">
-          {pendingImages.map((img, i) => (
-            <div key={i} class="input-thumb">
-              <img src={imageDataUrl(img)} alt="" />
-              <button
-                class="input-thumb-remove"
-                onClick={() => removePendingImage(i)}
-                title={t('attach.removeImage')}
-                aria-label={t('attach.removeImage')}
-              >
-                ×
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <PendingImages images={pendingImages} onRemove={removePendingImage} />
       {draft.references.length > 0 && <div class="session-reference-chips">
         {draft.references.map(ref => <span class="session-reference-chip" key={ref.occurrenceId} title={`${t('mention.readOnly')} · ${ref.bucket}/${ref.id}`}>
-          💬 {ref.label}<button type="button" aria-label={t('mention.remove')} onClick={() => {
+          <ChatIcon />{ref.label}<button type="button" aria-label={t('mention.remove')} onClick={() => {
             setInput(input.slice(0, ref.start) + input.slice(ref.end), ref.start);
             textareaRef.current?.focus();
-          }}>×</button>
+          }}><CloseIcon size={12} /></button>
         </span>)}
       </div>}
       {atOpen && (
@@ -5411,7 +5737,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               >{t(`mention.${kind}`)}</button>)}
           </div>
           {atKind !== 'files' && atSessionError && <div class="at-empty">{t('mention.error')}</div>}
-          {atMenuLoading && <div class="at-loading">Loading...</div>}
+          {atMenuLoading && <div class="at-loading">{t('attach.skillsLoading')}</div>}
           {!atMenuLoading && atRows.map((item, i) => (
             <button
               key={item.session ? `s:${item.session.project_hash}/${item.session.id}` : (item.up ? 'up:' : item.is_dir ? 'd:' : 'f:') + item.name}
@@ -5427,8 +5753,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               type="button"
               title={item.session ? `${item.session.working_dir} · ${item.session.id}` : item.up ? '..' : (item.full ?? atDirPart + item.name + (item.is_dir ? '/' : ''))}
             >
-              <span class="at-icon">{item.session ? '💬' : item.up ? '⬆' : item.is_dir ? '📁' : '📄'}</span>
-              <span class="at-name">{item.session ? `${t('mention.sessionLabel')} · ${!item.session.name || item.session.name.startsWith('session-') ? `${t('mention.unnamedSession')} · ${new Date(item.session.updated_at * 1000).toLocaleString()}` : item.session.name}` : item.up ? '..' : (item.full ?? atDirPart + item.name + (item.is_dir ? '/' : ''))}</span>
+              <span class="at-icon">{item.session ? <ChatIcon /> : item.up ? <ArrowUp size={14} /> : item.is_dir ? <FolderIcon size={14} /> : <FileIcon size={14} />}</span>
+              <span class="at-name">{item.session ? `${t('mention.sessionLabel')} · ${!item.session.name || item.session.name.startsWith('session-') ? `${t('mention.unnamedSession')} · ${new Date(item.session.updated_at * 1000).toLocaleString()}` : item.session.name}` : item.up ? '..' : item.name.replace(/\/$/, '').split('/').pop()}</span>
+              {!item.session && !item.up && <small class="at-session-meta">{(item.full ?? atDirPart + item.name).replace(/\/$/, '').split('/').slice(0, -1).join('/')}</small>}
               {item.session && <small class="at-session-meta">{item.session.working_dir} · {new Date(item.session.updated_at * 1000).toLocaleString()}</small>}
             </button>
           ))}
@@ -5440,24 +5767,28 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       {hooksOpen && <HooksDialog key={sessionId} onClose={() => setHooksOpen(false)} />}
       {slashOpen && (
         <div class="slash-popover" ref={slashRef}>
-          {slashLoading && <div class="at-empty">{t('attach.skillsLoading')}</div>}
-          {slashFailed && <button class="slash-row" onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); void refreshSkills(); }}>{t(slashSkills?.length ? 'skills.refreshFailedRetry' : 'skills.loadFailedRetry')}{slashError && <span class="slash-desc">{slashError}</span>}</button>}
-          {!slashLoading && !slashFailed && slashSkillsOnly && slashSkills?.length === 0 && <div class="at-empty">{t('attach.skillsEmpty')}</div>}
-          {slashItems.map((item, i) => (
-            <button
+          {(slashQuery || slashSkillsOnly) && slashLoading && <div class="at-empty">{t('attach.skillsLoading')}</div>}
+          {(slashQuery || slashSkillsOnly) && slashFailed && <button type="button" class="slash-row" onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); void refreshSkills(); }}><WarningIcon /><span class="slash-name">{t(slashSkills?.length ? 'skills.refreshFailedRetry' : 'skills.loadFailedRetry')}</span>{slashError && <span class="slash-desc">{slashError}</span>}</button>}
+          {!slashLoading && !slashFailed && slashItems.length === 0 && <div class="at-empty">{t(slashSkillsOnly && slashSkills?.length === 0 ? 'attach.skillsEmpty' : 'mention.empty')}</div>}
+          {slashItems.map((item, i) => {
+            const ItemIcon = item.kind === 'skill' ? SparklesIcon : SLASH_ICONS[item.name] ?? TerminalIcon;
+            return <button
               key={`${item.kind}:${item.name}`}
               class={'slash-row' + (i === slashIndex ? ' active' : '')}
               // stopPropagation for the same reason as the @-menu rows above: keep
               // this inside-click from reaching the document click-outside handler.
-              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); insertSkill(item.name); }}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); pickSlashItem(item); }}
               onMouseEnter={() => setSlashIndex(i)}
               type="button"
               title={item.description || ''}
             >
-              <span class="slash-name">{item.display_name ? `${item.display_name} · /${item.name}` : `/${item.name}`}{item.usage && ` ${item.usage}`}</span>
-              {item.description && <span class="slash-desc">{item.description}</span>}
-            </button>
-          ))}
+              <ItemIcon size={16} />
+              <span class="slash-name">{item.title ?? item.display_name ?? `/${item.name}`}</span>
+              <span class="slash-desc">{item.description}</span>
+              {(item.title || item.display_name || item.usage) && <span class="slash-command">{(item.title || item.display_name) && `/${item.name}`}{item.usage && ` ${item.usage}`}</span>}
+            </button>;
+          })}
+          {!slashQuery && !slashSkillsOnly && <div class="slash-hint">{t('slash.more')}</div>}
         </div>
       )}
       <textarea
@@ -5476,12 +5807,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       <div class="input-footer">
         <div class="input-footer-primary">
           <AttachMenu
-            onInsert={insertAtCursor}
+            onOpenSkills={() => onOpenPage('skills')}
             onPickFile={() => setShowFilePicker(true)}
             onImportPatch={uploadPatch}
             onManageSpecs={()=>setSpecPicker('list')}
             patchDisabled={!sessionId || busy || patchUploading}
             onAddImages={addImageFiles}
+          />
+          <ModeSelector
+            value={modeState.pendingMode ?? chatTurnMode ?? modeState.displayMode}
+            disabled={Boolean(modeState.pendingMode)}
+            onChange={(m) => switchMode(m)}
           />
           <button
             class={'btn-sync' + (synced ? ' active' : '')}
@@ -5491,23 +5827,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             aria-label={t('sync.toggle')}
             aria-pressed={synced}
           >
-            {/* lucide `arrow-left-right` — matches the pencil design's sync icon. */}
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M8 3 4 7l4 4" />
-              <path d="M4 7h16" />
-              <path d="m16 21 4-4-4-4" />
-              <path d="M20 17H4" />
-            </svg>
+            <SyncIcon size={16} />
+            <span class="btn-sync-label">{t(synced ? 'sync.label' : 'sync.labelOff')}</span>
           </button>
           {waitingForConnection ? (
             <ConnectionStatus key={sessionId ?? ''} missing={relayWaiting && relaySessionMissing}
@@ -5567,11 +5888,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               </svg>
             </button>
           )}
-          <ModeSelector
-            value={modeState.displayMode}
-            disabled={Boolean(modeState.pendingMode)}
-            onChange={(m) => switchMode(m)}
-          />
           <ModelSelector
             effortBlocked={(!sync && busy) || Boolean(modeState.pendingMode)}
             onError={pushCommandNotice}
@@ -5598,14 +5914,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                     title={t(canStop ? 'chat.queue' : 'chat.send')}
                     aria-label={t(canStop ? 'chat.queue' : 'chat.send')}
                   >
-                    ↑
+                    <ArrowUp />
                   </button>
                 )}
                 <button class="btn-stop"
                   // Keep a compact Stop from moving under the pointer when
                   // :focus-within would otherwise expand the whole toolbar.
                   onPointerDown={(e) => e.preventDefault()}
-                  onClick={handleStop} title={t('chat.stop')} aria-label={t('chat.stop')}>
+                  onClick={handleStop} title={t(goalProgress?.active ? 'chat.stop' : 'chat.stopKey')} aria-label={t('chat.stop')}>
                   <span class="stop-square" />
                 </button>
               </>
@@ -5631,7 +5947,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 title={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}
                 aria-label={sendReady ? t('chat.send') : waitingForConnection ? t('auth.recover.checking') : t('chat.recoveryBlocked')}
               >
-                ↑
+                <ArrowUp />
               </button>
             )}
           </div>
@@ -5640,9 +5956,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     </div>
   );
 
-  // 输入框下方副栏：左 cwd 面包屑（点击切目录），右键盘提示（对齐设计的 Input Footer）。
-  const inputSubbar = (
-    <div class="input-subbar">
+  // cwd 面包屑（点击切目录）：对话里在输入框下方，落地页在输入框上方——先选在哪里干活。
+  const cwdChip = (
       <button class="input-cwd" onClick={() => onOpenCwd?.()} title={t('header.switchCwd')}>
         <svg class="input-cwd-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path
@@ -5658,23 +5973,21 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           <span class="input-cwd-path muted">{t('header.noCwd')}</span>
         )}
         <GitBranch cwd={cwd || ''} />
-        <span class="input-cwd-chevron">▾</span>
+        <span class="input-cwd-chevron"><ChevronDown /></span>
       </button>
-      <span class="input-hint">
-        {t(coarsePointer ? 'chat.kbdHintMobile' : 'chat.kbdHint')}
-      </span>
-    </div>
   );
+  const keyboardHint = <span class="input-hint">{t(coarsePointer ? 'chat.kbdHintMobile' : (busy && canStop) || canStopCompaction ? 'chat.kbdHintRunning' : 'chat.kbdHint')}</span>;
+  const inputSubbar = <div class="input-subbar">{cwdChip}{keyboardHint}</div>;
 
   const cacheHit = turnStats ? turnCacheHit(turnStats) : null;
   const turnStatsText = turnStats ? [
     t('stats.counts', { rounds: turnStats.rounds, tools: turnStats.tool_calls }),
     t('stats.duration', { duration: formatTurnDuration(turnStats.duration_ms) }),
     cacheHit !== null ? t('stats.cacheHit', { percent: cacheHit }) : null,
-    t('stats.tokens', {
+    turnTokensReported(turnStats) ? t('stats.tokens', {
       input: formatTurnTokens(turnStats.prompt_tokens),
       output: formatTurnTokens(turnStats.completion_tokens),
-    }),
+    }) : null,
   ].filter((part): part is string => part !== null).join(' · ') : null;
   const turnStatsLine = turnStats && !busy && (
     <div class="turn-stats" role="status">
@@ -5696,7 +6009,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const livePermissionCard = livePending && (
     <PermissionCard
       key={`live:${livePending.approval_id}`}
-      req={{ session_id: '', tool_name: livePending.tool_name, reason: livePending.reason, call_id: livePending.call_id, arguments: livePending.arguments, allow_all_bash: livePending.allow_all_bash, project_rule: livePending.project_rule }}
+      req={{ session_id: '', tool_name: livePending.tool_name, reason: livePending.reason, call_id: livePending.call_id, arguments: livePending.arguments, allow_all_bash: livePending.allow_all_bash, once: livePending.once, project_rule: livePending.project_rule }}
       onDone={() => setLiveApprovals((pending) => pending.filter((request) => request.approval_id !== livePending.approval_id))}
       onDecide={async (decision, toolName) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id, liveSessionIdRef.current); return result.accepted; }}
     />
@@ -5782,12 +6095,42 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const tail = messages[messages.length - 1];
   const runningTool = busy && tail?.role === 'assistant'
     ? tail.parts.find(part => part.kind === 'tool' && part.tool.status === 'pending') : undefined;
+  const running = !compression && !blockingInteraction && runningTool?.kind === 'tool' ? runningTool.tool : undefined;
+  // The steps are behind the turn's row, so what is going on is said here: what
+  // for, then how far it is, or what it is until it says.
+  const runningDetail = running && (running.progress
+    || (running.intent && (running.detail ?? formatToolDetail(running.name, running.args))))?.split('\n')[0];
   const activity = compression ? t('context.summarizing')
     : !busy || blockingInteraction ? null
-    : runningTool?.kind === 'tool' ? t('chat.runningTool', { name: runningTool.tool.name })
+    : running ? running.intent ?? runningLabel(running, t)
     : modelPhase === 'retrying' ? t('chat.retrying')
     : modelPhase === 'replying' ? t('chat.replying') : t('chat.waiting');
-  const activityBar = activity && <ConversationActivity label={activity} compression={compression} hint={sendHeld && compacting ? t('context.sendHeld') : undefined} />;
+  const activityBar = activity && <ConversationActivity label={activity} detail={runningDetail} compression={compression} hint={sendHeld && compacting ? t('context.sendHeld') : undefined} />;
+  // Any message takes a paused goal up again; this sends one, leaving the draft alone.
+  const canResumeGoal = !busy && !canStop && !compacting && sendReady && !blockingInteraction && !modeState.pendingMode;
+  function resumeGoal() {
+    if (!canResumeGoal || busyRef.current || !syncRef.current || goalRef.current?.active
+      || goalRef.current?.control_id !== goalControlId || liveSessionIdRef.current !== sessionId) return;
+    void deliver(t('goal.bar.resumePrompt'), []);
+  }
+  // Stopping drops the goal; one key should not, so Escape pauses it instead.
+  const pausesGoal = Boolean(showGoalBar && goalProgress?.active);
+  const escapeStops = ((busy && canStop) || canStopCompaction || pausesGoal) && !blockingInteraction && !browseSession && !searchOpen;
+  const escapeStopRef = useRef(handleStop);
+  escapeStopRef.current = pausesGoal && goalBarSession && goalControlId ? async () => {
+    try { await postLiveGoalAction(goalBarSession, goalControlId, 'pause'); }
+    catch (error) { pushCommandNotice(t('goal.bar.actionFailed', { message: error instanceof Error ? error.message : String(error) })); }
+  } : handleStop;
+  useEffect(() => {
+    if (!escapeStops) return;
+    // Once is enough: a second press while the stop is under way adds nothing.
+    let stopped = false;
+    return connectEscapeStop(() => {
+      if (stopped || conversationStopOwner(sessionId ?? '')) return;
+      stopped = true;
+      void escapeStopRef.current().finally(() => { stopped = false; });
+    });
+  }, [escapeStops, sessionId, liveTurnRevision]);
   const stopShortcutEligible = sync && busy && !blockingInteraction && !browseSession && !searchOpen && !slashOpen && !atOpen;
   useEffect(() => {
     if (!stopShortcutEligible || !sessionId) return;
@@ -5823,19 +6166,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         ? t('browse.switchApproval') : t('browse.switchInteraction');
     } else if (deferred && label) {
       notice = t('browse.switchStayed', { name: label });
-    } else if (notice === t('sync.switching') && label) {
-      notice = t('browse.switchTo', { name: label });
     }
     return <>
-      {modelNotice && <div class="session-browse-notice session-switch-notice" role="status">{modelNotice}</div>}
-      {notice && <div class={`session-switch-notice${deferred ? ' is-busy' : ''}`} role="status">
-        <span>{notice}</span>
-        {switchRetryTarget && deferred && <button type="button" class="session-switch-retry"
+      {modelNotice && <Notice class="session-switch-notice">{modelNotice}</Notice>}
+      {notice && <Notice tone="warning" class="session-switch-notice"
+        onDismiss={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }}
+        actions={switchRetryTarget && deferred && <button
           disabled={busy || blockingInteraction != null}
-          onClick={() => onSessionId(switchRetryTarget)}>{t('browse.retrySwitch')}</button>}
-        <button type="button" class="session-switch-dismiss" onClick={() => { setSessionSwitchNotice(null); setSwitchRetryTarget(null); }}
-          aria-label={t('attach.dismissError')}>×</button>
-      </div>}
+          onClick={() => onSessionId(switchRetryTarget)}>{t('browse.retrySwitch')}</button>}>
+        {notice}
+      </Notice>}
       {view}{createPortal(blockingInteraction, interactionHost)}
     </>;
   }
@@ -5857,7 +6197,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const executing = busy || hasBlockingInteraction || compacting;
   useEffect(() => { onExecutionState?.(executing); }, [executing, onExecutionState]);
   const pendingWork = compacting || Boolean(goalProgress?.active) || Boolean(loopProgress?.active)
-    || (sync ? liveQueue : queued).length > 0;
+    || (sync ? liveQueue.some((item) => !item.recovered) : queued.length > 0);
   // With a terminal embedded the turn keeps its runtime when this page moves on.
   // So does a question the runtime asked: it is shown again on coming back.
   // A goal, a loop, a compression and the queue are the runtime's and go on too.
@@ -5871,11 +6211,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork, compacting, mayLeaveRunning, terminalAsks }); },
     [sync, pendingWork, compacting, mayLeaveRunning, terminalAsks, onRuntimeState]);
 
-  // 落地页快捷提示胶囊：点击把文本填入输入框并聚焦（不自动发送，便于二次编辑）。
-  const quickChips: { label: string; insert: string }[] = [
-    { label: t('chat.chipReview'), insert: '/review ' },
-    { label: t('chat.chipExplain'), insert: t('chat.chipExplain') },
-    { label: t('chat.chipTest'), insert: t('chat.chipTest') },
+  // 落地页的三个建议：点击把文本填入输入框并聚焦（不自动发送，便于二次编辑）。
+  const suggestions = [
+    { Icon: ReviewIcon, label: t('chat.chipReview'), hint: t('chat.chipReviewHint'), insert: '/review ' },
+    { Icon: FolderIcon, label: t('chat.chipExplain'), hint: t('chat.chipExplainHint'), insert: t('chat.chipExplainInsert') },
+    { Icon: SuccessIcon, label: t('chat.chipTest'), hint: t('chat.chipTestHint'), insert: t('chat.chipTest') },
   ];
   function fillInput(text: string) {
     setInput(text);
@@ -5931,16 +6271,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       <>
         <div class="chat-landing">
           <div class="landing-inner">
-            <FestiveBanner />
-            <div class="landing-brand">
-              {/* <span class="landing-brand-logo" aria-hidden="true">
-                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
-                  <rect x="6.4" y="6.4" width="11.2" height="11.2" rx="2.6" transform="rotate(45 12 12)" stroke="currentColor" stroke-width="1.8" />
-                </svg>
-              </span> */}
-              <span class="landing-brand-name">AtomCode</span>
+            <div class="landing-before">
+              <FestiveBanner />
+              <BrandMark size={44} />
+              <h1 class="landing-headline">{t('chat.greeting')}</h1>
             </div>
-            <div class="landing-tagline">{t('chat.greeting')}</div>
             <div class="landing-input">
               {activityBar}
               {blockingInteraction ? (
@@ -5950,20 +6285,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                   {inputDock}
                   {sessionId && <ComposerOverlays session={sessionId} invocation={activePopup} />}
                   {inputBox}
-                  {inputSubbar}
                 </>
               )}
             </div>
-            {!blockingInteraction && (
-              <div class="landing-chips">
-                {quickChips.map((c) => (
-                  <button key={c.label} class="landing-chip" onClick={() => fillInput(c.insert)}>
-                    {c.label}
-                  </button>
-                ))}
-              </div>
-            )}
-            {!blockingInteraction && onOpenPackages && <LandingRuntimes onOpen={onOpenPackages} />}
+            <div class="landing-after">
+              {!blockingInteraction && <>
+                <div class="landing-workspace">{cwdChip}{keyboardHint}</div>
+                <div class="landing-suggestions">
+                  {suggestions.map(({ Icon, label, hint, insert }) => (
+                    <button key={label} type="button" class="landing-suggestion" onClick={() => fillInput(insert)}>
+                      <Icon /><strong>{label}</strong><span>{hint}</span>
+                    </button>
+                  ))}
+                </div>
+                {onOpenPackages && <LandingRuntimes onOpen={onOpenPackages} />}
+              </>}
+            </div>
           </div>
         </div>
         {filePickerModal}
@@ -5983,12 +6320,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         onKeyDown={interactWithTimeline}>
         <div class="timeline-inner">
         <HistoryLoading active={serverHistoryLoading} />
-        {serverHistoryError?.session === serverHistory.session && <div class="history-page-error" role="status">
-          <span>{t(serverHistoryError.expired ? 'chat.historyChanged' : 'chat.historyPageFailed')}</span>
+        {serverHistoryError?.session === serverHistory.session && <Notice tone="warning" class="history-page-error" actions={
           <button onClick={() => serverHistoryError.expired ? window.location.reload() : void loadServerHistory(true)}>
             {t(serverHistoryError.expired ? 'chat.historyRefresh' : 'chat.historyRetry')}
-          </button>
-        </div>}
+          </button>}>
+          {t(serverHistoryError.expired ? 'chat.historyChanged' : 'chat.historyPageFailed')}
+        </Notice>}
 
         {sessionId && activeSession?.id === sessionId && activeSession.project_hash && <CompactionHistory
           key={`${activeSession.project_hash}/${sessionId}`}
@@ -6006,27 +6343,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             viewport={() => scrollRef.current} onBeforeRead={releaseNavigationFollow} onEdges={onEdges} />}
         />}
 
-        <HistoryLoading active={page.loading} />
-        {(page.error || timelineSearch.error) && <div class="timeline-history-status" role="alert">{t('chat.historyFailed')}<button onClick={page.retry}>{t('chat.historyRetry')}</button></div>}
-        {messages.length === 0 && !historyHint && awaitingConversation && (
-          <div class="messages-empty">
-            <div>
-              {t('chat.loadingHistory')}
-            </div>
-          </div>
+        <HistoryLoading active={page.loading || (initialHistory === 'loading' && messages.length > 0)} />
+        {(page.error || timelineSearch.error) && <Notice tone="error" actions={<button onClick={page.retry}>{t('chat.historyRetry')}</button>}>{t('chat.historyFailed')}</Notice>}
+        {loadingConversation && (
+          <SkeletonConversation label={t(awaitingMetadata ? 'chat.loadingMetadata' : 'chat.loadingHistory')} />
         )}
 
-        {messages.length === 0 && historyHint && (
-          <div class="messages-empty">
-            <div>
-              {historyHint}
-              <div class="sub">{t('chat.continueHint')}</div>
-            </div>
-          </div>
-        )}
+        {messages.length === 0 && historyHint && <div class="messages-empty">{historyHint}</div>}
 
         {(() => {
-          const assistantTurnEnds = assistantTurnEndFlags(messages.map((message) => message.role));
+          const assistantTurnEnds = assistantTurnEndFlags(messages);
           const turnArtifacts = artifactsByAssistantIndex(messages);
           const firstVisible = new Map<string, number>();
           const visibleIndexes = new Set(visibleMessages.map(item => item.origIdx));
@@ -6069,6 +6395,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             // system messages render as a standalone notice row (no copy button,
             // no turn grouping, no streaming cursor).
             if (msg.role === 'system') {
+              const notice = msg.parts[0];
+              if (notice?.kind === 'notice' && notice.tone) {
+                return <div key={origIdx} ref={setMatchRef} class={isActiveSearchMatch ? 'is-active-search-match' : ''}>
+                  <Notice class="msg-notice" tone={notice.tone}>{highlightText(notice.text, search)}</Notice>
+                </div>;
+              }
               const fullText = msg.parts.map((p) => (p.kind === 'notice' ? p.text : '')).join('');
               const sysCls = (msg.contextSummary ? 'msg-notice context-summary-note' : 'msg-notice command-output') + (isActiveSearchMatch ? ' is-active-search-match' : '');
               return (
@@ -6085,20 +6417,22 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
             const process = processes.get(origIdx);
             const processKey = process ? `${activeIdRef.current ?? sessionId}/${process.key}` : '';
-            const canFold = process?.foldable && visibleIndexes.has(process.last) && !searchTrim;
-            const expanded = !canFold || processExpanded[processKey] === true;
-            const toggle = process && canFold && firstVisible.get(process.key) === origIdx
-              ? <TurnProcessToggle process={process} expanded={expanded}
-                  onToggle={() => setProcessExpanded(prev => ({ ...prev, [processKey]: !expanded }))} /> : null;
-            if (!expanded && process && origIdx !== process.last) {
+            const hasRow = process && hasProcessRow(process) && !searchTrim
+              && (!process.foldable || visibleIndexes.has(process.last));
+            const view = hasRow ? viewOf(process) : 'all';
+            const toggle = hasRow && firstVisible.get(process.key) === origIdx
+              ? <TurnProcessToggle process={process} expanded={view === 'all'}
+                  onToggle={() => setProcessExpanded(prev => ({ ...prev, [processKey]: view !== 'all' }))} /> : null;
+            if (view === 'answer' && process && origIdx !== process.last) {
               return <Fragment key={origIdx}>{toggle}</Fragment>;
             }
-            const finalOnly = process && (!expanded || (origIdx === process.last && !timeline.processIndexes.has(origIdx)));
+            const finalOnly = process && (view === 'answer' || (origIdx === process.last && !timeline.processIndexes.has(origIdx)));
             const summary = finalOnly ? processSummary(msg) : undefined;
             const displayMessage = summary ? { ...msg, parts: summary.hasAnswer ? msg.parts.slice(summary.finalStart) : [] } : msg;
             return (
               <Fragment key={origIdx}>{toggle}<AssistantMessageView
-                msg={displayMessage}
+                msg={isLastInTurn && process?.retryDiagnostics ? { ...displayMessage, retryDiagnostics: process.retryDiagnostics } : displayMessage}
+                turnKey={process?.key ?? String(origIdx)}
                 isLast={isLast}
                 busy={busy}
                 lastIdx={lastIdx}
@@ -6113,6 +6447,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                 search={search}
                 isActiveSearchMatch={isActiveSearchMatch}
                 pollGroups={pollGroups}
+                toolRuns={toolRuns}
+                stepsAway={view === 'words'} saidInTurn={process?.said}
               />{isLastInTurn && !(busy && isLast) && turnTailAnchors.has(origIdx) &&
                 <LiveTurnTail project={activeSession?.project_hash} session={sessionId} call={turnTailAnchors.get(origIdx)} />}
               </Fragment>
@@ -6132,7 +6468,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         </div>
         {/* Zero-height sticky seat, following Harness: the control belongs to the
             conversation scroller and is centered on the same content lane. */}
-        {showJumpBtn && (
+        {showJumpBtn && !loadingConversation && (
           <div class="jump-to-bottom-slot">
             <button
               class="jump-to-bottom"
@@ -6140,7 +6476,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               title={t('chat.jumpToBottom')}
               aria-label={t('chat.jumpToBottom')}
             >
-              ↓
+              <ArrowDown />
             </button>
           </div>
         )}
@@ -6236,37 +6572,44 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
       {/* Floating input */}
       {persistenceWarning && (
-        <div class="persistence-warning" role="status">
-          <span aria-hidden="true">⚠</span>
-          <span>{persistenceWarning}</span>
-          <button
-            type="button"
-            class="persistence-warning-dismiss"
-            aria-label="Dismiss"
-            onClick={() => setPersistenceWarning(null)}
-          >
-            ×
-          </button>
-        </div>
+        <Notice tone="warning" class="persistence-warning" onDismiss={() => setPersistenceWarning(null)}>{persistenceWarning}</Notice>
       )}
       <div class="input-container">
+        {/* Keep the action reachable below a long cached transcript. */}
+        {historyFailed && sessionId && activeSession?.id === sessionId && activeSession.project_hash &&
+          <Notice class="initial-history-error" tone={initialHistory === 'cached' ? 'warning' : 'error'} actions={
+            // Leaving a focused composer folds it, which moves this button from under the press.
+            <button type="button" onMouseDown={event => event.preventDefault()}
+              onClick={() => void readInitialHistory(activeSession.project_hash, sessionId)}>
+              {t(initialHistory === 'cached' ? 'chat.historyRefresh' : 'chat.historyRetry')}
+            </button>}>
+            {t(initialHistory === 'cached' ? 'chat.historyCached' : 'chat.initialHistoryFailed')}
+          </Notice>}
+        {metadataUnavailable && sessionId &&
+          <Notice class="initial-history-error" tone="error" actions={
+            <button type="button" onClick={() => window.location.reload()}>{t('chat.historyRetry')}</button>
+          }>
+            {t('chat.metadataFailed')}
+          </Notice>}
         {showGoalBar && goalProgress && (
           <LiveGoalBar
             key={`${goalBarSession}:${goalControlId}`}
             goal={goalProgress}
             controlId={goalControlId}
+            onResume={canResumeGoal ? resumeGoal : undefined}
             sampledAt={goalSampledAt}
             sessionId={goalBarSession}
           />
         )}
-        {goalProgress?.recovery && (
+        {/* Attempt 0 is the ordinary check after a round, not something going wrong. */}
+        {goalProgress?.recovery && (goalProgress.recovery.attempt > 0 || goalProgress.recovery.retry_in_secs > 0 || goalProgress.recovery.waiting_for_quota) && (
           <GoalRecoveryStatus recovery={goalProgress.recovery} sampledAt={goalSampledAt} />
         )}
         {loopProgress?.recovery && (
           <GoalRecoveryStatus recovery={loopProgress.recovery} sampledAt={loopSampledAt} kind="loop" />
         )}
         {goalProgress?.phase === 'paused_at_cap' && !goalProgress.recovery && (
-          <div class="goal-recovery-status" role="status">{t('goal.recovery.paused')} {goalProgress.last_reason}</div>
+          <Notice tone="warning" class="goal-recovery-status">{t('goal.recovery.paused')} {goalProgress.last_reason}</Notice>
         )}
         {todoPanelVisible && (todoPreview ?? todoItems).length > 0 && (
           <TodoProgressPanel items={todoPreview ?? todoItems} projectHash={activeSession?.id === sessionId ? activeSession.project_hash : undefined} sessionId={sessionId ?? undefined} sourceRevision={todoSourceRevision} />
@@ -6294,6 +6637,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { items: TodoItem[]; projectHash?: string; sessionId?: string; sourceRevision: number }) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
+  const current = items.find((item) => item.status === 'in_progress')?.content;
   const inProgress = items.filter((item) => item.status === 'in_progress').length;
   const pending = items.filter((item) => item.status === 'pending').length;
   const completed = items.filter((item) => item.status === 'completed').length;
@@ -6309,6 +6653,8 @@ function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { 
         type="button"
         class="todo-progress-head"
         aria-expanded={expanded}
+        // Keep a focused composer from collapsing under the click on narrow screens.
+        onMouseDown={(event) => event.preventDefault()}
         aria-label={expanded ? t('todo.panel.collapse') : t('todo.panel.expand')}
         onClick={() => setExpanded((value) => !value)}
       >
@@ -6316,8 +6662,8 @@ function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { 
           <circle cx="4" cy="4" r="1.5" stroke="currentColor" stroke-width="1.4" />
           <path d="m3.2 4 0.6.7L5 3.2M8 4h7M3 9h2M8 9h7M3 14h2M8 14h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
-        <span class="todo-progress-title">{t('todo.panel.title')}</span>
-        <span class="todo-progress-summary">{summary}</span>
+        <span class="todo-progress-title">{t('todo.panel.title')} <small>{completed}/{items.length}</small></span>
+        <span class="todo-progress-summary" title={summary}>{!expanded && current || summary}</span>
         <svg class="todo-progress-chevron" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
@@ -6352,6 +6698,7 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
   messages: Message[]; sessionId: string; cwd: string; viewport: () => HTMLElement | null;
   executing: boolean; activity: 'running' | 'waiting' | 'syncing';
 }) {
+  const t = useT();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [active, setActive] = useState(0);
   const refs = useRef<(HTMLElement | null)[]>([]);
@@ -6367,10 +6714,12 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
   const fileChanges = filesByAssistantIndex(messages, records);
   const processes = turnProcesses(messages, executing);
   const current = browseActiveTurn(messages, executing);
-  const ends = assistantTurnEndFlags(messages.map(message => message.role));
+  const ends = assistantTurnEndFlags(messages);
   const artifacts = artifactsByAssistantIndex(messages);
   const turnWebSources = useMemo(() => webSourcesByTurnEnd(messages), [messages]);
   const polls = groupEmptyPolls(messages);
+  const toolRuns = useMemo(() => groupToolRuns(messages, tool => skippedStep(tool, polls)), [messages]);
+  const detailed = useProcessDetail() === 'detailed';
   function updateActive() {
     const el = viewport();
     if (!el || !turns.length) return;
@@ -6406,20 +6755,21 @@ function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, e
         timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} />;
       const process = processes.get(index);
       const processKey = process ? String(messages.length - process.last) : '';
-      const folded = process?.foldable && !expanded[processKey];
-      const toggle = process?.foldable && process.first === index
-        ? <TurnProcessToggle process={process} expanded={!folded}
-            onToggle={() => setExpanded(previous => ({ ...previous, [processKey]: !previous[processKey] }))} /> : null;
-      if (folded && process && index !== process.last) return <Fragment key={key}>{toggle}</Fragment>;
-      const display = folded && process ? { ...msg, parts: process.finalParts } : msg;
+      const hasRow = process && hasProcessRow(process);
+      const view = hasRow ? processView(process, expanded[processKey] ?? detailed) : 'all';
+      const toggle = hasRow && process.first === index
+        ? <TurnProcessToggle process={process} expanded={view === 'all'}
+            onToggle={() => setExpanded(previous => ({ ...previous, [processKey]: view !== 'all' }))} /> : null;
+      if (view === 'answer' && process && index !== process.last) return <Fragment key={key}>{toggle}</Fragment>;
+      const display = view === 'answer' && process ? { ...msg, parts: process.finalParts } : msg;
       return <Fragment key={key}>{toggle}<AssistantMessageView msg={display}
+        turnKey={process?.key ?? String(key)}
         isLast={index === messages.length - 1 || index === current.assistant} busy={executing} lastIdx={messages.length - 1}
         isLastInTurn={ends[index]} copyText={() => {
-          const turn = turns.find(turn => index >= turn.messageIndex && index <= turn.endIndex);
-          return Promise.resolve(messages.slice(turn ? turn.messageIndex + 1 : index, index + 1)
-            .filter(message => message.role === 'assistant').map(messageFullText).join('\n\n'));
+          return Promise.resolve(messages.slice(assistantTurnRange(messages, index).start, index + 1)
+            .filter(message => message.role === 'assistant').map(message => messageFullText(message, t)).join('\n\n'));
 }} fileChanges={fileChanges.get(index)} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} cwd={cwd} searchRef={ref}
-        timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} /></Fragment>;
+        timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} toolRuns={toolRuns} stepsAway={view === 'words'} saidInTurn={process?.said} /></Fragment>;
     })}
     {executing && <BrowseActivityStatus state={activity} startedAt={current.startedAt} />}
     {host && createPortal(<TurnNavRail items={turns} activeIndex={active} streaming={executing}
@@ -6437,14 +6787,34 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
   onEdges: (before: boolean, after: boolean) => void;
 }) {
   const t = useT();
-  const messages = useMemo(() => segmentMessages(historyMessages(turn)), [turn]);
-  const webSources = useMemo(() => webSourcesByTurnEnd(messages).get(messages.length - 1), [messages]);
-  const [start, setStart] = useState<number | null>(null);
-  const [processOpen, setProcessOpen] = useState(false);
-  const process = useMemo(() => turnProcesses(messages).get(messages.length - 1), [messages]);
-  const folded = Boolean(process?.foldable && !processOpen && !search.trim());
+  const all = useMemo(() => segmentMessages(historyMessages(turn)), [turn]);
+  const webSources = useMemo(() => webSourcesByTurnEnd(all).get(all.length - 1), [all]);
+  const detailed = useProcessDetail() === 'detailed';
+  const [chosenOpen, setChosenOpen] = useState<boolean>();
+  const processOpen = chosenOpen ?? detailed;
+  const process = useMemo(() => turnProcesses(all).get(all.length - 1), [all]);
+  const hasRow = Boolean(process && hasProcessRow(process) && !search.trim());
+  const view = process && hasRow ? processView(process, processOpen) : 'all';
+  const folded = view === 'answer';
+  const isCard = useIsToolCard(sessionId);
+  // Rounds of steps alone draw nothing while the steps are away.
+  const messages = useMemo(() => view === 'words' ? all.filter((message, index) => index === all.length - 1 || speaks(message, isCard)) : all,
+    [all, view, isCard]);
+  // A place counts through the messages of one view, and means nothing in another.
+  const [place, setPlace] = useState<{ view: ProcessView; start: number } | null>(null);
+  const start = place?.view === view ? place.start : null;
   const limits = timelineLimits(compact);
   const range = boundedTimelineRange(messages, limits.mounted, start, limits.pageBytes);
+  const polls = useMemo(() => groupEmptyPolls(search.trim() ? [] : messages.slice(range.start, range.end)),
+    [messages, range.start, range.end, search]);
+  const toolRuns = useMemo(() => {
+    if (search.trim()) return NO_RUNS;
+    const mounted = messages.slice(range.start, range.end);
+    const cuts = new Set<number>();
+    if (range.start > 0) cuts.add(0);
+    if (range.end < messages.length) cuts.add(mounted.length);
+    return groupToolRuns(mounted, tool => skippedStep(tool, polls), cuts);
+  }, [messages, range.start, range.end, search, polls]);
   const root = useRef<HTMLDivElement>(null);
   const ignoreUntil = useRef(0);
   const anchor = useRef<{ index: number; top: number; before: boolean } | null>(null);
@@ -6464,7 +6834,7 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
     const keep = direction < 0 ? visible[0] : visible[visible.length - 1];
     anchor.current = keep ? { index: Number(keep.dataset.historySegment), top: keep.getBoundingClientRect().top, before: direction < 0 } : null;
     onBeforeRead(); ignoreUntil.current = performance.now() + 500;
-    setStart(adjacentTimelineStart(messages, range, direction, limits.mounted, limits.pageBytes, 0, automatic));
+    setPlace({ view, start: adjacentTimelineStart(messages, range, direction, limits.mounted, limits.pageBytes, 0, automatic) });
   }
   const moveRef = useRef(move); moveRef.current = move;
   useLayoutEffect(() => {
@@ -6496,37 +6866,61 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
   }, []);
   return <div ref={root}>
     <UserMessageView msg={messages[0]} timeLabel={formatMsgTime(messages[0].ts)} search={search} isActiveSearchMatch={false} />
-    {process?.foldable && !search.trim() && <TurnProcessToggle process={process} expanded={!folded}
-      onToggle={() => setProcessOpen(value => !value)} />}
+    {process && hasRow && <TurnProcessToggle process={process} expanded={view === 'all'}
+      onToggle={() => setChosenOpen(!processOpen)} />}
     {folded && process ? <>
-      <AssistantMessageView msg={{ ...messages[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
-        isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
+      <AssistantMessageView msg={{ ...all[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
+        turnKey={`history-${turn.turn_id}`}
+        isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1], t))}
+fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(all[process.last].ts)} search={search} isActiveSearchMatch={false} />
     </> : messages.slice(range.start, range.end).map((msg, offset) => <div key={range.start + offset} data-history-segment={range.start + offset}>
       {msg.role === 'user'
         ? null
         : <AssistantMessageView msg={msg} isLast={false} busy={false} lastIdx={-1}
+            turnKey={`history-${turn.turn_id}`} pollGroups={polls}
             isLastInTurn={range.start + offset === messages.length - 1}
-            copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
+            copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1], t))}
+fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} toolRuns={toolRuns} stepsAway={view === 'words'} saidInTurn={process?.said} />}
     </div>)}
     <SessionTurnTail turn={turn} sessionId={sessionId} />
   </div>;
 }
 
+/** The one row a turn's work takes until it is opened. */
 function TurnProcessToggle({ process, expanded, onToggle }: {
   process: TurnProcess; expanded: boolean; onToggle: () => void;
 }) {
-  const t = useT();
+  const { t, lang } = useSettings();
+  const since = process.running ? process.startedAt : undefined;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (since == null) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [since]);
+  const steps = process.tools > 0 && t(process.tools === 1 ? 'chat.stepCount.one' : 'chat.stepCount.many', { n: process.tools });
+  const seconds = since == null ? 0 : Math.max(0, Math.floor((now - since) / 1000));
+  const time = seconds ? formatTurnTime(seconds * 1000, lang)
+    : !process.running && process.duration != null ? formatTurnTime(process.duration, lang) : undefined;
+  // With its answer below it, how it went is enough; the count is in the tip.
+  const label = process.foldable ? [time ? t('chat.processDoneIn', { duration: time }) : t('chat.processDone')]
+    : process.running ? [t('chat.processRunning'), time, steps]
+    : [t(process.stopped ? 'chat.processStopped' : 'chat.processSteps'), time, steps];
   return <button type="button" class="turn-process-toggle" aria-expanded={expanded} onClick={onToggle}>
-    <span class="turn-process-chevron" aria-hidden="true">{expanded ? '⌄' : '›'}</span>
-    <span>{t('chat.processSummary', { steps: process.steps, tools: process.tools })}</span>
-    {process.duration != null && <span class="turn-process-duration">{t('stats.duration', { duration: formatTurnDuration(process.duration) })}</span>}
+    <span class="turn-process-duration" title={t('chat.processSummary', { steps: process.steps, tools: process.tools })}>
+      {label.filter(Boolean).join(' · ')}
+    </span>
+    {process.failed > 0 && <span class="turn-process-failed">{t(
+      process.failed === 1 ? 'chat.stepsFailed.one' : 'chat.stepsFailed.many', { n: process.failed },
+    )}</span>}
+    <span class="turn-process-chevron"><ChevronDown /></span>
   </button>;
 }
 
 function AssistantMessageView({
   msg,
+  turnKey,
   isLast,
   busy,
   isLastInTurn,
@@ -6541,8 +6935,12 @@ function AssistantMessageView({
   search,
   isActiveSearchMatch,
   pollGroups,
+  toolRuns = NO_RUNS,
+  stepsAway = false,
+  saidInTurn = false,
 }: {
   msg: Message;
+  turnKey: string;
   isLast: boolean;
   busy: boolean;
   lastIdx: number;
@@ -6559,10 +6957,16 @@ function AssistantMessageView({
   search: string;
   isActiveSearchMatch: boolean;
   pollGroups?: PollGroups;
+  /** Steps drawn together under one line, across the messages around this one. */
+  toolRuns?: ToolRuns;
+  /** The steps are behind the turn's row. */
+  stepsAway?: boolean;
+  /** Whether anything was said in the turn, here or in an earlier message. */
+  saidInTurn?: boolean;
 }) {
   const t = useT();
   const text = messageText(msg);
-  const isError = hasChatErrorNotice(text);
+  const isError = msg.parts.some(part => part.kind === 'notice' && part.tone === 'error');
   const streaming = isLast && busy;
   const artifacts = isLastInTurn && !streaming ? recordedArtifacts(fileChanges, legacyArtifacts) : [];
   const filesNote = !isLastInTurn || streaming ? null
@@ -6571,7 +6975,7 @@ function AssistantMessageView({
       count: fileChanges.count, added: fileChanges.additions, removed: fileChanges.deletions, binary: fileChanges.binary,
     })
     : null;
-  const sources = isLastInTurn && !streaming && !isError && webSources
+  const sources = isLastInTurn && !streaming && webSources
     ? visibleWebSources(webSources, text)
     : [];
   // 三点 loading 覆盖整个回合：思考（无可见输出）和文本输出阶段都显示，
@@ -6594,7 +6998,15 @@ function AssistantMessageView({
 
   function handleCopy() {
     setCopyError(false);
-    if (!navigator.clipboard) { setCopyError(true); return; }
+    if (!navigator.clipboard) {
+      // Plain http from another device: no clipboard API, only the older copy.
+      void copyText().then(copyToClipboard).then(done => {
+        if (!done) { setCopyError(true); return; }
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      }).catch(() => setCopyError(true));
+      return;
+    }
     // ClipboardItem promises preserve Safari's user activation across disk reads.
     const text = copyText();
     const write = typeof ClipboardItem !== 'undefined' && navigator.clipboard.write
@@ -6606,7 +7018,22 @@ function AssistantMessageView({
     }).catch(() => setCopyError(true));
   }
 
-  const copyBtn = isLastInTurn && !isError && !streaming && msg.parts.length > 0 ? (
+  const groups = pollGroups ?? groupEmptyPolls(search.trim() ? [] : [msg]);
+  const isCard = useIsToolCard(sessionId);
+  // Never behind a row: a step waiting for the person, and a plugin card, which
+  // is content. A waiting poll may be represented by its first (completed) call.
+  const pinned = (tool: ToolRow) => {
+    const polls = groups.byFirst.get(tool);
+    return (polls ? polls[polls.length - 1] : tool).status === 'waiting_approval' || isCard(tool.name);
+  };
+  const renderedParts = renderAssistantParts(msg.parts, search, groups, sessionId, toolRuns, turnKey,
+    stepsAway, pinned);
+  // A turn can end in a segment that draws nothing itself: its steps are under
+  // an earlier run, or behind the turn's row with what was said above them. Keep
+  // the whole-turn copy action for what is on the page.
+  const groupedTail = isLastInTurn && (stepsAway ? saidInTurn : msg.parts.some(part => part.kind === 'tool'
+    && (groups.hidden.has(part.tool) || toolRuns.hidden.has(part.tool))));
+  const copyBtn = isLastInTurn && !streaming && (renderedParts.length > 0 || groupedTail) ? (
     <button
       class={'msg-copy-btn' + (copied ? ' copied' : '')}
       onClick={handleCopy}
@@ -6628,41 +7055,16 @@ function AssistantMessageView({
 
   const showTimestamp = Boolean(timeLabel) && shouldShowAssistantTimestamp(isLastInTurn, streaming, text, isError);
 
-  const groups = pollGroups ?? groupEmptyPolls(search.trim() ? [] : [msg]);
-  const onlyHiddenPolls = msg.parts.every(part => part.kind === 'tool'
-    ? groups.hidden.has(part.tool.id) : part.kind === 'text' && !part.text.trim());
+  const diagnostics = isLastInTurn && !streaming ? msg.retryDiagnostics : undefined;
   const recap = isLastInTurn && !streaming ? msg.recap : undefined;
-  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
+  // A turn with nothing to show yet has its status above the composer.
+  if (!renderedParts.length && !copyBtn && !showTimestamp && !filesNote && artifacts.length === 0
+    && !sources.length && !diagnostics?.length && !recap) return null;
 
   return (
     <div class={cls} ref={searchRef}>
       {copyError && <div role="alert">{t('copy.failed')}</div>}
-      {/* Error turns are pure injected text — render flat. */}
-      {isError ? (
-        <div class="error-message-content">
-          {highlightText(text, search)}
-          {streaming && (
-            <span class="waiting-dots" role="status" aria-label={t('chat.waiting')}>
-              <span class="waiting-dot" />
-              <span class="waiting-dot" />
-              <span class="waiting-dot" />
-            </span>
-          )}
-        </div>
-      ) : (
-        <>
-          {/* Segments in chronological order: text→tool→text→tool,
-              matching the TUI. Consecutive tools share one tool-list. */}
-          {renderAssistantParts(msg.parts, search, groups, sessionId)}
-          {streaming && (
-            <span class="waiting-dots assistant-waiting-dots" role="status" aria-label={t('chat.waiting')}>
-              <span class="waiting-dot" />
-              <span class="waiting-dot" />
-              <span class="waiting-dot" />
-            </span>
-          )}
-        </>
-      )}
+      {renderedParts}
       {sources.length > 0 && (
         <section class="web-sources" aria-label={t('chat.webSources')}>
           <div class="web-sources-heading">{t('chat.webSources')}</div>
@@ -6677,10 +7079,10 @@ function AssistantMessageView({
       {isLastInTurn && !streaming && artifacts.length > 0 && (
         <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} cwd={cwd} />
       )}
-      {!busy && msg.retryDiagnostics?.length ? (
+      {diagnostics?.length ? (
         <details class="provider-diagnostics">
           <summary>{t('chat.requestDiagnostics')}</summary>
-          <pre>{msg.retryDiagnostics.join('\n')}</pre>
+          <pre>{diagnostics.join('\n')}</pre>
         </details>
       ) : null}
       {(copyBtn || showTimestamp) && (
@@ -6700,48 +7102,46 @@ function AssistantMessageView({
   );
 }
 
-function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: PollGroups, sessionId: string | null): VNode[] {
+function renderAssistantParts(parts: MsgPart[], search: string, pollGroups: PollGroups, sessionId: string | null,
+  toolRuns: ToolRuns, turnKey: string, bare: boolean, pinned: (tool: ToolRow) => boolean): VNode[] {
   const out: VNode[] = [];
   let i = 0;
   while (i < parts.length) {
     const p = parts[i];
     if (p.kind === 'tool') {
       const groupKey = i;
-      const tools: ToolRow[] = [];
+      const runs: VNode[] = [];
+      const row = (tool: ToolRow) => (
+        <SessionToolCard key={tool.id} sessionId={sessionId} tool={tool}>
+          <ToolRowView tool={tool} polls={pollGroups.byFirst.get(tool)} sessionId={sessionId} search={search} />
+        </SessionToolCard>
+      );
       while (i < parts.length) {
         const q = parts[i];
         if (q.kind !== 'tool') break;
-        tools.push(q.tool);
         i++;
+        const tool = q.tool;
+        if (skippedStep(tool, pollGroups) || toolRuns.hidden.has(tool)) continue;
+        const run = toolRuns.byFirst.get(tool) ?? [tool];
+        const visible = bare ? run.filter(pinned) : run;
+        if (visible.length) runs.push(<ToolRun key={tool.id} tools={visible} bare={bare} pinned={pinned}
+          sessionId={sessionId} turnKey={turnKey} row={row} />);
       }
-      const visibleTools = tools.filter(tool => shouldShowToolRow(tool) && !pollGroups.hidden.has(tool.id));
-      if (visibleTools.length > 0) {
-        out.push(
-          <div class="tool-list" key={`tg-${groupKey}`}>
-            {visibleTools.map((tool) => (
-              <SessionToolCard key={tool.id} sessionId={sessionId} tool={tool}>
-                <ToolRowView tool={tool} polls={pollGroups.byFirstId.get(tool.id)} />
-              </SessionToolCard>
-            ))}
-          </div>,
-        );
-      }
+      if (runs.length) out.push(<div class="tool-list" key={JSON.stringify([sessionId, turnKey, groupKey])}>{runs}</div>);
     } else if (p.kind === 'notice') {
       out.push(
-        <div class="msg-notice" key={`nt-${i}`}>
+        <Notice class={p.tone === 'error' ? 'msg-notice error-message-content' : 'msg-notice'} tone={p.tone ?? 'info'} key={`nt-${i}`}>
           {highlightText(p.text, search)}
-        </div>,
+        </Notice>,
       );
       i++;
     } else if (p.kind === 'rate_limited') {
       out.push(
-        <div class="rate-limited-notice" key={`rl-${i}`}>
-          {highlightText(p.text, search)}
-        </div>,
+        <Notice tone="warning" class="rate-limited-notice" key={`rl-${i}`}>{highlightText(p.text, search)}</Notice>,
       );
       i++;
     } else {
-      if (p.text) out.push(<Markdown key={`tx-${i}`} content={p.text} search={search} sessionId={sessionId} />);
+      if (p.text.trim()) out.push(<Markdown key={`tx-${i}`} content={p.text} search={search} sessionId={sessionId} />);
       i++;
     }
   }
@@ -6805,10 +7205,11 @@ function UserMessageView({
   const [copied, setCopied] = useState(false);
 
   function handleCopy() {
-    navigator.clipboard.writeText(text).then(() => {
+    void copyToClipboard(text).then(done => {
+      if (!done) { showToast(t('code.copyFailed'), 'error'); return; }
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    }).catch(() => {});
+    });
   }
 
   const images = <MessageImages images={msg.images} />;
@@ -6896,115 +7297,16 @@ function UserMessageView({
   );
 }
 
-// Map a tool's wire name to a leading line-icon category (mirrors the inline
-// design: file / search / edit / terminal / globe / folder …).
-function toolCategory(name: string): string {
-  if (name.startsWith('mcp__')) return 'mcp';
-  switch (name) {
-    case 'read_file':
-    case 'read_symbol':
-    case 'list_symbols':
-    case 'file_dependencies':
-      return 'file';
-    case 'edit_file':
-    case 'write_file':
-    case 'create_file':
-    case 'search_replace':
-    case 'parallel_edit_files':
-      return 'edit';
-    case 'grep':
-    case 'glob':
-    case 'find_references':
-    case 'trace_callees':
-    case 'trace_callers':
-    case 'trace_chain':
-    case 'blast_radius':
-      return 'search';
-    case 'bash':
-      return 'terminal';
-    case 'web_fetch':
-    case 'web_search':
-      return 'globe';
-    case 'list_directory':
-    case 'change_dir':
-      return 'folder';
-    case 'use_skill':
-      return 'skill';
-    case 'todo':
-      return 'todo';
-    default:
-      return 'default';
-  }
-}
-
-const TOOL_ICON_PATHS: Record<string, VNode> = {
-  file: (
-    <>
-      <path d="M9 1.75H4.5A1.5 1.5 0 0 0 3 3.25v9.5a1.5 1.5 0 0 0 1.5 1.5h7a1.5 1.5 0 0 0 1.5-1.5V5.75L9 1.75Z" />
-      <path d="M9 1.75v4h4" />
-    </>
-  ),
-  edit: <path d="M11.4 2.6l2 2L6 12l-2.6.6L4 10l7.4-7.4Z" />,
-  search: (
-    <>
-      <circle cx="7" cy="7" r="4.25" />
-      <path d="M10.2 10.2 14 14" />
-    </>
-  ),
-  terminal: (
-    <>
-      <rect x="2" y="3" width="12" height="10" rx="1.5" />
-      <path d="M4.5 6.5 7 8.5 4.5 10.5" />
-      <path d="M8.5 10.5h3" />
-    </>
-  ),
-  globe: (
-    <>
-      <circle cx="8" cy="8" r="6" />
-      <path d="M2 8h12" />
-      <path d="M8 2c2.2 2.2 2.2 9.8 0 12-2.2-2.2-2.2-9.8 0-12Z" />
-    </>
-  ),
-  folder: (
-    <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.5l1.3 1.6h5.2A1.5 1.5 0 0 1 14 6.1v5.9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5Z" />
-  ),
-  skill: <path d="M9 1.5 3.5 9H7.5L7 14.5 12.5 7H8.5L9 1.5Z" />,
-  todo: (
-    <>
-      <path d="M6.5 4.5H13M6.5 8H13M6.5 11.5H13" />
-      <path d="M2.5 4.4l.8.8 1.5-1.7" />
-      <circle cx="3.3" cy="8" r="0.5" fill="currentColor" stroke="none" />
-      <circle cx="3.3" cy="11.5" r="0.5" fill="currentColor" stroke="none" />
-    </>
-  ),
-  mcp: (
-    <>
-      <rect x="3" y="3" width="4.5" height="4.5" rx="1" />
-      <rect x="8.5" y="8.5" width="4.5" height="4.5" rx="1" />
-      <path d="M7.5 5.25h2A1.5 1.5 0 0 1 11 6.75v1.75" />
-    </>
-  ),
-  default: <circle cx="8" cy="8" r="2.5" />,
+/** Everyday steps say what they do; every other tool keeps its own name. */
+const STEP_LABELS: Record<string, MsgKey | undefined> = {
+  read_file: 'step.read', read_symbol: 'step.read', list_symbols: 'step.read',
+  grep: 'step.search', glob: 'step.search', find_references: 'step.search',
+  edit_file: 'step.edit', search_replace: 'step.edit', parallel_edit_files: 'step.edit', apply_patch: 'step.edit',
+  write_file: 'step.write', create_file: 'step.write',
+  bash: 'step.run', powershell: 'step.run',
+  web_fetch: 'step.fetch', web_search: 'step.webSearch',
+  list_directory: 'step.list',
 };
-
-function ToolTypeIcon({ name }: { name: string }) {
-  return (
-    <svg
-      class="tool-type-icon"
-      width="14"
-      height="14"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.4"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      aria-hidden="true"
-    >
-      {TOOL_ICON_PATHS[toolCategory(name)] ?? TOOL_ICON_PATHS.default}
-    </svg>
-  );
-}
 
 // Status glyph: a check when done, a cross on error, otherwise a spinner that
 // animates while the call is pending / awaiting approval.
@@ -7038,12 +7340,27 @@ function ToolStatusIcon({ cls }: { cls: string }) {
   );
 }
 
-function shouldShowToolRow(tool: ToolRow): boolean {
-  return !isTodoTool(tool.name) || tool.status === 'error' || tool.status === 'incomplete';
+/** The line above the composer names the work: the command itself, else the kind of step. */
+function runningLabel(tool: ToolRow, t: ReturnType<typeof useT>): string {
+  const label = STEP_LABELS[tool.name];
+  const detail = tool.detail ?? formatToolDetail(tool.name, tool.args);
+  if (label === 'step.run' && detail) return t('chat.runningTool', { name: abbreviateArgs(detail.split('\n')[0]) });
+  return label ? t('chat.runningStep', { step: t(label) }) : t('chat.runningTool', { name: displayToolName(tool.name) });
 }
 
-function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow[] }) {
+/** Not a step of its own: a plan shown by the composer, or a poll drawn by another row. */
+function skippedStep(tool: ToolRow, polls: PollGroups): boolean {
+  return !shouldShowToolRow(tool) || polls.hidden.has(tool);
+}
+
+function ToolRowView({ tool: original, polls, sessionId, search }: {
+  tool: ToolRow; polls?: ToolRow[]; sessionId: string | null; search: string;
+}) {
   const t = useT();
+  const stepName = (name: string) => {
+    const label = STEP_LABELS[name];
+    return label ? t(label) : displayToolName(name);
+  };
   const calls = polls ?? [original];
   const tool = calls[calls.length - 1];
   const background = backgroundPresentation(tool);
@@ -7077,7 +7394,7 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
       <button type="button" class="tool-header" aria-expanded={expanded} onClick={() => setExpanded((e) => !e)}>
         <ToolTypeIcon name={tool.name} />
         <span class="tool-name" title={tool.intent || undefined}>
-          {background?.title ? t(background.title) : tool.intent ?? displayToolName(tool.name)}
+          {background?.title ? t(background.title) : tool.intent ?? stepName(tool.name)}
         </span>
         <span class="tool-name-secondary">
           {abbreviateArgs(
@@ -7085,7 +7402,7 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
               // With a reason as the heading the row must still say what it acted
               // on: the TUI puts the call itself on the line beneath the reason.
               ?? (tool.intent
-                ? `${displayToolName(tool.name)} ${tool.detail ?? formatToolDetail(tool.name, tool.args)}`.trim()
+                ? `${stepName(tool.name)} ${tool.detail ?? formatToolDetail(tool.name, tool.args)}`.trim()
                 : tool.detail ?? formatToolDetail(tool.name, tool.args)),
           )}
         </span>
@@ -7105,7 +7422,7 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
           </span>
         )}
         {hasDetail && (
-          <span class={'tool-chevron' + (expanded ? ' expanded' : '')}>▾</span>
+          <span class={'tool-chevron' + (expanded ? ' expanded' : '')}><ChevronDown /></span>
         )}
       </button>
       {tool.status === 'pending' && tool.progress && (
@@ -7118,13 +7435,17 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
             call.args && (
               <div key={`${call.id}-args`} class="tool-body-row">
                 <div class="tool-body-row-label">{t('tool.args')}</div>
-                <div class="tool-body-row-content">{call.args}</div>
+                <div class="tool-body-row-content">{call.name === 'bash' && formatToolDetail(call.name, call.args) || call.args}</div>
               </div>
             ),
             call.output && (
               <div key={`${call.id}-output`} class="tool-body-row">
-                <div class="tool-body-row-label">{t('tool.output')}</div>
-                <div class="tool-body-row-content">{call.output}</div>
+                <div class="tool-body-row-label">{t(call.outputIsSummary ? 'tool.outputSummary' : 'tool.output')}</div>
+                <div class="tool-body-row-content">
+                  {call.status === 'done' && !call.outputIsSummary && call.name.startsWith('subagent_')
+                    ? <Markdown content={call.output} sessionId={sessionId} search={search} />
+                    : call.output}
+                </div>
               </div>
             ),
             Boolean(call.images?.length) && (
@@ -7141,8 +7462,9 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
 }
 
 // Tick only this small readout, never the entire transcript.
-function ConversationActivity({ label, compression, hint }: {
+function ConversationActivity({ label, detail, compression, hint }: {
   label: string;
+  detail?: string;
   hint?: string;
   compression: { since: number; utilization?: number } | null;
 }) {
@@ -7157,7 +7479,9 @@ function ConversationActivity({ label, compression, hint }: {
   }, [since]);
   const seconds = compression ? Math.max(0, Math.floor((now - compression.since) / 1000)) : 0;
   return <><div class="conversation-activity">
-    <span role="status">{label}</span>
+    <WorkingMark />
+    <span class="conversation-activity-label" role="status">{label}</span>
+    {detail && <span class="conversation-activity-detail" title={detail}>{detail}</span>}
     {compression?.utilization != null && <span>{t('context.pressure', { percent: Math.round(compression.utilization * 100) })}</span>}
     {compression && <span role="timer">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>}
   </div>

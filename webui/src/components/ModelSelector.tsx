@@ -1,3 +1,4 @@
+import { CheckIcon, ChevronDown } from './icons';
 import { relayPage } from '../lib/transport';
 import { ModelCardDialog } from './ModelCardDialog';
 import { useState, useEffect, useLayoutEffect, useRef } from 'preact/hooks';
@@ -88,7 +89,7 @@ export function ModelSelector({
       const visibleLeft = viewport?.offsetLeft ?? 0;
       const visibleWidth = viewport?.width ?? window.innerWidth;
       const width = Math.max(0, Math.min(effortOpen ? 280 : 350, visibleWidth - 24));
-      const left = Math.max(visibleLeft + 12, Math.min(rect.left + rect.width / 2 - width / 2, visibleLeft + visibleWidth - width - 12));
+      const left = Math.max(visibleLeft + 12, Math.min(rect.right - width, visibleLeft + visibleWidth - width - 12));
       const above = Math.max(0, rect.top - visibleTop - 20);
       const below = Math.max(0, visibleBottom - rect.bottom - 20);
       const base = {position: 'fixed' as const, left: `${left}px`, right: 'auto', width: `${width}px`};
@@ -223,14 +224,16 @@ export function ModelSelector({
           onPointerUp={toolbarHold.onPointerUp}
           onPointerCancel={toolbarHold.onPointerCancel}
           onClick={() => {
-            if (open || effortOpen) { setOpen(false); setEffortOpen(false); }
+            // With no effort to set, the card only names the model: a click asks for the list.
+            if (effortOpen && !current?.effort_applicable) { setEffortOpen(false); setOpen(true); }
+            else if (open || effortOpen) { setOpen(false); setEffortOpen(false); }
             else if (current?.effort_applicable) setEffortOpen(true);
             else setOpen(true);
           }} type="button">
           <span class="model-selector-label">{current ? current.model : t('model.label')}{currentTurn && <span class="model-next-turn-badge"> · {t('model.nextTurn')}</span>}</span>
           {current && isDup(current.model) && <span class="model-selector-provider">{providerLabel(current)}</span>}
           {current?.effort_applicable && effort !== null && <span class="model-effort-summary">{effortLabel(effort)}</span>}
-          <span class="model-selector-chevron" aria-hidden="true">▾</span>
+          <span class="model-selector-chevron"><ChevronDown /></span>
         </button>
         {effortOpen && current && (
           <div class="model-dropdown model-effort-panel" style={popupStyle}>
@@ -281,9 +284,11 @@ export function ModelSelector({
                 title={m.provider}
                 onClick={() => { onChange(m.provider); setOpen(false); setEffortOpen(true); }}
               >
-                <span class="model-item-model">{m.model}</span>
-                {m.provider === current?.provider && m.model === current?.model && <span class="model-choice-check" aria-hidden="true">✓</span>}
-                {isDup(m.model) && <span class="model-item-provider">{providerLabel(m)}</span>}
+                <span class="menu-item-text">
+                  <span class="model-item-model">{m.model}</span>
+                  {isDup(m.model) && <span class="mode-item-desc">{providerLabel(m)}</span>}
+                </span>
+                {m.provider === current?.provider && m.model === current?.model && <span class="menu-item-check model-choice-check"><CheckIcon size={16} /></span>}
               </button><button type="button" class="model-card-info" aria-label={`${t('cards.open')}: ${m.model}`} title={t('cards.open')} onClick={() => { setCardModel(m); setOpen(false); }}>{m.model_card_status === 'no_public_data' ? t('cards.noPublicBadge') : 'ⓘ'}</button></div>
             ))}
           </div>

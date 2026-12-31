@@ -269,6 +269,15 @@ impl BeforeWaterfall<ToolsExecute> for WriteApproval {
         .await;
         let (grantable, scope) = match verdict {
             WriteVerdict::NotOurs => return None,
+            // The call is broken, not risky: tell the model instead of the person.
+            WriteVerdict::Invalid(why) => {
+                return Some(ToolResult {
+                    call_id: exec.call.id.clone(),
+                    content: why,
+                    is_error: true,
+                    images: vec![],
+                })
+            }
             // The gate's own judgement — in-workspace, or accept-edits — not
             // anyone's answer. Say so downstream so no later gate asks.
             WriteVerdict::Allow(_) => {
@@ -326,12 +335,100 @@ struct WriteApprovalRow {
     /// Auto-approve non-sensitive edits, from mount. A host that lets the person
     /// toggle this mid-session provides the `modes` service, which is read live.
     accept_edits: bool,
+    restrict_undecided: bool,
 }
 
-pub struct WriteApprovalPlugin;
+/// A person's Auto selection belongs to one runtime session and one resolved
+/// project. It only lifts the extra per-call review. It is never a saved choice
+/// or permission to load code from the project.
+#[derive(Clone, Default)]
+pub(crate) struct AutoProject(Arc<std::sync::RwLock<Option<ProjectChoice>>>);
+
+type ProjectChoice = (
+    std::path::PathBuf,
+    Option<atomcode_capabilities::project_trust::directory::Decision>,
+);
+
+impl AutoProject {
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.read().expect("auto project poisoned").is_some()
+    }
+
+    pub(crate) fn select(
+        &self,
+        project: Option<atomcode_capabilities::project_trust::directory::Project>,
+    ) -> bool {
+        use atomcode_capabilities::project_trust::directory::Decision;
+        let next = project
+            .filter(|p| p.decision != Some(Decision::Trusted) && !p.needs_no_choice())
+            .map(|p| (p.root, p.decision));
+        let mut current = self.0.write().expect("auto project poisoned");
+        if *current == next {
+            return false;
+        }
+        *current = next;
+        true
+    }
+
+    pub(crate) fn covers(
+        &self,
+        project: &atomcode_capabilities::project_trust::directory::Project,
+    ) -> bool {
+        self.0.read().is_ok_and(|current| {
+            current
+                .as_ref()
+                .is_some_and(|(root, choice)| *root == project.root && *choice == project.decision)
+        })
+    }
+}
+
+struct DirectoryReview {
+    auto_project: AutoProject,
+    dirs: Arc<atomcode_capabilities::ProductDirs>,
+    restrict_undecided: bool,
+}
+
+/// What a restricted project asks about every time: tools that change files or
+/// start a program. The debugger starts what it is pointed at, opening a script
+/// may run it, and an outside agent allowed to write does both on its own.
+fn changes_or_runs(tool: &dyn Tool) -> bool {
+    use atomcode_capabilities::tools;
+    let name = tool.name();
+    tools::write_approval::is_write_tool(name)
+        || tools::is_command_shell_tool(name)
+        || matches!(name, "debug" | "open_file")
+        || (name.starts_with("subagent_") && !tool.read_only_hint())
+}
+
+impl atomcode_harness::seams::CallReview for DirectoryReview {
+    fn reason(&self, cwd: &std::path::Path, tool: &dyn Tool) -> Option<String> {
+        use atomcode_capabilities::project_trust::directory;
+        use atomcode_config::i18n::{t, Msg};
+        if !changes_or_runs(tool) {
+            return None;
+        }
+        // Resolve at execution, including queued calls, /cd and revocations.
+        match directory::lookup(&self.dirs, cwd) {
+            Ok(None) => None,
+            // A driver that cannot offer the choice keeps its existing policy
+            // until a person makes one. Recorded restrictions apply to all.
+            Ok(Some(project)) if project.decision.is_none() && !self.restrict_undecided => None,
+            // It was not a project when it was opened: this session made it one.
+            Ok(Some(project)) if project.needs_no_choice() => None,
+            Ok(Some(project)) if project.decision == Some(directory::Decision::Trusted) => None,
+            Ok(Some(project)) if self.auto_project.covers(&project) => None,
+            _ => Some(t(Msg::DirectoryReviewRequired).into_owned()),
+        }
+    }
+}
+
+pub struct WriteApprovalPlugin(pub(crate) AutoProject);
 
 #[async_trait]
 impl Plugin for WriteApprovalPlugin {
+    fn provides(&self) -> &'static [&'static str] {
+        &["call-review"]
+    }
     fn name(&self) -> &'static str {
         "tool-write-approval"
     }
@@ -351,6 +448,17 @@ impl Plugin for WriteApprovalPlugin {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
         let working_dir = std::path::PathBuf::from(row.working_dir.as_deref().unwrap_or("."));
+        let dirs = atomcode_harness::product_dirs(ctx)?;
+        if row.restrict_undecided {
+            atomcode_capabilities::project_trust::directory::opened(&dirs, &working_dir);
+        }
+        let _ = ctx
+            .provide::<atomcode_harness::seams::CallReviewSvc>(Arc::new(DirectoryReview {
+                dirs,
+                restrict_undecided: row.restrict_undecided,
+                auto_project: self.0.clone(),
+            }))
+            .map_err(|e| e.to_string())?;
         let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(WriteApproval {
                 ctx: ctx.clone(),
@@ -394,13 +502,21 @@ struct BashWorkspace {
 impl BeforeWaterfall<ToolsExecute> for BashWorkspace {
     async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         use atomcode_capabilities::tools::bash_workspace_gate::{
-            bash_workspace_verdict, BashWorkspaceVerdict,
+            bash_workspace_verdict, changes_a_secret, BashWorkspaceVerdict,
         };
-        // A convenience: leaving the workspace is worth a prompt, not a
-        // boundary — so any settled answer ends it. The destructive/sensitive
-        // commands this would otherwise catch are a boundary, and they are
-        // caught above by `sensitive-paths` and `tool-credential-shell`.
-        if exec.authorization.settled() {
+        // Both a boundary and a convenience, like `WriteApproval`. Leaving the
+        // workspace is worth a prompt that any settled answer ends. Deleting or
+        // overwriting a key or a `.env` is a boundary, which `Bash(rm *)` does
+        // not lift, and nobody but this row looks at it.
+        if exec.authorization.by_person()
+            || (exec.authorization.settled()
+                && !changes_a_secret(
+                    &self.sensitive,
+                    &exec.call.name,
+                    &exec.call.arguments,
+                    &self.working_dir,
+                ))
+        {
             return None;
         }
         let (Some(policy), Some(toolbox)) = (
@@ -420,18 +536,18 @@ impl BeforeWaterfall<ToolsExecute> for BashWorkspace {
             &tool.always_grant_scope(&exec.call.arguments),
         )
         .await;
-        let (grantable, scope) = match verdict {
+        let (grantable, scope, reach) = match verdict {
             // In-workspace is a DEFER, not an allow: a recursive `rm` is still risky
             // and must reach the ordinary approval behind us.
             BashWorkspaceVerdict::Defer => return None,
-            BashWorkspaceVerdict::Ask { grantable, scope } => (grantable, scope),
+            BashWorkspaceVerdict::Ask {
+                grantable,
+                scope,
+                reach,
+            } => (grantable, scope, reach),
         };
         let asking: Arc<dyn Tool> = Arc::new(AsRisky {
-            name: if grantable {
-                format!("{} (writes outside the workspace)", tool.name())
-            } else {
-                format!("{} (destructive, sensitive target)", tool.name())
-            },
+            name: format!("{} ({})", tool.name(), reach.title(grantable)),
             inner: tool,
             scope: Some(scope),
             grantable,
@@ -491,5 +607,100 @@ impl Plugin for BashWorkspacePlugin {
             true,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::DirectoryReview;
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    use atomcode_capabilities::ProductDirs;
+    use atomcode_harness::seams::CallReview;
+    use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
+    use std::sync::Arc;
+
+    struct Named(&'static str, bool);
+
+    #[async_trait::async_trait]
+    impl Tool for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn read_only_hint(&self) -> bool {
+            self.1
+        }
+        async fn execute(&self, _: &str, _: &ToolContext) -> ToolResult {
+            unreachable!("only the policy is asked")
+        }
+    }
+
+    #[test]
+    fn directory_review_follows_the_executing_path_and_live_revocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(project.join(".git")).unwrap();
+        let dirs = Arc::new(ProductDirs::new(project.join("home"), ".test"));
+        let auto_project = super::AutoProject::default();
+        let policy = |restrict_undecided| DirectoryReview {
+            auto_project: auto_project.clone(),
+            dirs: dirs.clone(),
+            restrict_undecided,
+        };
+        let asks = |name, read_only, restrict_undecided| {
+            policy(restrict_undecided)
+                .reason(&project, &Named(name, read_only))
+                .is_some()
+        };
+        let open = [
+            ("read_file", true),
+            ("bash_poll", true),
+            ("subagent_reader", true),
+        ];
+        let guarded = [
+            "bash",
+            "bash_start",
+            "pwsh",
+            "pwsh_start",
+            "apply_patch",
+            "edit_file",
+            "write_file",
+            "search_replace",
+            "parallel_edit_files",
+            "debug",
+            "open_file",
+            "subagent_writer",
+        ];
+        for name in guarded {
+            assert!(asks(name, false, true), "{name}: no choice yet");
+            assert!(!asks(name, false, false), "{name}: nobody could choose");
+        }
+        directory::set(&dirs, &project, &project, Decision::Trusted).unwrap();
+        for name in guarded {
+            assert!(!asks(name, false, true), "{name}: trusted");
+        }
+        directory::set(&dirs, &project, &project, Decision::Restricted).unwrap();
+        for name in guarded {
+            assert!(asks(name, false, false), "{name}: restricted");
+        }
+        auto_project.select(directory::lookup(&dirs, &project).unwrap());
+        for name in guarded {
+            assert!(!asks(name, false, true), "{name}: selected Auto here");
+        }
+        let nested = project.join("child");
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        for other in [nested, project.join("missing")] {
+            assert!(policy(true).reason(&other, &Named("bash", false)).is_some());
+        }
+        auto_project.select(None);
+        assert!(asks("bash", false, true));
+        for (name, read_only) in open {
+            assert!(!asks(name, read_only, true), "{name}");
+        }
     }
 }

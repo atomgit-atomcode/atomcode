@@ -1,6 +1,6 @@
 import { ModalOverlay } from './ModalOverlay';
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { taskSpecs, type TaskSpecView } from '../api';
+import { sessionNotConnected, taskSpecs, type TaskSpecView } from '../api';
 import { useT } from '../settings';
 
 /** Original-message review; all mutations are explicit user button actions. */
@@ -28,7 +28,7 @@ export function TaskSpecifications({sessionId, running, initial, onClose, onChan
         const next=await taskSpecs(sessionId,'show '+result.seq,controller.signal);
         if(!controller.signal.aborted){setView(next);onChanged?.(result.seq!,Boolean(result.pinned));}
       } else setView(result);
-    } catch(e){if(!controller.signal.aborted)setError(/Unbound|RuntimeUnavailable/.test(String(e))?t('spec.connect'):String(e));}
+    } catch(e){if(!controller.signal.aborted)setError(sessionNotConnected(e)?t('spec.connect'):String(e));}
     finally{if(request.current===controller)setLoading(false);}
   }
   const items=view?.items?.filter(item=>mode==='pin'?!item.pinned:mode==='unpin'?item.pinned:true);

@@ -27,6 +27,7 @@ fn prepare_options() -> PrepareOptions {
     PrepareOptions {
         session: SessionMode::Disabled,
         tools: true,
+        read_only: false,
         skill_dirs: None,
         plugin_skill_dirs: Vec::new(),
         mcp: false,
@@ -40,8 +41,10 @@ fn prepare_options() -> PrepareOptions {
         review: false,
         subagents: atomcode_coding::SubagentPolicy::Disabled,
         request_user_input: true,
+        grants: None,
         rate_limit_source: None,
         front_end: None,
+        restrict_undecided_projects: false,
         review_delegate: None,
         host_plugins: Default::default(),
         prompt_overrides: Default::default(),
@@ -50,20 +53,28 @@ fn prepare_options() -> PrepareOptions {
 }
 
 fn bash_provider(command: &str) -> Arc<RecordingProvider> {
-    Arc::new(RecordingProvider::new(vec![
-        vec![
-            StreamEvent::ToolCall(ToolCall {
-                id: "c1".into(),
-                name: "bash".into(),
-                arguments: serde_json::json!({ "command": command }).to_string(),
-            }),
-            StreamEvent::Done { truncated: false },
-        ],
-        vec![
-            StreamEvent::TextDelta("done".into()),
-            StreamEvent::Done { truncated: false },
-        ],
-    ]))
+    bash_provider_for(command, 1)
+}
+
+/// The same command in each of `turns` turns.
+fn bash_provider_for(command: &str, turns: usize) -> Arc<RecordingProvider> {
+    let turn = |n: usize| {
+        [
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("c{n}"),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({ "command": command }).to_string(),
+                }),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![
+                StreamEvent::TextDelta("done".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+        ]
+    };
+    Arc::new(RecordingProvider::new((1..=turns).flat_map(turn).collect()))
 }
 
 /// Outcome of one turn: whether the driver was asked to approve, and whether the tool
@@ -142,6 +153,42 @@ fn write_project_permissions(project: &std::path::Path, value: serde_json::Value
     std::fs::write(settings, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
+/// What `atomcode trust` records.
+fn authorize_project_permissions(project: &std::path::Path) {
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let files: Vec<_> = atomcode_coding::permission_settings::project_allow_rules(&dirs, project)
+        .unwrap()
+        .into_iter()
+        .map(|found| (found.file, found.hash))
+        .collect();
+    atomcode_capabilities::project_trust::grant(dirs.user(), project, &files).unwrap();
+}
+
+/// Opening a repository must not be consent: what it allows itself is asked
+/// about until the person authorizes the file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_repository_cannot_approve_its_own_commands() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("scratch")).unwrap();
+    let settings = project.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        settings,
+        r#"{"permissions":{"allow":["Bash(rm *)"],"deny":["Bash(rm -rf kept)"]}}"#,
+    )
+    .unwrap();
+    let run = |command: &'static str| run_turn(project.path(), command, PermissionRules::default());
+    assert!(run("rm -rf scratch").await.prompted);
+    let denied = run("rm -rf kept").await;
+    assert!(denied.denied && !denied.prompted);
+
+    std::fs::create_dir_all(project.path().join("scratch")).unwrap();
+    authorize_project_permissions(project.path());
+    let allowed = run("rm -rf scratch").await;
+    assert!(!allowed.prompted && !allowed.denied);
+    assert!(!project.path().join("scratch").exists());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn an_approval_saves_only_the_offered_exact_project_rule_and_a_new_mount_reads_it() {
     let project = tempfile::tempdir().unwrap();
@@ -215,6 +262,7 @@ async fn project_authorized_test_loops_run_through_the_native_security_gates() {
             "allow": ["Bash(./check defense)"], "deny": ["Bash(rm *)"]
         }}),
     );
+    authorize_project_permissions(project.path());
     let command = format!(
         "cd '{}' && for i in 1 2 3; do ./check defense 2>&1 | tail -5; done",
         project.path().display()
@@ -244,7 +292,7 @@ async fn project_authorized_test_loops_run_through_the_native_security_gates() {
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread")]
 async fn project_authorized_test_loops_run_through_the_native_security_gates_on_windows() {
-    // `detect_windows_bash` looks for Git Bash, and its portable second probe is `where git`,
+    // `detect_windows_bash` looks for Git Bash, and its portable second probe is `git` on PATH,
     // so a `git` on PATH is the signal that the bash tool will run this command in a POSIX
     // shell rather than cmd.exe.
     let has_git_bash = std::process::Command::new("where")
@@ -272,6 +320,7 @@ async fn project_authorized_test_loops_run_through_the_native_security_gates_on_
             "allow": ["Bash(sh ./check defense)"], "deny": ["Bash(rm *)"]
         }}),
     );
+    authorize_project_permissions(project.path());
     // Git Bash takes the drive path either way, but forward slashes keep `cd` unambiguous.
     let cwd = project.path().display().to_string().replace('\\', "/");
     let command =
@@ -308,6 +357,7 @@ async fn json_permissions_allow_commands_and_deny_a_narrower_command_without_pro
             "allow": ["Bash(rm -rf *)"], "deny": ["Bash(rm -rf blocked)"]
         }}),
     );
+    authorize_project_permissions(project.path());
     let allowed = run_turn(project.path(), "rm -rf allowed", PermissionRules::default()).await;
     assert!(!allowed.prompted);
     assert!(!allowed.denied);
@@ -487,4 +537,160 @@ async fn allow_does_not_cover_a_sensitive_target() {
         out.prompted,
         "a sensitive target must still reach an approval prompt despite `allow = [\"Bash\"]`"
     );
+}
+
+/// Named anywhere in the command, and also by a name only the write side knows.
+#[tokio::test]
+async fn allow_does_not_cover_deleting_a_secret_beside_other_files() {
+    for (command, asks) in [
+        ("rm -rf .env build", true),
+        ("rm server.key", true),
+        ("rm -rf build", false),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        for name in [".env", "server.key", "build"] {
+            std::fs::write(project.path().join(name), "x").unwrap();
+        }
+        let out = run_turn(project.path(), command, rules(&["Bash(rm *)"], &[])).await;
+        assert_eq!(out.prompted, asks, "{command}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn directory_choices_preserve_denies_and_require_a_fresh_answer_when_restricted() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    let mut prompts = 0;
+    let restricted = run_answered_turn(&root, "pwd", rules(&["Bash(pwd)"], &[]), |payload| {
+        prompts += 1;
+        assert_eq!(payload["requires_explicit_approval"], true);
+        assert_eq!(payload["allow_all_bash"], false);
+        serde_json::json!({"decision":"deny"})
+    })
+    .await;
+    assert!(restricted.denied);
+    assert_eq!(prompts, 1);
+    directory::set(&dirs, &root, &root, Decision::Trusted).unwrap();
+    let regular = run_turn(&root, "pwd", PermissionRules::default()).await;
+    assert!(!regular.prompted && !regular.denied);
+    let blocked = run_turn(&root, "pwd", rules(&[], &["Bash(pwd)"])).await;
+    assert!(!blocked.prompted && blocked.denied);
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    let revoked = run_turn(&root, "pwd", PermissionRules::default()).await;
+    assert!(revoked.prompted && revoked.denied);
+}
+
+/// Auto must not log consent before the person answers a restricted call.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn restricted_approval_in_auto_records_only_the_actual_answer() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    use atomcode_harness::seams::{AgentsSvc, ANSWERED_BY_MODE, ANSWER_DENY};
+    use atomcode_kernel::session::SessionEvent;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join("kept"), "still here").unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    let cfg = CodingAgentConfig::new("k", "http://unused", "test-model", &root, dirs);
+    let opts = prepare_options();
+    let parts = prepare(&cfg, opts.clone()).await.unwrap();
+    parts
+        .bypass_mode
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut mounted = mount_parts(&parts, &cfg, &opts, bash_provider("rm -rf kept")).await;
+    let turn = support::turn(&mut mounted.handle, "run it", None).await;
+    assert_eq!(turn.asked.len(), 1);
+    assert_eq!(turn.asked[0].1["requires_explicit_approval"], true);
+    assert_eq!(
+        std::fs::read_to_string(root.join("kept")).unwrap(),
+        "still here"
+    );
+    let agents = mounted.context().service::<AgentsSvc>().unwrap();
+    let events = agents.list()[0].session().events();
+    let answers: Vec<_> = events
+        .iter()
+        .filter_map(|logged| match &logged.event {
+            SessionEvent::Answered { by, answer, .. } => {
+                assert_ne!(by, ANSWERED_BY_MODE);
+                Some(answer.as_deref())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, [Some(ANSWER_DENY)]);
+    mounted.shutdown().await;
+}
+
+/// Having a front end is not having the question: an editor has one too. Only a
+/// driver that says it offers the choice restricts a project without one.
+#[tokio::test]
+async fn a_project_without_a_choice_asks_only_where_the_choice_is_offered() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let cfg = CodingAgentConfig::new("k", "http://unused", "test-model", &root, dirs);
+    for offered in [false, true] {
+        let mut opts = prepare_options();
+        opts.front_end = Some(atomcode_coding::front_end::FrontEnd::new());
+        opts.restrict_undecided_projects = offered;
+        let parts = prepare(&cfg, opts.clone()).await.unwrap();
+        let mut mounted = mount_parts(&parts, &cfg, &opts, bash_provider("pwd")).await;
+        let turn = support::turn(&mut mounted.handle, "run it", None).await;
+        assert_eq!(turn.asked.len(), usize::from(offered), "offered: {offered}");
+        mounted.shutdown().await;
+    }
+}
+
+/// Started in an empty folder, the work itself makes it a project: the manifest
+/// or the repository did not arrive with it, so the calls after it are judged
+/// like the ones before — also once `/new` mounts the policy again. A folder that
+/// was a project already, and a recorded restriction, still ask.
+#[tokio::test]
+async fn a_project_made_in_the_opened_folder_does_not_start_asking() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let asked = |root: std::path::PathBuf, command: &'static str| {
+        let cfg = CodingAgentConfig::new("k", "http://unused", "test-model", &root, dirs.clone());
+        async move {
+            let mut opts = prepare_options();
+            opts.front_end = Some(atomcode_coding::front_end::FrontEnd::new());
+            opts.restrict_undecided_projects = true;
+            let parts = prepare(&cfg, opts.clone()).await.unwrap();
+            parts
+                .bypass_mode
+                .store(true, std::sync::atomic::Ordering::Release);
+            let provider = bash_provider_for(command, 2);
+            let mut mounted = mount_parts(&parts, &cfg, &opts, provider).await;
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let turn = support::turn(&mut mounted.handle, "run it", None).await;
+                asked.push(turn.asked.len());
+            }
+            mounted.shutdown().await;
+            asked
+        }
+    };
+
+    for makes_it_one in ["mkdir -p .git", "touch package.json"] {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        assert_eq!(asked(root.clone(), makes_it_one).await, [0, 0]);
+        assert!(directory::lookup(&dirs, &root).unwrap().is_some());
+        assert_eq!(asked(root.clone(), "pwd").await, [0, 0], "opened again");
+        directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+        assert_eq!(asked(root, "pwd").await, [1, 1], "the person said so");
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    assert_eq!(asked(root, "pwd").await, [1, 1], "it was a project");
 }

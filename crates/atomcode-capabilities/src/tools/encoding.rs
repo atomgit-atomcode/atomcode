@@ -15,9 +15,53 @@
 /// binary file with one of these would already have tripped the read tool's binary
 /// sniff, so this gate just avoids feeding genuine binary blobs to the decoder.
 pub(crate) const GBK_CANDIDATE_EXTENSIONS: &[&str] = &[
-    "txt", "md", "markdown", "csv", "tsv", "log", "sql", "ini", "conf", "cfg", "toml", "yaml",
-    "yml", "html", "htm", "xml", "json", "js", "ts", "css", "py", "rb", "go", "rs", "c", "h",
-    "cpp", "hpp", "java", "kt", "sh", "bat", "ps1",
+    "txt",
+    "md",
+    "markdown",
+    "csv",
+    "tsv",
+    "log",
+    "sql",
+    "ini",
+    "conf",
+    "cfg",
+    "toml",
+    "yaml",
+    "yml",
+    "html",
+    "htm",
+    "xml",
+    "json",
+    "js",
+    "ts",
+    "css",
+    "py",
+    "rb",
+    "go",
+    "rs",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "java",
+    "kt",
+    "sh",
+    "bat",
+    "ps1",
+    "cc",
+    "cxx",
+    "hh",
+    "hxx",
+    "cs",
+    "php",
+    "jsx",
+    "tsx",
+    "vue",
+    "lua",
+    "kts",
+    "gradle",
+    "properties",
+    "cmake",
 ];
 
 pub(crate) fn has_text_extension(path: &std::path::Path) -> bool {
@@ -31,10 +75,14 @@ pub(crate) fn has_text_extension(path: &std::path::Path) -> bool {
 }
 
 /// Attempt to decode a file that failed UTF-8 validation, for DISPLAY (read_file).
-/// Tries GB18030 (superset of GBK/GB2312) only, and only for text-ish extensions —
+/// UTF-16 is taken by its mark, whatever the file is called. Beyond that it tries GB18030
+/// (superset of GBK/GB2312) only, and only for text-ish extensions —
 /// that's ~100% of the real-world miss on Chinese Windows `.txt`. Returns `None` for
 /// everything else so the caller emits a recovery hint instead of mojibake.
 pub(crate) fn decode_non_utf8_text(path: &std::path::Path, bytes: &[u8]) -> Option<String> {
+    if let Some(decoded) = decode_utf16(bytes) {
+        return Some(decoded.text);
+    }
     if !has_text_extension(path) {
         return None;
     }
@@ -50,6 +98,37 @@ pub(crate) fn decode_non_utf8_text(path: &std::path::Path, bytes: &[u8]) -> Opti
 pub(crate) enum FileEncoding {
     Utf8,
     Gb18030,
+    /// With the mark that names it, which is written back too.
+    Utf16Le,
+    Utf16Be,
+}
+
+/// The UTF-16 a file says it is in by the mark it starts with.
+pub(crate) fn utf16_mark(bytes: &[u8]) -> Option<FileEncoding> {
+    match bytes {
+        [0xFF, 0xFE, ..] => Some(FileEncoding::Utf16Le),
+        [0xFE, 0xFF, ..] => Some(FileEncoding::Utf16Be),
+        _ => None,
+    }
+}
+
+/// UTF-16 text, as Windows PowerShell's `>` and older editors write it. Every unit has to
+/// be valid, so encoding the text again gives the same bytes.
+fn decode_utf16(bytes: &[u8]) -> Option<DecodedFile> {
+    let encoding = utf16_mark(bytes)?;
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes[2..]
+        .chunks_exact(2)
+        .map(|unit| match encoding {
+            FileEncoding::Utf16Be => u16::from_be_bytes([unit[0], unit[1]]),
+            _ => u16::from_le_bytes([unit[0], unit[1]]),
+        })
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    // With a NUL in it, it is UTF-32 or no text at all.
+    (!text.contains('\0')).then_some(DecodedFile { text, encoding })
 }
 
 /// A file decoded to UTF-8 text for editing, tagged with its original on-disk encoding.
@@ -61,6 +140,7 @@ pub(crate) struct DecodedFile {
 /// Decode a file for EDITING: return its text as UTF-8 plus the encoding to write back.
 ///
 /// - Valid UTF-8 → [`FileEncoding::Utf8`] (unchanged from the historical path).
+/// - UTF-16 with its mark → [`FileEncoding::Utf16Le`] / [`FileEncoding::Utf16Be`].
 /// - Otherwise, a text-ish extension that decodes as GB18030 AND round-trips
 ///   (`encode(decode(bytes)) == bytes`) → [`FileEncoding::Gb18030`]. The round-trip
 ///   guard proves the decode is lossless for THIS file, so re-encoding untouched
@@ -73,6 +153,9 @@ pub(crate) fn decode_for_edit(path: &std::path::Path, bytes: &[u8]) -> Option<De
             encoding: FileEncoding::Utf8,
         }),
         Err(_) => {
+            if let Some(decoded) = decode_utf16(bytes) {
+                return Some(decoded);
+            }
             let text = decode_non_utf8_text(path, bytes)?;
             // Round-trip guard: only treat this as GB18030 if re-encoding the decoded
             // text reproduces the original bytes exactly. Rejects mis-detected Latin-1 /
@@ -97,6 +180,16 @@ pub(crate) fn decode_for_edit(path: &std::path::Path, bytes: &[u8]) -> Option<De
 pub(crate) fn encode(text: &str, encoding: FileEncoding) -> Option<Vec<u8>> {
     match encoding {
         FileEncoding::Utf8 => Some(text.as_bytes().to_vec()),
+        FileEncoding::Utf16Le => {
+            let mut bytes = vec![0xFF, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            Some(bytes)
+        }
+        FileEncoding::Utf16Be => {
+            let mut bytes = vec![0xFE, 0xFF];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+            Some(bytes)
+        }
         FileEncoding::Gb18030 => {
             let (bytes, _, had_errors) = encoding_rs::GB18030.encode(text);
             if had_errors {

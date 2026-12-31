@@ -3,18 +3,21 @@
 //! refused for its pictures is sent again without them, one refused for how
 //! many pictures it carried is sent again with the newest only (and the count is
 //! remembered for the model), and a picture that
-//! does not decode is never sent. All of it is judged on what the agent loop
+//! does not decode is never sent; a model that views no pictures gets none and is
+//! told so. All of it is judged on what the agent loop
 //! actually sends — a row nearer the provider may rebuild the request from the
 //! log. The log keeps every picture — only what goes on the wire changes.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_harness::agent::{MessageOrigin, OnlySession};
 use atomcode_harness::events::{AgentRequest, ModelRequest, ModelResponse, RequestError};
-use atomcode_harness::plugins::image_budget::{IMAGE_LEFT_OUT, IMAGE_OVER_COUNT, IMAGE_REFUSED};
+use atomcode_harness::plugins::image_budget::{
+    IMAGE_LEFT_OUT, IMAGE_OVER_COUNT, IMAGE_REFUSED, IMAGE_UNVIEWABLE,
+};
 use atomcode_harness::seams::StopReason;
 use atomcode_harness::{bundle, create_agent, drive};
 use atomcode_kernel::message::{ImageContent, Message};
@@ -64,6 +67,8 @@ struct Gateway {
     refusals: Vec<(u16, &'static str)>,
     /// Refuse any request carrying more pictures than this, as vLLM does.
     max_images: Option<usize>,
+    /// Whether the model views images at all.
+    vision: AtomicBool,
     attempts: Mutex<Vec<(usize, usize)>>,
 }
 
@@ -72,6 +77,7 @@ impl Gateway {
         Arc::new(Self {
             refusals,
             max_images: None,
+            vision: AtomicBool::new(true),
             attempts: Mutex::new(Vec::new()),
         })
     }
@@ -79,6 +85,7 @@ impl Gateway {
         Arc::new(Self {
             refusals: Vec::new(),
             max_images: Some(1),
+            vision: AtomicBool::new(true),
             attempts: Mutex::new(Vec::new()),
         })
     }
@@ -93,7 +100,7 @@ impl atomcode_kernel::provider::LlmProvider for Gateway {
         "image-gateway"
     }
     fn supports_vision(&self) -> bool {
-        true
+        self.vision.load(Ordering::SeqCst)
     }
     async fn chat_stream(
         &self,
@@ -108,6 +115,7 @@ impl atomcode_kernel::provider::LlmProvider for Gateway {
                 m.text.matches(IMAGE_LEFT_OUT).count()
                     + m.text.matches(IMAGE_REFUSED).count()
                     + m.text.matches(IMAGE_OVER_COUNT).count()
+                    + m.text.matches(IMAGE_UNVIEWABLE).count()
             })
             .sum();
         let attempt = {
@@ -210,9 +218,9 @@ async fn the_oldest_pictures_are_left_out_and_a_413_is_sent_again_with_half() {
     assert_eq!(outcome.stop, StopReason::Stopped, "{:?}", outcome.error);
     assert_eq!(
         gateway.attempts(),
-        vec![(2, 1), (0, 1)],
+        vec![(2, 1), (1, 1)],
         "first: the newest two (576 bytes over 320: a step of four goes); again after \
-         the 413, at half: none — one note in the message each time"
+         the 413, at half: the newest, which still fits — one note in the message each time"
     );
     let logged: usize = app
         .context()
@@ -235,6 +243,23 @@ async fn under_the_budget_every_picture_goes() {
     agent.send_full("look", MessageOrigin::User, vec![picture(), picture()]);
     drive(&app, &agent).await.unwrap();
     assert_eq!(gateway.attempts(), vec![(2, 0)]);
+}
+
+/// A model that views no images is told a picture was there; the next model of
+/// the same session, one that does, gets the picture.
+#[tokio::test]
+async fn a_text_only_model_is_told_and_a_later_model_sees_the_picture() {
+    let dir = scratch("text-only");
+    let gateway = Gateway::new(vec![]);
+    gateway.vision.store(false, Ordering::SeqCst);
+    let app = app(&dir, 1000, gateway.clone()).await;
+    let agent = create_agent(&app).await.unwrap();
+    agent.send_full("look", MessageOrigin::User, vec![picture()]);
+    drive(&app, &agent).await.unwrap();
+    gateway.vision.store(true, Ordering::SeqCst);
+    agent.send_full("and now", MessageOrigin::User, vec![]);
+    drive(&app, &agent).await.unwrap();
+    assert_eq!(gateway.attempts(), vec![(0, 1), (1, 0)]);
 }
 
 /// The reported failure, end to end: DeepSeek refused a picture cut short, and

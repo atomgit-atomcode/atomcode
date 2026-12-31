@@ -1,35 +1,49 @@
 use anyhow::{anyhow, bail, Result};
+use atomcode_i18n::product::{t, Msg};
 use url::Url;
 
 /// Accept https / http / ssh / git@host: / file scheme. Reject everything else.
 pub fn validate_git_url(url: &str) -> Result<()> {
     if url.is_empty() || url != url.trim() {
-        bail!("malformed git url: {}", url);
+        bail!(t(Msg::CapMalformedGitUrl {
+            url: &url.to_string()
+        }));
     }
 
     if is_git_ssh_shorthand(url) {
         return Ok(());
     }
 
-    let parsed =
-        Url::parse(url).map_err(|_| anyhow!("unsupported or malformed git url: {}", url))?;
+    let parsed = Url::parse(url).map_err(|_| {
+        anyhow!(t(Msg::CapUnsupportedMalformedGitUrl {
+            url: &url.to_string()
+        }))
+    })?;
     match parsed.scheme() {
         "http" | "https" | "ssh" => {
             if parsed.host_str().is_none() {
-                bail!("git url missing host: {}", url);
+                bail!(t(Msg::CapGitUrlMissingHost {
+                    url: &url.to_string()
+                }));
             }
             if !has_repo_path(&parsed) {
-                bail!("git url missing repository path: {}", url);
+                bail!(t(Msg::CapGitUrlMissingRepositoryPath {
+                    url: &url.to_string()
+                }));
             }
             Ok(())
         }
         "file" => {
             if !has_repo_path(&parsed) {
-                bail!("git url missing repository path: {}", url);
+                bail!(t(Msg::CapGitUrlMissingRepositoryPath {
+                    url: &url.to_string()
+                }));
             }
             Ok(())
         }
-        scheme => Err(anyhow!("unsupported git url scheme: {}", scheme)),
+        scheme => Err(anyhow!(t(Msg::CapUnsupportedGitUrlScheme {
+            scheme: &scheme.to_string()
+        }))),
     }
 }
 
@@ -71,16 +85,20 @@ pub fn infer_marketplace_name_from_url(url: &str) -> Result<String> {
     // Fall back to text-level splitting for SSH shorthand (`git@host:o/r`).
     if let Ok(parsed) = url::Url::parse(url) {
         let path = parsed.path().trim_end_matches('/');
-        let last = path
-            .rsplit('/')
-            .find(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("cannot infer name from url: {}", url))?;
+        let last = path.rsplit('/').find(|s| !s.is_empty()).ok_or_else(|| {
+            anyhow!(t(Msg::CapCannotInferNameUrl {
+                url: &url.to_string()
+            }))
+        })?;
         return Ok(strip_git_suffix_once(last).to_string());
     }
     // SSH shorthand fallback
     let trimmed = normalize_name_source(url);
-    let last =
-        last_path_segment(trimmed).ok_or_else(|| anyhow!("cannot infer name from url: {}", url))?;
+    let last = last_path_segment(trimmed).ok_or_else(|| {
+        anyhow!(t(Msg::CapCannotInferNameUrl {
+            url: &url.to_string()
+        }))
+    })?;
     Ok(last.to_string())
 }
 

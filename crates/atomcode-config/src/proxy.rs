@@ -6,6 +6,7 @@
 
 mod loopback;
 mod model;
+use crate::i18n::{t, Msg};
 pub use loopback::is_loopback_proxy;
 pub use model::{
     check_address, masked_address, model_proxy, refreshed_model_config, set_model_proxy,
@@ -110,9 +111,12 @@ impl ProxyConfig {
                 .flatten()
                 .count();
                 if count == 0 {
-                    "default_proxy (no pinned env captured)".to_string()
+                    t(Msg::ConfigDefaultProxyNoPinnedEnvCaptured).into_owned()
                 } else {
-                    format!("default_proxy ({} pinned vars)", count)
+                    t(Msg::ConfigDefaultProxyPinnedVars {
+                        count: &count.to_string(),
+                    })
+                    .into_owned()
                 }
             }
         }

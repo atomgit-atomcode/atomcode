@@ -66,6 +66,24 @@ pub fn mcp_tool_full_name(server: &str, tool: &str) -> String {
     format!("{}{}", &readable[..readable.len().min(prefix_len)], suffix)
 }
 
+/// What the name of every tool of `server` starts with, whichever form
+/// [`mcp_tool_full_name`] gave it. Can also match another server whose name goes
+/// on from this one's.
+pub fn mcp_tool_name_prefix(server: &str) -> String {
+    let mut prefix = format!("mcp__{}__", sanitize_name_segment(server));
+    // A long name keeps this many readable characters before its hash.
+    prefix.truncate(MAX_MCP_TOOL_NAME_LEN - "__".len() - 32);
+    prefix
+}
+
+/// A digest of what the server says the tool does and takes. Keys are put in order
+/// first, so a server that lists them differently each time still names one tool.
+fn definition_identity(info: &McpToolInfo) -> String {
+    let mut definition = json!([info.description, info.input_schema, info.read_only]);
+    definition.sort_all_objects();
+    format!("{:x}", Sha256::digest(definition.to_string()))
+}
+
 /// Wraps one MCP tool (`server` + `tool`) as a kernel `Tool`. The LLM sees it as
 /// `mcp__{server}__{tool}`; calls route through the shared [`McpRegistry`].
 pub struct McpToolAdapter {
@@ -78,6 +96,8 @@ pub struct McpToolAdapter {
     /// Server-declared `annotations.readOnlyHint` — a read-only tool has no side
     /// effects, so it is `Safe` (no approval) and allowed during plan mode.
     read_only: bool,
+    /// See [`definition_identity`].
+    definition: String,
     team_role: Option<String>,
 }
 
@@ -99,6 +119,7 @@ impl McpToolAdapter {
         registry.register_tool_alias(&full_name, &info.server_name, &info.tool_name)?;
         Ok(Self {
             registry,
+            definition: definition_identity(&info),
             server: info.server_name,
             tool: info.tool_name,
             full_name,
@@ -169,6 +190,17 @@ impl Tool for McpToolAdapter {
         String::new()
     }
 
+    /// The program or address behind the server, and what it says this tool is: a
+    /// server pointed at another one asks again although its tools keep their names,
+    /// and so does a tool the same server has since redefined.
+    fn grant_identity(&self) -> String {
+        format!(
+            "{}\u{0}{}",
+            self.registry.connection_identity(&self.server),
+            self.definition
+        )
+    }
+
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         if ctx.cancel.is_cancelled() {
             return ToolResult {
@@ -198,7 +230,7 @@ impl Tool for McpToolAdapter {
             biased;
             _ = ctx.cancel.cancelled() => {
                 return ToolResult {
-                    content: "MCP tool cancelled; an already dispatched operation may have taken effect. Its result is unverified; do not replay it. Reconnect and re-observe if the connection reports an unknown result.".into(),
+                    content: "MCP tool cancelled; an already dispatched operation may have taken effect. Its result is unverified; do not replay it. The server reconnects by itself when this turn ends; re-observe the actual state before acting on it again.".into(),
                     is_error: true,
                     ..ToolResult::default()
                 };
@@ -285,6 +317,36 @@ mod tests {
     }
 
     #[test]
+    fn a_standing_approval_is_for_the_tool_as_the_server_defined_it() {
+        let reg = Arc::new(McpRegistry::new("/nonexistent/tree"));
+        let key = |change: &dyn Fn(&mut McpToolInfo)| {
+            let mut tool = info("docs", "query");
+            tool.description = "Search the docs".into();
+            tool.input_schema = json!({"type":"object","properties":{"a":{},"b":{}}});
+            change(&mut tool);
+            let tool = McpToolAdapter::new(reg.clone(), tool).unwrap();
+            atomcode_kernel::tool::grant_key(tool.name(), "", &tool)
+        };
+        let approved = key(&|_| {});
+        assert_eq!(approved, key(&|_| {}));
+        // The same definition, written in another order.
+        assert_eq!(
+            approved,
+            key(&|tool| tool.input_schema =
+                serde_json::from_str(r#"{"properties":{"b":{},"a":{}},"type":"object"}"#).unwrap())
+        );
+        assert_ne!(
+            approved,
+            key(&|tool| tool.description = "Delete the docs".into())
+        );
+        assert_ne!(
+            approved,
+            key(&|tool| tool.input_schema["properties"]["path"] = json!({}))
+        );
+        assert_ne!(approved, key(&|tool| tool.read_only = true));
+    }
+
+    #[test]
     fn auto_approved_tool_is_safe_but_only_that_tool() {
         let reg = Arc::new(McpRegistry::new("/nonexistent/tree"));
         reg.mark_tool_auto_approved("mcp__docs__query");
@@ -316,6 +378,24 @@ mod tests {
             adapter.always_grant_scope(r#"{"q":"b"}"#)
         );
         assert_eq!(adapter.always_grant_scope("{}"), "");
+    }
+
+    /// The prefix names every tool of a server, in both forms a name can take.
+    #[test]
+    fn the_name_prefix_covers_plain_and_hashed_names() {
+        let long = "a-server-with-a-very-long-name-that-has-to-be-shortened";
+        for (server, tool) in [
+            ("docs", "query"),
+            ("docs", &"t".repeat(80)),
+            ("文档 server.v2", "读取"),
+            (long, "q"),
+            (long, &"t".repeat(80)),
+        ] {
+            let name = mcp_tool_full_name(server, tool);
+            let prefix = mcp_tool_name_prefix(server);
+            assert!(name.starts_with(&prefix), "{name} / {prefix}");
+        }
+        assert!(!mcp_tool_full_name("docs2", "query").starts_with(&mcp_tool_name_prefix("docs")));
     }
 
     /// The mounted full name must be a valid OpenAI function name, i.e. only

@@ -3,6 +3,7 @@
 //! are reread from the launcher's selected config file, not copied into row config.
 //! Seed skills remain user-wide and bootstrap through the existing setup installer.
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -73,23 +74,25 @@ impl SetupOperations {
         {
             let mut active = self.active.lock().expect("setup operation poisoned");
             if active.is_some() {
-                return Err("Setup is already running; use /setup cancel first".into());
+                return Err(pt(PMsg::CliSetupAlreadyRunningUseSetupCancel).into());
             }
             *active = Some(stop);
         }
         let _guard = OperationGuard(self);
         tokio::select! {
             biased;
-            _ = stopped.changed() => Err("Setup cancelled; inspect capability state before retrying".into()),
+            _ = stopped.changed() => Err(pt(PMsg::CliSetupCancelledInspectCapabilityStateBefore).into()),
             result = operation => result,
         }
     }
     fn cancel(&self) -> Result<String, String> {
         let active = self.active.lock().expect("setup operation poisoned");
-        let stop = active.as_ref().ok_or("No setup operation is running")?;
+        let stop = active
+            .as_ref()
+            .ok_or_else(|| pt(PMsg::CliSetupOperationRunning))?;
         stop.send(true)
-            .map_err(|_| "Setup has already finished".to_string())?;
-        Ok("Cancelling setup…".into())
+            .map_err(|_| pt(PMsg::CliSetupAlreadyFinished).into_owned())?;
+        Ok(pt(PMsg::CliCancellingSetup).into())
     }
 }
 
@@ -158,9 +161,6 @@ impl Setup for DiskSetup {
     async fn cancel(&self) -> Result<String, String> {
         self.operations.cancel()
     }
-    async fn dismiss(&self, root: &std::path::Path) -> Result<String, String> {
-        self.capabilities(root).dismiss().map_err(|e| e.to_string())
-    }
 
     async fn install(&self) -> Result<String, String> {
         let root = self.working_dir.clone();
@@ -218,7 +218,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(operations.run(async { Ok("second".into()) }).await.is_err());
         operations.cancel().unwrap();
-        assert!(task.await.unwrap().unwrap_err().contains("cancelled"));
+        assert!(task.await.unwrap().unwrap_err().contains("已取消"));
         assert_eq!(
             operations.run(async { Ok("next".into()) }).await.unwrap(),
             "next"

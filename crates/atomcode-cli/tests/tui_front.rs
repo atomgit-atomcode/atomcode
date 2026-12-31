@@ -122,6 +122,7 @@ fn start(
                 request_user_input: true,
                 session,
                 tools: true,
+                read_only: false,
                 skill_dirs: Some(Vec::new()),
                 plugin_skill_dirs: Vec::new(),
                 mcp: false,
@@ -134,7 +135,9 @@ fn start(
                 web: false,
                 review: false,
                 subagents: SubagentPolicy::Disabled,
+                grants: None,
                 rate_limit_source: None,
+                restrict_undecided_projects: front_end.is_some(),
                 front_end,
                 review_delegate: None,
                 host_plugins: Default::default(),
@@ -1128,7 +1131,7 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
     let running = tokio::spawn(async move { ui.run(&ctx, None).await });
     term.type_line("/todo add 补上回归测试");
     until_text(&term, "the task is added", |text| {
-        text.contains("Added task: 补上回归测试")
+        text.contains("已添加任务：补上回归测试")
     })
     .await;
     term.type_line("/todo add 跑一遍全量");
@@ -1143,8 +1146,9 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
     );
 
     // The next turn's request carries each edit as a call immediately followed
-    // by its result — the pairing a provider rejects a request without.
-    term.type_line("继续");
+    // by its result — the pairing a provider rejects a request without. Not
+    // "继续": that resumes the open plan, and the model would be called again.
+    term.type_line("先说说这两项");
     until_text(&term, "the turn answered", |text| text.contains("answer 1")).await;
     let sent = count.1.lock().unwrap().clone();
     let edits: Vec<usize> = sent
@@ -1165,7 +1169,7 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
     }
     let said = sent
         .iter()
-        .rposition(|m| m.text == "继续")
+        .rposition(|m| m.text == "先说说这两项")
         .expect("the person's words were sent");
     assert!(
         edits.iter().all(|&at| at + 1 < said),
@@ -1174,7 +1178,7 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
 
     term.type_line("/todo clear");
     until_text(&term, "the list is cleared", |text| {
-        text.contains("(no tasks)")
+        text.contains("计划清单已清空")
     })
     .await;
     // The first enter takes the menu's lit row onto the line (`/todo `), so
@@ -1256,6 +1260,8 @@ async fn the_launchers_own_commands_are_in_the_menu() {
 
 /// The retired screen's command table is a frozen input, not a second catalog.
 /// Run the event loop: runtime-owned commands arrive through Described events.
+/// With every command there at once, this is also where each is checked to have
+/// a group in `/help`.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(atomcode_home)]
 async fn every_retired_command_has_a_live_replacement() {
@@ -1312,11 +1318,21 @@ async fn every_retired_command_has_a_live_replacement() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let ungrouped: Vec<_> = commands
+        .help_listed()
+        .into_iter()
+        .filter(|c| c.category == atomcode_tui::command::Category::Other)
+        .map(|c| c.name)
+        .collect();
     running.abort();
     let _ = running.await;
     assert!(
         missing.is_empty(),
         "retired commands without live replacements: {missing:?}"
+    );
+    assert!(
+        ungrouped.is_empty(),
+        "`/help` lists these under no group of their own: {ungrouped:?}"
     );
     assert_eq!(
         count.0.load(Ordering::SeqCst),

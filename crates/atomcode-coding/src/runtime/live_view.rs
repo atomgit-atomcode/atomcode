@@ -86,7 +86,13 @@ impl RuntimeLiveView {
                     self.owed.remove(receipt);
                 }
                 for item in items {
-                    self.owed.insert(item.receipt.clone(), item.text.clone());
+                    // A draft is owed no answer, also one that was queued a
+                    // moment ago (`InputQueue::keep`).
+                    if item.recovered {
+                        self.owed.remove(&item.receipt);
+                    } else {
+                        self.owed.insert(item.receipt.clone(), item.text.clone());
+                    }
                 }
                 self.queue = (!items.is_empty()).then(|| envelope.clone());
             }
@@ -469,6 +475,27 @@ mod tests {
         assert_eq!(view.model.as_deref(), Some("new-model"));
     }
 
+    /// A queue kept as drafts (`InputQueue::keep`) is answered by nobody and
+    /// waits for the person, so it is no longer work under way.
+    #[test]
+    fn a_queue_kept_as_drafts_is_no_longer_work() {
+        let mut view = view();
+        let list = |recovered| CodingRuntimeEvent::QueueChanged {
+            items: vec![QueuedPreview {
+                recovered,
+                receipt: "a".into(),
+                text: "text a".into(),
+                images: 0,
+            }],
+            removed: vec![],
+        };
+        view.observe(&event(1, list(false)), None);
+        assert!(view.has_work_between_turns());
+        view.observe(&event(2, list(true)), None);
+        assert!(!view.has_work_between_turns());
+        assert!(view.withdrawn.is_empty(), "and nothing was handed back");
+    }
+
     #[test]
     fn queued_messages_and_compaction_are_work_until_answered() {
         let mut view = view();
@@ -476,6 +503,7 @@ mod tests {
             items: ids
                 .iter()
                 .map(|id| QueuedPreview {
+                    recovered: false,
                     receipt: (*id).into(),
                     text: format!("text {id}"),
                     images: 0,
@@ -583,7 +611,6 @@ mod tests {
                     id: 7,
                     kind: "request_user_input".into(),
                     payload: serde_json::json!({"goal_question_pending": true}),
-                    snapshot: None,
                 }),
             ),
             None,
@@ -626,7 +653,6 @@ mod tests {
                     id: 9,
                     kind: "approval".into(),
                     payload: serde_json::json!({"request_scope":"session"}),
-                    snapshot: None,
                 }),
             ),
             None,
@@ -671,7 +697,6 @@ mod tests {
                     id: 42,
                     kind: "approval".into(),
                     payload: serde_json::json!({}),
-                    snapshot: None,
                 }),
             ),
             None,
@@ -815,7 +840,6 @@ mod tests {
                     id: 8,
                     kind: "request_user_input".into(),
                     payload: serde_json::json!({"goal_question_pending":true}),
-                    snapshot: None,
                 }),
             ),
             None,

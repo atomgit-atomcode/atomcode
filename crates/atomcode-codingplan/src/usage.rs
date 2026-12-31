@@ -89,23 +89,23 @@ pub fn streaks(active: &[bool]) -> (usize, usize) {
 }
 
 pub fn compute_overview(resp: &UsageResponse) -> OverviewStats {
-    // Favorite = model with the most tokens across the window. Prefer the
-    // top-level aggregate; fall back to summing rows if it's empty.
-    let mut model_tokens = resp.model_tokens.clone();
-    if model_tokens.is_empty() {
+    // Both paths borrow model names from the response. Only the winner
+    // needs an owned name in OverviewStats.
+    let favorite_model = if resp.model_tokens.is_empty() {
+        let mut row_sum: HashMap<&str, u64> = HashMap::new();
         for row in &resp.rows {
-            for (m, t) in &row.model_tokens {
-                *model_tokens.entry(m.clone()).or_default() += t;
+            for (name, tokens) in &row.model_tokens {
+                *row_sum.entry(name.as_str()).or_default() += tokens;
             }
         }
-    }
-    // Tie-break by model name (smallest wins) so a token-count tie resolves
-    // deterministically instead of following HashMap iteration order.
-    let favorite_model = model_tokens
-        .iter()
-        .filter(|(_, t)| **t > 0)
-        .max_by_key(|(m, t)| (**t, std::cmp::Reverse((*m).clone())))
-        .map(|(m, _)| m.clone());
+        favorite_from(row_sum)
+    } else {
+        favorite_from(
+            resp.model_tokens
+                .iter()
+                .map(|(name, &tokens)| (name.as_str(), tokens)),
+        )
+    };
 
     let total_tokens = if resp.total_tokens > 0 {
         resp.total_tokens
@@ -138,6 +138,17 @@ pub fn compute_overview(resp: &UsageResponse) -> OverviewStats {
         longest_streak,
         current_streak,
     }
+}
+
+/// Pick the model with the most tokens. Tie-break by model name (smallest
+/// wins) so a token-count tie resolves deterministically instead of
+/// following HashMap iteration order.
+fn favorite_from<'a>(model_tokens: impl IntoIterator<Item = (&'a str, u64)>) -> Option<String> {
+    model_tokens
+        .into_iter()
+        .filter(|&(_, tokens)| tokens > 0)
+        .max_by_key(|&(name, tokens)| (tokens, std::cmp::Reverse(name)))
+        .map(|(name, _)| name.to_owned())
 }
 
 #[cfg(test)]
@@ -209,5 +220,33 @@ mod tests {
             "total_tokens":200,"total_counts":0}"#;
         let s = compute_overview(&parse_usage(json).unwrap());
         assert_eq!(s.favorite_model.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn compute_overview_sums_rows_when_top_level_empty() {
+        // Neither day's winner wins overall. Taking a single row or the
+        // largest individual value instead of summing must fail this test.
+        let json = r#"{"models":["a","b","c"],"rows":[
+            {"date":"2026-07-15","model_tokens":{"a":60,"b":100},"total_tokens":160},
+            {"date":"2026-07-16","model_tokens":{"a":60,"c":105},"total_tokens":165}],
+            "model_tokens":{}}"#;
+        let s = compute_overview(&parse_usage(json).unwrap());
+        assert_eq!(s.favorite_model.as_deref(), Some("a")); // 120 > 105 > 100
+        assert_eq!(s.total_tokens, 325);
+    }
+
+    #[test]
+    fn nonempty_aggregate_takes_precedence_even_when_all_counts_are_zero() {
+        let mut usage = parse_usage(
+            r#"{"rows":[{"date":"2026-07-15","model_tokens":{"a":60}}],
+            "model_tokens":{"b":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compute_overview(&usage).favorite_model.as_deref(),
+            Some("b")
+        );
+        usage.model_tokens.insert("b".into(), 0);
+        assert_eq!(compute_overview(&usage).favorite_model, None);
     }
 }

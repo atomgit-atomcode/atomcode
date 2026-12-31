@@ -72,5 +72,4 @@ fn capability_check_and_review_do_not_install_and_context7_apply_stays_disabled(
     );
     let recheck = run(&["setup", "--check", "--force"]);
     assert!(recheck.contains("disabled") || recheck.contains("禁用"));
-    run(&["setup", "--skip"]);
 }

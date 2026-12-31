@@ -7,6 +7,7 @@
 //! is why adding a capability adds its command without touching this file.
 
 use crate::i18n::{t, Msg};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::borrow::Cow;
 
 use atomcode_kernel::agent::ArgsRequirement;
@@ -69,6 +70,48 @@ pub struct Command {
     /// *dispatch* (refuse a bare run). A command can be `Required` and yet
     /// not `require_arg`, or vice versa.
     pub args_requirement: ArgsRequirement,
+    /// The group `/help` lists this under.
+    pub category: Category,
+}
+
+/// The groups of `/help`, in the order they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Session,
+    Task,
+    Code,
+    Mode,
+    Memory,
+    Config,
+    Screen,
+    Content,
+    /// The same conversation from a browser, a phone or the desktop app.
+    Devices,
+    Info,
+    /// Plugins, skills, tools, and the commands a person installed.
+    Extension,
+    /// A command nobody placed. No shipped command belongs here.
+    Other,
+}
+
+impl Category {
+    /// The group's header, brackets included, in the locale in force.
+    pub fn title(self) -> std::borrow::Cow<'static, str> {
+        pt(match self {
+            Self::Session => PMsg::HelpGroupSession,
+            Self::Task => PMsg::HelpGroupTask,
+            Self::Code => PMsg::HelpGroupCode,
+            Self::Mode => PMsg::HelpGroupMode,
+            Self::Memory => PMsg::HelpGroupMemory,
+            Self::Config => PMsg::HelpGroupConfig,
+            Self::Screen => PMsg::HelpGroupScreen,
+            Self::Content => PMsg::HelpGroupContent,
+            Self::Devices => PMsg::HelpGroupDevices,
+            Self::Info => PMsg::HelpGroupInfo,
+            Self::Extension => PMsg::HelpGroupExtension,
+            Self::Other => PMsg::HelpGroupOther,
+        })
+    }
 }
 
 /// One value a command offers to pick inline in the slash menu.
@@ -123,6 +166,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: Category::Other,
         }
     }
     pub const fn taking(name: &'static str, takes: &'static str, about: &'static str) -> Self {
@@ -135,6 +179,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: Category::Other,
         }
     }
     /// The same, described by the language table.
@@ -155,6 +200,7 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: Category::Other,
         }
     }
     /// [`said`](Self::said) for a command that takes something.
@@ -172,12 +218,19 @@ impl Command {
             require_arg: false,
             secret_args: false,
             args_requirement: ArgsRequirement::Unspecified,
+            category: Category::Other,
         }
     }
 
     /// The same command, reachable by these extra names.
     pub const fn with_aliases(mut self, aliases: &'static [&'static str]) -> Self {
         self.aliases = aliases;
+        self
+    }
+
+    /// The same command, listed under this group in `/help`.
+    pub const fn with_category(mut self, category: Category) -> Self {
+        self.category = category;
         self
     }
 
@@ -453,12 +506,12 @@ impl Commands {
             }
             for existing in sets.iter() {
                 if existing.commands().iter().any(|e| e.name == c.name) {
-                    return Err(format!(
-                        "`{}` and `{}` both define /{}; disable one",
-                        existing.id(),
-                        set.id(),
-                        c.name
-                    ));
+                    return Err(pt(PMsg::TuiBothDefineDisableOne {
+                        id: &existing.id().to_string(),
+                        other: &set.id().to_string(),
+                        name: &c.name.to_string(),
+                    })
+                    .into_owned());
                 }
             }
         }

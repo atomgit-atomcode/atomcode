@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="目录" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.2</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>搜索文档…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">官网</a>
@@ -58,12 +58,14 @@
 <a class="sl" href="./subagents.html"><i>Sa</i><span>子代理</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>权限审批</span></a>
 <a class="sl" href="./skills.html"><i>Sk</i><span>Skills 扩展</span></a>
+<a class="sl" href="./hooks.html"><i>Hk</i><span>Hooks 钩子</span></a>
 <a class="sl on" href="./mcp.html" aria-current="page"><i>Mc</i><span>MCP 集成</span></a>
 <a class="sl" href="./plugins.html"><i>Pl</i><span>Plugin 系统</span></a>
 <a class="sl" href="./memory.html"><i>Me</i><span>永久记忆</span></a>
 <a class="sl" href="./project-instructions.html"><i>Pi</i><span>项目指令文件</span></a>
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI 界面</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>远程访问指南</span></a>
+<a class="sl" href="./acp.html"><i>Ed</i><span>编辑器接入（ACP）</span></a>
 </div>
 <div class="sg" style="--sc:var(--ph)"><div class="sg-t">问题</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>常见问题</span></a>
@@ -76,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>MCP 集成</b><em>20 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>MCP 集成</b><em>21 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="mcp-集成">MCP 集成</h1>
       <p class="lede">MCP（Model Context Protocol）是一个开放协议,把外部程序或 HTTP 服务的「工具」接到 AtomCode,让模型像调用内置工具一样使用它们。从 v4.20.4 起 AtomCode 内置 MCP 客户端,直接复用 Cursor 等同样使用 <code>mcpServers</code> 配置块的生态。</p>
@@ -277,10 +279,11 @@ atomcode</code></pre>
 
       <h2 id="当前限制">当前限制</h2>
       <ul>
-        <li>仅支持 MCP 的 <strong>tools</strong> 能力;尚未实现 resources / prompts / OAuth / roots / elicitation</li>
-        <li>HTTP server 无指数退避重连,stdio 子进程退出后不自动重启 — 需用 <code>/mcp reload</code> 手动重连</li>
-        <li><code>tools/list</code> 的 <code>list_changed</code> 通知不触发动态刷新</li>
-        <li>工具结果只取 <strong>text</strong> 类型 content 块,image / resource 块当前忽略</li>
+        <li>仅支持 MCP 的 <strong>tools</strong> 能力;尚未实现 resources / prompts / roots / elicitation</li>
+        <li>首次连接时网络不通或服务端暂时不可用,会在后台自动重试 3 次(间隔 2、10、30 秒);其他原因(命令写错、需要登录等)不重试,处理后用 <code>/mcp reload</code> 重连。已连接的 server 会自动恢复:stdio 子进程退出后,下次请求时重启;HTTP 会话过期时自动新建;取消一次调用后,本轮结束时自动重连。结果未知的工具调用不会重发</li>
+        <li>工具调用超过 <code>timeout_ms</code>(默认 30 秒)即按超时处理;server 持续上报进度时会顺延,最长 10 分钟</li>
+        <li>server 发出 <code>list_changed</code> 通知后,工具列表会自动更新。HTTP server 的通知只有随某次请求的响应流一起发来时才能收到</li>
+        <li>工具结果支持 <strong>text</strong> 和 <a href="#image-results">image</a> 内容块,其他类型(如 resource)当前忽略</li>
         <li><code>[A] Always</code> 仅当前会话生效,不写入任何配置文件</li>
       </ul>
 
@@ -291,7 +294,7 @@ atomcode</code></pre>
         </thead>
         <tbody>
           <tr><td>AtomCode</td><td><code>.mcp.json</code> 的 <code>mcpServers</code> 块</td><td>当前实现 tools-only</td></tr>
-          <tr><td>Claude Code</td><td><code>.mcp.json</code></td><td>OAuth、resources、prompts 更全</td></tr>
+          <tr><td>Claude Code</td><td><code>.mcp.json</code></td><td>resources、prompts 更全</td></tr>
           <tr><td>Cursor</td><td><code>.mcp.json</code></td><td>常见 command / url 配置通常可复用</td></tr>
           <tr><td>Codex</td><td>CLI 添加</td><td>OpenAI 生态</td></tr>
         </tbody>
@@ -305,7 +308,7 @@ atomcode</code></pre>
         <li><a href="./slash-commands.html">斜杠命令</a> —— 含 <code>/mcp</code> 系列在内的完整命令列表</li>
       </ul>
     </article>
-    <nav class="pager"><a class="pg prev" href="./skills.html"><small>← 上一篇</small><b><i>Sk</i>Skills 扩展</b></a><a class="pg next" href="./plugins.html"><small>下一篇 →</small><b><i>Pl</i>Plugin 系统</b></a></nav>
+    <nav class="pager"><a class="pg prev" href="./hooks.html"><small>← 上一篇</small><b><i>Hk</i>Hooks 钩子</b></a><a class="pg next" href="./plugins.html"><small>下一篇 →</small><b><i>Pl</i>Plugin 系统</b></a></nav>
     <footer class="df"><span>© 2026 AtomCode · MIT</span><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues">报告问题 ↗</a></footer>
   </main>
 

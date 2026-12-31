@@ -21,6 +21,8 @@ pub fn run_askpass(prompt: &str, sock: &Path, token: &str) -> Option<String> {
     let req = Request {
         token: token.to_owned(),
         prompt: prompt.to_owned(),
+        // sudo or ssh itself: the script it runs becomes this program.
+        asker: Some(std::os::unix::process::parent_id()),
     };
     write_frame(&mut stream, &req).ok()?;
     let mut reader = BufReader::new(stream);

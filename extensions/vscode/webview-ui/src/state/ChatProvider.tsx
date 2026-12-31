@@ -175,10 +175,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           markStreamActivity();
           dispatch({
             type: 'STREAM_RATE_LIMITED',
-            message: msg.message,
-            retryAfterSeconds: msg.retryAfterSeconds,
-            attempt: msg.attempt,
-            maxAttempts: msg.maxAttempts,
+            notice: msg.notice,
           });
           break;
         case 'artifactStart':
@@ -330,6 +327,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             reason: msg.reason,
             args: msg.args,
             isDestructive: msg.isDestructive,
+            once: msg.once,
           });
           break;
         case 'permissionResolved':

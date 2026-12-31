@@ -54,9 +54,9 @@ pub mod festive;
 pub mod footer;
 pub mod footer_editor;
 pub mod frame;
+pub mod herdr;
 pub mod history;
 pub mod host;
-pub mod image_cache;
 mod image_preview;
 pub mod migration;
 mod tmux;
@@ -77,6 +77,8 @@ pub mod overlay;
 pub mod places;
 pub mod plugin;
 pub mod plugins;
+/// 告诉终端这个程序在做什么（OSC 7501）。
+pub mod program_status;
 mod provider_notice;
 pub mod providers;
 pub mod qr;
@@ -100,10 +102,13 @@ mod terminal_modes;
 pub mod text;
 pub mod theme;
 pub mod tools;
+mod turn_rail;
 pub mod update;
 pub mod widget;
 pub mod width;
 pub mod wizard;
+#[cfg(target_os = "linux")]
+mod x11_forward;
 
 pub use block::{Block, BlockId, Content, ContentHash, Coord, Slot, Stream, StreamWriter};
 pub use frame::{Color, Frame, Line, Placed, Rect, Span, Style};

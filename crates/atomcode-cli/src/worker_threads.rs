@@ -297,8 +297,8 @@ fn running_instances() -> Option<usize> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
     // First pass: the **names** only. That is what every process has, and it
     // is what the match is on.
-    let mut system = process_names();
     let name = current_exe_name()?;
+    let mut system = process_names(&name);
     // Second pass: the command lines, and only for the few processes whose
     // name is ours. Reading every command line on the machine is the expensive
     // part, and only our own processes can change the answer.
@@ -334,7 +334,45 @@ fn running_instances() -> Option<usize> {
     (count > 0).then_some(count)
 }
 
-/// Every process on the machine, by name.
+/// On macOS even a names-only sysinfo refresh allocates a Process and
+/// requests the argument block for each PID. Reuse one path buffer to rule
+/// out unrelated executables first. Leave inaccessible paths to sysinfo,
+/// and fall back to the full scan on a failed or truncated enumeration.
+#[cfg(target_os = "macos")]
+fn candidate_pids(name: &str) -> Option<Vec<sysinfo::Pid>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: a null buffer with length zero requests the PID count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return None;
+    }
+    let mut pids = vec![0 as libc::pid_t; count as usize + 32];
+    let bytes = std::mem::size_of_val(pids.as_slice()).try_into().ok()?;
+    // SAFETY: bytes is the exact writable size of the live PID slice.
+    let used = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if used <= 0 || used as usize >= pids.len() {
+        return None;
+    }
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let mut candidates = Vec::new();
+    for &pid in &pids[..used as usize] {
+        // SAFETY: proc_pidpath receives a writable buffer of the stated size.
+        let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if len > 0 && (len as usize) < path.len() {
+            let file = std::ffi::OsStr::from_bytes(&path[..len as usize]);
+            if let Some(base) = std::path::Path::new(file).file_name() {
+                if !strip_exe_suffix(&base.to_string_lossy()).eq_ignore_ascii_case(name) {
+                    continue;
+                }
+            }
+        }
+        candidates.push(sysinfo::Pid::from_u32(pid as u32));
+    }
+    Some(candidates)
+}
+
+/// Processes that might have this executable name.
 ///
 /// On Linux `sysinfo` keeps the `stat` file of every process *and thread* open
 /// for a later refresh, and this runs off the main thread: growing the file
@@ -345,13 +383,21 @@ fn running_instances() -> Option<usize> {
 /// The limit is `sysinfo`'s own global: every later `System` in this process
 /// keeps no file open either. It changes no answer, only whether a *repeated*
 /// refresh reopens a file, and every other use here is a scan made once.
-fn process_names() -> sysinfo::System {
+fn process_names(_name: &str) -> sysinfo::System {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     // Says `false` where there is no such limit to set, which is fine.
     let _ = sysinfo::set_open_files_limit(0);
     let mut system = System::new();
+    #[cfg(target_os = "macos")]
+    let candidates = candidate_pids(_name);
+    #[cfg(target_os = "macos")]
+    let scope = candidates
+        .as_deref()
+        .map_or(ProcessesToUpdate::All, ProcessesToUpdate::Some);
+    #[cfg(not(target_os = "macos"))]
+    let scope = ProcessesToUpdate::All;
     system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
+        scope,
         true,
         ProcessRefreshKind::new()
             .without_cmd()
@@ -516,11 +562,20 @@ mod tests {
     fn the_scan_keeps_no_file_open_per_process() {
         let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
         let before = open();
-        let system = process_names();
+        let system = process_names("atomcode");
         // Half, not none: tests sharing this process open files of their own.
         let scanned = system.processes().len();
         assert!(scanned > 0);
         assert!(open().saturating_sub(before) <= scanned / 2);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_executable_prefilter_keeps_this_instance() {
+        let name = current_exe_name().unwrap();
+        let me = sysinfo::get_current_pid().unwrap();
+        assert!(candidate_pids(&name).unwrap().contains(&me));
+        assert!(process_names(&name).process(me).is_some());
     }
 
     #[test]

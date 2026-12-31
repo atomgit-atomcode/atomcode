@@ -44,13 +44,13 @@ try {
   await page.getByText(/Loading directory|正在加载目录/).waitFor();
   release();
   await page.getByText(/Directory could not be loaded|目录加载失败/).waitFor();
-  assert.match(await page.locator('.workbench-error').innerText(), /接口返回了页面|API returned a page/);
+  assert.match(await page.locator('.workbench-error').innerText(), /收到的不是 AtomCode 的数据|did not come from AtomCode/);
   await page.getByRole('button', { name: /Retry|重试/ }).click();
   await page.getByText(/Empty directory|空目录/).waitFor();
   await page.goto(base + 'webui/diagnostics');
   await page.getByRole('button', { name: /Files|文件/ }).first().click();
   await page.getByText(/Directory could not be loaded|目录加载失败/).waitFor();
-  assert.match(await page.locator('.workbench-error').innerText(), /relay.*not paired|中继未配对/i);
+  assert.match(await page.locator('.workbench-error').innerText(), /not paired|还没有配对/i);
   await page.screenshot({ path: '/tmp/atomcode-workbench-diagnostics.png' });
   console.log('Workbench HTML failure, retry, empty and unpaired relay states passed');
 } finally { await browser.close(); await server.close(); }

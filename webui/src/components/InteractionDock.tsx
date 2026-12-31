@@ -1,5 +1,6 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef } from 'preact/hooks';
+import { CloseIcon } from './icons';
 
 interface InteractionDockProps {
   title: string;
@@ -51,7 +52,7 @@ export function InteractionDock({ title, icon, children, footer, tag, close }: I
             aria-label={close.label}
             title={close.label}
           >
-            ×
+            <CloseIcon size={16} />
           </button>
         )}
       </div>

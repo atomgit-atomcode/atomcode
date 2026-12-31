@@ -127,7 +127,33 @@ const STOPWORDS: &[&str] = &[
 const MIN_DESCRIPTION_TERM: usize = 3;
 
 fn is_content_term(term: &str) -> bool {
-    term.chars().count() >= MIN_DESCRIPTION_TERM && !STOPWORDS.contains(&term)
+    // Two characters are a word in Chinese or Japanese.
+    let shortest = if term.is_ascii() {
+        MIN_DESCRIPTION_TERM
+    } else {
+        2
+    };
+    term.chars().count() >= shortest && !STOPWORDS.contains(&term)
+}
+
+/// The words of a query. Chinese and Japanese put no spaces between theirs, so a run of
+/// them is searched for by its pairs of characters as well.
+fn query_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for word in query.split_whitespace().map(str::to_lowercase) {
+        let chars: Vec<char> = word.chars().collect();
+        for run in chars.chunk_by(|a, b| is_unspaced(*a) == is_unspaced(*b)) {
+            terms.push(run.iter().collect());
+            if is_unspaced(run[0]) && run.len() > 2 {
+                terms.extend(run.windows(2).map(|pair| pair.iter().collect::<String>()));
+            }
+        }
+    }
+    terms
+}
+
+fn is_unspaced(ch: char) -> bool {
+    matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
 }
 
 fn schema_bytes(tool: &ToolDef) -> usize {
@@ -187,11 +213,7 @@ fn search_in(tools: &[ToolDef], args: SearchArgs, budget: usize, catalog: Catalo
             .collect::<BTreeSet<_>>(),
         Catalog::Mcp => BTreeSet::new(),
     };
-    let terms = args
-        .query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>();
+    let terms = query_terms(&args.query);
     let mut ranked = tools
         .iter()
         .filter(|tool| catalog.contains(&tool.name))
@@ -857,6 +879,32 @@ mod tests {
         let selected = search(&tools, SearchArgs::default(), 1_000);
         let names = selected["loaded_tools"].as_array().unwrap();
         assert!(!names.is_empty() && names.len() < DEFAULT_MATCHES);
+    }
+
+    #[test]
+    fn a_chinese_query_finds_tools_described_in_chinese() {
+        let described = |name: &str, about: &str| ToolDef {
+            description: about.into(),
+            ..tool(name, 0)
+        };
+        let tools = [
+            described("mcp__erp__q1", "查询一张订单的状态"),
+            described("mcp__erp__q2", "导出库存报表"),
+            described("mcp__erp__q3", "Sends a message"),
+        ];
+        for (query, found) in [
+            ("订单", vec!["mcp__erp__q1"]),
+            ("帮我查订单状态", vec!["mcp__erp__q1"]),
+            ("库存 报表", vec!["mcp__erp__q2"]),
+            ("天气", vec![]),
+        ] {
+            let args = SearchArgs {
+                query: query.into(),
+                ..Default::default()
+            };
+            let result = search(&tools, args, 100_000);
+            assert_eq!(result["loaded_tools"], serde_json::json!(found), "{query}");
+        }
     }
 
     #[test]

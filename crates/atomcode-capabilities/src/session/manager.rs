@@ -4,6 +4,7 @@
 //! The hooks (snapshot / transcript) and the recall tool call into this; the manager
 //! itself does only file IO, so it is fully unit-testable with a temp root.
 
+use atomcode_i18n::product::{t, Msg};
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -211,15 +212,37 @@ impl SessionStoreError {
 impl fmt::Display for SessionStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidId { id, reason } => write!(f, "invalid session id {id:?}: {reason}"),
-            Self::NotFound { path } => write!(f, "session file not found: {}", path.display()),
+            Self::InvalidId { id, reason } => write!(
+                f,
+                "{}",
+                t(Msg::CapInvalidSessionId {
+                    id: &format!("{:?}", id),
+                    reason: &t(Msg::SessionStoreWords { words: reason })
+                })
+            ),
+            Self::NotFound { path } => write!(
+                f,
+                "{}",
+                t(Msg::CapSessionFileNotFound {
+                    path: &path.display().to_string()
+                })
+            ),
             Self::SessionInUse { id, .. } => {
-                write!(f, "session {id:?} is already in use by another runtime")
+                write!(
+                    f,
+                    "{}",
+                    t(Msg::RunSessionAlreadyUseAnotherRuntime {
+                        id: &format!("{:?}", id)
+                    })
+                )
             }
             Self::AmbiguousId { query, matches } => write!(
                 f,
-                "session query {query:?} is ambiguous across {} locations",
-                matches.len()
+                "{}",
+                t(Msg::CapSessionQueryAmbiguousAcrossLocations {
+                    query: &format!("{:?}", query),
+                    matches: &matches.len().to_string()
+                })
             ),
             Self::LeaseMismatch {
                 id,
@@ -227,9 +250,12 @@ impl fmt::Display for SessionStoreError {
                 actual,
             } => write!(
                 f,
-                "session lease for {id:?} belongs to {}, expected {}",
-                actual.display(),
-                expected.display()
+                "{}",
+                t(Msg::CapSessionLeaseBelongsExpected {
+                    id: &format!("{:?}", id),
+                    actual: &actual.display().to_string(),
+                    expected: &expected.display().to_string()
+                })
             ),
             Self::OwnershipConflict {
                 id,
@@ -237,7 +263,12 @@ impl fmt::Display for SessionStoreError {
                 operation,
             } => write!(
                 f,
-                "session {id:?} is owned by {owner:?}; {operation} is not allowed"
+                "{}",
+                t(Msg::CapSessionOwnedNotAllowed {
+                    id: &format!("{:?}", id),
+                    owner: &format!("{:?}", owner),
+                    operation: &operation.to_string()
+                })
             ),
             Self::TooLarge {
                 kind,
@@ -252,10 +283,23 @@ impl fmt::Display for SessionStoreError {
                     // No unit: some kinds count bytes, others items or lines.
                     write!(
                         f,
-                        "{kind} over budget: limit {limit}, got {actual} (over by {over})"
+                        "{}",
+                        t(Msg::CapOverBudgetLimitGotOver {
+                            kind: &t(Msg::SessionStoreWords { words: kind }),
+                            limit: &limit.to_string(),
+                            actual: &actual.to_string(),
+                            over: &over.to_string()
+                        })
                     )
                 } else {
-                    write!(f, "{kind} size exceeds the addressable range: got {actual}")
+                    write!(
+                        f,
+                        "{}",
+                        t(Msg::CapSizeExceedsAddressableRangeGot {
+                            kind: &t(Msg::SessionStoreWords { words: kind }),
+                            actual: &actual.to_string()
+                        })
+                    )
                 }
             }
             Self::FutureSchema {
@@ -263,11 +307,33 @@ impl fmt::Display for SessionStoreError {
                 found,
                 supported,
             } => {
-                write!(f, "{kind} schema v{found} > supported v{supported}")
+                write!(
+                    f,
+                    "{}",
+                    t(Msg::CapSchemaVSupportedV {
+                        kind: &t(Msg::SessionStoreWords { words: kind }),
+                        found: &found.to_string(),
+                        supported: &supported.to_string()
+                    })
+                )
             }
-            Self::Corrupt { kind, message } => write!(f, "corrupt {kind}: {message}"),
+            Self::Corrupt { kind, message } => write!(
+                f,
+                "{}",
+                t(Msg::CapCorrupt {
+                    kind: &t(Msg::SessionStoreWords { words: kind }),
+                    message: &message.to_string()
+                })
+            ),
             Self::UnsafeFile { path, reason } => {
-                write!(f, "unsafe session file {}: {reason}", path.display())
+                write!(
+                    f,
+                    "{}",
+                    t(Msg::CapUnsafeSessionFile {
+                        path: &path.display().to_string(),
+                        reason: &t(Msg::SessionStoreWords { words: reason })
+                    })
+                )
             }
             Self::Io { path, source } => {
                 write!(f, "{}: {source}", path.display())?;
@@ -286,8 +352,12 @@ impl fmt::Display for SessionStoreError {
                 rollback_errors,
             } => write!(
                 f,
-                "session {id:?} commit failed ({commit_error}) and rollback was incomplete: {}",
-                rollback_errors.join("; ")
+                "{}",
+                t(Msg::CapSessionCommitFailedRollbackIncomplete {
+                    id: &format!("{:?}", id),
+                    commit_error: &commit_error.to_string(),
+                    rollback_errors: &rollback_errors.join("; ").to_string()
+                })
             ),
         }
     }
@@ -351,6 +421,7 @@ pub struct SessionGcCandidate {
     root: PathBuf,
     members: Vec<GcMember>,
     delegated_root: bool,
+    empty_only: bool,
     pub bytes: u64,
 }
 
@@ -361,6 +432,12 @@ struct GcMember {
     updated_at: i64,
     log_bytes: u64,
     log_modified: Option<std::time::SystemTime>,
+}
+
+impl SessionGcCandidate {
+    pub fn is_empty_session(&self) -> bool {
+        self.empty_only
+    }
 }
 
 impl CatalogEntry {
@@ -478,11 +555,19 @@ impl Default for StorageOwner {
 pub enum ImportKind {
     Full,
     MetadataOnly,
+    /// Variant a writer we do not know about produced (older recovery tools used
+    /// e.g. `snapshot_only`). Without this the whole `.meta` fails to deserialize
+    /// and the session disappears from the catalog instead of being listed.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportInfo {
     pub legacy_schema: String,
+    /// Empty when the writer did not record a source digest — legacy recovery
+    /// tools omitted it, and a required field would drop such sessions.
+    #[serde(default)]
     pub source_sha256: String,
     pub importer_version: u32,
     pub kind: ImportKind,
@@ -1080,9 +1165,12 @@ impl DetachedUsageRecorder {
         });
         if let Err(error) = &result {
             if let Some(status) = &self.persistence_status {
-                status.report_cost_warning(format!(
-                    "model usage could not be persisted; /cost may be incomplete: {error}"
-                ));
+                status.report_cost_warning(
+                    t(Msg::CapModelUsageNotPersistedCostIncomplete {
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         result
@@ -1226,6 +1314,8 @@ pub struct SessionManager {
     /// parse is cached. Test-only; exercises a rename between read and insert.
     #[cfg(test)]
     meta_scan_pause: Mutex<Option<Arc<MetaReadPause>>>,
+    #[cfg(test)]
+    log_read_pause: Mutex<Option<Arc<MetaReadPause>>>,
     #[cfg(test)]
     commit_write_faults: Mutex<VecDeque<CommitWriteFault>>,
     #[cfg(test)]
@@ -1426,6 +1516,8 @@ impl SessionManager {
             #[cfg(test)]
             meta_scan_pause: Mutex::new(None),
             #[cfg(test)]
+            log_read_pause: Mutex::new(None),
+            #[cfg(test)]
             commit_write_faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             commit_write_log: Mutex::new(Vec::new()),
@@ -1443,6 +1535,8 @@ impl SessionManager {
             meta_read_pause: Mutex::new(None),
             #[cfg(test)]
             meta_scan_pause: Mutex::new(None),
+            #[cfg(test)]
+            log_read_pause: Mutex::new(None),
             #[cfg(test)]
             commit_write_faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
@@ -1580,6 +1674,33 @@ impl SessionManager {
     pub fn meta_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.format_path(id, "index", "meta")
     }
+    /// Unsent user input is private to the lease holder. Never replay it as
+    /// conversation history or copy it to a fork.
+    pub fn read_queued_inputs<T: serde::de::DeserializeOwned>(
+        &self,
+        lease: &SessionLease,
+    ) -> SessionResult<Option<T>> {
+        self.validate_active_lease(lease)?;
+        let path = self.path_for(lease.id(), "queue")?;
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_at(&path, e)),
+            Ok(_) => {}
+        }
+        let bytes = read_regular_file_bounded(&path, "queued inputs", MAX_SNAPSHOT_BYTES)?;
+        deserialize(&bytes, "queued inputs").map(Some)
+    }
+
+    pub fn write_queued_inputs<T: Serialize>(
+        &self,
+        lease: &SessionLease,
+        value: &T,
+    ) -> SessionResult<()> {
+        self.validate_active_lease(lease)?;
+        let bytes = serialize_bounded(value, "queued inputs", MAX_SNAPSHOT_BYTES)?;
+        atomic_write(&self.path_for(lease.id(), "queue")?, &bytes)
+    }
+
     /// Non-conversation controller data. Only the lease owner may write it;
     /// the event log remains the authority for conversation and tool results.
     pub fn write_controller_checkpoint<T: Serialize>(
@@ -2158,6 +2279,10 @@ impl SessionManager {
         snap: &SessionSnapshot,
         replay_safe: bool,
     ) -> SessionResult<()> {
+        // An event session's log has the prompt already.
+        if self.is_event_session(id) {
+            return Ok(());
+        }
         validate_snapshot(snap)?;
         let checkpoint = InflightSnapshot {
             version: INFLIGHT_SNAPSHOT_VERSION,
@@ -2194,10 +2319,11 @@ impl SessionManager {
                 if checkpoint.version != INFLIGHT_SNAPSHOT_VERSION {
                     return Err(SessionStoreError::Corrupt {
                         kind: "inflight snapshot",
-                        message: format!(
-                            "unsupported version {} (expected {})",
-                            checkpoint.version, INFLIGHT_SNAPSHOT_VERSION
-                        ),
+                        message: t(Msg::CapUnsupportedVersionExpected {
+                            version: &checkpoint.version.to_string(),
+                            inflight_snapshot_version: &INFLIGHT_SNAPSHOT_VERSION.to_string(),
+                        })
+                        .into_owned(),
                     });
                 }
                 validate_snapshot(&checkpoint.snapshot)?;
@@ -2218,6 +2344,9 @@ impl SessionManager {
     }
 
     pub(crate) fn mark_inflight_not_replayable(&self, id: &str) -> SessionResult<()> {
+        if self.is_event_session(id) {
+            return Ok(());
+        }
         let Some(mut checkpoint) = self.load_inflight_snapshot(id)? else {
             return Ok(());
         };
@@ -2271,18 +2400,21 @@ impl SessionManager {
     ) -> SessionResult<(LoadedSession, Option<Message>)> {
         self.validate_active_lease(lease)?;
         if self.is_event_session(lease.id()) {
-            return self.resume_event_session(lease, notes);
+            let (loaded, pending, _) = self.resume_event_session(lease, notes)?;
+            return Ok((loaded, pending));
         }
         let mut loaded = self.load_native_session(lease.id())?;
         let inflight = match self.load_inflight_snapshot(lease.id()) {
             Ok(Some(checkpoint)) => checkpoint,
             Ok(None) => return Ok((loaded, None)),
             Err(error) => {
-                notes.push(format!(
-                    "the prompt session {} was answering when it stopped could not be read \
-                     and was dropped: {error}",
-                    lease.id()
-                ));
+                notes.push(
+                    t(Msg::CapPromptSessionAnsweringWhenStoppedRead {
+                        id: &lease.id().to_string(),
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
                 self.clear_inflight_snapshot(lease.id());
                 return Ok((loaded, None));
             }
@@ -2308,11 +2440,12 @@ impl SessionManager {
             self.clear_inflight_snapshot(lease.id());
             // This can also be a stale checkpoint from a completed turn;
             // its presence cannot prove a crash or loss of committed history.
-            notes.push(format!(
-                "a stale or unsafe checkpoint for session {} was not replayed; \
-                 the committed conversation was retained",
-                lease.id()
-            ));
+            notes.push(
+                t(Msg::CapStaleUnsafeCheckpointSessionReplayedCommitted {
+                    id: &lease.id().to_string(),
+                })
+                .into_owned(),
+            );
             Ok((loaded, None))
         }
     }
@@ -2326,19 +2459,25 @@ impl SessionManager {
     /// between the marker and the rewind leaves the prompt visible; a death
     /// between the rewind and the replay hands the same prompt back on the next
     /// resume.
-    fn resume_event_session(
+    pub(super) fn resume_event_session(
         &self,
         lease: &SessionLease,
         notes: &mut Vec<String>,
-    ) -> SessionResult<(LoadedSession, Option<Message>)> {
+    ) -> SessionResult<(LoadedSession, Option<Message>, super::events::OpenedLog)> {
         let id = lease.id();
-        let (mut loaded, events) = self.load_event_session_with_events(id)?;
+        // Measured before the read: a log that grows during it is then longer than
+        // recorded, and whoever is offered these facts reads it again.
+        let bytes = self.event_log_len(id)?;
+        let (mut loaded, mut events) = self.load_event_session_with_events(id, usize::MAX)?;
         let inherited = self.read_event_header(id)?.inherited;
         let own_events = &events[inherited.min(events.len())..];
 
         match self.read_resume_replay(id) {
             Ok(Some(replay)) => match pending_replay_prompt(own_events, &replay) {
-                PendingReplay::StillWaiting(prompt) => return Ok((loaded, Some(*prompt))),
+                PendingReplay::StillWaiting(prompt) => {
+                    let log = super::events::OpenedLog::new(events, bytes);
+                    return Ok((loaded, Some(*prompt), log));
+                }
                 PendingReplay::Started | PendingReplay::Stale => {
                     let _ = self.clear_resume_replay(id);
                 }
@@ -2362,10 +2501,13 @@ impl SessionManager {
                 // keeps that replacement possible. Naming the rewind's author
                 // would take a new fact or a field on `Rewound` — a log format
                 // change of its own.
-                notes.push(format!(
-                    "the pending replay of session {id} could not be read; its retraction, \
-                     if any, will not be replayed: {error}"
-                ));
+                notes.push(
+                    t(Msg::CapPendingReplaySessionReadRetractionAny {
+                        id: &id.to_string(),
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
 
@@ -2381,13 +2523,15 @@ impl SessionManager {
         // sending state as a provider outage.
         let Some((to, turn, prompt)) = super::events::unanswered_prompt(own_events) else {
             if let Some(turn) = super::events::unterminated_turn(own_events) {
-                notes.push(format!(
-                    "the previous run of session {id} stopped mid-turn: turn {turn} never \
-                     recorded its end, so the conversation resumes with that turn left \
-                     unfinished"
-                ));
+                notes.push(
+                    t(Msg::CapPreviousRunSessionStoppedMidTurn {
+                        id: &id.to_string(),
+                        turn: &turn.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
-            return Ok((loaded, None));
+            return Ok((loaded, None, super::events::OpenedLog::new(events, bytes)));
         };
         // Loading does not retract: the prompt stays visible until the runtime is
         // actually about to send it (`prepare_resume_replay`). Record the exact
@@ -2399,10 +2543,13 @@ impl SessionManager {
             rewound: None,
         };
         if let Err(error) = self.write_resume_replay(id, &replay) {
-            notes.push(format!(
-                "the prompt session {id} accepted before its turn was answered \
-                 could not be marked for replay: {error}"
-            ));
+            notes.push(
+                t(Msg::CapPromptSessionAcceptedBeforeTurnAnswered {
+                    id: &id.to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            );
         }
         // The returned snapshot is the pending view, not the log: the prompt is
         // handed back separately and will start a new turn. Leaving it in the
@@ -2413,8 +2560,7 @@ impl SessionManager {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let mut pending_view = events;
-        pending_view.push(LoggedEvent {
+        events.push(LoggedEvent {
             seq: next,
             at: 0,
             event: SessionEvent::Rewound {
@@ -2423,8 +2569,11 @@ impl SessionManager {
                 scope: RewindScope::Conversation,
             },
         });
-        loaded.snapshot = super::events::snapshot_of(&pending_view);
-        Ok((loaded, Some(prompt)))
+        loaded.snapshot = super::events::snapshot_of(&events);
+        // The rewind above is only this view's; the log does not hold it.
+        events.pop();
+        let log = super::events::OpenedLog::new(events, bytes);
+        Ok((loaded, Some(prompt), log))
     }
 
     /// The runtime is about to replay the prompt `resume_event_session` handed back:
@@ -2688,6 +2837,11 @@ impl SessionManager {
                 Ok(false)
             }
             Err(error) if is_file_lock_contention(&error) => Ok(true),
+            // No locks here: whoever holds it made the directory [`take_lock_dir`] does.
+            Err(error) if lock_unsupported(&error) => {
+                let dir = path.with_extension("lease.d");
+                Ok(dir.exists() && lock_dir_owner_alive(&dir))
+            }
             Err(error) => Err(io_at(&path, error)),
         }
     }
@@ -3136,7 +3290,11 @@ impl SessionManager {
         if meta.id != id {
             return Err(SessionStoreError::Corrupt {
                 kind: "session meta",
-                message: format!("file id {id:?} does not match stored id {:?}", meta.id),
+                message: t(Msg::CapFileIdNotMatchStoredId {
+                    id: &format!("{:?}", id),
+                    other: &format!("{:?}", meta.id),
+                })
+                .into_owned(),
             });
         }
         #[cfg(test)]
@@ -3187,7 +3345,20 @@ impl SessionManager {
     /// any missing artifact is an explicit error; callers must cut over through the
     /// importer instead of manufacturing defaults.
     pub fn load_native_session(&self, id: &str) -> SessionResult<LoadedSession> {
-        self.with_meta_lock(id, || self.load_native_session_unlocked(id))
+        self.load_native_session_bounded(id, usize::MAX)
+    }
+
+    /// [`Self::load_native_session`] with the log it was folded from, for a reader that
+    /// needs more of it than the conversation. `None`: a session kept as a snapshot.
+    pub fn load_native_session_with_events(
+        &self,
+        id: &str,
+    ) -> SessionResult<(LoadedSession, Option<Vec<LoggedEvent>>)> {
+        if self.is_event_session(id) {
+            let (loaded, events) = self.load_event_session_with_events(id, usize::MAX)?;
+            return Ok((loaded, Some(events)));
+        }
+        Ok((self.load_native_session(id)?, None))
     }
 
     /// The same strict native aggregate, with a caller-specific per-content-file
@@ -3198,6 +3369,9 @@ impl SessionManager {
         id: &str,
         limit: usize,
     ) -> SessionResult<LoadedSession> {
+        if self.is_event_session(id) {
+            return Ok(self.load_event_session_with_events(id, limit)?.0);
+        }
         self.with_meta_lock(id, || self.load_native_session_unlocked_bounded(id, limit))
     }
 
@@ -3249,33 +3423,56 @@ impl SessionManager {
     /// An event session's strict aggregate and the facts its projection was made
     /// from, in one log read. Resume both decides whether a prompt is pending and
     /// returns the projected conversation; reading the same log twice is not free.
+    ///
+    /// The log is read without the metadata lock, which a rename, a usage record
+    /// and the end of a turn all wait for. What sits beside it is read under the
+    /// lock before and after: the same both times, no change to the session was
+    /// committed in between, and the parts belong together as if read at once.
     fn load_event_session_with_events(
         &self,
         id: &str,
+        limit: usize,
     ) -> SessionResult<(LoadedSession, Vec<LoggedEvent>)> {
-        self.with_meta_lock(id, || {
+        let beside = || {
             let meta = self.read_native_meta(id)?;
-            let (_, events) = self.read_event_log_bounded(id, usize::MAX)?;
-            let snapshot = super::events::snapshot_of(&events);
-            let presentation = match self.read_presentation_bounded(id, usize::MAX) {
+            let presentation = match self.read_presentation_bounded(id, limit) {
                 // An event session has display-only entries only if something
-                // added them. Any other session needs the file, the same way
-                // the strict aggregate does.
-                Err(error)
-                    if self.is_event_session(id) && error.kind() == io::ErrorKind::NotFound =>
-                {
+                // added them.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     PresentationFile::default()
                 }
                 other => other?,
             };
+            Ok((meta, presentation))
+        };
+        let read = |meta, presentation| {
+            let (_, events) = self.read_event_log_bounded(id, limit)?;
             Ok((
                 LoadedSession {
                     meta,
-                    snapshot,
+                    snapshot: super::events::snapshot_of(&events),
                     presentation,
                 },
                 events,
             ))
+        };
+        for _ in 0..UNLOCKED_LOG_READS {
+            let (meta, presentation) = self.with_meta_lock(id, beside)?;
+            // A read that fails may have met a rollback cutting the log: the
+            // one under the lock says.
+            let Ok(loaded) = read(meta, presentation) else {
+                break;
+            };
+            #[cfg(test)]
+            self.pause_after_log_read();
+            let (meta, presentation) = self.with_meta_lock(id, beside)?;
+            if loaded.0.meta == meta && loaded.0.presentation == presentation {
+                return Ok(loaded);
+            }
+        }
+        self.with_meta_lock(id, || {
+            let (meta, presentation) = beside()?;
+            read(meta, presentation)
         })
     }
 
@@ -3290,14 +3487,14 @@ impl SessionManager {
         apply: bool,
     ) -> SessionResult<NativeSessionRepairOutcome> {
         self.validate_active_lease(lease)?;
+        // Nothing of an event session's is missing without its presentation.
+        if self.is_event_session(lease.id()) {
+            return self
+                .load_native_session(lease.id())
+                .map(NativeSessionRepairOutcome::Healthy);
+        }
         self.with_meta_lock(lease.id(), || {
             let id = lease.id();
-            // Nothing of an event session's is missing without its presentation.
-            if self.is_event_session(id) {
-                return self
-                    .load_native_session_unlocked(id)
-                    .map(NativeSessionRepairOutcome::Healthy);
-            }
             let meta = self.read_meta(id)?;
             if meta.owner != StorageOwner::Native {
                 return Err(SessionStoreError::OwnershipConflict {
@@ -3509,7 +3706,7 @@ impl SessionManager {
                 || loaded.meta.message_count != confirmed.base_message_count
                 || loaded.meta.turn_count != confirmed.base_turn_count
                 || loaded.meta.updated_at != confirmed.forked_at_ms
-                || !self.transcript_is_empty(&candidate.id)
+                || !self.nothing_of_its_own(&candidate.id)
             {
                 continue;
             }
@@ -3517,7 +3714,20 @@ impl SessionManager {
         }
     }
 
-    fn transcript_is_empty(&self, id: &str) -> bool {
+    /// Whether nobody said anything in a fork: its log has no turn but its parent's.
+    fn nothing_of_its_own(&self, id: &str) -> bool {
+        if self.is_event_session(id) {
+            let (Ok(header), Ok(events)) = (self.read_event_header(id), self.load_events(id))
+            else {
+                return false;
+            };
+            return !events.iter().skip(header.inherited).any(|logged| {
+                matches!(
+                    logged.event,
+                    atomcode_kernel::session::SessionEvent::TurnStart { .. }
+                )
+            });
+        }
         let Ok(path) = self.jsonl_path(id) else {
             return false;
         };
@@ -3542,11 +3752,11 @@ impl SessionManager {
         if meta.id != lease.id() {
             return Err(SessionStoreError::Corrupt {
                 kind: "session import",
-                message: format!(
-                    "lease id {:?} does not match imported meta id {:?}",
-                    lease.id(),
-                    meta.id
-                ),
+                message: t(Msg::CapLeaseIdMatchImportedMetaId {
+                    id: &format!("{:?}", lease.id()),
+                    other: &format!("{:?}", meta.id),
+                })
+                .into_owned(),
             });
         }
         if meta.owner != StorageOwner::Native {
@@ -4125,7 +4335,10 @@ impl SessionManager {
             if !super::events::matches_storage_id(&header, id) {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session events",
-                    message: format!("{}: header belongs to a different session", path.display()),
+                    message: t(Msg::CapHeaderBelongsDifferentSession {
+                        path: &path.display().to_string(),
+                    })
+                    .into_owned(),
                 });
             }
             let version = meta
@@ -4162,6 +4375,10 @@ impl SessionManager {
     /// cannot overwrite a concurrent rename or presentation append. All three
     /// payloads are validated and serialized before the first replacement;
     /// metadata is written last and is the catalog-visible commit point.
+    ///
+    /// An event session's content is its log, so `snapshot` is not written for
+    /// one, and `mutate` changes only what sits beside it. A change that reads or
+    /// adds to the log is [`Self::commit_event_change`]'s.
     pub fn commit_native_runtime_mutation<T>(
         &self,
         lease: &SessionLease,
@@ -4173,29 +4390,19 @@ impl SessionManager {
         ) -> SessionResult<T>,
     ) -> SessionResult<T> {
         self.validate_lease(lease)?;
+        if self.is_event_session(lease.id()) {
+            return self.commit_event_change(
+                lease,
+                |log| Ok((log.snapshot.clone(), Vec::new())),
+                |current, meta, presentation| mutate(&current, meta, presentation),
+            );
+        }
         validate_snapshot(snapshot)?;
         let snapshot_bytes = serialize_bounded(snapshot, "snapshot", MAX_SNAPSHOT_BYTES)?;
 
-        let events = self.is_event_session(lease.id());
         self.with_meta_lock(lease.id(), || {
-            // An event session's content is its log, committed fact by fact as it
-            // happens: what is mutated here is only what sits beside it. Taking
-            // conversation back is a `Rewound` fact, never a rewritten snapshot.
-            let (current_snapshot, original_snapshot_bytes, event_version) = if events {
-                let (header, facts) = self.read_event_log_bounded(lease.id(), MAX_JSONL_BYTES)?;
-                let header = header.ok_or_else(|| SessionStoreError::Corrupt {
-                    kind: "session events",
-                    message: format!("{}: missing header", lease.id()),
-                })?;
-                (
-                    super::events::snapshot_of(&facts),
-                    Vec::new(),
-                    Some(header.version),
-                )
-            } else {
-                let (snapshot, bytes) = self.read_snapshot_artifact(lease.id())?;
-                (snapshot, bytes, None)
-            };
+            let (current_snapshot, original_snapshot_bytes) =
+                self.read_snapshot_artifact(lease.id())?;
             let (mut meta, original_meta_bytes) = self.read_meta_artifact(lease.id())?;
             if meta.owner != StorageOwner::Native {
                 return Err(SessionStoreError::OwnershipConflict {
@@ -4204,27 +4411,11 @@ impl SessionManager {
                     operation: "commit native runtime mutation",
                 });
             }
-            let (mut presentation, original_presentation_bytes) = if events {
-                match self.read_optional_presentation_artifact(lease.id())? {
-                    Some((presentation, bytes)) => (presentation, Some(bytes)),
-                    None => (PresentationFile::default(), None),
-                }
-            } else {
-                let (presentation, bytes) = self.read_presentation_artifact(lease.id())?;
-                (presentation, Some(bytes))
-            };
+            let (mut presentation, original_presentation_bytes) =
+                self.read_presentation_artifact(lease.id())?;
             let original_meta = meta.clone();
             let original_presentation = presentation.clone();
             let result = mutate(&current_snapshot, &mut meta, &mut presentation)?;
-            if let Some(version) = event_version {
-                // Current event kinds can require v15 even in a log whose
-                // original header is older. Only v16 headers enable sidecars.
-                meta.format_version = meta
-                    .format_version
-                    .max(original_meta.format_version)
-                    .max(version)
-                    .max(super::events::INLINE_TOOL_IMAGE_VERSION);
-            }
             ensure_meta_id(lease.id(), &meta)?;
             if meta.owner != StorageOwner::Native {
                 return Err(SessionStoreError::OwnershipConflict {
@@ -4239,7 +4430,7 @@ impl SessionManager {
                 serialize_pretty_bounded(&presentation, "presentation", MAX_PRESENTATION_BYTES)?;
             let meta_bytes = serialize_pretty_bounded(&meta, "session meta", MAX_META_BYTES)?;
             let mut replacements = Vec::with_capacity(3);
-            if !events && current_snapshot != *snapshot {
+            if current_snapshot != *snapshot {
                 replacements.push(CommitReplacement {
                     artifact: CommitArtifact::Snapshot,
                     path: self.snapshot_path(lease.id())?,
@@ -4251,7 +4442,7 @@ impl SessionManager {
                 replacements.push(CommitReplacement {
                     artifact: CommitArtifact::Presentation,
                     path: self.presentation_path(lease.id())?,
-                    before: original_presentation_bytes,
+                    before: Some(original_presentation_bytes),
                     after: presentation_bytes,
                 });
             }
@@ -4266,6 +4457,133 @@ impl SessionManager {
             self.commit_replacements_with_rollback(lease.id(), &replacements)?;
             Ok(result)
         })
+    }
+
+    /// Change an event session under its lease: append to its log, and bring what
+    /// sits beside it along, as one commit.
+    ///
+    /// `plan` works out the facts to append, and whatever `apply` needs, from the
+    /// log as it stands. Both that and reading the log are done before the
+    /// metadata lock is taken, for they take as long as the log is large and a
+    /// rename, a usage record and the end of a turn wait for the lock. If the log
+    /// is no longer the one read once the lock is held, `plan` is asked again, so
+    /// it must not have effects of its own. `apply` runs once, before the facts
+    /// are appended.
+    pub fn commit_event_change<P, T>(
+        &self,
+        lease: &SessionLease,
+        mut plan: impl FnMut(&super::events::StoredLog) -> SessionResult<(P, Vec<LoggedEvent>)>,
+        apply: impl FnOnce(P, &mut SessionMeta, &mut PresentationFile) -> SessionResult<T>,
+    ) -> SessionResult<T> {
+        self.validate_active_lease(lease)?;
+        let id = lease.id();
+        let mut apply = Some(apply);
+        let mut commit = |log: super::events::StoredLog, planned: P, change: &[LoggedEvent]| {
+            let apply = apply.take().expect("a change is committed once");
+            self.commit_event_change_unlocked(lease, log.version, planned, change, apply)
+        };
+        for _ in 0..UNLOCKED_LOG_READS {
+            let log = self.read_stored_log(id)?;
+            let (planned, change) = plan(&log)?;
+            #[cfg(test)]
+            self.pause_after_log_read();
+            let done = self.with_meta_lock(id, || {
+                if self.events_mark(id)? != log.mark {
+                    return Ok(None);
+                }
+                commit(log, planned, &change).map(Some)
+            })?;
+            if let Some(done) = done {
+                self.project_appended(id, &change);
+                return Ok(done);
+            }
+        }
+        let (done, change) = self.with_meta_lock(id, || {
+            let log = self.read_stored_log(id)?;
+            let (planned, change) = plan(&log)?;
+            Ok((commit(log, planned, &change)?, change))
+        })?;
+        self.project_appended(id, &change);
+        Ok(done)
+    }
+
+    fn commit_event_change_unlocked<P, T>(
+        &self,
+        lease: &SessionLease,
+        log_version: u32,
+        planned: P,
+        change: &[LoggedEvent],
+        apply: impl FnOnce(P, &mut SessionMeta, &mut PresentationFile) -> SessionResult<T>,
+    ) -> SessionResult<T> {
+        let id = lease.id();
+        let (mut meta, original_meta_bytes) = self.read_meta_artifact(id)?;
+        let foreign = |meta: &SessionMeta| SessionStoreError::OwnershipConflict {
+            id: id.to_string(),
+            owner: meta.owner.clone(),
+            operation: "commit event session change",
+        };
+        if meta.owner != StorageOwner::Native {
+            return Err(foreign(&meta));
+        }
+        let (mut presentation, original_presentation_bytes) =
+            match self.read_optional_presentation_artifact(id)? {
+                Some((presentation, bytes)) => (presentation, Some(bytes)),
+                None => (PresentationFile::default(), None),
+            };
+        let original_meta = meta.clone();
+        let original_presentation = presentation.clone();
+        let result = apply(planned, &mut meta, &mut presentation)?;
+        // Current event kinds can require v15 even in a log whose original
+        // header is older. Only v16 headers enable sidecars.
+        meta.format_version = meta
+            .format_version
+            .max(original_meta.format_version)
+            .max(log_version)
+            .max(super::events::INLINE_TOOL_IMAGE_VERSION);
+        let extension = super::events::holds_extension(change);
+        if extension {
+            meta.format_version = meta
+                .format_version
+                .max(atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION);
+        }
+        ensure_meta_id(id, &meta)?;
+        if meta.owner != StorageOwner::Native {
+            return Err(foreign(&meta));
+        }
+        validate_meta(&meta)?;
+        presentation.validate()?;
+        let presentation_bytes =
+            serialize_pretty_bounded(&presentation, "presentation", MAX_PRESENTATION_BYTES)?;
+        let meta_bytes = serialize_pretty_bounded(&meta, "session meta", MAX_META_BYTES)?;
+        let facts = self.encode_facts(lease, change)?;
+        let mut original_meta_bytes = original_meta_bytes;
+        if !facts.is_empty() {
+            self.append_encoded(id, &facts, extension)?;
+            if extension {
+                // The append may have raised the version the index names. Those
+                // facts are in the log now: a rollback keeps it raised.
+                original_meta_bytes = self.read_meta_artifact(id)?.1;
+            }
+        }
+        let mut replacements = Vec::with_capacity(2);
+        if original_presentation != presentation {
+            replacements.push(CommitReplacement {
+                artifact: CommitArtifact::Presentation,
+                path: self.presentation_path(id)?,
+                before: original_presentation_bytes,
+                after: presentation_bytes,
+            });
+        }
+        if original_meta != meta {
+            replacements.push(CommitReplacement {
+                artifact: CommitArtifact::Meta,
+                path: self.meta_path(id)?,
+                before: Some(original_meta_bytes),
+                after: meta_bytes,
+            });
+        }
+        self.commit_replacements_with_rollback(id, &replacements)?;
+        Ok(result)
     }
 
     fn validate_lease(&self, lease: &SessionLease) -> SessionResult<()> {
@@ -4422,6 +4740,26 @@ impl SessionManager {
             }
             Ok(removed)
         })
+    }
+
+    /// Stop once after a log was read outside the metadata lock.
+    #[cfg(test)]
+    fn pause_after_log_read(&self) {
+        let pause = self.log_read_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.entered.wait();
+            pause.resume.wait();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_log_read(&self) -> Arc<MetaReadPause> {
+        let pause = Arc::new(MetaReadPause {
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        *self.log_read_pause.lock().unwrap() = Some(pause.clone());
+        pause
     }
 
     #[cfg(test)]
@@ -4672,6 +5010,7 @@ impl SessionManager {
                 self.delete(&child_lease)?;
             }
         }
+        self.delete_migrated_copies(id)?;
         self.delete_session_files(lease)?;
         if let Some(rewind) = super::rewind_retention::rewind_root_for(&self.root) {
             super::rewind_retention::remove_session_stores(&rewind, id);
@@ -4679,8 +5018,24 @@ impl SessionManager {
         Ok(())
     }
 
-    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 16]> {
+    /// Take back a copy made for a switch that was refused, so that no conversation is
+    /// left behind that the person never saw. Nothing is deleted while anyone else has
+    /// the lease: a switch that failed late has the session open.
+    pub fn discard_copy(lease: &SessionLease) -> SessionResult<bool> {
+        let Some(root) = lease.inner.path.parent() else {
+            return Ok(false);
+        };
+        if Arc::strong_count(&lease.inner) != 1 {
+            return Ok(false);
+        }
+        Self::with_root(root).delete(lease).map(|()| true)
+    }
+
+    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 19]> {
         Ok([
+            // Include snapshot-era sidecars in both GC inspection and deletion.
+            self.path_for(id, "images.json")?,
+            self.path_for(id, "todos.json")?,
             self.path_for(id, "snapshot")?,
             self.inflight_path(id)?,
             self.path_for(id, "rewind.json")?,
@@ -4699,6 +5054,7 @@ impl SessionManager {
             self.path_for(id, "todos")?,
             self.path_for(id, "replay")?,
             self.path_for(id, "controller")?,
+            self.path_for(id, "queue")?,
             self.path_for(id, "index")?,
         ])
     }
@@ -4712,6 +5068,23 @@ impl SessionManager {
             remove_session_lock(&self.meta_lock_path(id)?);
             Ok(())
         })
+    }
+
+    /// The copies kept from before the conversion to the event format hold the whole
+    /// conversation, and half a gigabyte of it at most: gone with the session a person
+    /// deletes. A collection of old sessions ([`Self::apply_gc`]) leaves them. Removed
+    /// before the session is, so that one that cannot be leaves it still listed.
+    fn delete_migrated_copies(&self, id: &str) -> SessionResult<()> {
+        for extension in super::events::SNAPSHOT_FILES {
+            let path = self.path_for(id, &format!("{extension}.migrated"))?;
+            validate_delete_target(&path)?;
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_at(&path, e)),
+            }
+        }
+        Ok(())
     }
 
     fn delete_contents(&self, id: &str) -> SessionResult<()> {
@@ -4852,6 +5225,17 @@ impl SessionManager {
         sessions: &[(String, i64)],
         cutoff: std::time::SystemTime,
     ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
+        self.preview_history_gc(sessions, &[], cutoff)
+    }
+
+    /// Empty catalog entries bypass the recent-conversation quota, so they
+    /// require a stronger proof than ordinary age-based history cleanup.
+    pub fn preview_history_gc(
+        &self,
+        sessions: &[(String, i64)],
+        empty: &[(String, i64)],
+        cutoff: std::time::SystemTime,
+    ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
         // Build the index once even when the bucket has many historical tasks.
         let metas = self.every_meta();
         let children = Self::gc_children(&metas);
@@ -4859,6 +5243,19 @@ impl SessionManager {
             .iter()
             .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, false))
             .collect();
+        let empty_ids: BTreeSet<_> = empty.iter().map(|(id, _)| id.as_str()).collect();
+        for (id, updated_at) in empty {
+            plans.push((|| {
+                if children.contains_key(id) || !self.pristine_session(id)? {
+                    return Ok(None);
+                }
+                let mut plan = self.preview_gc_tree(id, *updated_at, cutoff, &children, false)?;
+                if let Some(candidate) = &mut plan {
+                    candidate.empty_only = true;
+                }
+                Ok(plan)
+            })());
+        }
         let covered: BTreeSet<_> = plans
             .iter()
             .filter_map(|p| p.as_ref().ok()?.as_ref())
@@ -4871,7 +5268,8 @@ impl SessionManager {
             .collect();
         for meta in &metas {
             let Some(parent) = &meta.parent else { continue };
-            if covered.contains(&meta.id)
+            if empty_ids.contains(parent.as_str())
+                || covered.contains(&meta.id)
                 || delegated.contains(super::events::storage_id(parent).as_str())
                 || (parent.contains('/') && delegated.contains(parent.replace('/', "~").as_str()))
             {
@@ -4944,18 +5342,81 @@ impl SessionManager {
         Ok(Some(SessionGcCandidate {
             root: self.root.clone(),
             delegated_root: allow_delegated_root,
+            empty_only: false,
             members,
             bytes,
         }))
     }
 
-    fn gc_size(&self, id: &str) -> SessionResult<u64> {
-        let paths = self.delete_file_targets(id)?.into_iter().chain([
+    // A zero counter can also mean an interrupted first turn. Accept only a
+    // complete, untouched header and no user state outside the log. Recheck
+    // under the lease at apply, including sidecars not tracked by GcMember.
+    fn pristine_session(&self, id: &str) -> SessionResult<bool> {
+        if !self.is_event_session(id) {
+            return Ok(false);
+        }
+        let meta = self.read_meta(id)?;
+        if meta.message_count != 0
+            || meta.turn_count != 0
+            || meta.user_renamed
+            || meta.ai_named
+            || meta.import_info.is_some()
+            || meta.fork_info.is_some()
+            || meta.parent.is_some()
+            || !meta.turn_stats.is_empty()
+            || !meta.detached_model_usage.is_empty()
+            || meta.detached_unattributed_tokens != 0
+            || meta.name != format!("session-{id}")
+        {
+            return Ok(false);
+        }
+        let header = self.read_event_header(id)?;
+        if header.id != id
+            || header.parent.is_some()
+            || header.inherited != 0
+            || header.member.is_some()
+            || header.label.is_some()
+        {
+            return Ok(false);
+        }
+        let events = self.events_path(id)?;
+        let index = self.index_path(id)?;
+        let expected = super::events::header_line(&header)?;
+        let (mut file, stat) = open_read_file_with_metadata(&events)?;
+        if stat.len() != expected.len() as u64 {
+            return Ok(false);
+        }
+        let mut actual = vec![0; expected.len()];
+        file.read_exact(&mut actual)
+            .map_err(|error| io_at(&events, error))?;
+        if actual != expected {
+            return Ok(false);
+        }
+        for path in self.gc_targets(id)? {
+            if path != events && path != index {
+                match fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_at(&path, error)),
+                    Ok(_) => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn gc_targets(&self, id: &str) -> SessionResult<impl Iterator<Item = PathBuf>> {
+        Ok(self.delete_file_targets(id)?.into_iter().chain([
             self.path_for(id, "display-images")?,
             self.path_for(id, "tool-images")?,
             self.artifacts_dir(id)?,
-        ]);
-        Ok(paths.map(directory_bytes).fold(0, u64::saturating_add))
+        ]))
+    }
+
+    fn gc_size(&self, id: &str) -> SessionResult<u64> {
+        Ok(self
+            .gc_targets(id)?
+            .map(directory_bytes)
+            .fold(0, u64::saturating_add))
     }
 
     /// Apply an exact preview. Hold every lease before deleting anything so
@@ -4984,6 +5445,9 @@ impl SessionManager {
             }
         }
         let id = leases[0].id();
+        if candidate.empty_only && (leases.len() != 1 || !self.pristine_session(id)?) {
+            return Ok(None);
+        }
         if self
             .gc_tree(
                 id,
@@ -5333,6 +5797,7 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
             .or_else(|| name.strip_suffix(".rewind"))
             .or_else(|| name.strip_suffix(".ui"))
             .or_else(|| name.strip_suffix(".todos"))
+            .or_else(|| name.strip_suffix(".queue"))
             .or_else(|| name.strip_suffix(".replay"));
         if let Some(id) = direct_sidecar_id {
             match file_entry.file_type() {
@@ -5668,7 +6133,10 @@ fn finalize_catalog_scan(
                 project_bucket: Some(key.0),
                 path,
                 kind: CatalogDiagnosticKind::Corrupt,
-                message: format!("native session {:?} has sidecars but no metadata", key.1),
+                message: t(Msg::CapNativeSessionSidecarsNoMetadata {
+                    key: &format!("{:?}", key.1),
+                })
+                .into_owned(),
             });
         }
     }
@@ -5786,10 +6254,11 @@ fn read_legacy_catalog_meta(path: &Path, expected_id: &str) -> SessionResult<Leg
     if meta.id != expected_id {
         return Err(SessionStoreError::Corrupt {
             kind: "legacy session",
-            message: format!(
-                "file id {expected_id:?} does not match stored id {:?}",
-                meta.id
-            ),
+            message: t(Msg::CapFileIdNotMatchStoredId2 {
+                expected_id: &format!("{:?}", expected_id),
+                id: &format!("{:?}", meta.id),
+            })
+            .into_owned(),
         });
     }
     checked_legacy_millis(meta.created_at)?;
@@ -5803,7 +6272,10 @@ fn checked_legacy_millis(seconds: u64) -> SessionResult<i64> {
         .and_then(|millis| i64::try_from(millis).ok())
         .ok_or_else(|| SessionStoreError::Corrupt {
             kind: "legacy session",
-            message: format!("timestamp {seconds} seconds does not fit epoch milliseconds"),
+            message: t(Msg::CapTimestampSecondsNotFitEpochMilliseconds {
+                seconds: &seconds.to_string(),
+            })
+            .into_owned(),
         })
 }
 
@@ -6074,11 +6546,14 @@ pub(super) fn validate_meta(meta: &SessionMeta) -> SessionResult<()> {
                 message: "importer_version must be non-zero".into(),
             });
         }
-        if import.source_sha256.len() != 64
-            || !import
-                .source_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
+        // An empty digest means "source unknown" — legacy writers omitted it.
+        // Anything non-empty still has to look like a digest.
+        if !import.source_sha256.is_empty()
+            && (import.source_sha256.len() != 64
+                || !import
+                    .source_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()))
         {
             return Err(SessionStoreError::Corrupt {
                 kind: "session meta",
@@ -6124,10 +6599,11 @@ fn ensure_meta_id(expected: &str, meta: &SessionMeta) -> SessionResult<()> {
     } else {
         Err(SessionStoreError::Corrupt {
             kind: "session meta",
-            message: format!(
-                "mutation changed session id from {expected:?} to {:?}",
-                meta.id
-            ),
+            message: t(Msg::CapMutationChangedSessionId {
+                expected: &format!("{:?}", expected),
+                id: &format!("{:?}", meta.id),
+            })
+            .into_owned(),
         })
     }
 }
@@ -6366,6 +6842,9 @@ pub(super) fn open_append_file(path: &Path) -> SessionResult<File> {
 
 const TRANSIENT_FILE_ACCESS_RETRY_DELAYS_MS: [u64; 3] = [10, 30, 60];
 pub(super) const META_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often a log is read outside the metadata lock, and found changed, before
+/// it is read under it.
+const UNLOCKED_LOG_READS: usize = 3;
 const META_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
 fn is_file_lock_contention(error: &io::Error) -> bool {
@@ -6374,6 +6853,15 @@ fn is_file_lock_contention(error: &io::Error) -> bool {
         // consistently mapping them to WouldBlock (ERROR_SHARING_VIOLATION=32,
         // ERROR_LOCK_VIOLATION=33).
         || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+/// Keep writers out of a file while it is read, where the filesystem has locks: one
+/// that has none is read all the same.
+pub(super) fn lock_for_reading(file: &File) -> io::Result<()> {
+    match fs2::FileExt::try_lock_shared(file) {
+        Err(error) if lock_unsupported(&error) => Ok(()),
+        locked => locked,
+    }
 }
 
 /// Whether the filesystem refused advisory locks outright, as opposed to
@@ -6884,9 +7372,7 @@ pub(super) fn for_each_jsonl_line_limited(
     ensure_size(kind, size, limit)?;
     let file = open_read_file(path)?;
     if event_log {
-        retry_transient_file_access(|| {
-            fs2::FileExt::try_lock_shared(&file).map_err(|e| io_at(path, e))
-        })?;
+        retry_transient_file_access(|| lock_for_reading(&file).map_err(|e| io_at(path, e)))?;
     }
     let size =
         usize::try_from(file.metadata().map_err(|e| io_at(path, e))?.len()).unwrap_or(usize::MAX);
@@ -7001,26 +7487,34 @@ fn denied_text(layer: &Layer<'_>, me: u32, group: u32, home: Option<&Path>) -> O
     if layer.owner != me {
         let inside_home = home.is_some_and(|home| layer.at != home && layer.at.starts_with(home));
         return Some(if inside_home {
-            format!(
-                "{at} belongs to uid {}, not to uid {me} this runs as; \
-                 to take it back: sudo chown -R {me}:{group} {at}",
-                layer.owner
-            )
+            t(Msg::CapBelongsUidUidRunsTakeBack {
+                at: &at.to_string(),
+                owner: &layer.owner.to_string(),
+                me: &me.to_string(),
+                group: &group.to_string(),
+            })
+            .into_owned()
         } else {
-            format!(
-                "{at} belongs to uid {}, not to uid {me} this runs as",
-                layer.owner
-            )
+            t(Msg::CapBelongsUidNotUidRuns {
+                at: &at.to_string(),
+                owner: &layer.owner.to_string(),
+                me: &me.to_string(),
+            })
+            .into_owned()
         });
     }
     if layer.mode & 0o200 != 0 {
         return None;
     }
     let bits = if layer.dir { "u+rwx" } else { "u+w" };
-    Some(format!(
-        "{at} is not writable (mode {:o}); to fix it: chmod {bits} {at}",
-        layer.mode & 0o7777
-    ))
+    Some(
+        t(Msg::CapNotWritableModeFixChmod {
+            at: &at.to_string(),
+            mode: &format!("{:o}", layer.mode & 0o7777),
+            bits: &bits.to_string(),
+        })
+        .into_owned(),
+    )
 }
 
 pub(super) fn io_at(path: &Path, source: io::Error) -> SessionStoreError {
@@ -7174,6 +7668,111 @@ mod tests {
 
     fn snap(texts: &[&str]) -> SessionSnapshot {
         SessionSnapshot::new(texts.iter().map(|t| Message::user(*t)).collect())
+    }
+
+    fn meta_with_import(import_json: &str) -> String {
+        format!(
+            r#"{{"id":"s-1","name":"n","working_dir":"/tmp","owner":"native",
+                 "created_at":1,"updated_at":1,"message_count":0,
+                 "import_info":{import_json}}}"#
+        )
+    }
+
+    #[test]
+    fn unknown_import_kind_is_accepted() {
+        // Older recovery tools wrote `snapshot_only`; rejecting the whole `.meta`
+        // made the session vanish from the catalog instead of being listed.
+        let json = meta_with_import(
+            r#"{"legacy_schema":"v1","source_sha256":"","importer_version":1,"kind":"snapshot_only"}"#,
+        );
+        let meta: SessionMeta = serde_json::from_str(&json).expect("unknown kind must deserialize");
+        let import = meta.import_info.expect("import_info present");
+        assert_eq!(import.kind, ImportKind::Unknown);
+        assert_eq!(import.source_sha256, "");
+    }
+
+    #[test]
+    fn missing_source_sha256_is_accepted() {
+        let json = meta_with_import(r#"{"legacy_schema":"v1","importer_version":1,"kind":"full"}"#);
+        let meta: SessionMeta = serde_json::from_str(&json).expect("missing sha must deserialize");
+        let import = meta.import_info.expect("import_info present");
+        assert_eq!(import.kind, ImportKind::Full);
+        assert_eq!(import.source_sha256, "");
+    }
+
+    #[test]
+    fn empty_sha_is_valid_but_a_bad_non_empty_one_is_not() {
+        let json = meta_with_import(
+            r#"{"legacy_schema":"v1","source_sha256":"","importer_version":1,"kind":"metadata_only"}"#,
+        );
+        let meta: SessionMeta = serde_json::from_str(&json).unwrap();
+        assert!(
+            validate_meta(&meta).is_ok(),
+            "empty sha means source unknown"
+        );
+
+        let json = meta_with_import(
+            r#"{"legacy_schema":"v1","source_sha256":"not-a-digest","importer_version":1,"kind":"full"}"#,
+        );
+        let meta: SessionMeta = serde_json::from_str(&json).unwrap();
+        assert!(
+            validate_meta(&meta).is_err(),
+            "a non-empty sha must still look like a digest"
+        );
+    }
+
+    /// The whole way a person meets it: the session is listed, opens with its
+    /// conversation, and is still there after the index is written again.
+    #[test]
+    fn sessions_written_by_old_recovery_tools_are_listed_and_resumed() {
+        for (kind, digest) in [
+            ("snapshot_only", None),
+            ("snapshot_only", Some("ab".repeat(32))),
+            ("full", None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mgr = SessionManager::with_root(root.path().join("0123456789abcdef"));
+            let lease = mgr.acquire_lease("s1").unwrap();
+            let mut meta = SessionMeta::new("s1", "/p", 1);
+            meta.owner = StorageOwner::Native;
+            meta.message_count = 1;
+            meta.import_info = Some(ImportInfo {
+                legacy_schema: "core-session-json".into(),
+                source_sha256: "ab".repeat(32),
+                importer_version: 1,
+                kind: ImportKind::Full,
+            });
+            let snapshot = snap(&["kept"]);
+            mgr.commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+
+            let path = mgr.meta_path("s1").unwrap();
+            let mut raw: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let import = raw["import_info"].as_object_mut().unwrap();
+            import.insert("kind".into(), kind.into());
+            match digest {
+                Some(digest) => import.insert("source_sha256".into(), digest.into()),
+                None => import.remove("source_sha256"),
+            };
+            std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+            let listed = || {
+                let scan = scan_catalog_root(root.path());
+                assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);
+                scan.entries.len()
+            };
+            assert_eq!(listed(), 1, "{kind}");
+            let (resumed, _) = mgr.load_native_session_for_resume(&lease).unwrap();
+            assert_eq!(resumed.snapshot, snapshot, "{kind}");
+            mgr.write_meta(&mgr.read_meta("s1").unwrap()).unwrap();
+            assert_eq!(listed(), 1, "{kind} after a rewrite");
+        }
     }
 
     fn native_artifact_bytes(mgr: &SessionManager, id: &str) -> [Vec<u8>; 3] {

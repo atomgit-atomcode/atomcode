@@ -24,7 +24,7 @@ const server = createServer(async (req, res) => {
   if (path === '/config') return json(config);
   if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
   if (['/models', '/projects', '/sessions', '/skills', '/chat/active'].includes(path)) return json([]);
-  if (path === '/live/mode') return json({ mode: 'build' });
+  if (path === '/live/mode' || path === '/approval_mode') return json({ ok: true, mode: 'build' });
   try {
     const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
     if (!file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/')) throw new Error('path');
@@ -43,7 +43,7 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   if (width < 768) await page.locator('.mobile-menu-btn').click();
   await page.locator('.sidebar-settings-btn:visible, .rail-btn-settings:visible').first().click();
-  await page.getByRole('button', { name: 'Model configuration', exact: true }).click();
+  await page.getByRole('button', { name: 'Models', exact: true }).click();
   await page.getByRole('button', { name: 'Add model provider' }).click();
   const form = page.locator('.add-provider-card');
   // A draft must survive accidental backdrop clicks and Escape.
@@ -55,12 +55,17 @@ try {
   assert(await form.isVisible(), 'Escape must not dismiss the provider form');
   assert.equal(await key.inputValue(), 'unsaved-fixture-key');
   await page.screenshot({path:`/tmp/atomcode-modal-provider-${width}.png`});
-  await key.fill('');
+  await form.getByRole('button', { name: 'Add header' }).click();
+  await form.getByLabel('Header name').fill('Authorization');
+  await form.getByLabel('Header value').fill('Bearer unsaved-fixture');
   const choose = async name => { await form.locator('.custom-select-trigger').first().click(); await form.locator('.custom-select-option').filter({ hasText: name }).click(); };
   await choose('Ollama');
   await form.getByRole('alert').filter({ hasText: 'ollama serve' }).waitFor();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].base_url, 'http://localhost:11434');
+  assert.equal(await form.getByLabel('Header value').count(), 0);
+  assert.equal('api_key' in requests[0], false);
+  assert.deepEqual(requests[0].headers, {});
   assert.equal(writes, 0);
   await page.screenshot({ path: '/tmp/atomcode-ollama-guidance.png' });
   answer = { models: [{ id: 'local-model' }] };
@@ -99,8 +104,14 @@ try {
   await form.getByRole('alert').filter({ hasText: 'manual-discovery-failure' }).waitFor();
   await page.waitForTimeout(400);
   assert.equal(requests.length, beforeManual + 1);
+  for (const request of requests) {
+    assert.equal('api_key' in request, false);
+    assert.deepEqual(request.headers, {});
+  }
   assert.equal(writes, 0); assert.deepEqual(errors, []);
+  // The form was edited, so closing asks first.
   await page.locator('.model-config-modal > .modal-header .modal-close').click();
+  await page.locator('.modal-card-sm .btn-primary, .modal-card-sm .btn-danger').last().click();
   await form.waitFor({state:'detached'});
 
  }

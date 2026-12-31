@@ -1,5 +1,6 @@
 //! Opt-in quality policy. The row schedules ordinary tool calls; it never runs
 //! a second shell executor or treats the model's assertions as verification.
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -144,13 +145,13 @@ impl QualityControl {
         }
         if let Some((_, path, size)) = latest {
             if size > 128 * 1024 * 1024 {
-                return Err("Quality evidence exceeds the read limit.".into());
+                return Err(t(Msg::RunQualityEvidenceExceedsReadLimit).into());
             }
             let mut evidence: QualityEvidence =
                 serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
                     .map_err(|e| e.to_string())?;
             if evidence.session != session {
-                return Err("Quality evidence belongs to a different session.".into());
+                return Err(t(Msg::RunQualityEvidenceBelongsDifferentSession).into());
             }
             evidence.evidence_file = Some(path);
             if matches!(
@@ -159,7 +160,7 @@ impl QualityControl {
             ) {
                 evidence.status = QualityStatus::Failed;
                 evidence.reason =
-                    "The previous process ended without completed verification.".into();
+                    t(Msg::RunPreviousProcessEndedWithoutCompletedVerification).into();
                 save(&evidence)?;
             }
             self.state.lock().unwrap().last = Some(evidence);
@@ -179,14 +180,12 @@ impl QualityControl {
             let mut evidence = state
                 .last
                 .clone()
-                .ok_or("No completed quality attempt to waive.")?;
+                .ok_or_else(|| t(Msg::RunCompletedQualityAttemptWaive))?;
             if matches!(
                 evidence.status,
                 QualityStatus::Passed | QualityStatus::NotRequired | QualityStatus::Waived
             ) {
-                return Err(
-                    "Only an unverified, failed or stale result can be explicitly waived.".into(),
-                );
+                return Err(t(Msg::RunUnverifiedFailedStaleResultExplicitlyWaived).into());
             }
             let id = uuid::Uuid::new_v4().to_string();
             evidence.id = id.clone();
@@ -195,10 +194,11 @@ impl QualityControl {
             }
             evidence.configured_gates = self.config.gates.clone();
             evidence.status = QualityStatus::Waived;
-            evidence.reason = format!(
-                "Human waiver: {reason}. Previous result: {}",
-                evidence.reason
-            );
+            evidence.reason = t(Msg::RunHumanWaiverPreviousResult {
+                reason: &reason.to_string(),
+                reason2: &evidence.reason.to_string(),
+            })
+            .into_owned();
             evidence.after = Some(after);
             save(&evidence)?;
             let text = summary(&evidence);
@@ -214,7 +214,7 @@ impl QualityControl {
                     state.enabled = true;
                     state.enabled_override = Some(true);
                 }
-                Ok("Quality enabled for ordinary tasks. Configured checks use normal tool approvals; failures preserve your files.".into())
+                Ok(t(Msg::RunQualityEnabledOrdinaryTasksConfiguredChecks).into())
             }
             "off" => {
                 {
@@ -222,7 +222,7 @@ impl QualityControl {
                     state.enabled = false;
                     state.enabled_override = Some(false);
                 }
-                Ok("Quality disabled. Existing evidence is retained; disabling is not a passing verification.".into())
+                Ok(t(Msg::RunQualityDisabledExistingEvidenceRetainedDisabling).into())
             }
             "" | "status" | "evidence" => {
                 let last = self.state.lock().unwrap().last.clone();
@@ -243,7 +243,7 @@ impl QualityControl {
                         {
                             last.status = QualityStatus::Stale;
                             last.reason =
-                                "Workspace or configured gates changed, or the workspace could not be read after verification.".into();
+                                t(Msg::RunWorkspaceConfiguredGatesChangedWorkspaceRead).into();
                             save(last)?;
                         }
                     }
@@ -255,25 +255,28 @@ impl QualityControl {
                     .filter(|r| !r.finished)
                     .map(|r| &r.evidence)
                     .or(state.last.as_ref());
-                Ok(format!(
-                    "Quality: {}\nConfigured gates: {}\n{}",
-                    if state.enabled { "on" } else { "off" },
-                    self.config
-                        .gates
-                        .iter()
-                        .map(|g| g.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    evidence
-                        .map(|e| if args.trim() == "evidence" {
-                            serde_json::to_string_pretty(e).unwrap()
-                        } else {
-                            summary(e)
-                        })
-                        .unwrap_or_else(|| "No quality evidence yet.".into())
-                ))
+                let gates = self
+                    .config
+                    .gates
+                    .iter()
+                    .map(|g| g.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let detail = match evidence {
+                    Some(e) if args.trim() == "evidence" => {
+                        serde_json::to_string_pretty(e).unwrap()
+                    }
+                    Some(e) => summary(e),
+                    None => t(Msg::RunNoQualityEvidenceYet).into_owned(),
+                };
+                Ok(t(Msg::RunQualityConfiguredGates {
+                    state: if state.enabled { "on" } else { "off" },
+                    gates: &gates,
+                    detail: &detail,
+                })
+                .into_owned())
             }
-            _ => Err("Usage: /quality on|off|status|evidence|waive <reason>".into()),
+            _ => Err(t(Msg::RunUsageQualityOffStatusEvidenceWaive).into()),
         }
     }
 }
@@ -286,15 +289,29 @@ fn quality_error(message: impl Into<String>) -> RequestError {
 }
 
 fn summary(e: &QualityEvidence) -> String {
-    format!(
-        "Quality {:?}: {}\n{}",
-        e.status,
-        e.reason,
-        e.evidence_file
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Evidence was not saved.".into())
-    )
+    let evidence = match &e.evidence_file {
+        Some(path) => path.display().to_string(),
+        None => t(Msg::RunEvidenceNotSaved).into_owned(),
+    };
+    t(Msg::RunQualitySummary {
+        status: &status_name(&e.status),
+        reason: &e.reason,
+        evidence: &evidence,
+    })
+    .into_owned()
+}
+
+fn status_name(status: &QualityStatus) -> std::borrow::Cow<'static, str> {
+    t(match status {
+        QualityStatus::Unverified => Msg::RunQualityUnverified,
+        QualityStatus::Verifying => Msg::RunQualityVerifying,
+        QualityStatus::Passed => Msg::RunQualityPassed,
+        QualityStatus::Failed => Msg::RunQualityFailed,
+        QualityStatus::Cancelled => Msg::RunQualityCancelled,
+        QualityStatus::Stale => Msg::RunQualityStale,
+        QualityStatus::Waived => Msg::RunQualityWaived,
+        QualityStatus::NotRequired => Msg::RunQualityNotRequired,
+    })
 }
 fn input_signature(messages: &[atomcode_kernel::message::Message]) -> String {
     let mut hash = Sha256::new();
@@ -335,13 +352,13 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(10), command.output())
         .await
-        .map_err(|_| "Quality Git snapshot timed out.".to_string())?
+        .map_err(|_| t(Msg::RunQualityGitSnapshotTimedOut).into_owned())?
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err("Quality requires a readable Git worktree with an initial commit.".into());
+        return Err(t(Msg::RunQualityRequiresReadableGitWorktreeInitial).into());
     }
     if output.stdout.len() > 32 * 1024 * 1024 {
-        return Err("Quality snapshot exceeds the 32 MiB limit.".into());
+        return Err(t(Msg::RunQualitySnapshotExceedsMibLimit).into());
     }
     Ok(output.stdout)
 }
@@ -350,7 +367,7 @@ pub async fn workspace(cwd: &Path) -> Result<WorkspaceEvidence, String> {
     let root = git(cwd, &["rev-parse", "--show-toplevel"]).await?;
     let root = PathBuf::from(
         String::from_utf8(root)
-            .map_err(|_| "Quality requires UTF-8 Git paths.")?
+            .map_err(|_| t(Msg::RunQualityRequiresUtfGitPaths))?
             .trim_end_matches(['\r', '\n']),
     );
     // A read-only snapshot must not invoke repository-configured clean/process
@@ -359,7 +376,7 @@ pub async fn workspace(cwd: &Path) -> Result<WorkspaceEvidence, String> {
     let mut diff_args = Vec::<String>::new();
     for key in config_keys.split(|b| *b == 0).filter(|key| !key.is_empty()) {
         let key =
-            std::str::from_utf8(key).map_err(|_| "Quality requires UTF-8 Git config keys.")?;
+            std::str::from_utf8(key).map_err(|_| t(Msg::RunQualityRequiresUtfGitConfigKeys))?;
         if key.starts_with("filter.")
             && (key.ends_with(".clean") || key.ends_with(".process") || key.ends_with(".required"))
         {
@@ -420,7 +437,7 @@ pub async fn workspace(cwd: &Path) -> Result<WorkspaceEvidence, String> {
             }
             let is_untracked = untracked_set.contains(name);
             let name =
-                std::str::from_utf8(name).map_err(|_| "Quality requires UTF-8 Git paths.")?;
+                std::str::from_utf8(name).map_err(|_| t(Msg::RunQualityRequiresUtfGitPaths))?;
             let path = root.join(name);
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
@@ -434,9 +451,7 @@ pub async fn workspace(cwd: &Path) -> Result<WorkspaceEvidence, String> {
             };
             bytes = bytes.saturating_add(meta.len());
             if bytes > 256 * 1024 * 1024 || meta.len() > 64 * 1024 * 1024 {
-                return Err(
-                    "Quality file snapshot exceeds 256 MiB total or 64 MiB per file.".into(),
-                );
+                return Err(t(Msg::RunQualityFileSnapshotExceedsMibTotal).into());
             }
             let data = if meta.file_type().is_symlink() {
                 std::fs::read_link(&path)
@@ -453,11 +468,14 @@ pub async fn workspace(cwd: &Path) -> Result<WorkspaceEvidence, String> {
                     .read_to_end(&mut data)
                     .map_err(|e| e.to_string())?;
                 if data.len() > 64 * 1024 * 1024 {
-                    return Err("Quality file grew beyond 64 MiB while reading.".into());
+                    return Err(t(Msg::RunQualityFileGrewBeyondMibWhile).into());
                 }
                 data
             } else {
-                return Err(format!("Quality cannot snapshot {}", path.display()));
+                return Err(t(Msg::RunQualityCannotSnapshot {
+                    path: &path.display().to_string(),
+                })
+                .into_owned());
             };
             let mut file_hash = Sha256::new();
             file_hash.update(data);
@@ -496,10 +514,10 @@ fn save(e: &QualityEvidence) -> Result<(), String> {
     let path = e
         .evidence_file
         .as_ref()
-        .ok_or("Quality evidence path is unavailable.")?;
+        .ok_or_else(|| t(Msg::RunQualityEvidencePathUnavailable))?;
     let dir = path
         .parent()
-        .ok_or("Quality evidence directory is unavailable.")?;
+        .ok_or_else(|| t(Msg::RunQualityEvidenceDirectoryUnavailable))?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -507,9 +525,12 @@ fn save(e: &QualityEvidence) -> Result<(), String> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder
-        .create(dir)
-        .map_err(|e| format!("Quality evidence could not be saved: {e}"))?;
+    builder.create(dir).map_err(|e| {
+        t(Msg::RunQualityEvidenceNotSaved {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     serde_json::to_writer_pretty(file.as_file_mut(), e).map_err(|e| e.to_string())?;
     file.flush().map_err(|e| e.to_string())?;
@@ -546,13 +567,16 @@ impl QualityRow {
         let run = state
             .run
             .as_mut()
-            .ok_or_else(|| quality_error("Quality run is missing."))?;
+            .ok_or_else(|| quality_error(t(Msg::RunQualityRunMissing)))?;
         run.evidence.status = status;
         run.evidence.reason = reason;
         run.finished = true;
         if let Err(error) = save(&run.evidence) {
             run.evidence.status = QualityStatus::Failed;
-            run.evidence.reason = format!("Evidence persistence failed: {error}");
+            run.evidence.reason = t(Msg::RunEvidencePersistenceFailed {
+                error: &error.to_string(),
+            })
+            .into_owned();
         }
         let evidence = run.evidence.clone();
         let text = format!("{}\n\n{}", run.handoff, summary(&evidence));
@@ -591,13 +615,16 @@ impl QualityRow {
         if !changed {
             return self.finish(
                 QualityStatus::NotRequired,
-                "No workspace changes since this task started; checks were not run.".into(),
+                t(Msg::RunWorkspaceChangesSinceTaskStartedChecks).into(),
             );
         }
         if crate::execution_policy::execution_policy_for_messages(&req.messages)
             .skips_verification()
         {
-            return self.finish(QualityStatus::Failed, "The user's execution limits prohibit verification. No checks ran; quality is not certified.".into());
+            return self.finish(
+                QualityStatus::Failed,
+                t(Msg::RunUserSExecutionLimitsProhibitVerification).into(),
+            );
         }
         self.next_gate()
     }
@@ -617,7 +644,10 @@ impl QualityRow {
         run.receipt = None;
         save(&run.evidence).map_err(quality_error)?;
         Ok(ModelResponse {
-            text: format!("Quality: checking {}.", gate.name),
+            text: t(Msg::RunQualityChecking {
+                name: &gate.name.to_string(),
+            })
+            .into_owned(),
             tool_calls: vec![call],
             ..Default::default()
         })
@@ -653,21 +683,21 @@ impl Waterfall<AgentRequest> for QualityRow {
                 .service::<atomcode_harness::seams::AgentsSvc>()
                 .is_some_and(|agents| agents.list().iter().any(|agent| agent.parent().is_some()))
             {
-                return Err(quality_error(
-                    "Stop delegated agents before starting an ordinary quality task.",
-                ));
+                return Err(quality_error(t(
+                    Msg::RunStopDelegatedAgentsBeforeStartingOrdinary,
+                )));
             }
             // Older evidence remains on disk, but must not represent this new task.
             if let Some(last) = self.control.state.lock().unwrap().last.as_mut() {
                 last.status = QualityStatus::Unverified;
-                last.reason = "A new task has started; it has not been verified.".into();
+                last.reason = t(Msg::RunNewTaskStartedNotVerified).into();
             }
             self.control.config.validate().map_err(quality_error)?;
             let before = workspace(&self.cwd).await.map_err(quality_error)?;
             if self.evidence_root.starts_with(&before.repository) {
-                return Err(quality_error(
-                    "Quality evidence storage must be outside the Git worktree.",
-                ));
+                return Err(quality_error(t(
+                    Msg::RunQualityEvidenceStorageOutsideGitWorktree,
+                )));
             }
             let id = uuid::Uuid::new_v4().to_string();
             // Hash the session id rather than interpreting it as a filesystem path.
@@ -677,7 +707,7 @@ impl Waterfall<AgentRequest> for QualityRow {
                 session: log.id().into(),
                 turn: req.turn,
                 status: QualityStatus::Unverified,
-                reason: "No checks have completed for this task.".into(),
+                reason: t(Msg::RunChecksCompletedTask).into(),
                 before,
                 after: None,
                 gates: vec![],
@@ -746,7 +776,7 @@ impl Waterfall<AgentRequest> for QualityRow {
                     output: receipt
                         .map(|r| format!("{}\n[stderr]\n{}", r.stdout, r.stderr))
                         .or_else(|| result.map(|m| m.text.clone()))
-                        .unwrap_or_else(|| "No completed tool result.".into()),
+                        .unwrap_or_else(|| t(Msg::RunCompletedToolResult).into()),
                 });
                 run.pending = None;
             }
@@ -756,7 +786,7 @@ impl Waterfall<AgentRequest> for QualityRow {
                     let run = state.run.as_mut().unwrap();
                     run.evidence.status = QualityStatus::Stale;
                     run.evidence.reason =
-                        "New user input superseded this verification attempt.".into();
+                        t(Msg::RunNewUserInputSupersededVerificationAttempt).into();
                     save(&run.evidence).map_err(quality_error)?;
                     let id = uuid::Uuid::new_v4().to_string();
                     run.evidence.id = id.clone();
@@ -764,8 +794,7 @@ impl Waterfall<AgentRequest> for QualityRow {
                         path.set_file_name(format!("{}-{id}.json", req.turn));
                     }
                     run.evidence.status = QualityStatus::Unverified;
-                    run.evidence.reason =
-                        "Continuing with updated user input; checks must run again.".into();
+                    run.evidence.reason = t(Msg::RunContinuingUpdatedUserInputChecksRun).into();
                     run.evidence.gates.clear();
                     run.evidence.after = None;
                     run.pending = None;
@@ -776,7 +805,10 @@ impl Waterfall<AgentRequest> for QualityRow {
                 return self.model_handoff(req, next).await;
             }
             if !passed {
-                return self.finish(QualityStatus::Failed, "A configured check failed, was denied, or has no execution receipt. Files were retained.".into());
+                return self.finish(
+                    QualityStatus::Failed,
+                    t(Msg::RunConfiguredCheckFailedDeniedExecutionReceipt).into(),
+                );
             }
             let current = workspace(&self.cwd).await.map_err(quality_error)?;
             let unchanged = self
@@ -792,7 +824,10 @@ impl Waterfall<AgentRequest> for QualityRow {
                 .as_ref()
                 .is_some_and(|e| e.fingerprint == current.fingerprint);
             if !unchanged {
-                return self.finish(QualityStatus::Failed, "Files changed while checks were running. Verification is invalid; files were retained.".into());
+                return self.finish(
+                    QualityStatus::Failed,
+                    t(Msg::RunFilesChangedWhileChecksRunningVerification).into(),
+                );
             }
             let complete = self
                 .control
@@ -809,7 +844,7 @@ impl Waterfall<AgentRequest> for QualityRow {
             if complete {
                 return self.finish(
                     QualityStatus::Passed,
-                    "All configured checks passed for the recorded workspace version.".into(),
+                    t(Msg::RunAllConfiguredChecksPassedRecordedWorkspace).into(),
                 );
             }
             return self.next_gate();
@@ -834,7 +869,12 @@ impl BeforeWaterfall<ToolsExecute> for QualityRow {
                     "task" | "bash_start" | "pwsh_start"
                 ))
         {
-            return Some(ToolResult { call_id: exec.call.id.clone(), content: "Quality currently supports foreground ordinary tasks only. Delegation and background execution require disabling quality while idle.".into(), is_error: true, images: vec![] });
+            return Some(ToolResult {
+                call_id: exec.call.id.clone(),
+                content: t(Msg::RunQualityCurrentlySupportsForegroundOrdinaryTasks).into(),
+                is_error: true,
+                images: vec![],
+            });
         }
         None
     }
@@ -890,14 +930,17 @@ impl Listener<TurnFinishing> for QualityRow {
         } else {
             QualityStatus::Failed
         };
-        run.evidence.reason = format!(
-            "Turn ended before quality verification completed: {:?}",
-            outcome.stop
-        );
+        run.evidence.reason = t(Msg::RunTurnEndedBeforeQualityVerificationCompleted {
+            stop: &format!("{:?}", outcome.stop),
+        })
+        .into_owned();
         if let Err(error) = save(&run.evidence) {
-            run.evidence
-                .reason
-                .push_str(&format!("; evidence write failed: {error}"));
+            run.evidence.reason.push_str(
+                &t(Msg::RunEvidenceWriteFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            );
         }
         state.last = Some(run.evidence.clone());
         Some(())

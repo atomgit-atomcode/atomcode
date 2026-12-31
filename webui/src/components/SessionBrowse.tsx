@@ -1,5 +1,6 @@
+import { SkeletonConversation } from './Loading';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { getSessionPage, type DisplayHistoryCursor, type SessionMetaWithProject } from '../api';
+import { getSessionPage, getSessionPageIfChanged, type DisplayHistoryCursor, type SessionMetaWithProject } from '../api';
 import type { ComponentChildren } from 'preact';
 import type { SessionMessage } from '../api';
 import { useT } from '../settings';
@@ -34,6 +35,7 @@ export function SessionBrowse({ session, renderMessages, live = false, onReading
   // so it holds off while the person reads further back.
   const earlierLoaded = useRef(0);
   const shown = useRef('');
+  const mark = useRef<string>();
   const wasLive = useRef(live);
   const finalRefreshPending = useRef(false);
   const refreshNow = useRef<() => void>(() => {});
@@ -45,12 +47,13 @@ export function SessionBrowse({ session, renderMessages, live = false, onReading
   useEffect(() => {
     const controller = new AbortController();
     reader.current = controller;
-    loadingRef.current = true; lastScroll.current = 0; earlierLoaded.current = 0; shown.current = '';
+    loadingRef.current = true; lastScroll.current = 0; earlierLoaded.current = 0; shown.current = ''; mark.current = undefined;
     setMessages(null); setOlder(undefined); setFailed(false); setLoading(false);
     if (!session.project_hash) { setFailed(true); return () => controller.abort(); }
     getSessionPage(session.project_hash, session.id, controller.signal).then(detail => {
       if (!controller.signal.aborted) {
         shown.current = JSON.stringify(detail.messages);
+        mark.current = detail.mark;
         setMessages(detail.messages);
         setOlder(detail.history_older);
         requestAnimationFrame(() => {
@@ -78,10 +81,12 @@ export function SessionBrowse({ session, renderMessages, live = false, onReading
     const refresh = createBrowseRefresh({
       needed: () => live || finalRefreshPending.current,
       ready,
-      read: signal => getSessionPage(hash, session.id, signal),
+      read: signal => getSessionPageIfChanged(hash, session.id, mark.current, signal),
       apply: detail => {
         finalRefreshPending.current = false;
         setUnsettled(live);
+        if (!detail) return;
+        mark.current = detail.mark;
         const el = viewport.current;
         const atBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80;
         const text = JSON.stringify(detail.messages);
@@ -139,6 +144,6 @@ export function SessionBrowse({ session, renderMessages, live = false, onReading
   }}><div class="timeline-inner">
     {older && <button class="history-load-more" disabled={loading} onClick={() => void loadOlder()}>{loading ? '…' : t('chat.loadEarlierHistory')}</button>}
     {failed && <div role="alert">{t('chat.historyFailed')}<button onClick={() => older ? void loadOlder() : setRetry(n => n + 1)}>{t('chat.historyRetry')}</button></div>}
-    {messages === null ? !failed && <div role="status">{t('chat.historyLoading')}</div> : renderMessages(messages, () => viewport.current, live || unsettled)}
+    {messages === null ? !failed && <SkeletonConversation label={t('chat.historyLoading')} /> : renderMessages(messages, () => viewport.current, live || unsettled)}
   </div></div>;
 }

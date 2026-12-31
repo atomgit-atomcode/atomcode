@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="目录" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.2</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>搜索文档…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">官网</a>
@@ -58,12 +58,14 @@
 <a class="sl on" href="./subagents.html" aria-current="page"><i>Sa</i><span>子代理</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>权限审批</span></a>
 <a class="sl" href="./skills.html"><i>Sk</i><span>Skills 扩展</span></a>
+<a class="sl" href="./hooks.html"><i>Hk</i><span>Hooks 钩子</span></a>
 <a class="sl" href="./mcp.html"><i>Mc</i><span>MCP 集成</span></a>
 <a class="sl" href="./plugins.html"><i>Pl</i><span>Plugin 系统</span></a>
 <a class="sl" href="./memory.html"><i>Me</i><span>永久记忆</span></a>
 <a class="sl" href="./project-instructions.html"><i>Pi</i><span>项目指令文件</span></a>
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI 界面</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>远程访问指南</span></a>
+<a class="sl" href="./acp.html"><i>Ed</i><span>编辑器接入（ACP）</span></a>
 </div>
 <div class="sg" style="--sc:var(--ph)"><div class="sg-t">问题</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>常见问题</span></a>
@@ -76,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>子代理</b><em>9 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>子代理</b><em>11 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="子代理">子代理</h1>
       <p class="lede">当一个任务能被干净地切分——可并行的编辑、机械重复的改动、或只读的调查——主代理可以通过 <code>task</code> 工具把子任务交给短生命周期的<strong>子代理</strong>。每个子代理在自己独立的上下文里运行；跨文件的推理和最终结果仍由主代理掌控。<code>task</code> 工具<strong>默认开启</strong>。</p>
@@ -159,19 +161,52 @@ tools: read_file, grep   # 可选：限定可用工具，只能从 permission �
         </tbody>
       </table></div>
       <p>团队共享角色文件时，请使用支持这些字段的 AtomCode 构建。较旧的构建会忽略新工具列表字段。若同一角色需要跨版本使用，请继续使用旧版可识别的 <code>tools:</code> 白名单。</p>
-      <p>注意两点：</p>
+      <p>注意三点：</p>
       <ul>
         <li>这里的 <code>permission</code> 和命令行的 <code>--permission-mode</code>（<code>plan</code> / <code>accept_edits</code> / <code>auto</code>）是两回事，只是名字相同：前者决定这个成员能不能动手，后者是整个会话的审批方式。</li>
         <li>它不是 Claude Code 的 agent 文件格式。<code>name</code>、<code>description</code>、<code>user_invocable</code> 这些字段不会被读取：角色名取自文件名，可用工具用 <code>tools</code> 限定。</li>
+        <li><code>explore</code> 和 <code>worker</code> 是权限，不是角色名。<code>teamReadOnlyTools</code> 里要写角色名，也就是角色文件的文件名。</li>
       </ul>
       <p>格式不对的角色文件会被跳过，不影响会话启动。会话里会提示一次哪个文件被跳过、缺了或写错了哪些字段（一次列全），同一个会话里不会重复提示；和内置角色同名的文件被跳过时，继续使用内置角色。</p>
 
       <h3 id="让-team-成员直接查技能文档">让 Team 成员直接查技能文档</h3>
       <p>在用户目录的 <code>mcp.json</code> 中，给文档服务添加按角色名授权的字段。例如，要把 <code>docs</code> 服务的 <code>search_docs</code> 授予角色 <code>research</code>，在该服务的配置里写：</p>
       <pre><code>"teamReadOnlyTools": {"research": ["search_docs"]}</code></pre>
-      <p>在 <code>research.md</code> 写 <code>allowed_mcp_servers: [docs]</code>，或沿用逐工具配置 <code>tools: read_file, mcp__docs__search_docs</code>。服务需声明该工具的 <code>readOnlyHint</code> 并已连接。用户级授权按角色名跨项目生效，请只授权可信的只读实现。项目里的 MCP 配置不能授予这项权限。<code>tell_parent</code> 自动提供。</p>
-      <p>每次查询都会给主代理留下一条包含结果引用的记录，不会唤醒主代理。主代理可用 <code>team(action="evidence", name="成员名", reference="引用")</code> 核对同一次调用的参数、返回文本和错误状态。在同一项目恢复会话后仍可读取。</p>
+      <p>在 <code>research.md</code> 写 <code>allowed_mcp_servers: [docs]</code>，或沿用逐工具配置 <code>tools: read_file, mcp__docs__search_docs</code>。服务名照 <code>mcp.json</code> 里的写，可以是中文。服务需声明该工具的 <code>readOnlyHint</code> 并已连接。用户级授权按角色名跨项目生效，请只授权可信的只读实现。项目里的 MCP 配置不能授予这项权限。<code>tell_parent</code> 自动提供。</p>
+      <p><code>teamReadOnlyTools</code> 和角色文件两处都要写，只写 <code>allowed_mcp_servers</code> 不会授予任何工具。委派时如果有工具没给到成员，主代理会收到原因：服务没连接、配置来自项目、没有给这个角色授权，或工具没有声明 <code>readOnlyHint</code>。反过来，授权了但角色文件没有选用这个服务时，也会提示；确实不想用，就写 <code>allowed_mcp_servers: []</code>。</p>
+      <p>只读工具可以返回图片，例如屏幕截图，成员能直接看到，前提是成员所用的模型支持图片。</p>
+      <p>每次查询都会给主代理留下一条包含结果引用的记录，不会唤醒主代理。主代理可用 <code>team(action="evidence", name="成员名", reference="引用")</code> 核对同一次调用的参数、返回文本和错误状态；图片只记录格式和校验值，不附原图。在同一项目恢复会话后仍可读取。</p>
       <p>技能只提供 Python 查询脚本时，仓库示例 <code>examples/mcp/skill_docs.py</code> 可将其接为 stdio MCP。在用户控制的位置保存适配器和可信技能，给服务设置 <code>command: uv</code>，<code>args</code> 依次为 <code>run</code>、<code>--script</code>、适配器绝对路径、技能的 <code>scripts/search_docs.py</code> 绝对路径。如果脚本要求 <code>--query</code>，再加 <code>--query-option=--query</code>。示例通过单个文本参数传递查询，脚本需输出 UTF-8 文本。</p>
+      <h3 id="让-team-成员看屏幕">让 Team 成员看屏幕</h3>
+      <p>截图和 OCR 结果很占上下文。可以把它们交给一个成员：成员看屏幕，主对话只收到结论。先在用户目录的 <code>mcp.json</code> 里给桌面服务授权，<code>watcher</code> 是角色名，后面是服务里的原始工具名：</p>
+      <pre><code>{
+  "mcpServers": {
+    "desktop": {
+      "command": "……",
+      "timeout_ms": 120000,
+      "teamReadOnlyTools": {
+        "watcher": ["take_screenshot_with_ocr", "find_text", "wait_for_text"]
+      }
+    }
+  }
+}</code></pre>
+      <p>再写角色文件 <code>~/.atomcode/agents/watcher.md</code>：</p>
+      <pre><code>---
+permission: explore
+difficulty: simple
+model: inherit
+when: 查看屏幕内容，确认界面有没有变化
+allowed_mcp_servers: [desktop]
+---
+按任务查看屏幕，优先用 OCR 和查找文字，看不清时才截图。
+只汇报结论：看到了什么、在什么位置、是否符合预期，不要转述整段 OCR 结果。</code></pre>
+      <p>重新打开会话后，对主代理说“让 watcher 看一下当前窗口有没有报错”即可。需要注意：</p>
+      <ul>
+        <li>成员只能用服务声明了 <code>readOnlyHint: true</code> 的工具。很多桌面服务一个都没有声明，这时委派结果会写明是哪个工具，需要服务的作者补上。</li>
+        <li>点击、输入、运行命令不能交给成员，由主对话来做，照常审批。</li>
+        <li><code>model: inherit</code> 让成员使用主对话的模型。要看截图，模型需要支持图片；只用 OCR 文字则不需要。</li>
+      </ul>
+
       <h2 id="关闭该功能">关闭该功能</h2>
       <p><code>task</code> 工具默认开启。若要彻底移除它，设置：</p>
       <pre><code>ATOMCODE_SUBAGENT=0 atomcode</code></pre>

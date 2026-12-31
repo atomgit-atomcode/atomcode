@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_config::schedule::{Schedule, ScheduleTask};
 #[cfg(any(test, not(target_os = "windows")))]
 use std::path::PathBuf;
@@ -13,12 +14,9 @@ pub fn execution_binary() -> anyhow::Result<std::path::PathBuf> {
     // `schedule run …` as its own (ignored) arguments — a job that looks started
     // and never does anything.
     if cfg!(target_os = "android") {
-        anyhow::bail!(
-            "a scheduled task runs the `atomcode` CLI as a separate process, and Android forbids \
-             starting one from an app (the agent runs inside the app process instead)"
-        );
+        anyhow::bail!(pt(PMsg::ScheduleScheduledTaskRunsAtomcodeCliSeparate));
     }
-    let current = std::env::current_exe()?;
+    let current = atomcode_config::util::installed_exe()?;
     if current.file_stem().and_then(|s| s.to_str()) == Some("atomcode-daemon") {
         let cli = current.with_file_name(if cfg!(windows) {
             "atomcode.exe"
@@ -26,11 +24,69 @@ pub fn execution_binary() -> anyhow::Result<std::path::PathBuf> {
             "atomcode"
         });
         if !cli.is_file() {
-            anyhow::bail!("AtomCode CLI executable is required beside the daemon");
+            anyhow::bail!(pt(PMsg::ScheduleAtomcodeCliExecutableRequiredBesideDaemon));
         }
         return Ok(cli);
     }
     Ok(current)
+}
+
+/// What a background job is told of the person's environment. launchd and systemd start it
+/// with a bare `PATH`, where its shell finds neither their tools nor `node`, and without
+/// the product directory it would run with another configuration than it was made with.
+/// No proxy variables: the job's definition is a file others may read.
+pub const PASSED_ENV: &[&str] = &["PATH", "LANG", "LC_ALL"];
+
+#[cfg(any(test, not(target_os = "windows")))]
+fn environment() -> Vec<(String, String)> {
+    PASSED_ENV
+        .iter()
+        .chain([&atomcode_config::distribution::HOME_ENV])
+        .filter_map(|key| Some((key.to_string(), std::env::var(key).ok()?)))
+        .filter(|(_, value)| !value.is_empty() && !value.contains('\n'))
+        .collect()
+}
+
+/// The entries of a launchd `EnvironmentVariables` dictionary.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn launchd_environment(env: &[(String, String)]) -> String {
+    env.iter()
+        .map(|(key, value)| {
+            format!(
+                "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
+                xml_escape(key),
+                xml_escape(value)
+            )
+        })
+        .collect()
+}
+
+/// The `Environment=` lines of a systemd unit.
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+pub(crate) fn systemd_environment(env: &[(String, String)]) -> String {
+    env.iter()
+        .map(|(key, value)| {
+            // `Environment=` takes no `$` expansion, only `%` specifiers.
+            let assignment = format!("{key}={value}")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%");
+            format!("Environment=\"{assignment}\"\n")
+        })
+        .collect()
+}
+
+/// A plist without the environment it passes on: that is the terminal's it was written
+/// from, and no part of what the task is.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn without_environment(plist: &str) -> String {
+    let Some((before, rest)) = plist.split_once("\t<key>EnvironmentVariables</key>\n") else {
+        return plist.to_string();
+    };
+    match rest.split_once("\t</dict>\n") {
+        Some((_, after)) => format!("{before}{after}"),
+        None => plist.to_string(),
+    }
 }
 
 // ---- InstallState ----
@@ -72,7 +128,10 @@ impl RealCommandRunner {
                 let _ = child.wait_with_output();
                 Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("{program} scheduler command timed out"),
+                    pt(PMsg::ScheduleSchedulerCommandTimedOut {
+                        program: &program.to_string(),
+                    })
+                    .into_owned(),
                 ))
             }
             Err(error) => {
@@ -116,7 +175,10 @@ pub(crate) fn run_checked(
     let out = runner.run(prog, args)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("{prog} failed: {stderr}");
+        anyhow::bail!(pt(PMsg::ScheduleFailed {
+            prog: &prog.to_string(),
+            stderr: &stderr.to_string()
+        }));
     }
     Ok(())
 }
@@ -150,6 +212,19 @@ impl Launchd {
         self.root.join(format!("{}.plist", Self::label(id)))
     }
 
+    /// Whether launchd is running this task now. Taking the job out would end the run.
+    fn is_running(&self, id: &str) -> bool {
+        let target = format!("gui/{}/{}", get_uid(), Self::label(id));
+        self.runner
+            .run("launchctl", &["print".into(), target])
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.trim() == "state = running")
+            })
+    }
+
     /// Renders a launchd plist for the given task.
     ///
     /// Note: launchd `StartCalendarInterval` calendar triggers are **not**
@@ -162,6 +237,7 @@ impl Launchd {
         let label = xml_escape(&Self::label(id));
         let exe = xml_escape(exe);
         let id_esc = xml_escape(id);
+        let env = launchd_environment(&environment());
         let trigger_xml = match trigger {
             LaunchdTrigger::Calendar {
                 hour,
@@ -205,6 +281,9 @@ impl Launchd {
 		<string>run</string>
 		<string>{id_esc}</string>
 	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+{env}	</dict>
 {trigger_xml}
 	<key>RunAtLoad</key>
 	<false/>
@@ -212,6 +291,31 @@ impl Launchd {
 </plist>
 "#
         )
+    }
+}
+
+/// Load the job of `plist`, just after an older one of the same label was taken out.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn launchd_bootstrap(
+    runner: &dyn CommandRunner,
+    plist: &std::path::Path,
+) -> anyhow::Result<()> {
+    let bootstrap = [
+        "bootstrap".to_string(),
+        format!("gui/{}", get_uid()),
+        plist.to_string_lossy().to_string(),
+    ];
+    // `bootout` returns before the old job is gone; bootstrapping the same
+    // label meanwhile fails with an I/O error, so give it a moment.
+    let mut attempt = 0;
+    loop {
+        match run_checked(runner, "launchctl", &bootstrap) {
+            Err(_) if attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -230,11 +334,17 @@ impl OsScheduler for Launchd {
         }
         let uid = get_uid();
         let domain_target = format!("gui/{uid}/{}", Self::label(id));
-        let unloaded = run_checked(
-            self.runner.as_ref(),
-            "launchctl",
-            &["bootout".to_string(), domain_target],
-        );
+        // Without its file a job in use is gone at the next login. Until then it finds
+        // its task paused or deleted, and does nothing.
+        let unloaded = if self.is_running(id) {
+            Ok(())
+        } else {
+            run_checked(
+                self.runner.as_ref(),
+                "launchctl",
+                &["bootout".to_string(), domain_target],
+            )
+        };
         let path = self.plist_path(id);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -288,7 +398,8 @@ impl SystemdTimer {
     fn render_service(id: &str, exe: &str) -> String {
         format!(
             "[Unit]\nDescription=Atomcode scheduled task: {id}\n\n\
-             [Service]\nType=oneshot\nExecStart=\"{exe}\" schedule run {id}\n"
+             [Service]\nType=oneshot\n{env}ExecStart=\"{exe}\" schedule run {id}\n",
+            env = systemd_environment(&environment()),
         )
     }
 
@@ -428,7 +539,7 @@ pub(crate) fn get_uid() -> u32 {
 #[cfg(target_os = "macos")]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
     let root = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ScheduleCannotDetermineHomeDirectory)))?
         .join("Library/LaunchAgents");
     Ok(Box::new(Launchd {
         root,
@@ -439,7 +550,7 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
 #[cfg(target_os = "linux")]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
     let root = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ScheduleCannotDetermineHomeDirectory)))?
         .join(".config/systemd/user");
     Ok(Box::new(SystemdTimer {
         root,
@@ -463,11 +574,9 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
 /// in the app process, and Android forbids starting a separate `atomcode`.
 #[cfg(target_os = "android")]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
-    Ok(Box::new(Unsupported::new(
-        "Android has no system scheduler this app can register with, so there is no \
-         registration to install. Tasks are run by the app itself while it is open: a \
-         task stops when the app is killed, and there is no wakeup that starts it.",
-    )))
+    Ok(Box::new(Unsupported::new(pt(
+        PMsg::ScheduleAndroidSystemSchedulerAppRegisterThere,
+    ))))
 }
 
 #[cfg(not(any(
@@ -480,7 +589,7 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
     // Other platforms keep the best-effort systemd backend: it is the closest
     // thing to a portable scheduler, and the failure is reported, not hidden.
     let root = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ScheduleCannotDetermineHomeDirectory)))?
         .join(".config/systemd/user");
     Ok(Box::new(SystemdTimer {
         root,
@@ -513,11 +622,7 @@ impl OsScheduler for Unsupported {
         // answer. Saying "the app runs tasks itself" for a cron task would be a
         // lie: it never fires one, and the definition just sits there.
         if matches!(task.schedule, Schedule::Cron { .. }) {
-            anyhow::bail!(
-                "cron tasks are not run by the in-process scheduler yet (only interval, daily, \
-                 weekly and hourly); the definition is saved, but nothing will fire it on this \
-                 platform"
-            );
+            anyhow::bail!(pt(PMsg::ScheduleCronTasksRunProcessSchedulerYet));
         }
         anyhow::bail!("{}", self.reason)
     }
@@ -559,7 +664,7 @@ pub(crate) fn xml_escape(s: &str) -> String {
 fn hhmm(s: &str) -> anyhow::Result<(u8, u8)> {
     let (h, m) = s
         .split_once(':')
-        .ok_or_else(|| anyhow::anyhow!("bad time {s}"))?;
+        .ok_or_else(|| anyhow::anyhow!(pt(PMsg::ScheduleBadTime { s: &s.to_string() })))?;
     Ok((h.parse()?, m.parse()?))
 }
 
@@ -585,11 +690,9 @@ pub fn systemd_calendar(s: &Schedule) -> anyhow::Result<OnCalendar> {
         }
         Schedule::Hourly => OnCalendar::Calendar("hourly".into()),
         Schedule::Interval { every_minutes } => OnCalendar::Interval(format!("{every_minutes}min")),
-        Schedule::Manual => anyhow::bail!("manual tasks cannot be registered with an OS scheduler"),
+        Schedule::Manual => anyhow::bail!(pt(PMsg::ScheduleManualTasksCannotRegisteredOsScheduler)),
         Schedule::Cron { .. } => {
-            anyhow::bail!(
-                "cron schedules are not supported on systemd timers; use a simple frequency"
-            )
+            anyhow::bail!(pt(PMsg::ScheduleCronSchedulesSupportedSystemdTimersUse))
         }
     })
 }
@@ -597,7 +700,9 @@ pub fn systemd_calendar(s: &Schedule) -> anyhow::Result<OnCalendar> {
 #[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 fn dow_abbr(wd: u8) -> anyhow::Result<&'static str> {
     if wd == 0 || wd > 7 {
-        anyhow::bail!("bad weekday {wd}");
+        anyhow::bail!(pt(PMsg::ScheduleBadWeekday {
+            wd: &wd.to_string()
+        }));
     }
     Ok(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][(wd - 1) as usize])
 }
@@ -628,7 +733,9 @@ pub fn launchd_calendar(s: &Schedule) -> anyhow::Result<LaunchdTrigger> {
         }
         Schedule::Weekly { weekday, time } => {
             if *weekday == 0 || *weekday > 7 {
-                anyhow::bail!("bad weekday {weekday}");
+                anyhow::bail!(pt(PMsg::ScheduleBadWeekday2 {
+                    weekday: &weekday.to_string()
+                }));
             }
             let (h, m) = hhmm(time)?;
             LaunchdTrigger::Calendar {
@@ -645,11 +752,9 @@ pub fn launchd_calendar(s: &Schedule) -> anyhow::Result<LaunchdTrigger> {
         Schedule::Interval { every_minutes } => {
             LaunchdTrigger::Interval(*every_minutes as u64 * 60)
         }
-        Schedule::Manual => anyhow::bail!("manual tasks cannot be registered with an OS scheduler"),
+        Schedule::Manual => anyhow::bail!(pt(PMsg::ScheduleManualTasksCannotRegisteredOsScheduler)),
         Schedule::Cron { .. } => {
-            anyhow::bail!(
-                "cron schedules are not supported on macOS launchd; use a simple frequency"
-            )
+            anyhow::bail!(pt(PMsg::ScheduleCronSchedulesSupportedMacosLaunchdUse))
         }
     })
 }
@@ -678,16 +783,15 @@ pub fn schtasks_args(s: &Schedule) -> anyhow::Result<Vec<String>> {
                 ])
                 .collect()
         }
-        Schedule::Hourly => v(&["/SC", "HOURLY"]),
+        // On the hour. Without a start it counts from the minute it was registered.
+        Schedule::Hourly => v(&["/SC", "HOURLY", "/ST", "00:00"]),
         Schedule::Interval { every_minutes } => v(&["/SC", "MINUTE", "/MO"])
             .into_iter()
             .chain([every_minutes.to_string()])
             .collect(),
-        Schedule::Manual => anyhow::bail!("manual tasks cannot be registered with an OS scheduler"),
+        Schedule::Manual => anyhow::bail!(pt(PMsg::ScheduleManualTasksCannotRegisteredOsScheduler)),
         Schedule::Cron { .. } => {
-            anyhow::bail!(
-                "cron schedules are not supported on Windows Task Scheduler; use a simple frequency"
-            )
+            anyhow::bail!(pt(PMsg::ScheduleCronSchedulesSupportedWindowsTaskScheduler))
         }
     })
 }
@@ -695,7 +799,9 @@ pub fn schtasks_args(s: &Schedule) -> anyhow::Result<Vec<String>> {
 #[cfg(any(test, target_os = "windows"))]
 fn schtasks_dow(wd: u8) -> anyhow::Result<&'static str> {
     if wd == 0 || wd > 7 {
-        anyhow::bail!("bad weekday {wd}");
+        anyhow::bail!(pt(PMsg::ScheduleBadWeekday {
+            wd: &wd.to_string()
+        }));
     }
     Ok(["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"][(wd - 1) as usize])
 }
@@ -1246,6 +1352,48 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn launchd_leaves_a_run_in_progress_alone() {
+        #[derive(Default)]
+        struct Busy(std::sync::Mutex<Vec<String>>);
+        impl CommandRunner for Busy {
+            fn run(&self, _: &str, args: &[String]) -> std::io::Result<std::process::Output> {
+                self.0.lock().unwrap().push(args[0].clone());
+                Ok(std::process::Output {
+                    status: std::os::unix::process::ExitStatusExt::from_raw(0),
+                    stdout: b"gui/501/x = {\n\tactive count = 1\n\tstate = running\n}\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut task = sample_task("busy");
+        let quiet = Launchd {
+            root: tmp.path().to_path_buf(),
+            runner: FakeRunner::new(),
+        };
+        quiet.install(&task).unwrap();
+        let runner = Arc::new(Busy::default());
+        let busy = Launchd {
+            root: tmp.path().to_path_buf(),
+            runner: runner.clone(),
+        };
+        // Registered as it is: nothing to do. Under another rule: later, and said so.
+        busy.install(&task).unwrap();
+        task.schedule = Schedule::Interval { every_minutes: 10 };
+        let refused = busy.install(&task).unwrap_err().to_string();
+        assert!(refused.contains("is running"), "{refused}");
+        let plist = busy.plist_path("busy");
+        assert!(!std::fs::read_to_string(&plist)
+            .unwrap()
+            .contains("StartInterval"));
+        // Paused or deleted, it is not started again after the next login.
+        busy.uninstall("busy").unwrap();
+        assert!(!plist.exists());
+        assert!(!runner.0.lock().unwrap().iter().any(|a| a == "bootout"));
+    }
+
     // ---- TaskSched fake-runner tests ----
 
     #[test]
@@ -1272,6 +1420,13 @@ mod tests {
         assert!(
             args.iter().any(|x| x == "DAILY"),
             "DAILY flag missing: {args:?}"
+        );
+        // A laptop on battery runs it too.
+        let (program, args) = calls.last().unwrap();
+        assert_eq!(program, "powershell");
+        assert!(
+            args[3].contains("-TaskName 'ws1'") && args[3].contains("-AllowStartIfOnBatteries"),
+            "{args:?}"
         );
     }
 
@@ -1371,6 +1526,12 @@ mod tests {
                 .unwrap();
             let plist = std::fs::read_to_string(launchd.plist_path("root-test")).unwrap();
             assert!(plist.contains("<string>--store</string>"));
+            // Its shell finds the person's tools.
+            let path = xml_escape(&std::env::var("PATH").unwrap());
+            assert!(plist.contains(&format!("<key>PATH</key>\n\t\t<string>{path}</string>")));
+            let bare = without_environment(&plist);
+            assert!(!bare.contains("PATH") && bare.contains("--store"), "{bare}");
+            assert_eq!(without_environment(&bare), bare);
             assert!(plist.contains("profile &amp; spaces"));
         }
         let systemd = SystemdTimer {
@@ -1383,6 +1544,7 @@ mod tests {
         let service = std::fs::read_to_string(systemd.service_path("root-test")).unwrap();
         assert!(service.contains("--store \""));
         assert!(service.contains("profile & spaces"));
+        assert!(service.contains("\nEnvironment=\"PATH="), "{service}");
         let runner = FakeRunner::new();
         let windows = TaskSched {
             runner: runner.clone(),
@@ -1427,7 +1589,7 @@ impl Launchd {
             // parameters are read only there. Silencing them here keeps one
             // function rather than two near-identical ones.
             let _ = (task, task_root);
-            anyhow::bail!("launchd is only available on macOS/Unix");
+            anyhow::bail!(pt(PMsg::ScheduleLaunchdAvailableMacosUnix));
         }
         #[cfg(unix)]
         {
@@ -1447,6 +1609,14 @@ impl Launchd {
             }
             std::fs::create_dir_all(&self.root)?;
             let path = self.plist_path(&task.id);
+            if self.is_running(&task.id) {
+                if std::fs::read_to_string(&path).is_ok_and(|saved| {
+                    without_environment(&saved) == without_environment(&plist_content)
+                }) {
+                    return Ok(());
+                }
+                anyhow::bail!(pt(PMsg::ScheduleTaskRunningRegisteringNewRuleEnd));
+            }
             std::fs::write(&path, plist_content)?;
             let uid = get_uid();
             let label = Self::label(&task.id);
@@ -1457,17 +1627,7 @@ impl Launchd {
                 "launchctl",
                 &["bootout".to_string(), format!("gui/{uid}/{label}")],
             );
-            let domain = format!("gui/{uid}");
-            run_checked(
-                self.runner.as_ref(),
-                "launchctl",
-                &[
-                    "bootstrap".to_string(),
-                    domain,
-                    path.to_string_lossy().to_string(),
-                ],
-            )?;
-            Ok(())
+            launchd_bootstrap(self.runner.as_ref(), &path)
         }
     }
 }
@@ -1554,6 +1714,23 @@ impl TaskSched {
         ];
         args.extend(sched_args);
         run_checked(self.runner.as_ref(), "schtasks", &args)?;
+        // Windows' own defaults: never on battery, stopped when the plug is pulled, and a
+        // time the computer slept through is skipped. `schtasks` has no options for them.
+        // Best effort: without this the task is there, as it always was.
+        let _ = self.runner.run(
+            "powershell",
+            &[
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                format!(
+                    "Set-ScheduledTask -TaskPath '\\atomcode\\schedule\\' -TaskName '{}' -Settings \
+                     (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries \
+                     -DontStopIfGoingOnBatteries -StartWhenAvailable)",
+                    task.id.replace('\'', "''")
+                ),
+            ],
+        );
         Ok(())
     }
 }

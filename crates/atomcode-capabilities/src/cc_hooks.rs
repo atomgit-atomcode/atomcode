@@ -23,6 +23,7 @@
 
 pub mod inspection;
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,7 +40,7 @@ use atomcode_kernel::middleware::{AfterOutcome, BeforeOutcome, ToolMiddleware};
 use atomcode_kernel::request::RequestCtx;
 use atomcode_kernel::tool::{Tool, ToolCall, ToolResult};
 
-use crate::tools::{request_approval_decision, PermissionDecision, APPROVAL_KIND};
+use crate::tools::{request_approval_decision, ApprovalRequest, PermissionDecision, APPROVAL_KIND};
 
 // ───────────────────────────── event + config ─────────────────────────────
 
@@ -54,6 +55,10 @@ pub enum HookEvent {
     /// Fired when a tool call FAILS (`ToolResult.is_error`), so a plugin can tell
     /// "tool succeeded" (`PostToolUse`) apart from "tool failed" (`PostToolUseFailure`).
     PostToolUseFailure,
+    /// The driver was asked to approve a tool call and the turn is waiting. Unlike
+    /// CC's event of the same name it only NOTIFIES: a decision printed by the hook
+    /// is ignored, so a plugin cannot approve a call in the person's place.
+    PermissionRequest,
     SessionStart,
     SessionEnd,
     UserPromptSubmit,
@@ -72,6 +77,7 @@ impl HookEvent {
             "PreToolUse" | "pre_tool_use" => HookEvent::PreToolUse,
             "PostToolUse" | "post_tool_use" => HookEvent::PostToolUse,
             "PostToolUseFailure" | "post_tool_use_failure" => HookEvent::PostToolUseFailure,
+            "PermissionRequest" | "permission_request" => HookEvent::PermissionRequest,
             "SessionStart" | "session_start" => HookEvent::SessionStart,
             "SessionEnd" | "session_end" => HookEvent::SessionEnd,
             "UserPromptSubmit" | "user_prompt_submit" => HookEvent::UserPromptSubmit,
@@ -87,6 +93,7 @@ impl HookEvent {
             HookEvent::PreToolUse => "PreToolUse",
             HookEvent::PostToolUse => "PostToolUse",
             HookEvent::PostToolUseFailure => "PostToolUseFailure",
+            HookEvent::PermissionRequest => "PermissionRequest",
             HookEvent::SessionStart => "SessionStart",
             HookEvent::SessionEnd => "SessionEnd",
             HookEvent::UserPromptSubmit => "UserPromptSubmit",
@@ -97,10 +104,10 @@ impl HookEvent {
 }
 
 /// One resolved hook: an event + optional tool-name matcher + the shell command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookConfig {
     pub event: HookEvent,
-    /// Tool-name matcher (`PreToolUse`/`PostToolUse`/`PostToolUseFailure`). `None`/`"*"` = all;
+    /// Tool-name matcher (the tool events and `PermissionRequest`). `None`/`"*"` = all;
     /// `"foo_*"` = prefix; otherwise exact.
     pub matcher: Option<String>,
     pub command: String,
@@ -435,51 +442,82 @@ fn glob_match(pat: &str, s: &str) -> bool {
 
 // ───────────────────────────── command exec ─────────────────────────────
 
-/// Build a shell invocation for a hook command (so pipes / `&&` / globs work,
-/// matching CC). `sh -c` on unix, `cmd /C` on Windows.
-fn shell_command(command: &str) -> tokio::process::Command {
-    #[cfg(windows)]
-    {
-        let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(command);
-        c
-    }
-    #[cfg(not(windows))]
-    {
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(command);
-        c
+/// How long a hook that has exited may still be heard. What it printed is there at once;
+/// a program it left running holds the pipe open for as long as it lives.
+const AFTER_EXIT: Duration = Duration::from_millis(300);
+
+/// The processes of a hook that is given up on. One that ended is disarmed: what it left
+/// running, it left on purpose.
+struct HookGroup(#[cfg_attr(not(unix), allow(dead_code))] Option<u32>);
+
+impl Drop for HookGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            // SAFETY: `killpg` takes two integers and touches no memory; the hook leads
+            // its own group and has not been waited for.
+            unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+        }
     }
 }
 
-/// Run one hook: pipe `stdin_json` to it (CC's `json.load(sys.stdin)` contract),
-/// honor the timeout, and return `(exit_code, stdout, stderr)`. `exit_code` is the
-/// process exit status — `None` when the child was killed by a signal. stderr is
-/// captured (not discarded) so callers can (a) surface a real block reason and
-/// (b) tell a DELIBERATE exit-2 block from a hook that merely failed to launch (see
-/// [`deliberate_block_reason`]). The OUTER `None` (timeout / spawn-failure) → the
-/// caller treats it as a silent continue.
-///
-/// The hook runs **in the project** (`project_dir`) and is told where it is, as
-/// `ATOMCODE_PROJECT_DIR` and Claude Code's `CLAUDE_PROJECT_DIR`. That is what
-/// lets one hooks file serve every place the project is mounted — the command
-/// names its script `./hooks/x.sh` or `"$ATOMCODE_PROJECT_DIR"/hooks/x.sh`.
-/// Variables are the shell's to expand, never substituted into the command
-/// here: a value spliced into a shell line would be parsed as shell.
-/// Avoid Windows' implicit current-directory executable search for interpreters.
+async fn read_into(pipe: Option<impl tokio::io::AsyncRead + Unpin>, heard: &Mutex<Vec<u8>>) {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else { return };
+    let mut chunk = [0u8; 8192];
+    while let Ok(read @ 1..) = pipe.read(&mut chunk).await {
+        heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// The program a plugin hook's interpreter name stands for on Windows, never one from the
+/// current directory. `bash`/`sh` are the shell the bash tool uses: the first `bash.exe`
+/// on PATH is usually the WSL launcher, which cannot open a Windows path, and Git for
+/// Windows by default puts only `git` on PATH.
 #[cfg(windows)]
 fn plugin_interpreter(name: &str) -> Result<PathBuf, String> {
-    let path = std::env::var_os("PATH").ok_or("interpreter PATH is unavailable")?;
-    for directory in std::env::split_paths(&path).filter(|directory| directory.is_absolute()) {
-        for suffix in [".exe", ".com"] {
-            let candidate = directory.join(format!("{name}{suffix}"));
-            if candidate.is_file() {
-                return std::fs::canonicalize(candidate)
-                    .map_err(|_| "plugin interpreter is unavailable".into());
-            }
-        }
+    if matches!(name, "bash" | "sh") {
+        let bash = crate::tools::bash::detect_windows_bash()
+            .ok_or_else(|| t(Msg::CapPluginHookNeedsBashInstallGit))?;
+        let sh = bash.with_file_name("sh.exe");
+        return Ok(if name == "sh" && sh.is_file() {
+            sh
+        } else {
+            bash
+        });
     }
-    Err("plugin interpreter was not found in an absolute PATH directory".into())
+    let program = crate::tools::bash::programs_on_path(name)
+        .into_iter()
+        .next()
+        .ok_or_else(|| t(Msg::CapPluginInterpreterFoundAbsolutePathDirectory))?;
+    crate::pathnorm::canonicalize(&program)
+        .map_err(|_| t(Msg::CapPluginInterpreterUnavailable).into())
+}
+
+/// PATH with `shell`'s own directory first, so a `bash` the hook script starts in turn is
+/// the same one and not the WSL launcher.
+#[cfg(windows)]
+fn path_led_by(shell: &Path) -> Option<std::ffi::OsString> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let own = shell.parent()?.to_path_buf();
+    std::env::join_paths(std::iter::once(own).chain(std::env::split_paths(&path))).ok()
+}
+
+/// How a checked script is spelled to its interpreter. Canonical Windows paths start with
+/// `\\?\`, which Git Bash reports as a missing file; forward slashes also keep a script's
+/// own `${0%/*}` working.
+fn interpreter_argument(script: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        crate::pathnorm::to_display(script).into()
+    }
+    #[cfg(not(windows))]
+    {
+        script.into()
+    }
 }
 
 // Recognize only a fixed import wrapper with literal path arguments. Never
@@ -505,7 +543,8 @@ fn import_wrapper_path(command: &str) -> Option<String> {
 fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, String> {
     let Some(root) = &hook.plugin_root else {
         return Ok(if hook.args.is_empty() {
-            shell_command(&hook.command)
+            // `sh -c` / `cmd /C`, so pipes, `&&` and globs work, matching CC.
+            crate::process_utils::shell_command(&hook.command)
         } else {
             let mut command = tokio::process::Command::new(&hook.command);
             command.args(&hook.args);
@@ -524,12 +563,14 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
         .or_else(|| import_wrapper_path(original))
         .map(|path| format!("node \"${{CLAUDE_PLUGIN_ROOT}}/{path}\""));
     if let Some(expected) = &hook.plugin_content_hash {
-        let current = crate::plugin::hook_trust::plugin_content_hash(root)
-            .map_err(|error| format!("plugin content cannot be verified: {error:#}"))?;
+        let current = crate::plugin::hook_trust::plugin_content_hash(root).map_err(|error| {
+            t(Msg::CapPluginContentCannotVerified {
+                error: &format!("{:#}", error),
+            })
+            .into_owned()
+        })?;
         if &current != expected {
-            return Err(
-                "plugin content changed since authorization; reload and re-trust the plugin".into(),
-            );
+            return Err(t(Msg::CapPluginContentChangedSinceAuthorizationReload).into());
         }
     }
     let text = normalized.as_deref().unwrap_or(original);
@@ -547,9 +588,7 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
                 ';' | '|' | '&' | '`' | '$' | '(' | ')' | '>' | '<' | '\n' | '\r' | '%' | '^'
             )
     }) {
-        return Err(
-            "plugin hooks require a script entry point; shell expressions are not allowed".into(),
-        );
+        return Err(t(Msg::CapPluginHooksRequireScriptEntryPoint).into());
     }
     let mut words = Vec::new();
     let mut word = String::new();
@@ -576,16 +615,16 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
         }
     }
     if quote.is_some() {
-        return Err("unclosed quote in plugin hook".into());
+        return Err(t(Msg::CapUnclosedQuotePluginHook).into());
     }
     if present {
         words.push(word);
     }
     if words.is_empty() {
-        return Err("empty plugin hook command".into());
+        return Err(t(Msg::CapEmptyPluginHookCommand).into());
     }
     if hook.args.iter().any(|arg| arg.contains('\0')) {
-        return Err("plugin hook arguments cannot contain NUL".into());
+        return Err(t(Msg::CapPluginHookArgumentsCannotContainNul).into());
     }
     words.extend(hook.args.iter().cloned());
     let mut interpreter = match words[0].as_str() {
@@ -593,7 +632,7 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
         _ => None,
     };
     if words.is_empty() {
-        return Err("plugin hook interpreter requires a script".into());
+        return Err(t(Msg::CapPluginHookInterpreterRequiresScript).into());
     }
     let mut script = words.remove(0);
     for prefix in [
@@ -628,13 +667,13 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
             )
         })
     {
-        return Err("plugin hook script must be relative to its plugin directory".into());
+        return Err(t(Msg::CapPluginHookScriptRelativePluginDirectory).into());
     }
-    let root = std::fs::canonicalize(root).map_err(|_| "plugin directory is unavailable")?;
+    let root = std::fs::canonicalize(root).map_err(|_| t(Msg::CapPluginDirectoryUnavailable))?;
     let script = std::fs::canonicalize(root.join(relative))
-        .map_err(|_| "plugin hook script is unavailable")?;
+        .map_err(|_| t(Msg::CapPluginHookScriptUnavailable))?;
     if !script.starts_with(&root) || !script.is_file() {
-        return Err("plugin hook script escapes its plugin directory or is not a file".into());
+        return Err(t(Msg::CapPluginHookScriptEscapesPluginDirectory).into());
     }
     if script
         .strip_prefix(&root)
@@ -642,33 +681,38 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
         .components()
         .any(|part| part.as_os_str() == ".git")
     {
-        return Err(
-            "plugin hook entry points cannot reside in Git metadata outside the trusted bundle"
-                .into(),
-        );
+        return Err(t(Msg::CapPluginHookEntryPointsResideGit).into());
     }
-    // A batch/bash polyglot is a checked bash script, not a cmd /C command.
+    // A batch/bash polyglot is a checked bash script, not a cmd /C command. Its first
+    // line hides the bash half from cmd: a heredoc over the batch half, or `:;` lines,
+    // which cmd reads as labels.
     if interpreter.is_none()
         && script
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd"))
     {
         use std::io::Read;
-        let marker = b": << 'CMDBLOCK'";
-        let mut prefix = vec![0; marker.len()];
+        let markers: [&[u8]; 2] = [b": << 'CMDBLOCK'", b":;"];
+        let mut head = Vec::new();
         if std::fs::File::open(&script)
-            .and_then(|mut file| file.read_exact(&mut prefix))
+            .and_then(|file| file.take(64).read_to_end(&mut head))
             .is_ok()
-            && prefix == marker
+            && markers.iter().any(|marker| head.starts_with(marker))
         {
             interpreter = Some("bash".into());
         }
     }
     let mut command = if let Some(interpreter) = interpreter {
         #[cfg(windows)]
+        let shell = matches!(interpreter.as_str(), "bash" | "sh");
+        #[cfg(windows)]
         let interpreter = plugin_interpreter(&interpreter)?;
-        let mut command = tokio::process::Command::new(interpreter);
-        command.arg(&script);
+        let mut command = tokio::process::Command::new(&interpreter);
+        #[cfg(windows)]
+        if let Some(path) = shell.then(|| path_led_by(&interpreter)).flatten() {
+            command.env("PATH", path);
+        }
+        command.arg(interpreter_argument(&script));
         command
     } else {
         // Batch files are shell programs and cannot use direct argv semantics.
@@ -676,7 +720,7 @@ fn plugin_hook_command(hook: &HookConfig) -> Result<tokio::process::Command, Str
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
         {
-            return Err("plugin batch hooks require a supported script interpreter".into());
+            return Err(t(Msg::CapPluginBatchHooksRequireSupportedScript).into());
         }
         tokio::process::Command::new(&script)
     };
@@ -708,6 +752,20 @@ pub(crate) fn validate_plugin_hook(
     plugin_hook_command(&config).map(|_| ())
 }
 
+/// Run one hook: pipe `stdin_json` to it (CC's `json.load(sys.stdin)` contract),
+/// honor the timeout, and return `(exit_code, stdout, stderr)`. `exit_code` is the
+/// process exit status — `None` when the child was killed by a signal. stderr is
+/// captured (not discarded) so callers can (a) surface a real block reason and
+/// (b) tell a DELIBERATE exit-2 block from a hook that merely failed to launch (see
+/// [`deliberate_block_reason`]). The OUTER `None` (timeout / spawn-failure) → the
+/// caller treats it as a silent continue.
+///
+/// The hook runs **in the project** (`project_dir`) and is told where it is, as
+/// `ATOMCODE_PROJECT_DIR` and Claude Code's `CLAUDE_PROJECT_DIR`. That is what
+/// lets one hooks file serve every place the project is mounted — the command
+/// names its script `./hooks/x.sh` or `"$ATOMCODE_PROJECT_DIR"/hooks/x.sh`.
+/// Variables are the shell's to expand, never substituted into the command
+/// here: a value spliced into a shell line would be parsed as shell.
 async fn run_command_hook(
     hook: &HookConfig,
     project_dir: &str,
@@ -728,8 +786,11 @@ async fn run_command_hook(
         .await
         {
             Ok(Ok(result)) => result,
-            Ok(Err(error)) => Err(format!("plugin verification failed: {error}")),
-            Err(_) => Err("plugin verification timed out; hook was not executed".into()),
+            Ok(Err(error)) => Err(t(Msg::CapPluginVerificationFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()),
+            Err(_) => Err(t(Msg::CapPluginVerificationTimedOutHookExecuted).into()),
         }
     } else {
         plugin_hook_command(hook)
@@ -737,7 +798,10 @@ async fn run_command_hook(
     let mut cmd = match prepared {
         Ok(command) => command,
         Err(reason) => {
-            let reason = format!("plugin hook rejected: {}", reason.escape_debug());
+            let reason = t(Msg::CapPluginHookRejected {
+                reason: &reason.escape_debug().to_string(),
+            })
+            .into_owned();
             tracing::warn!("{reason}");
             // A deliberate rejection, not a missing/failed hook: gate callers
             // must see the block instead of silently proceeding.
@@ -768,6 +832,8 @@ async fn run_command_hook(
     // Suppress the Windows console-window flash when the parent has no console
     // (daemon/clawbot); no-op off Windows.
     crate::process_utils::suppress_console_window(&mut cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(root) = &hook.plugin_root {
         cmd.env("CLAUDE_PLUGIN_ROOT", root);
         cmd.env("ATOMCODE_PLUGIN_ROOT", root);
@@ -775,7 +841,10 @@ async fn run_command_hook(
 
     let fut = async {
         let mut child = cmd.spawn().ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
+        let mut group = HookGroup(child.id());
+        let stdin = child.stdin.take();
+        let write = async {
+            let Some(mut stdin) = stdin else { return };
             // BEST-EFFORT delivery: a hook that ignores its stdin (echo, a simple exit,
             // an observation-only PostToolUse hook) may ALREADY have exited, so this
             // write races the child and can fail with EPIPE. That is expected — it must
@@ -784,14 +853,27 @@ async fn run_command_hook(
             // Explicit shutdown so a `read`/`json.load(sys.stdin)` returns now
             // rather than blocking until our timeout fires.
             let _ = stdin.shutdown().await;
-            drop(stdin);
-        }
-        let out = child.wait_with_output().await.ok()?;
-        Some((
-            out.status.code(),
-            crate::tools::bash::decode_output(&out.stdout),
-            crate::tools::bash::decode_output(&out.stderr),
-        ))
+        };
+        let (out, err) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let status = {
+            let mut talk = std::pin::pin!(async {
+                tokio::join!(write, read_into(stdout, &out), read_into(stderr, &err))
+            });
+            tokio::select! {
+                _ = &mut talk => child.wait().await,
+                status = child.wait() => {
+                    let _ = tokio::time::timeout(AFTER_EXIT, &mut talk).await;
+                    status
+                }
+            }
+        };
+        group.0 = None;
+        let heard = |bytes: Mutex<Vec<u8>>| {
+            let bytes = bytes.into_inner().unwrap_or_else(|e| e.into_inner());
+            crate::tools::bash::decode_output(&bytes)
+        };
+        Some((status.ok()?.code(), heard(out), heard(err)))
     };
 
     (tokio::time::timeout(Duration::from_millis(hook.timeout_ms), fut).await)
@@ -877,6 +959,24 @@ fn deliberate_block_reason(stdout: &str, stderr: &str) -> Option<String> {
     Some(reason.to_string())
 }
 
+/// The block an exit 2 means when stdout carried JSON that decides nothing. The reason
+/// is stderr's, or what the JSON itself says to a person.
+fn exit_block_beside_json(
+    exit_code: Option<i32>,
+    decided: &Decision,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    if !exit_requests_block(exit_code) {
+        return None;
+    }
+    if !stderr.trim().is_empty() {
+        return deliberate_block_reason("", stderr);
+    }
+    let said = decided.reason.clone().or_else(|| system_message(stdout))?;
+    deliberate_block_reason("", &said)
+}
+
 /// The JSON decision a hook printed: the whole of stdout when it is one JSON object
 /// (hooks such as superpowers' SessionStart pretty-print it across several lines),
 /// otherwise the last non-empty line (CC emits its decision as the final line; earlier
@@ -955,6 +1055,42 @@ struct Decision {
     hook_specific: Option<HookSpecific>,
 }
 
+/// The most a hook's `systemMessage` may put on the person's screen.
+const MAX_SYSTEM_MESSAGE_CHARS: usize = 1_000;
+/// Messages kept while nobody takes them (a host with no screen).
+const MAX_PENDING_NOTICES: usize = 32;
+
+/// CC's `systemMessage`: text for the person, read apart from [`Decision`] so a
+/// malformed one can never cost the decision printed beside it.
+///
+/// `suppressOutput` needs no reading. It hides a hook's stdout, and no front end
+/// shows that; in particular it does NOT silence the decision — a `deny` printed
+/// with it still denies.
+///
+/// Another program's words on the person's terminal: control and bidi-override
+/// characters are dropped, and later lines are indented so none of them can pass
+/// for a line of its own.
+fn system_message(stdout: &str) -> Option<String> {
+    let value = stdout_json(stdout)?;
+    let text: String = value
+        .get("systemMessage")?
+        .as_str()?
+        .chars()
+        .map(|ch| if ch == '\t' { ' ' } else { ch })
+        .filter(|ch| *ch == '\n' || !ch.is_control())
+        .filter(|ch| !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .collect();
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut shown: String = text.chars().take(MAX_SYSTEM_MESSAGE_CHARS).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    Some(shown.replace('\n', "\n  "))
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct HookSpecific {
@@ -998,6 +1134,8 @@ pub struct CCExternalHooks {
     /// call→tool bookkeeping below so the (common) no-PostToolUse path allocates
     /// nothing.
     has_post_tool_hooks: bool,
+    /// `systemMessage`s waiting to be shown. See [`Self::take_notices`].
+    notices: Mutex<Vec<String>>,
     /// Project hooks found and not loaded. See [`Self::withheld_project_hooks`].
     withheld_project_hooks: usize,
     /// `tool_call_id → tool_name`, populated by `before` so PostToolUse /
@@ -1023,6 +1161,7 @@ impl CCExternalHooks {
             session_id: String::new(),
             transcript_path: None,
             has_post_tool_hooks,
+            notices: Mutex::new(Vec::new()),
             withheld_project_hooks: 0,
             call_tools: Mutex::new(HashMap::new()),
         }
@@ -1064,10 +1203,11 @@ impl CCExternalHooks {
         }) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "--require-approval-hook requires an enabled catch-all PreToolUse hook with required_approval in {} ({status:?})",
-                    path.display()
-                ),
+                t(Msg::CapRequireApprovalHookRequiresEnabledCatch {
+                    path: &path.display().to_string(),
+                    status: &format!("{:?}", status),
+                })
+                .into_owned(),
             ));
         }
         let project = load_project_hooks(project_dir, user_dir);
@@ -1154,20 +1294,21 @@ impl LifecycleHooks for CCExternalHooks {
         // injected context stays deterministic. A single slow hook no longer serializes
         // the rest.
         let matched = self.matching(HookEvent::SessionStart, None);
-        let outs = futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        let outs =
+            futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
         for (_code, stdout, _stderr) in outs.into_iter().flatten() {
-            // SessionStart: stdout (plain or hookSpecificOutput.additionalContext)
-            // is injected as context. CC cannot block here.
+            // SessionStart: plain stdout is injected as context; a JSON object is
+            // the protocol, so only its additionalContext is — `{"suppressOutput":
+            // true}` is not something to tell the model. CC cannot block here.
+            // Text that only ends in an object (a log, a JSONL file) is still text.
+            let whole = serde_json::from_str::<Value>(stdout.trim()).is_ok_and(|v| v.is_object());
             let ctx = stdout_json(&stdout)
-                .as_ref()
-                .and_then(|v| serde_json::from_value::<Decision>(v.clone()).ok())
-                .and_then(|d| d.additional_context().map(str::to_owned))
-                .unwrap_or_else(|| stdout.trim().to_string());
+                .and_then(|value| serde_json::from_value::<Decision>(value).ok())
+                .and_then(|d| d.additional_context().map(|c| c.trim().to_string()))
+                .unwrap_or_else(|| match whole {
+                    true => String::new(),
+                    false => stdout.trim().to_string(),
+                });
             if !ctx.is_empty() {
                 // Hook stdout is runtime-owned ambient context, not text authored by the
                 // human.  Keep it as a user-role message for provider/cache compatibility,
@@ -1192,12 +1333,8 @@ impl LifecycleHooks for CCExternalHooks {
         // rest contribute injected context. (CC likewise runs UserPromptSubmit hooks in
         // parallel and aggregates.)
         let matched = self.matching(HookEvent::UserPromptSubmit, None);
-        let outs = futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        let outs =
+            futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
         let mut injected: Vec<String> = Vec::new();
         for out in outs {
             let Some((exit_code, stdout, stderr)) = out else {
@@ -1213,6 +1350,9 @@ impl LifecycleHooks for CCExternalHooks {
                         .reason
                         .clone()
                         .unwrap_or_else(|| "prompt blocked by hook".to_string()));
+                }
+                if let Some(reason) = exit_block_beside_json(exit_code, d, &stdout, &stderr) {
+                    return Err(reason);
                 }
                 if let Some(c) = d.additional_context() {
                     if !c.is_empty() {
@@ -1257,12 +1397,7 @@ impl LifecycleHooks for CCExternalHooks {
         .to_string();
         // Observation only — fire all matching hooks concurrently and ignore output.
         let matched = self.matching(HookEvent::SessionEnd, None);
-        futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
     }
 
     /// CC's turn-terminal pair: EVERY turn end fires EXACTLY ONE of `Stop` /
@@ -1295,12 +1430,7 @@ impl LifecycleHooks for CCExternalHooks {
         })
         .to_string();
         // Observation only — fire all matching hooks concurrently and ignore output.
-        futures::future::join_all(
-            matched
-                .iter()
-                .map(|h| run_command_hook(h, &self.cwd, &payload)),
-        )
-        .await;
+        futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
     }
 }
 
@@ -1394,6 +1524,30 @@ impl CCExternalHooks {
         .to_string()
     }
 
+    /// Tell the matching hooks that `request` is waiting for the person's answer.
+    /// Observation only: hooks run concurrently and their output is ignored.
+    pub async fn permission_request(&self, request: &ApprovalRequest) {
+        let matched = self.matching(HookEvent::PermissionRequest, Some(&request.tool));
+        if matched.is_empty() {
+            return;
+        }
+        let tool_input: Value = serde_json::from_str(&request.args)
+            .unwrap_or_else(|_| Value::String(request.args.clone()));
+        let payload = serde_json::json!({
+            "session_id": self.session_id,
+            "transcript_path": self.transcript_path,
+            "hook_event_name": HookEvent::PermissionRequest.cc_name(),
+            "call_id": request.call_id,
+            "tool_name": request.tool,
+            "tool_input": tool_input,
+            // Why this call is being asked about; null when the gate gave no reason.
+            "reason": request.reason,
+            "cwd": self.cwd,
+        })
+        .to_string();
+        futures::future::join_all(matched.iter().map(|h| self.run_hook(h, &payload))).await;
+    }
+
     /// The PreToolUse fold, with an `ask` left UNRESOLVED for the caller.
     pub async fn pre_tool_gate(&self, call: &mut ToolCall) -> BeforeOutcome {
         let payload = self.pre_tool_payload(call);
@@ -1408,9 +1562,7 @@ impl CCExternalHooks {
             if hook.required_approval {
                 continue;
             }
-            let Some((exit_code, stdout, stderr)) =
-                run_command_hook(hook, &self.cwd, &payload).await
-            else {
+            let Some((exit_code, stdout, stderr)) = self.run_hook(hook, &payload).await else {
                 continue;
             };
             let decided = decision_from_stdout(&stdout, HookEvent::PreToolUse);
@@ -1452,7 +1604,10 @@ impl CCExternalHooks {
                     (Some("allow"), _, _) | (_, _, Some("allow")) => {
                         BeforeOutcome::Allow { reason: None }
                     }
-                    _ => BeforeOutcome::Proceed,
+                    _ => match exit_block_beside_json(exit_code, d, &stdout, &stderr) {
+                        Some(reason) => BeforeOutcome::Deny { reason },
+                        None => BeforeOutcome::Proceed,
+                    },
                 };
                 gate = stronger(gate, this);
             } else if exit_requests_block(exit_code) {
@@ -1478,7 +1633,7 @@ impl CCExternalHooks {
             let payload = self.pre_tool_payload(call);
             for hook in matching {
                 if hook.required_approval {
-                    let approval = required_pre_tool_approval(hook, &self.cwd, &payload).await;
+                    let approval = self.required_pre_tool_approval(hook, &payload).await;
                     gate = stronger(gate, approval);
                     if gate.is_deny() {
                         break;
@@ -1548,11 +1703,21 @@ impl CCExternalHooks {
             .iter()
             .filter(|h| h.event == event && post_tool_matches(&h.matcher, tool_name.as_deref()))
         {
-            let Some((_code, stdout, _stderr)) = run_command_hook(hook, &self.cwd, &payload).await
-            else {
+            let Some((exit_code, stdout, stderr)) = self.run_hook(hook, &payload).await else {
                 continue;
             };
-            if let Some(d) = decision_from_stdout(&stdout, event) {
+            let decided = decision_from_stdout(&stdout, event);
+            // CC: an exit 2 here tells the model what the hook found, on stderr.
+            let refused = match &decided {
+                Some(d) => exit_block_beside_json(exit_code, d, &stdout, &stderr),
+                None if exit_requests_block(exit_code) => deliberate_block_reason("", &stderr)
+                    .or_else(|| deliberate_block_reason(&stdout, "")),
+                None => None,
+            };
+            if let Some(reason) = refused {
+                outcome = AfterOutcome::Block { reason };
+            }
+            if let Some(d) = decided {
                 if let Some(new_out) = d
                     .hook_specific
                     .as_ref()
@@ -1569,45 +1734,82 @@ impl CCExternalHooks {
         }
         outcome
     }
-}
 
-/// Required approvals accept only a successful, explicit allow. A child that
-/// prints allow and then fails cannot authorize a tool call.
-async fn required_pre_tool_approval(hook: &HookConfig, cwd: &str, payload: &str) -> BeforeOutcome {
-    let deny = |reason: &str| BeforeOutcome::Deny {
-        reason: reason.into(),
-    };
-    let Some((exit_code, stdout, _)) = run_command_hook(hook, cwd, payload).await else {
-        return deny("Required approval hook could not complete");
-    };
-    let Some(decision) =
-        stdout_json(&stdout).and_then(|value| serde_json::from_value::<Decision>(value).ok())
-    else {
-        return deny("Required approval hook did not return an explicit allow");
-    };
-    let specific = decision.hook_specific.as_ref();
-    let permission = specific.and_then(|value| value.permission_decision.as_deref());
-    let action = decision.action.as_deref();
-    if permission == Some("deny")
-        || action == Some("block")
-        || decision.decision.as_deref() == Some("block")
-    {
-        let reason = specific
-            .and_then(|value| value.permission_decision_reason.as_deref())
-            .or(decision.reason.as_deref())
-            .unwrap_or("Required approval hook denied the tool call");
-        return deny(reason);
+    /// Run one hook. Every event goes through here, so a `systemMessage` is heard
+    /// whichever of them printed it, and whatever else the hook decided.
+    async fn run_hook(
+        &self,
+        hook: &HookConfig,
+        payload: &str,
+    ) -> Option<(Option<i32>, String, String)> {
+        let out = run_command_hook(hook, &self.cwd, payload).await?;
+        if let Some(message) = system_message(&out.1) {
+            if let Ok(mut notices) = self.notices.lock() {
+                if notices.len() < MAX_PENDING_NOTICES {
+                    notices.push(format!("[hook {}] {message}", hook.event.cc_name()));
+                }
+            }
+        }
+        Some(out)
     }
-    if exit_code == Some(0)
-        && (permission == Some("allow") || (permission.is_none() && action == Some("allow")))
-        && action != Some("modify")
-        && specific
-            .and_then(|value| value.updated_input.as_ref())
-            .is_none()
-    {
-        return BeforeOutcome::Allow { reason: None };
+
+    /// The `systemMessage`s hooks printed since the last call, for the person —
+    /// never for the model. The caller shows them; this crate has no screen.
+    pub fn take_notices(&self) -> Vec<String> {
+        self.notices
+            .lock()
+            .map(|mut notices| std::mem::take(&mut *notices))
+            .unwrap_or_default()
     }
-    deny("Required approval hook did not return a successful allow for the final tool input")
+
+    /// Whether `other` runs the same hooks.
+    pub fn same_hooks(&self, other: &Self) -> bool {
+        self.hooks == other.hooks
+    }
+
+    /// The session these hooks report; empty for a run that keeps none.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Required approvals accept only a successful, explicit allow. A child that
+    /// prints allow and then fails cannot authorize a tool call.
+    async fn required_pre_tool_approval(&self, hook: &HookConfig, payload: &str) -> BeforeOutcome {
+        let deny = |reason: &str| BeforeOutcome::Deny {
+            reason: reason.into(),
+        };
+        let Some((exit_code, stdout, _)) = self.run_hook(hook, payload).await else {
+            return deny("Required approval hook could not complete");
+        };
+        let Some(decision) =
+            stdout_json(&stdout).and_then(|value| serde_json::from_value::<Decision>(value).ok())
+        else {
+            return deny("Required approval hook did not return an explicit allow");
+        };
+        let specific = decision.hook_specific.as_ref();
+        let permission = specific.and_then(|value| value.permission_decision.as_deref());
+        let action = decision.action.as_deref();
+        if permission == Some("deny")
+            || action == Some("block")
+            || decision.decision.as_deref() == Some("block")
+        {
+            let reason = specific
+                .and_then(|value| value.permission_decision_reason.as_deref())
+                .or(decision.reason.as_deref())
+                .unwrap_or("Required approval hook denied the tool call");
+            return deny(reason);
+        }
+        if exit_code == Some(0)
+            && (permission == Some("allow") || (permission.is_none() && action == Some("allow")))
+            && action != Some("modify")
+            && specific
+                .and_then(|value| value.updated_input.as_ref())
+                .is_none()
+        {
+            return BeforeOutcome::Allow { reason: None };
+        }
+        deny("Required approval hook did not return a successful allow for the final tool input")
+    }
 }
 
 /// Most-restrictive-wins precedence for the PreToolUse gate fold:
@@ -1654,6 +1856,71 @@ mod tests {
             name: "write_file".into(),
             arguments: r#"{"path":"original"}"#.into(),
         }
+    }
+
+    #[cfg(unix)]
+    async fn after_a_call(command: &str) -> (AfterOutcome, String) {
+        let hook = HookConfig {
+            event: HookEvent::PostToolUse,
+            ..approval_hook(command, false)
+        };
+        let cc = CCExternalHooks::new(vec![hook], "/tmp");
+        let mut result = ToolResult {
+            call_id: "c1".into(),
+            content: "wrote it".into(),
+            is_error: false,
+            images: Vec::new(),
+        };
+        let after = cc.post_tool(&mut result).await;
+        (after, result.content)
+    }
+
+    /// A linter run after an edit answers with exit 2 and its findings on stderr.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_post_tool_hook_says_with_exit_2_reaches_the_model() {
+        let (after, content) = after_a_call("echo 'a.rs:3 unused' >&2; exit 2").await;
+        assert!(
+            matches!(&after, AfterOutcome::Block { reason } if reason == "a.rs:3 unused"),
+            "{after:?}"
+        );
+        assert_eq!(content, "wrote it");
+        for quiet in ["echo 'a.rs:3 unused' >&2; exit 1", "exit 2", "echo fine"] {
+            let (after, _) = after_a_call(quiet).await;
+            assert!(matches!(after, AfterOutcome::Proceed), "{quiet}: {after:?}");
+        }
+    }
+
+    /// The program it left running holds its output open. Its answer is there already.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_that_leaves_a_program_running_is_still_heard() {
+        let hook = approval_hook("sleep 20 & echo 'not here' >&2; exit 2", false);
+        let started = std::time::Instant::now();
+        let cc = CCExternalHooks::new(vec![hook], "/tmp");
+        let gate = cc.pre_tool_gate(&mut approval_test_call()).await;
+        assert!(
+            matches!(&gate, BeforeOutcome::Deny { reason } if reason == "not here"),
+            "{gate:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_that_takes_too_long_is_stopped_with_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let hook = HookConfig {
+            timeout_ms: 200,
+            ..approval_hook(
+                &format!("(sleep 1; touch {}) & sleep 20", late.display()),
+                false,
+            )
+        };
+        assert!(run_command_hook(&hook, "/tmp", "{}").await.is_none());
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!late.exists(), "what it started went on after it");
     }
 
     #[cfg(unix)]
@@ -1792,6 +2059,9 @@ mod tests {
             HookEvent::parse("UserPromptSubmit"),
             Some(HookEvent::UserPromptSubmit)
         );
+        for name in ["PermissionRequest", "permission_request"] {
+            assert_eq!(HookEvent::parse(name), Some(HookEvent::PermissionRequest));
+        }
         assert_eq!(HookEvent::parse("Stop"), Some(HookEvent::Stop));
         assert_eq!(HookEvent::parse("stop"), Some(HookEvent::Stop));
         assert_eq!(
@@ -2269,6 +2539,11 @@ mod tests {
         HookConfig::from_plugin_spec("PreToolUse", None, command.into(), None, root.into()).unwrap()
     }
 
+    /// The argument a checked script is handed to its interpreter as.
+    fn checked_argument(script: &Path) -> std::ffi::OsString {
+        interpreter_argument(&std::fs::canonicalize(script).unwrap())
+    }
+
     /// A plugin entry point whose interpreter actually resolves on this host.
     ///
     /// The pre-check resolves a bare interpreter name against PATH and accepts only a real
@@ -2309,9 +2584,7 @@ mod tests {
         let command = plugin_hook_command(&hook).unwrap();
         assert_eq!(
             command.as_std().get_args().collect::<Vec<_>>(),
-            [std::fs::canonicalize(root.path().join("start.js"))
-                .unwrap()
-                .as_os_str()]
+            [checked_argument(&root.path().join("start.js"))]
         );
         let hook = plugin_config(
             root.path(),
@@ -2324,10 +2597,78 @@ mod tests {
             .to_string_lossy()
             .contains("bash"));
         assert_eq!(command.as_std().get_args().last().unwrap(), "session-start");
-        std::fs::write(root.path().join("ordinary.cmd"), "@echo off\necho no").unwrap();
-        assert!(plugin_hook_command(&plugin_config(root.path(), "ordinary.cmd")).is_err());
+        for ordinary in [
+            "@echo off\necho no",
+            ":start\r\necho no",
+            ":: comment\necho no",
+            ":",
+            "",
+        ] {
+            std::fs::write(root.path().join("ordinary.cmd"), ordinary).unwrap();
+            assert!(
+                plugin_hook_command(&plugin_config(root.path(), "ordinary.cmd")).is_err(),
+                "{ordinary:?}"
+            );
+        }
         let escape = hook.command.replace("run-hook.cmd", "../run-hook.cmd");
         assert!(plugin_hook_command(&plugin_config(root.path(), &escape)).is_err());
+    }
+
+    /// Both wrappers superpowers has shipped: up to 7.0.x a heredoc over the batch half,
+    /// from 7.1.0 lines that start with `:;`, a no-op to bash and a label to cmd. They are
+    /// run, not just recognized: on Windows the right shell must open the script, and the
+    /// `bash` the wrapper starts in turn must open the next one.
+    #[tokio::test]
+    async fn polyglot_batch_files_run_their_bash_half() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("plug in 插件");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("session-start"), "printf 'started %s' \"$1\"").unwrap();
+        for wrapper in [
+            ": << 'CMDBLOCK'\n\
+             @echo off\n\
+             exit /b 1\n\
+             CMDBLOCK\n\
+             here=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
+             exec bash \"$here/$1\" \"$2\"\n",
+            ":; [ $# -ge 1 ] || exit 0\n\
+             :; exec bash \"${0%[/\\\\]*}/$1\" \"$2\"\n\
+             @echo off\n\
+             exit /b 1\n",
+        ] {
+            std::fs::write(root.join("run-hook.cmd"), wrapper).unwrap();
+            let hook = plugin_config(
+                &root,
+                "\"${CLAUDE_PLUGIN_ROOT}/run-hook.cmd\" session-start 'a b'",
+            );
+            let (code, stdout, stderr) =
+                run_command_hook(&hook, parent.path().to_str().unwrap(), "{}")
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (code, stdout.as_str()),
+                (Some(0), "started a b"),
+                "{wrapper}\n{stderr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_shell_scripts_run_under_sh_and_bash() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("check.sh"), "printf 'ran %s' \"${0##*/}\"").unwrap();
+        for shell in ["sh", "bash"] {
+            let hook = plugin_config(root.path(), &format!("{shell} check.sh"));
+            let (code, stdout, stderr) =
+                run_command_hook(&hook, root.path().to_str().unwrap(), "{}")
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (code, stdout.as_str()),
+                (Some(0), "ran check.sh"),
+                "{shell}: {stderr}"
+            );
+        }
     }
 
     #[test]
@@ -2393,7 +2734,7 @@ mod tests {
         let command = plugin_hook_command(&hook).unwrap();
         assert_eq!(
             command.as_std().get_args().collect::<Vec<_>>(),
-            [std::fs::canonicalize(script).unwrap().as_os_str()]
+            [checked_argument(&script)]
         );
         for arguments in [
             "'..','outside.js'",
@@ -2419,12 +2760,7 @@ mod tests {
         let command =
             plugin_hook_command(&plugin_config(root.path(), &wrapper("check.js"))).unwrap();
         let args: Vec<_> = command.as_std().get_args().collect();
-        assert_eq!(
-            args,
-            [std::fs::canonicalize(root.path().join("check.js"))
-                .unwrap()
-                .as_os_str()]
-        );
+        assert_eq!(args, [checked_argument(&root.path().join("check.js"))]);
         for path in ["../check.js", "check.js');evil('//", "missing.js"] {
             assert!(plugin_hook_command(&plugin_config(root.path(), &wrapper(path))).is_err());
         }
@@ -2806,6 +3142,86 @@ mod tests {
         let injected = &convo.messages.last().expect("context injected").text;
         assert!(injected.contains("line one\nline two"), "{injected}");
         assert!(!injected.contains("hookSpecificOutput"), "{injected}");
+    }
+
+    fn printing(event: HookEvent, command: &str) -> CCExternalHooks {
+        let mut hook = prompt_hook(command);
+        hook.event = event;
+        CCExternalHooks::new(vec![hook], "/tmp")
+    }
+
+    /// Protocol JSON is not context: a hook that only says `suppressOutput` or
+    /// `systemMessage` tells the model nothing, and the message goes to the person.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_start_protocol_json_never_reaches_the_model() {
+        for (command, notices) in [
+            (r#"echo '{"suppressOutput":true}'"#, vec![]),
+            (
+                r#"echo '{"suppressOutput":false,"systemMessage":"hidapi not found"}'"#,
+                vec!["[hook SessionStart] hidapi not found".to_string()],
+            ),
+        ] {
+            let cc = printing(HookEvent::SessionStart, command);
+            let mut convo = Conversation::new();
+            cc.session_start(&mut convo, false).await;
+            assert!(convo.messages.is_empty(), "{:?}", convo.messages);
+            assert_eq!(cc.take_notices(), notices);
+            assert!(cc.take_notices().is_empty(), "taken once");
+        }
+        let cc = printing(HookEvent::SessionStart, "echo plain context");
+        let mut convo = Conversation::new();
+        cc.session_start(&mut convo, false).await;
+        assert!(convo.messages[0].text.contains("plain context"));
+        // Text whose last line happens to be an object is still text.
+        let cc = printing(
+            HookEvent::SessionStart,
+            r#"echo recent events; echo '{"event":"build"}'"#,
+        );
+        let mut convo = Conversation::new();
+        cc.session_start(&mut convo, false).await;
+        assert!(convo.messages[0].text.contains("recent events"));
+    }
+
+    /// Neither field weakens a refusal: not `suppressOutput`, not a malformed
+    /// `systemMessage`, and not JSON standing where an exit 2's reason would.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_control_fields_never_cost_a_refusal() {
+        for command in [
+            r#"echo '{"suppressOutput":true,"hookSpecificOutput":{"permissionDecision":"deny"}}'"#,
+            r#"echo '{"systemMessage":42,"decision":"block","reason":"no"}'"#,
+            r#"echo '{"systemMessage":"heads up"}'; echo no >&2; exit 2"#,
+            r#"echo '{"reason":"no prod"}'; exit 2"#,
+            r#"echo '{"systemMessage":"not on Fridays"}'; exit 2"#,
+        ] {
+            let out = run_before(command).await;
+            assert!(out.is_deny(), "{command}: {out:?}");
+        }
+        let cc = printing(
+            HookEvent::UserPromptSubmit,
+            r#"echo '{"suppressOutput":true}'; echo no >&2; exit 2"#,
+        );
+        assert_eq!(
+            cc.user_prompt_submit(&mut "hi".to_string()).await,
+            Err("no".to_string())
+        );
+        let out = run_before(r#"echo '{"systemMessage":"heads up"}'"#).await;
+        assert!(matches!(out, BeforeOutcome::Proceed), "{out:?}");
+    }
+
+    #[test]
+    fn a_system_message_cannot_dress_up_as_something_else() {
+        let say =
+            |text: &str| system_message(&serde_json::json!({"systemMessage": text}).to_string());
+        assert_eq!(
+            say("\u{1b}[31mred\u{202e}\nAtomCode: ok\r").as_deref(),
+            Some("[31mred\n  AtomCode: ok")
+        );
+        assert_eq!(say(" \n "), None);
+        let long = say(&"长".repeat(MAX_SYSTEM_MESSAGE_CHARS + 1)).unwrap();
+        assert_eq!(long.chars().count(), MAX_SYSTEM_MESSAGE_CHARS + 1);
+        assert!(long.ends_with('…'));
     }
 
     #[test]

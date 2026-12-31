@@ -36,7 +36,7 @@ def read_version():
         with open(os.path.join(ROOT, 'package.json'), encoding='utf-8') as f:
             return 'v' + json.load(f)['version']
     except Exception:
-        return 'v5.3.1'
+        return 'v5.3.2'
 
 
 VERSION = read_version()
@@ -62,12 +62,14 @@ GROUPS = [
         ('subagents', '子代理', 'Subagents', 'Sa'),
         ('approvals', '权限审批', 'Approvals', 'Ap'),
         ('skills', 'Skills 扩展', 'Skills', 'Sk'),
+        ('hooks', 'Hooks 钩子', 'Hooks', 'Hk'),
         ('mcp', 'MCP 集成', 'MCP', 'Mc'),
         ('plugins', 'Plugin 系统', 'Plugins', 'Pl'),
         ('memory', '永久记忆', 'Memory', 'Me'),
         ('project-instructions', '项目指令文件', 'Project instructions', 'Pi'),
         ('webui', 'WebUI 界面', 'WebUI', 'Wb'),
         ('webui-remote-access', '远程访问指南', 'Remote access', 'Ra'),
+        ('acp', '编辑器接入（ACP）', 'Editors (ACP)', 'Ed'),
     ]),
     (('问题', 'Help'), [('faq', '常见问题', 'FAQ', 'Fq')]),
     (('发布', 'Releases'), [('changelog', '更新日志', 'Changelog', 'Cl')]),
@@ -368,6 +370,8 @@ def build(raw_dir=None):
             else:
                 src = load_raw(lang, slug, raw_dir)
                 if src is None:
+                    if raw_dir is None:
+                        raise FileNotFoundError(f'Missing documentation page: {lang}/{slug}.html')
                     print(f'  跳过缺失页面 {lang}/{slug}.html')
                     continue
                 title, body, desc = extract(src)

@@ -26,10 +26,10 @@
 //! same pool, same TLS policy, same retry semantics; only the body bytes and
 //! the SSE decoder differ.
 
-use super::openai_compat::{open_stream, OpenAiCompatConfig};
+use super::openai_compat::{open_stream, OpenAiCompatConfig, OpenBody};
 use super::reasoning::REASONING_PLACEHOLDER;
 use super::retry;
-use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
+use super::{tool_args_too_large_message, MAX_RESPONSE_TOOL_ARG_BYTES};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -273,8 +273,8 @@ fn function_call_item(tc: &ToolCall) -> Value {
     // function_call item (the item id) in addition to `call_id` (the execution
     // correlation key). Omitting `id` makes the item match NO variant and the
     // whole request 400s with "data did not match any variant of untagged
-    // enum ResponseInput". Same value for both, mirroring the prism converter
-    // contract (`id` = `call_id` = the kernel ToolCall id).
+    // enum ResponseInput". `call_id` is the kernel ToolCall id, which the result
+    // names; see `function_call_item_id` for the other one.
     //
     // `arguments` must be VALID JSON on the wire — a strict `/v1/responses` 400s the
     // ENTIRE request (every resumed turn) on malformed history. Empty ⇒ `{}`; valid ⇒
@@ -295,11 +295,26 @@ fn function_call_item(tc: &ToolCall) -> Value {
     };
     json!({
         "type": "function_call",
-        "id": tc.id,
+        "id": function_call_item_id(&tc.id),
         "call_id": tc.id,
         "name": tc.name,
         "arguments": arguments,
     })
+}
+
+/// The item id of a tool call. OpenAI refuses the request unless it begins with `fc`,
+/// holds only letters, digits, `_` and `-`, and is at most 64 long; a call's own id
+/// begins with `call_`, so every request after the first tool call was a 400 there.
+fn function_call_item_id(call_id: &str) -> String {
+    let prefix = if call_id.starts_with("fc") { "" } else { "fc_" };
+    prefix
+        .chars()
+        .chain(call_id.chars().map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
+            _ => '_',
+        }))
+        .take(64)
+        .collect()
 }
 
 fn function_call_output_item(m: &Message) -> Value {
@@ -355,6 +370,8 @@ struct ResponsesSseDecoder {
     tool_calls: Vec<(String, String, String)>,
     truncated: bool,
     done: bool,
+    /// Whether the stream carried any event at all.
+    saw_event: bool,
     response_id_seen: bool,
     response_model_seen: bool,
     /// Largest one line (or its unterminated tail) may grow before the decoder
@@ -377,6 +394,7 @@ impl ResponsesSseDecoder {
             tool_calls: Vec::new(),
             truncated: false,
             done: false,
+            saw_event: false,
             response_id_seen: false,
             response_model_seen: false,
             max_line_bytes: MAX_SSE_LINE_BYTES,
@@ -524,7 +542,7 @@ impl ResponsesSseDecoder {
         );
         out.push(StreamEvent::Error(ProviderError {
             retryable: false,
-            message: TOOL_ARGS_TOO_LARGE_MESSAGE.into(),
+            message: tool_args_too_large_message(),
             http_status: None,
             code: Some("tool_call_arguments_too_large".into()),
             retry_after_secs: None,
@@ -558,11 +576,16 @@ impl ResponsesSseDecoder {
         }
         // `feed` keeps the tail at or below `max_line_bytes`, and a tail above
         // it was refused there, so there is nothing left to reject here.
-        out.extend(self.flush_tool_calls());
-        out.push(StreamEvent::Done {
-            truncated: true, // never saw response.completed ⇒ cut short
-        });
         self.done = true;
+        out.push(if self.saw_event {
+            // The calls held back go with it: their arguments may be half of what
+            // the model was writing.
+            self.tool_calls.clear();
+            StreamEvent::Error(retry::ended_unfinished("response.completed"))
+        } else {
+            // Nothing at all is an empty reply, which has its own recovery.
+            StreamEvent::Done { truncated: false }
+        });
         out
     }
 
@@ -598,7 +621,7 @@ impl ResponsesSseDecoder {
         if data.is_empty() {
             return;
         }
-        let event = self.current_event.take().unwrap_or_default();
+        let named = self.current_event.take();
         let payload: Value = match serde_json::from_str(data) {
             Ok(v) => v,
             Err(_) => {
@@ -610,7 +633,15 @@ impl ResponsesSseDecoder {
                 return;
             }
         };
-        self.process_event(&event, &payload, out);
+        self.saw_event = true;
+        // Every payload also says what it is, and that is all there is to go by where
+        // a gateway passes on only the `data:` lines.
+        let event = named
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| payload["type"].as_str())
+            .unwrap_or_default();
+        self.process_event(event, &payload, out);
     }
 
     fn process_event(&mut self, event: &str, payload: &Value, out: &mut Vec<StreamEvent>) {
@@ -622,14 +653,16 @@ impl ResponsesSseDecoder {
             // an upstream 429 as `{"error":{"code":429}}`) so the kernel's rate-limit path
             // can act, and read the code from `code` OR `type`. `parse_error_obj` reads the
             // Value directly (no serialize→re-parse round-trip).
+            let http_status = super::openai_compat::inband_error_http_status(err)
+                .or_else(|| named_status(super::openai_compat::error_code(err).as_deref()));
             out.push(StreamEvent::Error(ProviderError {
-                retryable: false,
+                retryable: http_status.is_some_and(retry::is_retryable_status),
                 message: {
                     let detail = super::openai_compat::parse_error_obj(err);
                     super::content_blocked(&detail)
                         .unwrap_or_else(|| format!("provider error: {detail}"))
                 },
-                http_status: super::openai_compat::inband_error_http_status(err),
+                http_status,
                 code: super::openai_compat::error_code(err),
                 retry_after_secs: None,
             }));
@@ -812,7 +845,16 @@ impl ResponsesSseDecoder {
                     }
                 }
             }
-            "response.completed" => {
+            // `incomplete` is a reply that ran into its length limit: the text and the
+            // usage are real, and the loop knows how to go on from there. Blocked
+            // content is the one kind that asking again does not change.
+            "response.completed" | "response.incomplete"
+                if payload
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(|v| v.as_str())
+                    != Some("content_filter") =>
+            {
+                self.truncated |= event == "response.incomplete";
                 // Usage arrives only on this terminal event, so it stays local:
                 // no other path can hold a usage value to report.
                 let mut usage = None;
@@ -835,17 +877,38 @@ impl ResponsesSseDecoder {
                 });
                 self.done = true;
             }
-            "response.failed" | "response.incomplete" => {
-                // Terminal but not `completed`: treat as a mid-stream failure with
-                // the response status as detail.
+            "response.failed" | "response.incomplete" | "response.completed" => {
+                // What went wrong is in `response.error`, or for a blocked reply in
+                // the reason; the status alone told the person nothing.
                 let status = payload
                     .pointer("/response/status")
                     .and_then(|v| v.as_str())
                     .unwrap_or(event);
+                let err = payload.pointer("/response/error").filter(|e| !e.is_null());
+                let reason = payload
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(|v| v.as_str());
+                let code = err
+                    .and_then(super::openai_compat::error_code)
+                    .or_else(|| reason.map(str::to_string));
+                let http_status = named_status(code.as_deref());
+                let detail = err
+                    .map(super::openai_compat::parse_error_obj)
+                    .or_else(|| reason.map(str::to_string));
+                let mut message = format!("responses stream ended with status `{status}`");
+                if let Some(detail) = detail {
+                    message = super::content_blocked(&detail)
+                        .unwrap_or_else(|| format!("{message}: {detail}"));
+                }
+                if let Some(usage) = payload.pointer("/response/usage").filter(|u| !u.is_null()) {
+                    out.push(StreamEvent::Usage(map_responses_usage(usage)));
+                }
                 out.push(StreamEvent::Error(ProviderError {
-                    retryable: false,
-                    message: format!("responses stream ended with status `{status}`"),
-                    ..Default::default()
+                    retryable: http_status.is_some_and(retry::is_retryable_status),
+                    message,
+                    http_status,
+                    code,
+                    retry_after_secs: None,
                 }));
                 self.done = true;
             }
@@ -855,6 +918,17 @@ impl ResponsesSseDecoder {
             _ => {}
         }
     }
+}
+
+/// The status that goes with an error the Responses API names inside a stream, for the
+/// ones that pass: without it an overload ended the turn.
+fn named_status(code: Option<&str>) -> Option<u16> {
+    Some(match code? {
+        "rate_limit_exceeded" => 429,
+        "server_error" => 500,
+        "server_is_overloaded" | "overloaded" | "slow_down" => 503,
+        _ => return None,
+    })
 }
 
 /// Map a Responses `usage` object onto the kernel `TokenUsage`.
@@ -888,6 +962,14 @@ impl LlmProvider for ResponsesProvider {
         self.cfg.context_window
     }
 
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.cfg.max_tokens
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
+    }
+
     fn effort_levels(&self) -> Vec<String> {
         self.cfg.effort_levels.clone()
     }
@@ -902,8 +984,7 @@ impl LlmProvider for ResponsesProvider {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
-        // Same effort-rejection memoization as the chat/completions adapter: a
-        // gateway that 400s `reasoning` once is not retried with it every turn.
+        // Only a rejection of the parameter itself disables it across turns.
         let effort_known_unsupported = self
             .effort_unsupported
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -927,10 +1008,19 @@ impl LlmProvider for ResponsesProvider {
         let first_token = self.cfg.first_token_timeout;
         let open_timeout = self.cfg.open_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
-        let resp = match open_stream(
+        let open_body =
+            if !options.prefer_no_thinking && body.pointer("/reasoning/effort").is_some() {
+                OpenBody::ResponsesWithEffort {
+                    bytes: &body_bytes,
+                    effort_unsupported: &self.effort_unsupported,
+                }
+            } else {
+                OpenBody::Fixed(&body_bytes)
+            };
+        let resp = open_stream(
             &client,
             &url,
-            &body_bytes,
+            open_body,
             &signer,
             &api_key,
             &session_id,
@@ -939,23 +1029,7 @@ impl LlmProvider for ResponsesProvider {
             request_recovery.as_ref(),
             open_timeout,
         )
-        .await
-        {
-            Ok(r) => r,
-            // Mirror the chat adapter: a 400 naming `reasoning` is memoized and
-            // the field stripped for the rest of the session.
-            // A request-local downgrade must never disable effort for subsequent turns.
-            Err(e)
-                if !options.prefer_no_thinking
-                    && !effort_known_unsupported
-                    && is_reasoning_rejection(&e) =>
-            {
-                self.effort_unsupported
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                return Err(effort_unsupported_error());
-            }
-            Err(e) => return Err(e),
-        };
+        .await?;
 
         let s = async_stream::stream! {
             let max_stream_attempts: u32 = if caller_recovers { 1 } else { 3 };
@@ -1017,7 +1091,7 @@ impl LlmProvider for ResponsesProvider {
                                     }
                                 }
                                 if let Ok(fresh) =
-                                    open_stream(&client, &url, &body_bytes, &signer, &api_key, &session_id, &policy, rate_limit_retry_owner, request_recovery.as_ref(), open_timeout).await
+                                    open_stream(&client, &url, OpenBody::Fixed(&body_bytes), &signer, &api_key, &session_id, &policy, rate_limit_retry_owner, request_recovery.as_ref(), open_timeout).await
                                 {
                                     stream_attempt += 1;
                                     resp = fresh;
@@ -1081,24 +1155,6 @@ impl LlmProvider for ResponsesProvider {
             s.map(move |event| super::redact_header_error(event, &headers))
                 .boxed(),
         )
-    }
-}
-
-/// True when an OPEN failure is a 400 complaining about the Responses `reasoning`
-/// object. Matched narrowly (400 + the field name) so an unrelated 400 is never
-/// misrouted into the strip path.
-fn is_reasoning_rejection(e: &ProviderError) -> bool {
-    e.http_status == Some(400) && e.message.to_ascii_lowercase().contains("reasoning")
-}
-
-fn effort_unsupported_error() -> ProviderError {
-    ProviderError {
-        retryable: false,
-        message: "当前模型/网关不支持「强度」(reasoning) 设置，已为本会话自动禁用——请重新发送。\
-                  (Provider rejected reasoning effort; auto-disabled for this session — resend to continue.)"
-            .to_string(),
-        http_status: Some(400),
-        ..Default::default()
     }
 }
 
@@ -1183,13 +1239,51 @@ mod tests {
         assert_eq!(fc["type"], "function_call");
         // `id` is REQUIRED by the ResponseInput untagged enum — its absence
         // 400s the whole request ("did not match any variant").
-        assert_eq!(fc["id"], "call_1");
+        // It must begin with `fc` or OpenAI refuses it ("Expected an ID that begins
+        // with 'fc'"); the result is matched by `call_id`, which stays as it was.
+        assert_eq!(fc["id"], "fc_call_1");
         assert_eq!(fc["call_id"], "call_1");
         assert_eq!(fc["arguments"], "{\"city\":\"上海\"}");
         let out = &input[2];
         assert_eq!(out["type"], "function_call_output");
         assert_eq!(out["call_id"], "call_1");
         assert_eq!(out["output"], "{\"temp\":26}");
+    }
+
+    #[test]
+    fn a_tool_calls_item_id_is_one_openai_takes() {
+        assert_eq!(function_call_item_id("fc_67ab"), "fc_67ab");
+        assert_eq!(
+            function_call_item_id("functions.bash:0"),
+            "fc_functions_bash_0"
+        );
+        assert_eq!(function_call_item_id(&"x".repeat(90)).len(), 64);
+    }
+
+    /// Some gateways pass on the `data:` lines alone. Read by the missing name, every
+    /// one of them was an event nobody knows, and the whole answer was lost.
+    #[test]
+    fn events_without_a_name_line_are_read_by_their_type() {
+        let mut d = ResponsesSseDecoder::new();
+        let mut events = Vec::new();
+        for payload in [
+            json!({"type":"response.output_text.delta","delta":"hello"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ] {
+            events.extend(d.feed(format!("data: {payload}\n\n").as_bytes()));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "hello")),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Done { truncated: false })),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -1358,6 +1452,18 @@ mod tests {
         assert_eq!(content2[0]["text"], "看这张图");
         let wire = body2.to_string();
         assert!(!wire.contains("QUJD"), "image bytes must not leak: {wire}");
+    }
+
+    /// The adapter sends pictures, so it must say so: a front end asks before
+    /// it attaches one, and the agent loop before it sends one.
+    #[test]
+    fn the_provider_reports_whether_its_model_views_images() {
+        for vision in [true, false] {
+            let mut cfg = test_cfg();
+            cfg.supports_vision = vision;
+            let provider = ResponsesProvider::new(cfg).unwrap();
+            assert_eq!(provider.supports_vision(), vision);
+        }
     }
 
     // ----- SSE decoding -----
@@ -1555,18 +1661,81 @@ mod tests {
     }
 
     #[test]
-    fn eof_without_completed_is_truncated() {
+    fn eof_without_completed_is_an_interrupted_reply() {
         let mut dec = ResponsesSseDecoder::new();
         let mut evs = feed_all(
             &mut dec,
             "event: response.output_text.delta\n\
-             data: {\"delta\":\"par\"}\n\n",
+             data: {\"delta\":\"par\"}\n\n\
+             event: response.output_item.added\n\
+             data: {\"item\":{\"id\":\"i\",\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"bash\"}}\n\n\
+             event: response.function_call_arguments.delta\n\
+             data: {\"item_id\":\"i\",\"delta\":\"{\\\"command\\\":\\\"rm -rf bu\"}\n\n",
         );
         evs.extend(dec.finish());
+        assert!(
+            matches!(
+                evs.last(),
+                Some(StreamEvent::Error(e))
+                    if e.code.as_deref()
+                        == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE)
+            ),
+            "{evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| matches!(e, StreamEvent::ToolCall(_))),
+            "half a command is no command: {evs:?}"
+        );
+        assert!(matches!(
+            ResponsesSseDecoder::new().finish().last(),
+            Some(StreamEvent::Done { truncated: false })
+        ));
+    }
+
+    /// The length limit is not a failure: what came is kept, the usage is counted, and
+    /// the loop goes on from there. A failure says why, and one that passes is retried.
+    #[test]
+    fn the_other_two_endings_say_what_they_are() {
+        let mut dec = ResponsesSseDecoder::new();
+        let evs = feed_all(
+            &mut dec,
+            "event: response.incomplete\n\
+             data: {\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":7}}}\n\n",
+        );
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Usage(u) if u.prompt == 5)));
         assert!(matches!(
             evs.last(),
             Some(StreamEvent::Done { truncated: true })
         ));
+
+        for (body, status, retryable, says) in [
+            (
+                r#"{"response":{"status":"failed","error":{"code":"server_error","message":"try later"}}}"#,
+                Some(500),
+                true,
+                "try later",
+            ),
+            (
+                r#"{"response":{"status":"failed","error":{"code":"invalid_prompt","message":"not this"}}}"#,
+                None,
+                false,
+                "not this",
+            ),
+        ] {
+            let mut dec = ResponsesSseDecoder::new();
+            let evs = feed_all(
+                &mut dec,
+                &format!("event: response.failed\ndata: {body}\n\n"),
+            );
+            assert!(
+                matches!(evs.last(), Some(StreamEvent::Error(e))
+                    if e.http_status == status && e.retryable == retryable
+                        && e.message.contains(says)),
+                "{evs:?}"
+            );
+        }
     }
 
     #[test]
@@ -1751,7 +1920,9 @@ mod tests {
             "event: response.function_call_arguments.delta\n\
              data: {\"output_index\":0,\"delta\":\"{\\\"a\\\":1}\"}\n\n\
              event: response.output_item.done\n\
-             data: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c9\",\"name\":\"f\"}}\n\n",
+             data: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c9\",\"name\":\"f\"}}\n\n\
+             event: response.completed\n\
+             data: {\"response\":{}}\n\n",
         );
         evs.extend(dec.finish());
         let tc = evs.iter().find_map(|e| match e {
@@ -1956,24 +2127,36 @@ mod tests {
             .iter()
             .find(|i| i["type"] == "function_call")
             .expect("a function_call item on the wire");
-        assert_eq!(fc["id"], "call_1", "function_call carries item id");
+        assert_eq!(fc["id"], "fc_call_1", "function_call carries item id");
         assert_eq!(fc["call_id"], "call_1", "and the call_id correlation key");
     }
 
     #[test]
     fn effort_rejection_detection_is_narrow() {
-        let e = ProviderError {
-            message: "reasoning.effort invalid".into(),
-            http_status: Some(400),
-            ..Default::default()
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let open = OpenBody::ResponsesWithEffort {
+            bytes: b"{}",
+            effort_unsupported: &flag,
         };
-        assert!(is_reasoning_rejection(&e));
-        let other = ProviderError {
-            message: "invalid request".into(),
-            http_status: Some(400),
-            ..Default::default()
-        };
-        assert!(!is_reasoning_rejection(&other));
+        for (error, expected) in [
+            (
+                json!({"message":"reasoning.effort invalid","code":"unsupported_value","param":"reasoning.effort"}),
+                false,
+            ),
+            (
+                json!({"message":"A reasoning item is missing","code":"invalid_request_error","param":"input"}),
+                false,
+            ),
+            (
+                json!({"code":"unsupported_parameter","param":"reasoning.effort"}),
+                true,
+            ),
+        ] {
+            let mut message = String::new();
+            open.handle_bad_request(Some(&json!({"error":error})), &mut message);
+            assert_eq!(flag.load(std::sync::atomic::Ordering::Relaxed), expected);
+            assert_eq!(message.contains("now off for this session"), expected);
+        }
     }
 
     #[test]

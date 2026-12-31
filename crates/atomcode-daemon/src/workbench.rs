@@ -1,5 +1,6 @@
 //! Browser-owned workspace tools. No agent calls or runtime lifecycle ownership.
 use crate::{json_error, AppState};
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
@@ -76,9 +77,9 @@ pub(crate) struct WorkspaceQuery {
     #[serde(default)]
     path: String,
 }
-async fn workspace(state: &AppState, id: &str) -> Result<(String, PathBuf), String> {
+pub(crate) async fn workspace(state: &AppState, id: &str) -> Result<(String, PathBuf), String> {
     if id.is_empty() {
-        return Err("Select a session first".into());
+        return Err(pt(PMsg::WebSelectSessionFirst).into());
     }
     if let Ok(binding) = crate::native_live::binding() {
         if binding.session_id == id {
@@ -93,7 +94,7 @@ async fn workspace(state: &AppState, id: &str) -> Result<(String, PathBuf), Stri
         );
         let session = crate::resolve_session_in_root(&root, &id)
             .map_err(|e| e.to_string())?
-            .ok_or("Session not found")?;
+            .ok_or_else(|| pt(PMsg::WebSessionNotFound2))?;
         Ok((session.meta.id, session.meta.working_dir))
     })
     .await
@@ -105,7 +106,7 @@ fn target(root: &std::path::Path, path: &str) -> std::io::Result<PathBuf> {
     if !path.starts_with(root) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "Path is outside this session workspace",
+            pt(PMsg::WebPathOutsideSessionWorkspace),
         ));
     }
     Ok(path)
@@ -131,7 +132,7 @@ pub(crate) async fn files(
             .take(1001)
         {
             if result.len() == 1000 {
-                return Err("Directory exceeds 1000 entries".into());
+                return Err(pt(PMsg::WebDirectoryExceedsEntries).into());
             }
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -332,18 +333,18 @@ pub(crate) async fn preview(
     match tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
         let path = target(&root, &q.path).map_err(|e| e.to_string())?;
         if !path.is_file() {
-            return Err("Only regular files can be previewed".into());
+            return Err(pt(PMsg::WebRegularFilesPreviewed).into());
         }
         let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("Only regular files can be previewed".into());
+            return Err(pt(PMsg::WebRegularFilesPreviewed).into());
         }
         let mut bytes = Vec::new();
         file.take(FILE_LIMIT + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         if bytes.len() as u64 > FILE_LIMIT {
-            return Err("Preview is limited to 2 MiB".into());
+            return Err(pt(PMsg::WebPreviewLimitedMib).into());
         }
         let mime = match path
             .extension()
@@ -358,7 +359,7 @@ pub(crate) async fn preview(
             "webp" => "image/webp",
             _ => {
                 if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-                    return Err("This binary file cannot be previewed".into());
+                    return Err(pt(PMsg::WebBinaryFileCannotPreviewed).into());
                 }
                 "text/plain; charset=utf-8"
             }
@@ -387,9 +388,11 @@ const DOWNLOAD_MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// 大小上限判定，独立成函数便于测试。
 fn check_download_size(len: u64) -> Result<(), String> {
     if len > DOWNLOAD_MAX_BYTES {
-        Err(format!(
-            "File too large to download ({len} bytes, limit {DOWNLOAD_MAX_BYTES})"
-        ))
+        Err(pt(PMsg::WebFileTooLargeDownloadBytesLimit {
+            size: &len.to_string(),
+            download_max_bytes: &DOWNLOAD_MAX_BYTES.to_string(),
+        })
+        .into_owned())
     } else {
         Ok(())
     }
@@ -437,7 +440,7 @@ pub(crate) async fn download(
             .map(|m| m.is_file())
             .unwrap_or(false);
         if !is_regular {
-            return Err("Only regular files can be downloaded".into());
+            return Err(pt(PMsg::WebRegularFilesDownloaded).into());
         }
         let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
         check_download_size(len)?;
@@ -615,7 +618,7 @@ pub(crate) async fn create_terminal(
         let mut terminals = store.0.lock().unwrap();
         if terminals.len() >= 16 || terminals.values().filter(|t| t.session == session).count() >= 4
         {
-            return Err("Terminal limit reached (4 per session, 16 per daemon)".into());
+            return Err(pt(PMsg::WebTerminalLimitReachedPerSessionPer).into());
         }
         let pair = native_pty_system()
             .openpty(size(q.cols, q.rows))
@@ -692,7 +695,8 @@ pub(crate) async fn terminal_output(
     match tokio::task::spawn_blocking(move || {
         let mut store = store.0.lock().unwrap();
         let Some(t) = store.get_mut(&id).filter(|t| t.session == session) else {
-            return json_error(StatusCode::NOT_FOUND, "Terminal not found").into_response();
+            return json_error(StatusCode::NOT_FOUND, pt(PMsg::WebTerminalNotFound))
+                .into_response();
         };
         t.touched = Instant::now();
         if t.exit_code.is_none() {
@@ -719,7 +723,7 @@ pub(crate) async fn terminal_input(
     Json(q): Json<TerminalRequest>,
 ) -> Response {
     if q.input.len() > 16384 {
-        return bad("Terminal input exceeds 16 KiB");
+        return bad(pt(PMsg::WebTerminalInputExceedsKib));
     }
     // Terminal handles bind a canonical session ID at creation. Avoid a disk
     // catalog scan for every output poll; aliases are not accepted here.
@@ -730,7 +734,7 @@ pub(crate) async fn terminal_input(
         let t = store
             .get_mut(&id)
             .filter(|t| t.session == session)
-            .ok_or("Terminal not found")?;
+            .ok_or_else(|| pt(PMsg::WebTerminalNotFound))?;
         t.touched = Instant::now();
         if q.cols.is_some() || q.rows.is_some() {
             t.master
@@ -741,7 +745,7 @@ pub(crate) async fn terminal_input(
         drop(store);
         let mut writer = writer
             .try_lock()
-            .map_err(|_| "Terminal input is busy; wait before sending more input")?;
+            .map_err(|_| pt(PMsg::WebTerminalInputBusyWaitBeforeSending))?;
         writer
             .write_all(q.input.as_bytes())
             .map_err(|e| e.to_string())?;
@@ -778,7 +782,7 @@ pub(crate) async fn close_terminal(
     .await
     {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        _ => json_error(StatusCode::NOT_FOUND, "Terminal not found").into_response(),
+        _ => json_error(StatusCode::NOT_FOUND, pt(PMsg::WebTerminalNotFound)).into_response(),
     }
 }
 

@@ -37,6 +37,7 @@ mod api_recap;
 mod api_schedule;
 mod api_voice;
 pub mod approval_mode;
+mod capability_admin;
 mod commands;
 mod display_history;
 mod git_branch;
@@ -54,6 +55,7 @@ mod mention_search;
 pub mod native_live;
 mod package_discovery;
 mod packages;
+mod skillhub;
 
 /// Reserve command names that an installed package may not take over.
 ///
@@ -168,7 +170,7 @@ mod daemon_auth_tests {
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, request::Parts as RequestParts, HeaderValue, Method, StatusCode},
-    response::{sse::Sse, IntoResponse, Json},
+    response::{sse::Sse, IntoResponse, Json, Response},
     routing::{delete, get, post},
     Router,
 };
@@ -189,6 +191,7 @@ use atomcode_capabilities::session::{
 };
 use atomcode_coding::CodingRuntimeEvent;
 use atomcode_config::config::Config;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_telemetry::detect_repo_origin;
 use atomcode_telemetry::{
     config::{resolve, ProcessEnv},
@@ -529,6 +532,9 @@ pub struct SessionDetail {
     pub(crate) history_older: Option<display_history::Cursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_count: Option<u64>,
+    /// What to ask with (`known`) to hear only whether any of this changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
     pub id: String,
     pub name: String,
     pub working_dir: PathBuf,
@@ -584,6 +590,9 @@ struct ActiveChatOperation {
     /// changes the one it was started with.
     mode: Arc<watch::Sender<Option<crate::approval_mode::ApprovalMode>>>,
     session_id: Option<String>,
+    /// Only the original request id proves which /chat turn a page started.
+    /// The other stop aliases include the canonical session and survive rebinding.
+    request_id: Option<String>,
     aliases: Vec<String>,
     cancellation: CancellationToken,
     stopped: bool,
@@ -618,6 +627,9 @@ struct ActiveChatRegistry {
     turn_published: Arc<tokio::sync::Mutex<bool>>,
 }
 
+/// How long a message waits for the turn before it to finish stopping.
+const STOPPING_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 struct ActiveChatAdmission {
     operation_id: String,
     cancellation: CancellationToken,
@@ -644,11 +656,27 @@ impl ActiveChatRegistry {
         request_id: Option<&str>,
         owner: ChatOwner,
     ) -> Result<ActiveChatAdmission, ActiveChatAdmissionError> {
+        let give_up = tokio::time::Instant::now() + STOPPING_TURN_WAIT;
         let mut index = loop {
             let index = self.inner.write().await;
             let existing = session_id
                 .and_then(|s| index.aliases.get(s))
                 .and_then(|id| index.operations.get(id));
+            // A stop is answered before the turn has let go of the session. What the
+            // person sends next follows that turn, it does not compete with it.
+            if let Some(stopping) =
+                existing.filter(|op| op.owner == ChatOwner::Turn && op.stopped && owner == op.owner)
+            {
+                let finished = stopping.finished.clone();
+                drop(index);
+                if tokio::time::timeout_at(give_up, finished.cancelled())
+                    .await
+                    .is_err()
+                {
+                    return Err(ActiveChatAdmissionError::SessionBusy);
+                }
+                continue;
+            }
             if let Some(menu) = existing.filter(|op| {
                 let abandoned = op.owner != ChatOwner::Turn && op.cancellation.is_cancelled();
                 let preemptible = op.owner == ChatOwner::Menu && owner == ChatOwner::Turn;
@@ -689,6 +717,7 @@ impl ActiveChatRegistry {
                 runtime: watch::channel(None).0,
                 mode: Arc::new(watch::channel(None).0),
                 session_id: session_id.map(str::to_string),
+                request_id: request_id.map(str::to_string),
                 aliases,
                 cancellation: cancellation.clone(),
                 stopped: false,
@@ -712,13 +741,15 @@ impl ActiveChatRegistry {
         let mut index = self.inner.write().await;
         if let Some(owner) = index.aliases.get(session_id) {
             if owner != operation_id {
-                anyhow::bail!("chat session {session_id} became active while this turn started");
+                anyhow::bail!(t(Msg::WebChatSessionBecameActiveWhileTurn {
+                    session_id: &session_id.to_string()
+                }));
             }
         }
         let operation = index
             .operations
             .get_mut(operation_id)
-            .ok_or_else(|| anyhow::anyhow!("chat operation is no longer active"))?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::WebChatOperationNoLongerActive)))?;
         operation.session_id = Some(session_id.to_string());
         if !operation.aliases.iter().any(|alias| alias == session_id) {
             operation.aliases.push(session_id.to_string());
@@ -769,6 +800,20 @@ impl ActiveChatRegistry {
         session: &str,
         mode: crate::approval_mode::ApprovalMode,
     ) -> Result<(), atomcode_coding::RuntimeError> {
+        self.change_running_mode(session, None, mode).await
+    }
+
+    /// Independent tabs may only switch their own ready turn. Verify both
+    /// identities while capturing that operation's handle, never resolve it
+    /// again after releasing the lock. Legacy IDE fan-out keeps its startup
+    /// and no-turn semantics when no request id is supplied.
+    async fn change_running_mode(
+        &self,
+        session: &str,
+        expected_request: Option<&str>,
+        mode: crate::approval_mode::ApprovalMode,
+    ) -> Result<(), atomcode_coding::RuntimeError> {
+        use atomcode_coding::RuntimeError;
         let (handle, chosen) = {
             let index = self.inner.read().await;
             let Some(operation) = index
@@ -777,9 +822,24 @@ impl ActiveChatRegistry {
                 .and_then(|id| index.operations.get(id))
                 .filter(|op| op.owner == ChatOwner::Turn && !op.stopped)
             else {
+                if expected_request.is_some() {
+                    return Err(RuntimeError::Unavailable);
+                }
                 return Ok(());
             };
+            if let Some(request) = expected_request {
+                if request == session
+                    || operation.session_id.as_deref() != Some(session)
+                    || operation.request_id.as_deref() != Some(request)
+                    || operation.cancellation.is_cancelled()
+                {
+                    return Err(RuntimeError::Unavailable);
+                }
+            }
             let Some(handle) = operation.runtime.borrow().clone() else {
+                if expected_request.is_some() {
+                    return Err(RuntimeError::Unavailable);
+                }
                 // Under the index lock, so `bind_runtime` cannot slip between
                 // the check and this: the turn reads it once it is bound.
                 operation.mode.send_replace(Some(mode));
@@ -1172,6 +1232,9 @@ pub struct MessageInfo {
     pub turn_id: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_spec_pinned: bool,
+    /// Opt-in full history only. Never include provider signatures or signed blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     pub role: String,
     pub content: String,
     /// True when a `Role::User` message was injected by the agent/runtime rather
@@ -1230,8 +1293,11 @@ impl ImageData {
     }
 }
 
-fn strip_vision_marker(raw: &str) -> (String, bool) {
-    let cut = [
+/// Where a picture's caption, or the note that it could not be read, starts in `raw`:
+/// a session keeps the language that wrote it, so both are looked for.
+pub(crate) fn vision_marker_at(raw: &str) -> Option<usize> {
+    [
+        // i18n-exempt: markers kept in sessions, looked for and not shown
         "[图片内容（由",
         "[图片识别失败]",
         "[what is in the picture, read by ",
@@ -1239,8 +1305,11 @@ fn strip_vision_marker(raw: &str) -> (String, bool) {
     ]
     .iter()
     .filter_map(|marker| raw.find(marker))
-    .min();
-    match cut {
+    .min()
+}
+
+fn strip_vision_marker(raw: &str) -> (String, bool) {
+    match vision_marker_at(raw) {
         Some(i) => (raw[..i].trim_end().to_string(), true),
         None => (raw.to_string(), false),
     }
@@ -1320,6 +1389,7 @@ impl MessageInfo {
             source_seq: None,
             turn_id: None,
             task_spec_pinned: false,
+            reasoning: None,
             role: role.into(),
             content,
             synthetic: msg.synthetic,
@@ -1814,6 +1884,32 @@ impl RelayGuard {
     }
 }
 
+/// What [`same_origin_guard`] knows about the server it guards.
+#[derive(Clone, Default)]
+struct OriginGuard {
+    relay: Option<RelayGuard>,
+    /// No token stands between a request and the API, and only this machine is
+    /// meant to reach it. The `Host` is then the one sign of a page on the web that
+    /// had its own name resolve to this machine: to the browser such a page is
+    /// same-origin, so its `Origin` matches.
+    loopback_only: bool,
+}
+
+impl OriginGuard {
+    fn for_server(state: &AppState) -> Self {
+        // Behind a proxy that passes its own name on, the operator says so with the
+        // same variable that allows the address to be reachable from outside.
+        let opted_in = std::env::var(ALLOW_REMOTE_NO_AUTH_ENV)
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self {
+            relay: RelayGuard::for_server(state),
+            loopback_only: !state.enforce_token
+                && !opted_in
+                && is_loopback_authority(&state.bind_host),
+        }
+    }
+}
+
 fn active_relay_request(
     server: Option<&RelayGuard>,
     origin: &str,
@@ -1853,7 +1949,8 @@ fn active_relay_request(
 /// exempt either. A same-origin page's plain GETs carry no `Origin` header at
 /// all, and non-browser clients send none, so nothing legitimate is answered
 /// here. Enforced for loopback hosts only: a tunnel may rewrite `Host`, and
-/// remote access is already token-gated.
+/// remote access is already token-gated. A server without a token takes no other
+/// host at all ([`OriginGuard::loopback_only`]).
 ///
 /// The residual this does not cover: a no-cors subresource (`<img src=…>`)
 /// carries no `Origin` either. `SameSite=Strict` confines that to same-site
@@ -1861,10 +1958,26 @@ fn active_relay_request(
 /// artifacts, best-effort sweeps. Closing it fully would mean per-route CSRF
 /// tokens on reads, which the token+cookie handoff does not justify.
 async fn same_origin_guard(
-    axum::extract::State(server): axum::extract::State<Option<RelayGuard>>,
+    axum::extract::State(server): axum::extract::State<OriginGuard>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    if server.loopback_only {
+        let authority = req.uri().authority().map(|a| a.as_str());
+        let host = req.headers().get(header::HOST).map(|v| v.to_str());
+        let named = host.into_iter().map(|v| v.unwrap_or_default());
+        if authority
+            .into_iter()
+            .chain(named)
+            .any(|host| !is_loopback_authority(host))
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                t(Msg::WebRequestRefusedServerAnswersLocalhost),
+            )
+                .into_response();
+        }
+    }
     // OPTIONS is the preflight's business (CORS answers it); every other
     // method — GET included — is checked when it carries an `Origin`.
     if req.method() != Method::OPTIONS {
@@ -1887,14 +2000,19 @@ async fn same_origin_guard(
                     origins.next().is_none()
                         && value.to_str().is_ok_and(|origin| {
                             origin_matches_authority(origin, host)
-                                || active_relay_request(server.as_ref(), origin, host, headers)
+                                || active_relay_request(
+                                    server.relay.as_ref(),
+                                    origin,
+                                    host,
+                                    headers,
+                                )
                         })
                 }
             };
             if !allowed {
                 return (
                     StatusCode::FORBIDDEN,
-                    "cross-origin request refused: this origin is not the server's own",
+                    t(Msg::WebCrossOriginRequestRefusedOriginServer),
                 )
                     .into_response();
             }
@@ -1971,24 +2089,20 @@ fn effective_bind_host(host: &str, prebound: Option<&tokio::net::TcpListener>) -
 /// Refuse-to-start message for the unauthenticated-remote guard. `bound` is the
 /// address that triggered it (see [`effective_bind_host`]).
 fn remote_no_auth_refuse_message(bound: &str) -> String {
-    format!(
-        "拒绝启动:--no-auth(未鉴权)+ 绑定到非本机地址({bound})会把完整的 agent 控制 / \
-         文件系统 / 配置(含 API key)接口暴露给任何能访问该端口的人(如共享集群里的其他 Pod),\
-         属跨租户 RCE 风险。请任选其一:① 去掉 --no-auth 改用 token 鉴权(推荐);\
-         ② 绑定回 127.0.0.1;③ 若确有网络隔离(K8s NetworkPolicy/私网),\
-         设 {ALLOW_REMOTE_NO_AUTH_ENV}=1 显式放行。"
-    )
+    t(Msg::DaemonRemoteNoAuthRefused {
+        bound,
+        env: ALLOW_REMOTE_NO_AUTH_ENV,
+    })
+    .into_owned()
 }
 
 /// Loud runtime warning when the operator opted in to unauthenticated-remote.
 fn remote_no_auth_warn_message(bound: &str) -> String {
-    format!(
-        "⚠ SECURITY: starting UNAUTHENTICATED (--no-auth) on {bound} — the full agent-control \
-         / filesystem / config API is reachable with NO auth. {ALLOW_REMOTE_NO_AUTH_ENV} is set, \
-         so this is allowed; ensure real network isolation (K8s NetworkPolicy / private network), \
-         else anyone who can reach this port can read/write files, steal API keys, and run tasks \
-         as you."
-    )
+    t(Msg::WebSecurityStartingUnauthenticatedAuthFullAgent {
+        bound: &bound.to_string(),
+        allow_remote_no_auth_env: &ALLOW_REMOTE_NO_AUTH_ENV.to_string(),
+    })
+    .into_owned()
 }
 
 /// Whether this client can receive interactive approval prompts.
@@ -2368,14 +2482,26 @@ where
     T: Send + 'static,
 {
     let permit = SESSION_CATALOG_IO.acquire().await.map_err(|error| {
-        std::io::Error::other(format!("session catalog coordinator closed: {error}"))
+        std::io::Error::other(
+            t(Msg::WebSessionCatalogCoordinatorClosed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        )
     })?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         operation()
     })
     .await
-    .map_err(|error| std::io::Error::other(format!("session catalog task failed: {error}")))?
+    .map_err(|error| {
+        std::io::Error::other(
+            t(Msg::WebSessionCatalogTaskFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        )
+    })?
 }
 
 /// List sessions for a project
@@ -2741,7 +2867,7 @@ async fn serve_webui_index(
             }
         }
     }
-    webui::serve_webui(uri).await
+    webui::serve_webui(uri, req.headers().clone()).await
 }
 
 /// First value for `key` in a raw `a=b&c=d` query string. Returns the raw
@@ -2837,46 +2963,20 @@ pub(crate) fn update_project_state(project: &mut ProjectState, new_path: &std::p
 /// The /cd refusal shown to a remote client. `action` names what the client
 /// actually asked for — with a session_id it is a session switch, without one
 /// a plain directory change — so a directory change is never reported as a
-/// failed session switch. A deferred request (ActiveTurn) is not a failure; a
-/// RuntimeRejected reason is already a person-readable sentence. The variants
-/// the navigation paths can raise are named individually; the Debug shape
-/// stays only for variants that cannot reach this handler (issue #1740).
+/// failed session switch. A request during a turn is not a failure, and not
+/// "deferred" either: nothing queues it, the client asks again afterwards.
 fn format_navigation_rejection(error: &crate::live_hub::HubError, action: &str) -> String {
-    use crate::live_hub::HubError;
-    let (verdict, reason) = match error {
-        // "not applied", not "deferred": nothing queues the switch — the
-        // client must issue it again once the turn is done.
-        HubError::ActiveTurn => (
-            "not applied",
-            "The current session is still working (a turn or a compaction). Try again in a moment.",
-        ),
-        HubError::RuntimeRejected(reason) => ("rejected", reason.as_str()),
-        HubError::Unbound => (
-            "rejected",
-            "No coding runtime is attached to this project yet. Start a session first, then try again.",
-        ),
-        HubError::RuntimeUnavailable => (
-            "rejected",
-            "The coding runtime is unavailable. Restart the daemon or open a new session, then try again.",
-        ),
-        HubError::StaleBinding => (
-            "rejected",
-            "The runtime binding is stale: the session may have been replaced. Refresh and try again.",
-        ),
-        HubError::RuntimeGenerationChanged { .. } => (
-            "rejected",
-            "The runtime state changed while this request was in flight. Try again.",
-        ),
-        HubError::SnapshotUnavailable(reason) => ("rejected", reason.as_str()),
-        // Keep the shape out of the client message, as on the
-        // embedded-navigation side (issue #1740); the diagnostic goes to the
-        // log. Only variants that cannot reach the /cd paths land here.
-        other => {
-            tracing::warn!(?other, "live navigation: unmapped hub error");
-            return format!("{action} rejected: the runtime could not perform the request. Try again.");
-        }
+    let verdict = match error {
+        crate::live_hub::HubError::ActiveTurn => t(Msg::WebNavigationNotApplied),
+        _ => t(Msg::WebNavigationRejected),
     };
-    format!("{action} {verdict}: {reason}")
+    let reason = error.to_string();
+    t(Msg::WebNavigationRefused {
+        action,
+        verdict: &verdict,
+        reason: &reason,
+    })
+    .into_owned()
 }
 
 #[cfg(test)]
@@ -2941,7 +3041,7 @@ async fn change_dir(
                     return Json(ChangeDirResponse {
                         session_id: None,
                         success: false,
-                        message: "No previous directory to go back to".to_string(),
+                        message: t(Msg::WebPreviousDirectoryGoBack).into_owned(),
                         current_dir: project.working_dir.clone(),
                         project_hash: hash_path(&project.working_dir),
                     });
@@ -2975,7 +3075,10 @@ async fn change_dir(
                 return Json(ChangeDirResponse {
                     session_id: None,
                     success: false,
-                    message: format!("Directory does not exist: {}", resolved.display()),
+                    message: t(Msg::WebDirectoryNotExist {
+                        resolved: &resolved.display().to_string(),
+                    })
+                    .into_owned(),
                     current_dir: project.working_dir.clone(),
                     project_hash: hash_path(&project.working_dir),
                 });
@@ -2985,7 +3088,10 @@ async fn change_dir(
                 return Json(ChangeDirResponse {
                     session_id: None,
                     success: false,
-                    message: format!("Not a directory: {}", resolved.display()),
+                    message: t(Msg::WebDirectory {
+                        resolved: &resolved.display().to_string(),
+                    })
+                    .into_owned(),
                     current_dir: project.working_dir.clone(),
                     project_hash: hash_path(&project.working_dir),
                 });
@@ -3026,14 +3132,14 @@ async fn change_dir(
                         .as_deref()
                         .is_some_and(|id| !id.trim().is_empty())
                     {
-                        "Session switch"
+                        t(Msg::WebSessionSwitch)
                     } else {
-                        "Directory change"
+                        t(Msg::WebDirectoryChange)
                     };
                     return Json(ChangeDirResponse {
                         session_id: None,
                         success: false,
-                        message: format_navigation_rejection(&error, action),
+                        message: format_navigation_rejection(&error, &action),
                         current_dir: project.working_dir.clone(),
                         project_hash: hash_path(&project.working_dir),
                     });
@@ -3069,7 +3175,10 @@ async fn change_dir(
         Json(ChangeDirResponse {
             session_id: opened_session,
             success: true,
-            message: format!("Changed to {}", new_path.display()),
+            message: t(Msg::WebChanged {
+                new_path: &new_path.display().to_string(),
+            })
+            .into_owned(),
             current_dir: new_path,
             project_hash: hash,
         })
@@ -3089,7 +3198,10 @@ async fn get_projects() -> impl IntoResponse {
     {
         Ok(projects) => Json(projects).into_response(),
         Err(e) => {
-            let msg = format!("Failed to list projects: {}", e);
+            let msg = t(Msg::WebFailedListProjects {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3102,7 +3214,11 @@ async fn patch_project(
     Json(patch): Json<project_preferences::Patch>,
 ) -> axum::response::Response {
     if !valid_project_bucket(&hash) {
-        return (StatusCode::BAD_REQUEST, "Invalid workspace identifier").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            t(Msg::WebInvalidWorkspaceIdentifier),
+        )
+            .into_response();
     }
     let current = state.project.read().await.working_dir.clone();
     match run_session_catalog_io(move || {
@@ -3115,7 +3231,7 @@ async fn patch_project(
         if dir.is_none() && !project_preferences::read(root.user())?.contains_key(&hash) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "workspace not found",
+                t(Msg::WebWorkspaceNotFound),
             ));
         }
         project_preferences::update(root.user(), &hash, patch, dir)
@@ -3129,7 +3245,10 @@ async fn patch_project(
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             },
-            format!("Failed to update workspace: {error}"),
+            t(Msg::WebFailedUpdateWorkspace {
+                error: &error.to_string(),
+            })
+            .into_owned(),
         )
             .into_response(),
     }
@@ -3155,7 +3274,10 @@ async fn get_project_sessions(Path(hash): Path<String>) -> impl IntoResponse {
     match run_session_catalog_io(move || list_sessions(&hash)).await {
         Ok(sessions) => Json(sessions).into_response(),
         Err(e) => {
-            let msg = format!("Failed to list sessions: {}", e);
+            let msg = t(Msg::WebFailedListSessions {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3168,7 +3290,7 @@ async fn get_project_sessions(Path(hash): Path<String>) -> impl IntoResponse {
 async fn resolve_session(Path(id): Path<String>) -> impl IntoResponse {
     match resolve_session_by_id(&id) {
         Ok(Some(s)) => Json(s).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json("Session not found")).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(t(Msg::WebSessionNotFound2))).into_response(),
         Err(atomcode_capabilities::session::SessionStoreError::AmbiguousId { query, matches }) => {
             let locations: Vec<String> = matches
                 .iter()
@@ -3176,16 +3298,22 @@ async fn resolve_session(Path(id): Path<String>) -> impl IntoResponse {
                 .collect();
             (
                 StatusCode::CONFLICT,
-                Json(format!(
-                    "session query {query:?} is ambiguous across {} locations: {}",
-                    locations.len(),
-                    locations.join(", ")
-                )),
+                Json(
+                    t(Msg::WebSessionQueryAmbiguousAcrossLocations {
+                        query: &format!("{:?}", query),
+                        count: &locations.len().to_string(),
+                        places: &locations.join(", ").to_string(),
+                    })
+                    .into_owned(),
+                ),
             )
                 .into_response()
         }
         Err(e) => {
-            let msg = format!("Failed to resolve session: {}", e);
+            let msg = t(Msg::WebFailedResolveSession {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3209,7 +3337,10 @@ async fn get_sessions_by_working_dir(
             Json(sessions).into_response()
         }
         Err(e) => {
-            let msg = format!("Failed to list sessions: {}", e);
+            let msg = t(Msg::WebFailedListSessions {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3253,7 +3384,8 @@ fn todo_sources_view(
     use atomcode_capabilities::tools::todo_sources::{
         list_sources, read_source, source_plan, SourceSession,
     };
-    let invalid = |message: &str| (StatusCode::BAD_REQUEST, message.to_string());
+    let invalid =
+        |message: std::borrow::Cow<'static, str>| (StatusCode::BAD_REQUEST, message.into_owned());
     if hash.len() != 16
         || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         || id.is_empty()
@@ -3262,14 +3394,17 @@ fn todo_sources_view(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
     {
-        return Err(invalid("invalid session identity"));
+        return Err(invalid(t(Msg::WebInvalidSessionIdentity)));
     }
     let root =
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let manager = NativeSessionManager::with_root(root.join(hash));
-    let header = manager
-        .read_event_header(id)
-        .map_err(|_| (StatusCode::NOT_FOUND, "native session not found".into()))?;
+    let header = manager.read_event_header(id).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            t(Msg::WebNativeSessionNotFound).into(),
+        )
+    })?;
     // `parent` is the fork origin too (`SessionHeader.parent` = "the session
     // this one was forked from"), and a forked session is a normal session
     // whose todo sources must stay readable. Team members and delegated
@@ -3277,13 +3412,13 @@ fn todo_sources_view(
     if header.member.is_some() || header.label.is_some() {
         return Err((
             StatusCode::FORBIDDEN,
-            "member sessions are not independently readable".into(),
+            t(Msg::WebMemberSessionsNotIndependentlyReadable).into(),
         ));
     }
     let events = manager.load_events(id).map_err(|_| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "cannot read native session events".into(),
+            t(Msg::WebCannotReadNativeSessionEvents).into(),
         )
     })?;
     let plan = source_plan(&events);
@@ -3294,7 +3429,7 @@ fn todo_sources_view(
         {
             return Err((
                 StatusCode::CONFLICT,
-                "the plan or its source references changed; reload the source list".into(),
+                t(Msg::WebPlanSourceReferencesChangedReloadSource).into(),
             ));
         }
         let session = SourceSession {
@@ -3307,7 +3442,7 @@ fn todo_sources_view(
             query.offset.unwrap_or(0),
             query.limit.unwrap_or(4096),
         )
-        .map_err(|error| invalid(&error))?;
+        .map_err(|error| invalid(error.into()))?;
         return Ok(
             serde_json::json!({"batch_seq":plan.batch_seq,"batch_index":plan.batch_index,"sources":[],"todos":[],"page":page}),
         );
@@ -3343,7 +3478,7 @@ async fn get_todo_sources(
         }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":"source reader unavailable"})),
+            Json(serde_json::json!({"error":t(Msg::WebSourceReaderUnavailable)})),
         )
             .into_response(),
     }
@@ -3358,7 +3493,7 @@ async fn get_todo_sources(
 /// process holds; the listing answers the same for every row at once.
 async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl IntoResponse {
     if !valid_project_bucket(&hash) {
-        return (StatusCode::BAD_REQUEST, Json("invalid project")).into_response();
+        return (StatusCode::BAD_REQUEST, Json(t(Msg::WebInvalidProject))).into_response();
     }
     let root =
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
@@ -3378,7 +3513,10 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
         }))
         .into_response(),
         Err(error) => {
-            let msg = format!("Failed to read session activity: {error}");
+            let msg = t(Msg::WebFailedReadSessionActivity {
+                error: &error.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -3388,31 +3526,59 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
 #[derive(Default, serde::Deserialize)]
 struct DisplayHistoryQuery {
     #[serde(default)]
+    include_reasoning: bool,
+    #[serde(default)]
     recent: bool,
     before: Option<String>,
+    /// The `mark` of the answer the caller still has.
+    known: Option<String>,
 }
 
 async fn get_session_detail(
     Path((hash, id)): Path<(String, String)>,
     Query(query): Query<DisplayHistoryQuery>,
-) -> impl IntoResponse {
-    match crate::legacy_convert::load_catalog_session_view_in_project(&hash, &id) {
-        Ok(Some(session)) => {
-            let turn_timestamps = load_turn_timestamps(&hash, &id).await;
-            let storage = NativeSessionManager::with_root(
-                NativeSessionManager::sessions_root(
-                    &atomcode_coding::config::product_dirs_from_env(),
-                )
-                .join(&hash),
-            );
-            let mut messages = match merge_catalog_session_messages_for_display(
+) -> Response {
+    match tokio::task::spawn_blocking(move || session_detail(&hash, &id, query)).await {
+        Ok(response) => response,
+        Err(error) => {
+            let msg = t(Msg::WebFailedLoadSession {
+                error: &error.to_string(),
+            })
+            .into_owned();
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
+        }
+    }
+}
+
+/// A page that follows a session another process runs asks for this every few seconds. The
+/// log is read once for all of it, and not at all while nothing changed.
+fn session_detail(hash: &str, id: &str, query: DisplayHistoryQuery) -> Response {
+    let sessions =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
+    // Before the files are read: what changes meanwhile is asked for again.
+    let mark = crate::legacy_convert::validate_project_bucket(hash)
+        .ok()
+        .and_then(|()| NativeSessionManager::with_root(sessions.join(hash)).stored_mark(id));
+    if mark.is_some() && mark == query.known {
+        return Json(serde_json::json!({ "unchanged": true })).into_response();
+    }
+    match crate::legacy_convert::load_catalog_session_in_project(hash, id) {
+        Ok(Some((session, log))) => {
+            let turn_timestamps = session_turn_timestamps(hash, id, log.as_deref());
+            let storage = NativeSessionManager::with_root(sessions.join(hash));
+            let mut messages = match merge_session_messages_for_display(
                 &session,
                 &turn_timestamps,
-                Some(&storage),
+                &storage,
+                log.as_deref(),
+                query.include_reasoning && !query.recent && query.before.is_none(),
             ) {
                 Ok(messages) => messages,
                 Err(error) => {
-                    let msg = format!("Failed to load session: {error}");
+                    let msg = t(Msg::WebFailedLoadSession {
+                        error: &error.to_string(),
+                    })
+                    .into_owned();
                     return (StatusCode::NOT_FOUND, Json(msg)).into_response();
                 }
             };
@@ -3425,7 +3591,10 @@ async fn get_session_detail(
             {
                 Ok(c) => c,
                 Err(_) => {
-                    return (StatusCode::BAD_REQUEST, Json("Invalid history cursor"))
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(t(Msg::WebInvalidHistoryCursor)),
+                    )
                         .into_response()
                 }
             };
@@ -3463,10 +3632,10 @@ async fn get_session_detail(
             let detail = SessionDetail {
                 history_seed,
                 history_older,
-                summary_count: context_summary_count(
-                    std::path::Path::new(&session.meta.working_dir),
-                    &session.meta.id,
-                ),
+                summary_count: log
+                    .as_deref()
+                    .map(atomcode_kernel::session::context_summary_count),
+                mark,
                 id: session.meta.id,
                 name: session.meta.name,
                 working_dir: PathBuf::from(session.meta.working_dir),
@@ -3479,9 +3648,12 @@ async fn get_session_detail(
             };
             Json(detail).into_response()
         }
-        Ok(None) => (StatusCode::NOT_FOUND, Json("Session not found")).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(t(Msg::WebSessionNotFound2))).into_response(),
         Err(e) => {
-            let msg = format!("Failed to load session: {}", e);
+            let msg = t(Msg::WebFailedLoadSession {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::NOT_FOUND, Json(msg)).into_response()
         }
     }
@@ -3512,16 +3684,16 @@ struct TranscriptQuery {
 }
 
 impl TranscriptQuery {
-    fn selected_turns(&self) -> Result<Vec<u64>, &'static str> {
+    fn selected_turns(&self) -> Result<Vec<u64>, std::borrow::Cow<'static, str>> {
         if self
             .tool_call_id
             .as_ref()
             .is_some_and(|id| id.is_empty() || self.turn_ids.is_some() || self.turn_id.is_some())
         {
-            return Err("Select one nonempty call ID or select turns");
+            return Err(t(Msg::WebSelectOneNonemptyCallIdSelect));
         }
         match (&self.turn_ids, self.turn_id) {
-            (Some(_), Some(_)) => Err("Use turn_id or turn_ids, not both"),
+            (Some(_), Some(_)) => Err(t(Msg::WebUseTurnIdTurnIdsBoth)),
             (None, one) => Ok(one.into_iter().collect()),
             (Some(ids), None) => {
                 let parsed = ids
@@ -3529,9 +3701,9 @@ impl TranscriptQuery {
                     .take(7)
                     .map(str::parse::<u64>)
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| "Invalid turn_ids")?;
+                    .map_err(|_| t(Msg::WebInvalidTurnIds))?;
                 if parsed.is_empty() || parsed.len() > 6 {
-                    return Err("Select between one and six turns");
+                    return Err(t(Msg::WebSelectBetweenOneSixTurns));
                 }
                 Ok(parsed)
             }
@@ -3586,11 +3758,18 @@ async fn get_session_transcript(
     // Gate on the session resolving, mirroring `get_session_detail`'s 404 semantics.
     match crate::legacy_convert::load_catalog_session_view_in_project(&hash, &id) {
         Ok(Some(_)) => {}
-        Ok(None) => return (StatusCode::NOT_FOUND, Json("Session not found")).into_response(),
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(t(Msg::WebSessionNotFound2))).into_response()
+        }
         Err(e) => {
             return (
                 StatusCode::NOT_FOUND,
-                Json(format!("Failed to load session: {e}")),
+                Json(
+                    t(Msg::WebFailedLoadSession {
+                        error: &e.to_string(),
+                    })
+                    .into_owned(),
+                ),
             )
                 .into_response();
         }
@@ -3624,12 +3803,22 @@ async fn get_session_transcript(
         .into_response(),
         Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(format!("transcript unavailable: {error}")),
+            Json(
+                t(Msg::WebTranscriptUnavailable {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            ),
         )
             .into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(format!("transcript task failed: {error}")),
+            Json(
+                t(Msg::WebTranscriptTaskFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            ),
         )
             .into_response(),
     }
@@ -3780,12 +3969,24 @@ pub(crate) struct TurnTimestamp {
 
 pub(crate) type TurnTimestamps = std::collections::BTreeMap<u64, TurnTimestamp>;
 
-fn load_turn_timestamps_blocking(project_hash: &str, session_id: &str) -> TurnTimestamps {
-    let manager = NativeSessionManager::with_root(
-        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
-            .join(project_hash),
-    );
-    match manager.load_transcript_timestamps(session_id) {
+/// When each turn of a stored session ran: from its `log`, or beside a session that has
+/// none.
+pub(crate) fn session_turn_timestamps(
+    project_hash: &str,
+    session_id: &str,
+    log: Option<&[atomcode_kernel::session::LoggedEvent]>,
+) -> TurnTimestamps {
+    let stored = match log {
+        Some(events) => Ok(atomcode_capabilities::session::events::turn_timestamps(
+            events,
+        )),
+        None => NativeSessionManager::with_root(
+            NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
+                .join(project_hash),
+        )
+        .load_transcript_timestamps(session_id),
+    };
+    match stored {
         Ok(timestamps) => timestamps
             .into_iter()
             .filter_map(|(turn_id, timestamp)| {
@@ -3810,28 +4011,11 @@ fn load_turn_timestamps_blocking(project_hash: &str, session_id: &str) -> TurnTi
             // Transcript is auxiliary. A damaged/missing timestamp source must not make
             // the authoritative native snapshot unavailable; omit the label instead.
             eprintln!(
-                "[session-display] transcript timestamps unavailable for {session_id}: {error}"
-            );
-            TurnTimestamps::new()
-        }
-    }
-}
-
-pub(crate) async fn load_turn_timestamps(project_hash: &str, session_id: &str) -> TurnTimestamps {
-    let project_hash = project_hash.to_owned();
-    let session_id = session_id.to_owned();
-    let task_session_id = session_id.clone();
-    match tokio::task::spawn_blocking(move || {
-        load_turn_timestamps_blocking(&project_hash, &task_session_id)
-    })
-    .await
-    {
-        Ok(timestamps) => timestamps,
-        Err(error) => {
-            // Timestamps are display-only. A cancelled or panicked blocking task must
-            // not make the authoritative native session unavailable.
-            eprintln!(
-                "[session-display] transcript timestamp task failed for {session_id}: {error}"
+                "{}",
+                t(Msg::WebSessionDisplayTranscriptTimestampsUnavailable {
+                    session_id: &session_id.to_string(),
+                    error: &error.to_string()
+                })
             );
             TurnTimestamps::new()
         }
@@ -4031,31 +4215,28 @@ fn live_session_messages_for_display(
     session: &crate::legacy_convert::CatalogSessionView,
     timestamps: &TurnTimestamps,
     storage: &NativeSessionManager,
+    log: Option<&[atomcode_kernel::session::LoggedEvent]>,
 ) -> anyhow::Result<Option<Vec<MessageInfo>>> {
     if !display_history::matches_snapshot(live, &session.snapshot) {
         return Ok(None);
     }
-    merge_catalog_session_messages_for_display(session, timestamps, Some(storage)).map(Some)
+    merge_session_messages_for_display(session, timestamps, storage, log, false).map(Some)
 }
 
-fn merge_catalog_session_messages_for_display(
+/// `log`: what the session was read from. One kept some other way has none, and no
+/// message of it a source or a tool's pictures.
+fn merge_session_messages_for_display(
     session: &crate::legacy_convert::CatalogSessionView,
     turn_timestamps: &TurnTimestamps,
-    storage: Option<&NativeSessionManager>,
+    display_manager: &NativeSessionManager,
+    log: Option<&[atomcode_kernel::session::LoggedEvent]>,
+    include_reasoning: bool,
 ) -> anyhow::Result<Vec<MessageInfo>> {
     use atomcode_capabilities::session::{DisplayAnchor, PresentationRole};
 
-    let spec_sources = match storage {
-        Some(manager) => manager
-            .load_events(&session.meta.id)
-            .map(|events| spec_sources_from_events(&session.snapshot, &events))
-            .unwrap_or_else(|_| vec![None; session.snapshot.messages.len()]),
-        None => snapshot_spec_sources(
-            &session.snapshot,
-            std::path::Path::new(&session.meta.working_dir),
-            &session.meta.id,
-        ),
-    };
+    let spec_sources = log
+        .map(|events| spec_sources_from_events(&session.snapshot, events))
+        .unwrap_or_else(|| vec![None; session.snapshot.messages.len()]);
     let mut presentation = std::collections::BTreeMap::<usize, Vec<_>>::new();
     for entry in &session.presentation.entries {
         let after_message = match entry.anchor {
@@ -4067,20 +4248,15 @@ fn merge_catalog_session_messages_for_display(
                 .find(|stat| stat.position_valid && stat.turn_id == turn_id)
                 .map(|stat| stat.after_message)
                 .ok_or_else(|| {
-                    anyhow::anyhow!("presentation references missing turn id {turn_id}")
+                    anyhow::anyhow!(t(Msg::WebPresentationReferencesMissingTurnId {
+                        turn_id: &turn_id.to_string()
+                    }))
                 })?,
         };
         presentation.entry(after_message).or_default().push(entry);
     }
-    let fallback_manager = NativeSessionManager::for_project(
-        std::path::Path::new(&session.meta.working_dir),
-        &atomcode_coding::config::product_dirs_from_env(),
-    );
-    let display_manager = storage.unwrap_or(&fallback_manager);
-    let tool_images = display_manager
-        .load_events(&session.meta.id)
-        .ok()
-        .map(|events| tool_images::from_events(&session.snapshot, &events))
+    let tool_images = log
+        .map(|events| tool_images::from_events(&session.snapshot, events))
         .unwrap_or_default();
     let mut messages =
         Vec::with_capacity(session.snapshot.messages.len() + session.presentation.entries.len());
@@ -4095,6 +4271,7 @@ fn merge_catalog_session_messages_for_display(
                 source_seq: None,
                 turn_id: None,
                 task_spec_pinned: false,
+                reasoning: None,
                 role: match entry.role {
                     PresentationRole::User => "user",
                     PresentationRole::Assistant => "assistant",
@@ -4134,6 +4311,12 @@ fn merge_catalog_session_messages_for_display(
                 && atomcode_capabilities::reminder::is_system_reminder(&message.text));
         if !hidden_internal {
             let mut info = MessageInfo::from_kernel(message);
+            if include_reasoning
+                && message.role == atomcode_kernel::message::Role::Assistant
+                && message.internal_origin.is_none()
+            {
+                info.reasoning = message.reasoning.clone();
+            }
             if let (Some(result), Some(images)) =
                 (info.tool_result.as_mut(), tool_images.get(index))
             {
@@ -4149,7 +4332,7 @@ fn merge_catalog_session_messages_for_display(
             );
             attach_native_display_images(
                 &mut info,
-                &display_manager,
+                display_manager,
                 &session.meta.id,
                 &message.text,
             );
@@ -4168,6 +4351,7 @@ fn merge_catalog_session_messages_for_display(
                 source_seq: None,
                 turn_id: None,
                 task_spec_pinned: false,
+                reasoning: None,
                 role: match entry.role {
                     PresentationRole::User => "user",
                     PresentationRole::Assistant => "assistant",
@@ -4208,7 +4392,10 @@ async fn get_all_sessions() -> impl IntoResponse {
     match run_session_catalog_io(list_all_sessions).await {
         Ok(sessions) => Json(sessions).into_response(),
         Err(e) => {
-            let msg = format!("Failed to list sessions: {}", e);
+            let msg = t(Msg::WebFailedListSessions {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -4253,9 +4440,13 @@ async fn create_session(
         if let Err(error) = std::fs::create_dir_all(&working_dir) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(format!(
-                    "Failed to create working directory {working_dir:?}: {error}"
-                )),
+                Json(
+                    t(Msg::WebFailedCreateWorkingDirectory {
+                        working_dir: &format!("{:?}", working_dir),
+                        error: &error.to_string(),
+                    })
+                    .into_owned(),
+                ),
             )
                 .into_response();
         }
@@ -4268,7 +4459,10 @@ async fn create_session(
     let lease = match manager.acquire_lease(&id) {
         Ok(lease) => lease,
         Err(error) => {
-            let msg = format!("Failed to create session: {error}");
+            let msg = t(Msg::WebFailedCreateSession {
+                error: &error.to_string(),
+            })
+            .into_owned();
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response();
         }
     };
@@ -4285,7 +4479,10 @@ async fn create_session(
     if let Err(e) =
         manager.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta)
     {
-        let msg = format!("Failed to save session: {}", e);
+        let msg = t(Msg::WebFailedSaveSession {
+            error: &e.to_string(),
+        })
+        .into_owned();
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response();
     }
     drop(lease);
@@ -4309,7 +4506,10 @@ async fn create_session(
     // its runtime) instead of moving the terminal to an empty session.
     if req.sync && crate::native_live::embedded_binding().is_none() {
         if let Err(error) = crate::live_api::live_switch_session(id).await {
-            let message = format!("Session created, but live switch failed: {error:?}");
+            let message = t(Msg::WebSessionCreatedLiveSwitchFailed {
+                error: &error.to_string(),
+            })
+            .into_owned();
             return (StatusCode::CONFLICT, Json(message)).into_response();
         }
     }
@@ -4337,7 +4537,10 @@ async fn append_session_messages(
             "user" => atomcode_capabilities::session::PresentationRole::User,
             "assistant" => atomcode_capabilities::session::PresentationRole::Assistant,
             _ => {
-                let err = format!("Unsupported message role: {}", msg.role);
+                let err = t(Msg::WebUnsupportedMessageRole {
+                    role: &msg.role.to_string(),
+                })
+                .into_owned();
                 return (StatusCode::BAD_REQUEST, Json(err)).into_response();
             }
         };
@@ -4352,7 +4555,10 @@ async fn append_session_messages(
     ) {
         Ok(count) => count,
         Err(error) => {
-            let msg = format!("Failed to save session: {error}");
+            let msg = t(Msg::WebFailedSaveSession {
+                error: &error.to_string(),
+            })
+            .into_owned();
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response();
         }
     };
@@ -4458,7 +4664,7 @@ async fn session_reference_candidates(
         Ok(Ok(entries)) => (StatusCode::OK, Json(entries)).into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json("Could not read session references"),
+            Json(t(Msg::WebNotReadSessionReferences)),
         )
             .into_response(),
     }
@@ -4469,7 +4675,7 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
     if query.q.trim().is_empty() && !query.include_unavailable {
         return (
             StatusCode::BAD_REQUEST,
-            Json("Search keyword cannot be empty"),
+            Json(t(Msg::WebSearchKeywordCannotEmpty)),
         )
             .into_response();
     }
@@ -4482,7 +4688,10 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
     {
         Ok(sessions) => Json(sessions).into_response(),
         Err(e) => {
-            let msg = format!("Failed to search sessions: {}", e);
+            let msg = t(Msg::WebFailedSearchSessions {
+                error: &e.to_string(),
+            })
+            .into_owned();
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
         }
     }
@@ -4505,13 +4714,13 @@ fn valid_project_bucket(project_bucket: &str) -> bool {
 fn delete_session_api_error(
     status: StatusCode,
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
 ) -> (StatusCode, Json<ApiError>) {
     (
         status,
         Json(ApiError {
             success: false,
-            error: message.to_string(),
+            error: message.into_owned(),
             code: Some(code.to_string()),
             retryable: Some(false),
         }),
@@ -4523,24 +4732,24 @@ fn classify_delete_session_error(error: &anyhow::Error) -> (StatusCode, Json<Api
         Some(SessionStoreError::SessionInUse { .. }) => delete_session_api_error(
             StatusCode::CONFLICT,
             "SESSION_IN_USE",
-            "This session is open elsewhere: in another atomcode process, or still running a task here. Close it there or let the task finish, then try again.",
+            t(Msg::WebSessionOpenElsewhereAnotherAtomcodeProcess),
         ),
         Some(SessionStoreError::NotFound { .. }) => delete_session_api_error(
             StatusCode::NOT_FOUND,
             "SESSION_NOT_FOUND",
-            "The session was not found.",
+            t(Msg::WebSessionNotFound5),
         ),
         Some(SessionStoreError::InvalidId { .. } | SessionStoreError::AmbiguousId { .. }) => {
             delete_session_api_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_SESSION",
-                "The session identifier is invalid.",
+                t(Msg::WebSessionIdentifierInvalid),
             )
         }
         _ => delete_session_api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "DELETE_FAILED",
-            "Failed to delete the session. Check the AtomCode logs for details.",
+            t(Msg::WebFailedDeleteSessionCheckAtomcodeLogs),
         ),
     }
 }
@@ -4710,7 +4919,7 @@ fn classify_repair_session_error(
         SessionStoreError::SessionInUse { .. } => delete_session_api_error(
             StatusCode::CONFLICT,
             "SESSION_IN_USE",
-            "This session is open elsewhere: in another atomcode process, or still running a task here. Close it there or let the task finish, then try again.",
+            t(Msg::WebSessionOpenElsewhereAnotherAtomcodeProcess),
         )
         .into_response(),
         SessionStoreError::NotFound { path }
@@ -4719,7 +4928,7 @@ fn classify_repair_session_error(
             delete_session_api_error(
                 StatusCode::NOT_FOUND,
                 "SESSION_NOT_FOUND",
-                "The session metadata was not found.",
+                t(Msg::WebSessionMetadataNotFound),
             )
             .into_response()
         }
@@ -4727,7 +4936,7 @@ fn classify_repair_session_error(
             delete_session_api_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_SESSION",
-                "The project or session identifier is invalid.",
+                t(Msg::WebProjectSessionIdentifierInvalid),
             )
             .into_response()
         }
@@ -4742,7 +4951,7 @@ fn classify_repair_session_error(
         _ => delete_session_api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "REPAIR_FAILED",
-            "Failed to inspect or repair the session. Check the AtomCode logs for details.",
+            t(Msg::WebFailedInspectRepairSessionCheckAtomcode),
         )
         .into_response(),
     }
@@ -4757,7 +4966,7 @@ async fn repair_session(
         return delete_session_api_error(
             StatusCode::BAD_REQUEST,
             "INVALID_SESSION",
-            "The project or session identifier is invalid.",
+            t(Msg::WebProjectSessionIdentifierInvalid),
         )
         .into_response();
     }
@@ -4773,7 +4982,7 @@ async fn repair_session(
             delete_session_api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "REPAIR_FAILED",
-                "Failed to inspect or repair the session. Check the AtomCode logs for details.",
+                t(Msg::WebFailedInspectRepairSessionCheckAtomcode),
             )
             .into_response()
         }
@@ -4794,7 +5003,7 @@ async fn delete_session(
             return delete_session_api_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_SESSION",
-                "The project or session identifier is invalid.",
+                t(Msg::WebProjectSessionIdentifierInvalid),
             )
             .into_response();
         }
@@ -4856,7 +5065,7 @@ async fn delete_session(
                         return delete_session_api_error(
                             StatusCode::CONFLICT,
                             "SESSION_BUSY",
-                            "This session has an active turn. Stop it, then try again.",
+                            t(Msg::WebSessionActiveTurnStopTryAgain),
                         )
                         .into_response();
                     }
@@ -4876,7 +5085,7 @@ async fn delete_session(
                         return delete_session_api_error(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "DELETE_FAILED",
-                            "Failed to release the current session before deleting it.",
+                            t(Msg::WebFailedReleaseCurrentSessionBeforeDeleting),
                         )
                         .into_response();
                     }
@@ -4897,7 +5106,10 @@ async fn delete_session(
                     error_kind: None,
                     error_data: None,
                 });
-                let msg = format!("Session {} deleted successfully", id);
+                let msg = t(Msg::WebSessionDeletedSuccessfully {
+                    id: &id.to_string(),
+                })
+                .into_owned();
                 (StatusCode::OK, Json(msg)).into_response()
             }
             Ok(Err(e)) => {
@@ -4922,7 +5134,7 @@ async fn delete_session(
                 delete_session_api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "DELETE_FAILED",
-                    "Failed to delete the session. Check the AtomCode logs for details.",
+                    t(Msg::WebFailedDeleteSessionCheckAtomcodeLogs),
                 )
                 .into_response()
             }
@@ -4966,11 +5178,18 @@ async fn rename_session(
                     error_kind: None,
                     error_data: None,
                 });
-                let msg = format!("Session {} renamed to '{}'", id, req.name);
+                let msg = t(Msg::WebSessionRenamed {
+                    id: &id.to_string(),
+                    name: &req.name.to_string(),
+                })
+                .into_owned();
                 (StatusCode::OK, Json(msg)).into_response()
             }
             Err(e) => {
-                let msg = format!("Failed to rename session: {}", e);
+                let msg = t(Msg::WebFailedRenameSession {
+                    error: &e.to_string(),
+                })
+                .into_owned();
                 (StatusCode::NOT_FOUND, Json(msg)).into_response()
             }
         }
@@ -5079,10 +5298,14 @@ fn resolve_chat_provider(
 ) -> anyhow::Result<(String, atomcode_config::config::provider::ProviderConfig)> {
     let selection = requested
         .or_else(|| config.effective_model_selection())
-        .ok_or_else(|| anyhow::anyhow!("no model selected"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::WebNoModelSelected)))?;
     let provider = config
         .provider_config_for_selection(&selection)
-        .ok_or_else(|| anyhow::anyhow!("Provider '{}' not found", selection))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(t(Msg::WebProviderNotFound7 {
+                selection: &selection.to_string()
+            }))
+        })?;
     Ok((selection, provider))
 }
 
@@ -5152,6 +5375,11 @@ pub enum ChatEvent {
     /// The kernel has started this turn and its session services are mounted.
     #[serde(rename = "turn_started")]
     TurnStarted,
+    /// The message of this request was stopped before the model could have it (a
+    /// hook was still judging it). It is not in the conversation; the `done` of
+    /// its turn follows.
+    #[serde(rename = "input_withdrawn")]
+    InputWithdrawn,
     /// Exact provider/model resolved for this request.
     #[serde(rename = "runtime_info")]
     RuntimeInfo { provider: String, model: String },
@@ -5252,6 +5480,10 @@ pub enum ChatEvent {
         /// for this call. Omitted (false) for everything but a non-sensitive bash.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_all_bash: bool,
+        /// This call needs an answer of its own: an "always allow" would not hold,
+        /// so the client must not offer one. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_rule: Option<atomcode_capabilities::tools::approval::ProjectRuleProposal>,
     },
@@ -5345,6 +5577,28 @@ impl From<atomcode_coding::RuntimeTurnStats> for TurnStatsWire {
             completion_tokens: stats.completion_tokens,
             cached_tokens: stats.cached_tokens,
         }
+    }
+}
+
+/// The turn's number in its session, which is what the transcript, the turn
+/// navigation and `/chat/recap` go by. The runtime's own `turn_id` restarts at 1
+/// with every runtime, and `/chat` opens a runtime per request.
+pub(crate) fn session_turn_id(
+    snapshot: &atomcode_kernel::message::SessionSnapshot,
+    runtime_turn_id: u64,
+) -> u64 {
+    match snapshot.turn_counter {
+        0 => runtime_turn_id,
+        turn => turn,
+    }
+}
+
+/// What a person is told of an engine error: a failed request (the one kind that
+/// says whether it can be retried) is explained, with the original error under it.
+pub(crate) fn shown_error(message: String, retryable: Option<bool>) -> String {
+    match retryable {
+        Some(_) => atomcode_i18n::provider_error::advice_with_original(&message),
+        None => message,
     }
 }
 
@@ -5479,7 +5733,7 @@ mod chat_event_type_tests {
         // With nothing said, the generic line.
         assert!(ChatRuntimeProjector::default()
             .unterminated_reason()
-            .contains("closed before turn terminal"));
+            .contains("stopped before the turn finished"));
     }
 
     #[test]
@@ -5564,7 +5818,6 @@ mod chat_event_type_tests {
                 "project_rule": {"rule":"Bash(git status)", "file":"/project/settings.local.json"},
                 "args": "{\"command\":\"git status\"}"
             }),
-            snapshot: None,
         };
         assert!(projector
             .project_runtime(
@@ -5582,6 +5835,7 @@ mod chat_event_type_tests {
         assert_eq!(projected["call_id"], "call-42");
         assert_eq!(projected["reason"], "the exact backend reason");
         assert_eq!(projected["project_rule"]["rule"], "Bash(git status)");
+        assert!(projected.get("once").is_none());
 
         assert!(matches!(
             events.as_slice(),
@@ -5603,6 +5857,35 @@ mod chat_event_type_tests {
             serde_json::to_value(&resolved[0]).unwrap(),
             serde_json::json!({"type":"permission_resolved","call_id":"call-42","approval_id":approval_id})
         );
+    }
+
+    /// An "always allow" on such a call is spent on that call alone, so the card
+    /// has to know not to offer one.
+    #[test]
+    fn a_call_that_needs_its_own_answer_says_so_to_the_client() {
+        let routes = crate::permission_bridge::PermissionResponders::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        routes.register("session-1".into(), tx);
+        routes.pending_call("session-1", Some("call-1"));
+        let mut projector = ChatRuntimeProjector {
+            permission_routes: Some(routes),
+            ..Default::default()
+        };
+        let request = atomcode_coding::RuntimeRequest {
+            id: 1,
+            kind: atomcode_capabilities::tools::APPROVAL_KIND.into(),
+            payload: serde_json::json!({
+                "call_id": "call-1",
+                "tool": "bash",
+                "args": "{}",
+                "requires_explicit_approval": true,
+            }),
+        };
+        let events = projector.project_runtime(
+            atomcode_coding::CodingRuntimeEvent::Request(request),
+            "session-1",
+        );
+        assert_eq!(serde_json::to_value(&events[0]).unwrap()["once"], true);
     }
 
     #[test]
@@ -5649,7 +5932,6 @@ mod chat_event_type_tests {
                     "options": [{"label": "Red"}, {"label": "Blue"}]
                 }]
             }),
-            snapshot: None,
         };
 
         let events = projector.project_runtime(
@@ -5681,6 +5963,21 @@ mod chat_event_type_tests {
             ),
         ] {
             let mut projector = ChatRuntimeProjector::default();
+            // The page is told of a message the model never had before the turn
+            // it had opened ends.
+            let withdrawn = projector.project_runtime(
+                atomcode_coding::CodingRuntimeEvent::Agent(
+                    atomcode_kernel::event::AgentEvent::Rejected {
+                        command: "request-1".into(),
+                        error: atomcode_kernel::event::CommandError::NotRunning,
+                    },
+                ),
+                "session-1",
+            );
+            assert_eq!(
+                serde_json::to_value(&withdrawn).unwrap(),
+                serde_json::json!([{ "type": "input_withdrawn" }])
+            );
             let events = projector.project_runtime(
                 atomcode_coding::CodingRuntimeEvent::TurnFinished(
                     atomcode_coding::TurnCompletion::Completed {
@@ -5759,7 +6056,7 @@ mod chat_event_type_tests {
                 stop_reason: Some(reason),
                 message: Some(message),
                 ..
-            }] if reason == "provider_error" && message == "provider failed"
+            }] if reason == "provider_error" && message.contains("provider failed")
         ));
     }
 }
@@ -5770,6 +6067,14 @@ struct ArtifactDetector {
     artifact_counter: usize,
     /// Current state
     state: ArtifactDetectorState,
+    /// A trailing partial line that may still turn out to be a code fence.
+    /// Models split "```python\n" at any byte, so it is held until the line ends.
+    held: String,
+    /// Whether the next byte starts a line; a fence can only open or close there.
+    at_line_start: bool,
+    /// A closing fence ended its block before its line break arrived; that
+    /// break belongs to the fence, not to the text after it.
+    drop_line_break: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -5789,6 +6094,9 @@ impl ArtifactDetector {
         Self {
             artifact_counter: 0,
             state: ArtifactDetectorState::Normal,
+            held: String::new(),
+            at_line_start: true,
+            drop_line_break: false,
         }
     }
 
@@ -5822,15 +6130,61 @@ impl ArtifactDetector {
 
     /// Process incoming text delta and return events to emit
     fn process(&mut self, text: &str) -> Vec<ChatEvent> {
+        let text = if self.drop_line_break && !text.is_empty() {
+            self.drop_line_break = false;
+            text.strip_prefix('\n').unwrap_or(text)
+        } else {
+            text
+        };
+        let mut ready = std::mem::take(&mut self.held);
+        ready.push_str(text);
+        // A whole marker closes a block at once; only an opening one still has
+        // its language to come.
+        let in_code = matches!(self.state, ArtifactDetectorState::InCodeBlock { .. });
+        let line_start = match ready.rfind('\n') {
+            Some(index) => Some(index + 1),
+            None => self.at_line_start.then_some(0),
+        };
+        if let Some(line_start) = line_start {
+            let partial_line = &ready[line_start..];
+            if Self::may_become_fence(partial_line)
+                && !(in_code && partial_line.trim_start_matches(' ').starts_with("```"))
+            {
+                self.held = ready.split_off(line_start);
+            }
+        }
+        self.process_ready(&ready)
+    }
+
+    /// Whether a line that has not ended yet could still be a code fence.
+    fn may_become_fence(partial_line: &str) -> bool {
+        let marker = partial_line.trim_start_matches(' ');
+        partial_line.len() - marker.len() <= 3
+            && !partial_line.is_empty()
+            && (marker.starts_with("```") || "```".starts_with(marker))
+    }
+
+    /// Release a held partial line: nothing more of it is coming before the
+    /// next event, so it is whatever it looks like now.
+    fn flush(&mut self) -> Vec<ChatEvent> {
+        let held = std::mem::take(&mut self.held);
+        self.process_ready(&held)
+    }
+
+    fn process_ready(&mut self, text: &str) -> Vec<ChatEvent> {
         let mut events = Vec::new();
         let mut remaining = text;
+        let mut at_line_start = self.at_line_start;
+        if !text.is_empty() {
+            self.at_line_start = text.ends_with('\n');
+        }
 
         while !remaining.is_empty() {
             match self.state.clone() {
                 ArtifactDetectorState::Normal => {
                     // Check for code block start
                     if let Some((fence_start, content_start, language)) =
-                        Self::find_code_fence_start(remaining)
+                        Self::find_code_fence_start(remaining, at_line_start)
                     {
                         if fence_start > 0 {
                             events.push(ChatEvent::TextDelta {
@@ -5849,6 +6203,7 @@ impl ArtifactDetector {
 
                         self.state = ArtifactDetectorState::InCodeBlock { id };
                         remaining = &remaining[content_start..];
+                        at_line_start = true;
                     }
                     // Check for SVG block start (standalone <svg> tag)
                     else if self.is_svg_start(remaining) {
@@ -5900,7 +6255,7 @@ impl ArtifactDetector {
                 ArtifactDetectorState::InCodeBlock { id } => {
                     // Check for code block end
                     if let Some((fence_start, after_fence_line)) =
-                        Self::find_code_fence_end(remaining)
+                        Self::find_code_fence_end(remaining, at_line_start)
                     {
                         if fence_start > 0 {
                             events.push(ChatEvent::ArtifactContent {
@@ -5910,7 +6265,10 @@ impl ArtifactDetector {
                         }
                         events.push(ChatEvent::ArtifactEnd { id });
                         self.state = ArtifactDetectorState::Normal;
+                        self.drop_line_break = !remaining[..after_fence_line].ends_with('\n');
                         remaining = &remaining[after_fence_line..];
+                        at_line_start = true;
+                        self.at_line_start |= remaining.is_empty();
                     } else {
                         events.push(ChatEvent::ArtifactContent {
                             id: id.clone(),
@@ -5971,7 +6329,7 @@ impl ArtifactDetector {
         events
     }
 
-    fn find_code_fence_start(text: &str) -> Option<(usize, usize, String)> {
+    fn find_code_fence_start(text: &str, at_line_start: bool) -> Option<(usize, usize, String)> {
         let mut search_start = 0;
         while let Some(relative_marker_start) = text[search_start..].find("```") {
             let marker_start = search_start + relative_marker_start;
@@ -5980,7 +6338,10 @@ impl ArtifactDetector {
                 .map_or(0, |index| index + 1);
             let indentation = &text[line_start..marker_start];
 
-            if indentation.len() <= 3 && indentation.chars().all(|ch| ch == ' ') {
+            if (line_start > 0 || at_line_start)
+                && indentation.len() <= 3
+                && indentation.chars().all(|ch| ch == ' ')
+            {
                 let language_start = marker_start + 3;
                 let line_end = text[language_start..]
                     .find('\n')
@@ -5999,7 +6360,7 @@ impl ArtifactDetector {
         None
     }
 
-    fn find_code_fence_end(text: &str) -> Option<(usize, usize)> {
+    fn find_code_fence_end(text: &str, at_line_start: bool) -> Option<(usize, usize)> {
         let mut search_start = 0;
         while let Some(relative_marker_start) = text[search_start..].find("```") {
             let marker_start = search_start + relative_marker_start;
@@ -6008,7 +6369,10 @@ impl ArtifactDetector {
                 .map_or(0, |index| index + 1);
             let indentation = &text[line_start..marker_start];
 
-            if indentation.len() <= 3 && indentation.chars().all(|ch| ch == ' ') {
+            if (line_start > 0 || at_line_start)
+                && indentation.len() <= 3
+                && indentation.chars().all(|ch| ch == ' ')
+            {
                 let after_marker = marker_start + 3;
                 let line_end = text[after_marker..]
                     .find('\n')
@@ -6176,6 +6540,7 @@ impl ChatRuntimeProjector {
                     .get("project_rule")
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok());
+                let once = request.payload["requires_explicit_approval"] == true;
                 let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload)
                 else {
                     return Vec::new();
@@ -6193,10 +6558,11 @@ impl ChatRuntimeProjector {
                     tool_name: approval.tool,
                     reason: approval
                         .reason
-                        .unwrap_or_else(|| "Requires approval".into()),
+                        .unwrap_or_else(|| t(Msg::WebRequiresApproval).into()),
                     call_id: approval.call_id,
                     arguments: approval.args,
                     allow_all_bash: approval.allow_all_bash,
+                    once,
                     project_rule,
                 }]
             }
@@ -6240,7 +6606,10 @@ impl ChatRuntimeProjector {
                         error,
                     },
             } => vec![ChatEvent::Error {
-                message: format!("compact failed: {error}"),
+                message: t(Msg::WebCompactFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             }],
             CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
                 turn_id,
@@ -6268,11 +6637,12 @@ impl ChatRuntimeProjector {
                 }
                 self.tool_call_count = self.tool_call_count.max(stats.tool_call_count);
                 let stats = TurnStatsWire {
-                    turn_id: Some(turn_id),
+                    turn_id: Some(session_turn_id(&snapshot, turn_id)),
                     ..stats.into()
                 };
 
                 let mut events = Vec::new();
+                events.extend(self.artifacts.flush());
                 if let Some(event) = self.finish() {
                     events.push(event);
                 }
@@ -6311,6 +6681,7 @@ impl ChatRuntimeProjector {
                     stats.duration,
                 );
                 let mut events = Vec::new();
+                events.extend(self.artifacts.flush());
                 if let Some(event) = self.finish() {
                     events.push(event);
                 }
@@ -6356,6 +6727,18 @@ impl ChatRuntimeProjector {
 
         match event {
             Agent::TextDelta(text) => self.artifacts.process(&text),
+            event => {
+                let mut events = self.artifacts.flush();
+                events.extend(self.project_agent_event(event));
+                events
+            }
+        }
+    }
+
+    fn project_agent_event(&mut self, event: atomcode_kernel::event::AgentEvent) -> Vec<ChatEvent> {
+        use atomcode_kernel::event::AgentEvent as Agent;
+
+        match event {
             Agent::Reasoning(content) => vec![ChatEvent::ReasoningDelta { content }],
             Agent::ToolBatchStarted { calls, .. } => {
                 vec![ChatEvent::ToolBatchStarted { calls }]
@@ -6397,7 +6780,10 @@ impl ChatRuntimeProjector {
                     total,
                 }]
             }
-            Agent::Error { message, .. } => {
+            Agent::Error {
+                message, retryable, ..
+            } => {
+                let message = shown_error(message, retryable);
                 self.last_error = Some(message.clone());
                 // Agent errors are diagnostics until the runtime emits TurnFinished.
                 // Emitting a terminal HTTP error here would create Error + Done for one turn.
@@ -6410,21 +6796,16 @@ impl ChatRuntimeProjector {
                 backoff_secs,
                 reason,
             } => vec![ChatEvent::ProviderRetry {
-                message: format!(
-                    "API error {reason}，{backoff_secs} 秒后重试({attempt}/{max_attempts})..."
-                ),
+                message: t(Msg::ApiErrorRetrying {
+                    reason: &reason,
+                    seconds: backoff_secs,
+                    attempt,
+                    max: max_attempts,
+                })
+                .into_owned(),
             }],
-            Agent::OutputTruncationRecovery {
-                attempt,
-                max_attempts,
-                reason,
-            } => vec![ChatEvent::Warning {
-                message: reason.unwrap_or_else(|| {
-                    format!(
-                        "output limit reached; automatically continuing ({attempt}/{max_attempts})"
-                    )
-                }),
-            }],
+            // The reply goes on by itself: nothing to tell.
+            Agent::OutputTruncationRecovery { .. } | Agent::StreamRecovery { .. } => Vec::new(),
             Agent::PolicyIntervention { intervention } => {
                 vec![ChatEvent::PolicyIntervention {
                     intervention_id: intervention.id,
@@ -6446,6 +6827,8 @@ impl ChatRuntimeProjector {
                 server_message,
             }],
             Agent::TurnStarted { .. } => vec![ChatEvent::TurnStarted],
+            // One message per request, so there is no other it could be about.
+            Agent::Rejected { .. } => vec![ChatEvent::InputWithdrawn],
             Agent::ToolCallStreaming { .. }
             | Agent::ToolBatchCompleted { .. }
             | Agent::Request { .. }
@@ -6522,7 +6905,7 @@ impl ChatRuntimeProjector {
     fn unterminated_reason(&mut self) -> String {
         self.last_error
             .take()
-            .unwrap_or_else(|| "coding runtime event stream closed before turn terminal".into())
+            .unwrap_or_else(|| t(Msg::WebCodingRuntimeEventStreamClosedBefore).into())
     }
 }
 
@@ -6553,7 +6936,7 @@ async fn chat_stream(
                 return (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(serde_json::json!({
-                        "error": format!("failed to create isolated workspace dir: {e}")
+                        "error": t(Msg::WebFailedCreateIsolatedWorkspaceDir { error: &e.to_string() }).into_owned()
                     })),
                 )
                     .into_response();
@@ -6570,7 +6953,7 @@ async fn chat_stream(
                     return (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                         axum::Json(serde_json::json!({
-                            "error": format!("failed to create session: {e}")
+                            "error": t(Msg::WebFailedCreateSession2 { error: &e.to_string() }).into_owned()
                         })),
                     )
                         .into_response();
@@ -6588,7 +6971,7 @@ async fn chat_stream(
                 return (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(serde_json::json!({
-                        "error": format!("failed to save session: {e}")
+                        "error": t(Msg::WebFailedSaveSession2 { error: &e.to_string() }).into_owned()
                     })),
                 )
                     .into_response();
@@ -6609,13 +6992,12 @@ async fn chat_stream(
         Ok(admission) => admission,
         Err(error) => {
             let (code, message) = match error {
-                ActiveChatAdmissionError::SessionBusy => (
-                    "session_busy",
-                    "This session already has an active chat operation",
-                ),
+                ActiveChatAdmissionError::SessionBusy => {
+                    ("session_busy", t(Msg::WebSessionAlreadyActiveChatOperation))
+                }
                 ActiveChatAdmissionError::RequestBusy => (
                     "request_busy",
-                    "This request id already has an active chat operation",
+                    t(Msg::WebRequestIdAlreadyActiveChatOperation),
                 ),
             };
             return (
@@ -6785,7 +7167,7 @@ async fn finalize_chat_task(
                 "chat task failed"
             );
             let _ = event_tx.send(ChatEvent::Error {
-                message: "chat task failed".into(),
+                message: t(Msg::WebChatTaskFailed).into(),
             });
             if !terminal_sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
                 let session_id = cleanup_chats
@@ -6798,7 +7180,7 @@ async fn finalize_chat_task(
                     session_id,
                     stats: None,
                     stop_reason: Some("internal_error".into()),
-                    message: Some("chat task failed".into()),
+                    message: Some(t(Msg::WebChatTaskFailed).into()),
                 });
             }
         }
@@ -6853,23 +7235,26 @@ fn resolve_chat_session(
         None => {
             let resolved = resolve_session_by_id(session_id_str)
                 .map_err(|error| {
-                    anyhow::anyhow!("session {session_id_str:?} could not be resolved: {error}")
+                    anyhow::anyhow!(t(Msg::WebSessionNotResolved {
+                        session_id_str: &format!("{:?}", session_id_str),
+                        error: &error.to_string()
+                    }))
                 })?
                 .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "session {session_id_str:?} not found in project bucket {project_bucket}"
-                    )
+                    anyhow::anyhow!(t(Msg::WebSessionNotFoundProjectBucket {
+                        session_id_str: &format!("{:?}", session_id_str),
+                        project_bucket: &project_bucket.to_string()
+                    }))
                 })?;
             let session = crate::legacy_convert::load_catalog_session_view_in_project(
                 &resolved.project_hash,
                 &resolved.meta.id,
             )?
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "session {:?} resolved to bucket {} but could not be loaded",
-                    resolved.meta.id,
-                    resolved.project_hash
-                )
+                anyhow::anyhow!(t(Msg::WebSessionResolvedBucketNotLoaded {
+                    id: &format!("{:?}", resolved.meta.id),
+                    project_hash: &resolved.project_hash.to_string()
+                }))
             })?;
             return Ok(ChatSessionResolution {
                 session_id: session.meta.id,
@@ -7020,7 +7405,12 @@ async fn process_chat_request(
                 &session_id,
                 &snapshot,
             ) {
-                eprintln!("Warning: Failed to save native session after early stop: {e}");
+                eprintln!(
+                    "{}",
+                    t(Msg::WebWarningFailedSaveNativeSessionAfter {
+                        error: &e.to_string()
+                    })
+                );
             }
         }
         let _ = event_tx.send(ChatEvent::Stopped);
@@ -7273,7 +7663,10 @@ async fn stop_chat(
                 axum::http::StatusCode::OK,
                 Json(StopChatResponse {
                     success: true,
-                    message: format!("Chat session {} stopped", req.session_id),
+                    message: t(Msg::WebChatSessionStopped {
+                        session_id: &req.session_id.to_string(),
+                    })
+                    .into_owned(),
                 }),
             )
         } else {
@@ -7287,7 +7680,10 @@ async fn stop_chat(
                 axum::http::StatusCode::OK,
                 Json(StopChatResponse {
                     success: true,
-                    message: format!("Chat session {} was not running", req.session_id),
+                    message: t(Msg::WebChatSessionNotRunning {
+                        session_id: &req.session_id.to_string(),
+                    })
+                    .into_owned(),
                 }),
             )
         }
@@ -7362,7 +7758,7 @@ async fn chat_permission(
         Json(serde_json::json!({ "success": true }))
     } else {
         Json(
-            serde_json::json!({ "success": false, "error": "no matching pending approval; echo its current call_id and approval_id" }),
+            serde_json::json!({ "success": false, "error": t(Msg::WebMatchingPendingApprovalEchoCurrentCall) }),
         )
     }
 }
@@ -7401,6 +7797,13 @@ struct McpServerStatus {
 
 #[derive(Serialize)]
 struct McpStatusResponse {
+    /// The project whose configuration and trust were read. A path that cannot
+    /// round-trip through JSON must not be used as an authorization target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_dir: Option<String>,
+    writable: bool,
+    transports: HashMap<String, &'static str>,
+    user_servers: Vec<String>,
     /// Who answered: `"live"` — the live session's runtime in this project, whose
     /// `tool_count` is the tools its model is offered right now (a connected
     /// server showing 0 has not had its tools published yet) — or `"daemon"`
@@ -7439,11 +7842,22 @@ fn merge_configured_mcp_statuses(
 
 async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
     let working_dir = state.project.read().await.working_dir.clone();
-    let all_cfgs = atomcode_capabilities::mcp::load_mcp_config(
+    let mut all_cfgs = atomcode_capabilities::mcp::load_mcp_config_including_disabled(
         &working_dir,
         atomcode_coding::config::product_dirs_from_env().user(),
     )
     .unwrap_or_default();
+
+    let transports = all_cfgs
+        .iter()
+        .map(|c| (c.name.clone(), c.config.kind().as_str()))
+        .collect();
+    let disabled: Vec<_> = all_cfgs
+        .iter()
+        .filter(|c| c.disabled && c.source == atomcode_capabilities::mcp::McpConfigSource::User)
+        .map(|c| c.name.clone())
+        .collect();
+    all_cfgs.retain(|c| !c.disabled);
 
     // Trust / blocked enrichment: compute blocked FIRST so we can exclude them from the
     // server rows. Blocked (untrusted-project) servers are withheld — they never
@@ -7462,6 +7876,12 @@ async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
     .into_iter()
     .map(|c| c.name)
     .collect();
+    let user_servers = all_cfgs
+        .iter()
+        .filter(|c| matches!(c.source, atomcode_capabilities::mcp::McpConfigSource::User))
+        .map(|c| c.name.clone())
+        .chain(disabled.iter().cloned())
+        .collect();
     let configured_names: Vec<String> = all_cfgs
         .iter()
         .map(|c| c.name.clone())
@@ -7505,8 +7925,20 @@ async fn mcp_status(State(state): State<AppState>) -> Json<McpStatusResponse> {
         }
     };
 
-    let servers = build_mcp_server_rows(statuses, |name| counts.get(name).copied().unwrap_or(0));
+    let mut servers =
+        build_mcp_server_rows(statuses, |name| counts.get(name).copied().unwrap_or(0));
+    servers.retain(|s| !disabled.contains(&s.name));
+    servers.extend(disabled.into_iter().map(|name| McpServerStatus {
+        name,
+        status: "disabled".into(),
+        tool_count: None,
+        error: None,
+    }));
     Json(McpStatusResponse {
+        working_dir: working_dir.to_str().map(str::to_owned),
+        writable: state.enforce_token,
+        transports,
+        user_servers,
         source,
         servers,
         trusted,
@@ -7830,6 +8262,9 @@ fn spawn_idle_timeout_task(
             if active_chats.has_active_operations().await {
                 continue; // The SSE consumer disconnected, but its chat still runs.
             }
+            if native_live::has_unfinished_work().await {
+                continue; // So does a live conversation nobody has open: a phone put away.
+            }
             let last = last_activity.load(std::sync::atomic::Ordering::Relaxed);
             let elapsed = now_unix_ms() - last;
             if elapsed >= timeout_ms {
@@ -7959,6 +8394,18 @@ pub fn set_webui_relay_access(
     }
 }
 
+/// Say that starting it again failed while the tunnel that was running still is:
+/// the link and the devices paired over it stay.
+pub fn set_webui_relay_error(target: &WebuiRelayTarget, error: String) {
+    let mut guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(handle) = guard
+        .as_mut()
+        .filter(|h| h.port == target.port && h.tokens.is_valid(&target.token))
+    {
+        handle.relay_error = Some(error);
+    }
+}
+
 /// Clear presentation when the host has retired its tunnel.
 pub fn clear_webui_relay_access() {
     let mut guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
@@ -7974,21 +8421,19 @@ fn port_unavailable(error: &std::io::Error, windows: bool) -> bool {
         || (windows && matches!(error.raw_os_error(), Some(10013 | 10048)))
 }
 
-fn bind_failure_hint(error: &anyhow::Error, windows: bool) -> &'static str {
+fn bind_failure_hint(error: &anyhow::Error, windows: bool) -> String {
     if !error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|error| port_unavailable(error, windows))
     {
-        return "";
+        return String::new();
     }
-    if windows {
-        "\n端口可能已被占用或由 Windows 保留（例如 Docker、Hyper-V、WSL2）。\
-         可用 `/webui --port 20000` 或 `atomcode webui --port 20000` 换端口，\
-         也可指定 `--port 0` 让系统分配。"
+    let hint = t(if windows {
+        Msg::WebuiPortHintWindows
     } else {
-        "\n可用 `/webui --port 20000` 或 `atomcode webui --port 20000` 换端口，\
-         也可指定 `--port 0` 让系统分配。"
-    }
+        Msg::WebuiPortHint
+    });
+    format!("\n{hint}")
 }
 
 /// 从 `start_port` 起尝试绑定 `host`，遇端口不可用则递增，直到成功或试满
@@ -8039,13 +8484,23 @@ where
     let try_dynamic = windows && dynamic_fallback && start_port != 0 && last_err.is_some();
     let scan_error = last_err
         .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("no ports attempted"))
-        .context(format!(
-            "no free port after at most {max_tries} attempts from {host}:{start_port}"
-        ));
+        .unwrap_or_else(|| anyhow::anyhow!(t(Msg::WebNoPortsAttempted)))
+        .context(
+            t(Msg::WebNoFreePortAfterMostAttempts {
+                max_tries: &max_tries.to_string(),
+                host: &host.to_string(),
+                start_port: &start_port.to_string(),
+            })
+            .into_owned(),
+        );
     if try_dynamic {
         let listener = bind(webui_authority(host, 0)).await.map_err(|error| {
-            scan_error.context(format!("failed to bind a system-assigned port: {error}"))
+            scan_error.context(
+                t(Msg::WebFailedBindSystemAssignedPort {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
         })?;
         let actual = listener.local_addr()?.port();
         return Ok((listener, actual));
@@ -8094,19 +8549,21 @@ pub enum WebuiPort {
     Default,
     Preferred(u16),
     Fixed(u16),
+    /// Explicit reopen reuses any live binding. Only a cold start enforces this port.
+    ReuseOrFixed(u16),
 }
 
 impl WebuiPort {
     pub fn requested(self) -> Option<u16> {
         match self {
             Self::Default => None,
-            Self::Preferred(port) | Self::Fixed(port) => Some(port),
+            Self::Preferred(port) | Self::Fixed(port) | Self::ReuseOrFixed(port) => Some(port),
         }
     }
 
     fn scan_limit(self) -> u16 {
         match self {
-            Self::Fixed(_) | Self::Preferred(0) => 1,
+            Self::Fixed(_) | Self::ReuseOrFixed(_) | Self::Preferred(0) => 1,
             _ => 100,
         }
     }
@@ -8160,6 +8617,60 @@ pub async fn launch_webui(
 ) -> WebuiLaunch {
     let port = requested_port.map_or(WebuiPort::Default, WebuiPort::Preferred);
     launch_webui_with_port(host, port, sync, open_browser).await
+}
+
+/// Which browser launcher `/webui` uses. On HarmonyOS both paths reach the device
+/// browser via `aa`; `open_local_url` keeps the `aa` wait on `spawn_blocking`
+/// (plus the `ATOMCODE_OPEN_COMMAND` override) rather than blocking a runtime thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebuiBrowserLauncher {
+    LocalUrl,
+    AuthOpenBrowser,
+}
+
+fn webui_browser_launcher(ohos: bool) -> WebuiBrowserLauncher {
+    if ohos {
+        WebuiBrowserLauncher::LocalUrl
+    } else {
+        WebuiBrowserLauncher::AuthOpenBrowser
+    }
+}
+
+async fn open_webui_browser(url: &str) -> bool {
+    dispatch_webui_browser(
+        webui_browser_launcher(cfg!(target_env = "ohos")),
+        url.to_string(),
+        |u| async move {
+            match atomcode_capabilities::tools::open_local_url(&u).await {
+                Ok(_) => true,
+                Err(_) => {
+                    // The opener includes the full one-time URL in its manual fallback.
+                    tracing::warn!(target: "atomcode::webui", "webui browser auto-open failed");
+                    false
+                }
+            }
+        },
+        |u| atomcode_auth::oauth::open_browser(&u).is_ok(),
+    )
+    .await
+}
+
+/// Run the branch selected by `launcher` through the two given opener calls, so
+/// tests can observe which one actually runs without spawning a real browser.
+async fn dispatch_webui_browser<F, Fut>(
+    launcher: WebuiBrowserLauncher,
+    url: String,
+    open_local: F,
+    open_auth: impl FnOnce(String) -> bool,
+) -> bool
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    match launcher {
+        WebuiBrowserLauncher::LocalUrl => open_local(url).await,
+        WebuiBrowserLauncher::AuthOpenBrowser => open_auth(url),
+    }
 }
 
 /// Launch with an explicit binding policy, including fixed ports from config.
@@ -8236,7 +8747,11 @@ pub async fn launch_webui_page(
         if matches!(requested_port, WebuiPort::Fixed(port) if port != 0 && (port != p || host != h))
         {
             return WebuiLaunch {
-                message: format!("WebUI 已在 {h}:{p} 运行。请先执行 `/webui stop`，再启动以使用配置地址 {host}:{port}。"),
+                message: t(Msg::WebuiAlreadyAt {
+                    running: &format!("{h}:{p}"),
+                    wanted: &format!("{host}:{port}"),
+                })
+                .into_owned(),
                 qr_url: None,
                 relay_target: None,
             };
@@ -8262,7 +8777,11 @@ pub async fn launch_webui_page(
                 tracing::error!(target: "atomcode::webui", %host, port, error = %format!("{e:#}"), "webui failed to bind");
                 return WebuiLaunch {
                     message: format!(
-                        "webui 启动失败：{host}:{port} 起的端口绑定失败（{e:#}）{}",
+                        "{}{}",
+                        t(Msg::WebuiBindFailed {
+                            addr: &format!("{host}:{port}"),
+                            error: &format!("{e:#}"),
+                        }),
                         bind_failure_hint(&e, cfg!(windows))
                     ),
                     qr_url: None,
@@ -8308,7 +8827,12 @@ pub async fn launch_webui_page(
         let task = tokio::spawn(async move {
             if let Err(e) = run_server(opts).await {
                 tracing::error!(target: "atomcode::webui", error = %e, "webui server stopped with an error");
-                eprintln!("webui server error: {e}");
+                eprintln!(
+                    "{}",
+                    t(Msg::WebWebuiServerError {
+                        error: &e.to_string()
+                    })
+                );
             }
         });
         {
@@ -8355,36 +8879,39 @@ pub async fn launch_webui_page(
     };
     let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
     let local_url = format!("{endpoint}/?token={token}{page_suffix}");
-    let mut msg = if !open_browser {
-        format!("webui 已启动（未自动打开浏览器）：{local_url}")
-    } else if atomcode_auth::oauth::open_browser(&local_url).is_ok() {
-        format!("已在浏览器打开 webui：{local_url}")
+    let browser_opened = open_browser && open_webui_browser(&local_url).await;
+    let mut msg = t(if !open_browser {
+        Msg::WebuiStartedNoBrowser { url: &local_url }
+    } else if browser_opened {
+        Msg::WebuiOpenedInBrowser { url: &local_url }
     } else {
-        format!("请手动在浏览器打开：{local_url}")
+        Msg::WebuiOpenByHand { url: &local_url }
+    })
+    .into_owned();
+    let mut note = |note: Msg<'_>| {
+        msg.push('\n');
+        msg.push_str(&t(note));
     };
 
     // 复用了一个绑定地址不同的运行实例：提示如何换绑。
     if bound_host.as_str() != host {
-        msg.push_str(&format!(
-            "\n（webui 已在运行，绑定 {bound_host}；如需改绑 {host}，请先 /webui stop 再重试）"
-        ));
+        note(Msg::WebuiBoundElsewhere {
+            bound: &bound_host,
+            wanted: host,
+        });
     }
 
     // 绑定了非回环地址：给出访问 URL + 安全/作用域提示。
     if !is_loopback_authority(&bound_host) {
         if is_wildcard {
             // The LAN address is primary; retain loopback as a local fallback.
-            msg.push_str(&format!(
-                "\n本机备用：http://127.0.0.1:{actual_port}/?token={token}{page_suffix}"
-            ));
-            msg.push_str(
-                "\n⚠️ 主地址为局域网 IP，仅同一网络内的设备可访问；公网访问请用隧道（如 cloudflared / Tailscale）。无 TLS，凡能访问者凭 token 即可进入。",
-            );
+            note(Msg::WebuiLocalFallback {
+                url: &format!("http://127.0.0.1:{actual_port}/?token={token}{page_suffix}"),
+            });
+            note(Msg::WebuiLanWarning);
         } else {
             // 显式指定了具体地址：local_url 已是该地址，这里仅补安全提示。
-            msg.push_str(
-                "\n⚠️ 已绑定非回环地址：凡能访问该地址者凭此 token 即可进入，请仅在可信网络使用（无 TLS）。",
-            );
+            note(Msg::WebuiExposedWarning);
         }
     }
 
@@ -8448,6 +8975,28 @@ mod webui_qr_tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn webui_reopen_reuses_the_actual_port_without_relaxing_fixed_startup() {
+        let host = "127.0.0.1";
+        let first = launch_webui_with_port(host, WebuiPort::Preferred(0), false, false)
+            .await
+            .relay_target
+            .unwrap();
+        let configured = if first.port == 20000 { 20001 } else { 20000 };
+        let fixed = launch_webui_with_port(host, WebuiPort::Fixed(configured), false, false).await;
+        assert!(fixed.relay_target.is_none());
+        let reopen = WebuiPort::ReuseOrFixed(configured);
+        assert_eq!(reopen.requested(), Some(configured));
+        assert_eq!(reopen.scan_limit(), 1);
+        let second = launch_webui_with_port(host, reopen, true, false)
+            .await
+            .relay_target
+            .unwrap();
+        stop_server();
+        assert_eq!(first.endpoint, second.endpoint);
+        assert!(first.token != second.token);
+    }
+
     #[tokio::test]
     async fn configured_webui_zero_requests_a_system_port() {
         let mode = WebuiPort::Fixed(0);
@@ -8473,6 +9022,50 @@ mod webui_qr_tests {
             Some(url)
         );
     }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn harmonyos_webui_browser_open_uses_local_url_opener_not_auth_xdg_open() {
+        use std::sync::{Arc, Mutex};
+        let url = "http://127.0.0.1:20001/?token=t";
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let local_calls = calls.clone();
+        let auth_calls = calls.clone();
+        let opened_via_local = dispatch_webui_browser(
+            webui_browser_launcher(true),
+            url.to_string(),
+            move |u| {
+                local_calls.lock().unwrap().push(format!("local:{u}"));
+                std::future::ready(true)
+            },
+            move |u| {
+                auth_calls.lock().unwrap().push(format!("auth:{u}"));
+                false
+            },
+        )
+        .await;
+        assert!(opened_via_local);
+        assert_eq!(calls.lock().unwrap().as_slice(), [format!("local:{url}")]);
+
+        calls.lock().unwrap().clear();
+        let local_calls = calls.clone();
+        let auth_calls = calls.clone();
+        let opened_via_auth = dispatch_webui_browser(
+            webui_browser_launcher(false),
+            url.to_string(),
+            move |u| {
+                local_calls.lock().unwrap().push(format!("local:{u}"));
+                std::future::ready(true)
+            },
+            move |u| {
+                auth_calls.lock().unwrap().push(format!("auth:{u}"));
+                false
+            },
+        )
+        .await;
+        assert!(!opened_via_auth);
+        assert_eq!(calls.lock().unwrap().as_slice(), [format!("auth:{url}")]);
+    }
 }
 
 /// 停止进程内 webui server（若在运行）。返回状态串。
@@ -8480,9 +9073,9 @@ pub fn stop_server() -> String {
     let mut guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(handle) = guard.take() {
         handle.shutdown.send_replace(true);
-        "已停止 webui server".to_string()
+        t(Msg::WebuiStopped).into_owned()
     } else {
-        "webui server 未在运行".to_string()
+        t(Msg::WebuiNotRunning).into_owned()
     }
 }
 
@@ -8533,9 +9126,13 @@ pub async fn ensure_app_server(
         return Ok((h, p));
     }
 
-    let (listener, actual_port) = bind_scanning(host, port, 100)
-        .await
-        .map_err(|e| format!("绑定 {host}:{port} 失败（{e:#}）"))?;
+    let (listener, actual_port) = bind_scanning(host, port, 100).await.map_err(|e| {
+        t(Msg::DaemonBindFailed {
+            addr: &format!("{host}:{port}"),
+            error: &format!("{e:#}"),
+        })
+        .into_owned()
+    })?;
     let (shutdown, _) = watch::channel(false);
     let opts = ServerOpts {
         host: host.to_string(),
@@ -8557,7 +9154,12 @@ pub async fn ensure_app_server(
     };
     let task = tokio::spawn(async move {
         if let Err(e) = run_server(opts).await {
-            eprintln!("app server error: {e}");
+            eprintln!(
+                "{}",
+                t(Msg::WebAppServerError {
+                    error: &e.to_string()
+                })
+            );
         }
     });
     {
@@ -8796,7 +9398,7 @@ async fn start_webui_relay(
     let starter = starter.ok_or_else(|| {
         error(
             StatusCode::NOT_IMPLEMENTED,
-            "当前宿主不支持从网页开启中继".into(),
+            t(Msg::WebuiRelayNotHere).into_owned(),
         )
     })?;
     let url = starter()
@@ -8961,19 +9563,25 @@ async fn get_skills(State(state): State<AppState>) -> impl IntoResponse {
     // Standard home/project skill dirs, then installed-plugin skill dirs.
     // Keep this composition in the plugin integration layer so the shared
     // SkillRegistry remains independent of plugin storage.
-    let mut registry = atomcode_capabilities::skills::SkillRegistry::new();
-    atomcode_capabilities::plugin::loader::reload_skill_registry(
-        &mut registry,
-        &atomcode_coding::config::product_dirs_from_env(),
-        &working_dir,
-    );
-    let skills: Vec<SkillInfo> = registry
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let registry = capability_admin::skill_registry(&dirs, &working_dir);
+    #[derive(Serialize)]
+    struct SkillRow {
+        #[serde(flatten)]
+        info: SkillInfo,
+        removable: bool,
+    }
+    let skills: Vec<SkillRow> = registry
         .user_invocable()
         .into_iter()
-        .map(|s| SkillInfo {
-            name: s.name.clone(),
-            display_name: s.display_name.clone(),
-            description: s.description.clone(),
+        .map(|s| SkillRow {
+            removable: state.enforce_token
+                && capability_admin::owned_skill(dirs.user(), &s.source_path),
+            info: SkillInfo {
+                name: s.name.clone(),
+                display_name: s.display_name.clone(),
+                description: s.description.clone(),
+            },
         })
         .collect();
     Json(skills)
@@ -9057,7 +9665,7 @@ pub fn list_files(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
 /// useful to something that is not a folder picker, and enumerating them widens
 /// what a compromised page can learn. This is an enumeration bound, not a
 /// sandbox — the agent's own tools keep their full authority.
-fn fs_browse_refused(path: &std::path::Path) -> Option<&'static str> {
+fn fs_browse_refused(path: &std::path::Path) -> Option<std::borrow::Cow<'static, str>> {
     let text = path
         .to_string_lossy()
         .replace('\\', "/")
@@ -9065,7 +9673,7 @@ fn fs_browse_refused(path: &std::path::Path) -> Option<&'static str> {
     let text = text.trim_end_matches('/');
     let denied: &[(&str, &str)] = if cfg!(windows) {
         &[
-            ("c:/windows", "the Windows directory"),
+            ("c:/windows", ""),
             ("c:/program files", "Program Files"),
             ("c:/program files (x86)", "Program Files"),
         ]
@@ -9083,7 +9691,10 @@ fn fs_browse_refused(path: &std::path::Path) -> Option<&'static str> {
     denied
         .iter()
         .find(|(prefix, _)| text == *prefix || text.starts_with(&format!("{prefix}/")))
-        .map(|(_, label)| *label)
+        .map(|(_, label)| match *label {
+            "" => t(Msg::WebWindowsDirectory),
+            label => label.into(),
+        })
 }
 
 #[cfg(test)]
@@ -9145,7 +9756,10 @@ async fn fs_list(
     if let Some(what) = fs_browse_refused(&dir) {
         return json_error(
             StatusCode::FORBIDDEN,
-            format!("refusing to browse {what}: the folder picker works on your files"),
+            t(Msg::WebRefusingBrowseFolderPickerWorksYour {
+                what: &what.to_string(),
+            })
+            .into_owned(),
         )
         .into_response();
     }
@@ -9176,6 +9790,10 @@ pub struct FsSearchQuery {
     /// The raw token typed after `@` (may embed a scope, e.g. `src/apply`).
     #[serde(default)]
     pub q: String,
+    /// Match file and folder names only, for the workspace's file search. The
+    /// `@` picker leaves this out and also matches the folders on the way.
+    #[serde(default)]
+    pub names: bool,
 }
 
 /// Core of [`fs_search`], split out so it can be unit-tested without spinning
@@ -9184,15 +9802,40 @@ pub struct FsSearchQuery {
 /// JSON (`path` relative to `dir`, forward-slashed, dirs suffixed `/`). This is
 /// what guarantees the webui `@`-mention picker matches the CLI exactly.
 fn search_at_mention(dir: &std::path::Path, token: &str) -> Vec<serde_json::Value> {
+    search_matches(file_search_cache().search(
+        dir,
+        token,
+        atomcode_coding::config::product_dirs_from_env().project_dir_name(),
+    ))
+}
+
+/// How many results a search by name returns.
+const NAME_SEARCH_LIMIT: usize = 100;
+
+/// The same index searched by name only: the matches, and whether there are
+/// more than are returned.
+fn search_by_name(dir: &std::path::Path, query: &str) -> (Vec<serde_json::Value>, bool) {
+    let mut found = file_search_cache().find_named(
+        dir,
+        query,
+        atomcode_coding::config::product_dirs_from_env().project_dir_name(),
+        NAME_SEARCH_LIMIT + 1,
+    );
+    let more = found.len() > NAME_SEARCH_LIMIT;
+    found.truncate(NAME_SEARCH_LIMIT);
+    (search_matches(found), more)
+}
+
+fn file_search_cache() -> &'static mention_search::MentionSearchCache {
     static CACHE: std::sync::OnceLock<mention_search::MentionSearchCache> =
         std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| mention_search::MentionSearchCache::new(8))
-        .search(
-            dir,
-            token,
-            atomcode_coding::config::product_dirs_from_env().project_dir_name(),
-        )
+    CACHE.get_or_init(|| mention_search::MentionSearchCache::new(8))
+}
+
+fn search_matches(
+    entries: Vec<atomcode_capabilities::file_index::Entry>,
+) -> Vec<serde_json::Value> {
+    entries
         .into_iter()
         .map(|e| serde_json::json!({ "path": e.rel_path, "is_dir": e.is_dir }))
         .collect()
@@ -9231,12 +9874,19 @@ async fn fs_search(
     }
     let search_dir = dir.clone();
     let token = q.q.clone();
-    let matches = tokio::task::spawn_blocking(move || search_at_mention(&search_dir, &token))
-        .await
-        .unwrap_or_default();
+    let (matches, more) = tokio::task::spawn_blocking(move || {
+        if q.names {
+            search_by_name(&search_dir, &token)
+        } else {
+            (search_at_mention(&search_dir, &token), false)
+        }
+    })
+    .await
+    .unwrap_or_default();
     Json(serde_json::json!({
         "path": dir.to_string_lossy(),
         "matches": matches,
+        "more": more,
     }))
     .into_response()
 }
@@ -9302,7 +9952,7 @@ fn resolve_workspace_file(root: &std::path::Path, requested: &str) -> std::io::R
     if requested.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "file path is empty",
+            t(Msg::WebFilePathEmpty),
         ));
     }
     let root = std::fs::canonicalize(root)?;
@@ -9315,7 +9965,7 @@ fn resolve_workspace_file(root: &std::path::Path, requested: &str) -> std::io::R
     if !target.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "only regular files can be opened",
+            t(Msg::WebRegularFilesOpened),
         ));
     }
     Ok(target)
@@ -9336,11 +9986,17 @@ fn resolve_session_workspace_file(
                     .map_err(|error| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
-                            format!("cannot resolve session working directory: {error}"),
+                            t(Msg::WebCannotResolveSessionWorkingDirectory {
+                                error: &error.to_string(),
+                            })
+                            .into_owned(),
                         )
                     })?
                     .ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "session not found")
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            t(Msg::WebSessionNotFound4),
+                        )
                     })?
                     .meta
                     .working_dir
@@ -9385,12 +10041,22 @@ async fn fs_open(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            return json_error(status, format!("cannot open file: {error}")).into_response();
+            return json_error(
+                status,
+                t(Msg::WebCannotOpenFile {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
+            .into_response();
         }
         Err(error) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("file resolution task failed: {error}"),
+                t(Msg::WebFileResolutionTaskFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             )
             .into_response();
         }
@@ -9411,7 +10077,10 @@ async fn fs_mkdir(
     if let Some(what) = fs_browse_refused(&dir) {
         return json_error(
             StatusCode::FORBIDDEN,
-            format!("refusing to create a folder under {what}"),
+            t(Msg::WebRefusingCreateFolderUnder {
+                what: &what.to_string(),
+            })
+            .into_owned(),
         )
         .into_response();
     }
@@ -9423,10 +10092,10 @@ async fn fs_mkdir(
         _ => {
             return json_error(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    "cannot create {}: its parent folder does not exist",
-                    dir.display()
-                ),
+                t(Msg::WebCannotCreateParentFolderNotExist {
+                    dir: &dir.display().to_string(),
+                })
+                .into_owned(),
             )
             .into_response()
         }
@@ -9506,18 +10175,19 @@ pub struct ServerOpts {
 fn daemon_bind_failure_message(addr: &str, port: u16, err: &std::io::Error) -> String {
     if err.kind() == std::io::ErrorKind::AddrInUse {
         let marker = crate::daemon_token_file::token_file_path(port);
-        let marker = marker.display();
-        format!(
-            "Fatal: 端口 {addr} 已被占用,daemon 未能启动。\n\
-             很可能是 JetBrains/VSCode 插件的 daemon 已占用该端口(常驻 13456)。\n\
-             处理:改用其它端口 `--port <PORT>`(并让客户端 / 飞书 daemonBaseUrl 指向同一端口),\n\
-             或退出占用 {port} 的程序后重试。\n\
-             提示:若用 `&` 后台启动,这行报错会被吞掉——请确认 `{marker}` \
-             是否真的生成,以判断 daemon 是否启动成功。\n\
-             (底层错误:{err})"
-        )
+        t(Msg::DaemonPortTaken {
+            addr,
+            port,
+            marker: &marker.display().to_string(),
+            error: &err.to_string(),
+        })
+        .into_owned()
     } else {
-        format!("Fatal: failed to bind to {addr}: {err}")
+        t(Msg::WebFatalFailedBind {
+            addr: &addr.to_string(),
+            error: &err.to_string(),
+        })
+        .into_owned()
     }
 }
 
@@ -9585,6 +10255,23 @@ pub async fn run_standalone_server(opts: ServerOpts) -> anyhow::Result<()> {
     run_server_inner(opts, true).await
 }
 
+/// What the config file asked for that is not in effect, for the terminal the
+/// server was started from; `None` when all of it is.
+fn config_startup_notice(loaded: Result<(Config, Vec<String>), String>) -> Option<String> {
+    let warnings = match loaded {
+        Ok((_, warnings)) => warnings,
+        Err(unreadable) => return Some(unreadable),
+    };
+    let lines: Vec<String> = warnings.iter().map(|line| format!("  - {line}")).collect();
+    (!lines.is_empty()).then(|| {
+        t(Msg::CliSomeSettingsNotInEffect {
+            config_path: &Config::default_path().display().to_string(),
+            warning_list: &lines.join("\n"),
+        })
+        .into_owned()
+    })
+}
+
 async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<()> {
     let root = atomcode_coding::config::product_dirs_from_env()
         .user()
@@ -9595,7 +10282,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
     })
     .await;
     if !matches!(loaded, Ok(Ok(_))) {
-        eprintln!("SSH automatic key loading failed. Use `atomcode git-auth unlock` in the daemon's environment to diagnose; no interactive fallback was attempted.");
+        eprintln!("{}", t(Msg::WebSshAutomaticKeyLoadingFailedUse));
     }
     use axum::routing::patch;
 
@@ -9662,6 +10349,13 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             None,
             config_language,
         ));
+    }
+    // Whoever started it from a terminal reads here what the page shows from
+    // `GET /config`. After the locale: the lines are worded as they are read.
+    if !quiet {
+        if let Some(notice) = config_startup_notice(api_config::load_config_with_warnings()) {
+            eprintln!("{}", t(Msg::CliWarning { notice: &notice }));
+        }
     }
     // An embedded TUI has already published its live mode. A standalone daemon
     // seeds the same default before accepting chat/live requests.
@@ -9959,6 +10653,17 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         )
         // Skills API
         .route("/skills", get(get_skills))
+        .route("/skills/installed", get(capability_admin::installed))
+        .route(
+            "/skills/market",
+            get(skillhub::list)
+                .post(skillhub::apply)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/capabilities/change",
+            post(capability_admin::apply).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .route(
             "/plugins/dsh",
             get(api_dsh::list)
@@ -10141,7 +10846,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         // 带着 cookie 发出去，这一步是真正拦住副作用的地方——GET 带 Origin 时同样
         // 要查（有些 GET 自带副作用：helper 下载、录音清扫、包探测）。
         .route_layer(axum::middleware::from_fn_with_state(
-            RelayGuard::for_server(&state),
+            OriginGuard::for_server(&state),
             same_origin_guard,
         ));
 
@@ -10197,10 +10902,10 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
     // 进程内 webui 恒为 127.0.0.1）。
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
         eprintln!(
-            "Warning: binding to non-loopback address '{}'. \
-            The daemon exposes sensitive endpoints (chat, file-edit, tool-execution). \
-            Ensure the network is trusted or use a reverse proxy with authentication.",
-            host
+            "{}",
+            t(Msg::WebWarningBindingNonLoopbackAddressDaemon {
+                host: &host.to_string()
+            })
         );
     }
     // 启动横幅（监听地址 + API 端点清单）仅在非 quiet 模式打印。TUI 内 `/webui`
@@ -10214,42 +10919,40 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             "{}",
             atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonApiEndpoints)
         );
-        println!("  GET    /health                        - Health check");
-        println!("  GET    /project                        - Get current working directory");
-        println!(
-            "  POST   /cd                             - Change working directory (like /cd command)"
-        );
-        println!("  GET    /projects                       - List historical projects");
-        println!("  GET    /projects/:hash/sessions        - List sessions in a project");
-        println!("  GET    /projects/:hash/sessions/:id    - Get session detail");
-        println!("  DELETE /projects/:hash/sessions/:id    - Delete a session");
-        println!("  PATCH  /projects/:hash/sessions/:id/rename - Rename a session");
-        println!("  POST   /projects/:hash/sessions/:id/repair - Inspect or repair a session");
-        println!("  GET    /sessions                       - List all sessions (cross-project)");
-        println!("  GET    /sessions/search?q=<keyword>    - Search sessions by name");
-        println!("  GET    /models                         - List available models");
-        println!("  POST   /chat                           - Stream chat response (SSE)");
-        println!("  GET    /config                         - Get sanitized config");
-        println!("  POST   /config/reload                  - Reload config from disk");
-        println!("  GET    /providers                      - List providers");
-        println!("  POST   /providers                      - Create/replace provider");
-        println!("  PATCH  /providers/:name                - Partially update provider");
-        println!("  DELETE /providers/:name                - Delete provider");
-        println!("  POST   /providers/:name/default        - Set default provider");
-        println!("  PATCH  /providers/:name/thinking       - Update thinking settings");
-        println!("  GET    /skills                         - List user-invocable skills");
-        println!("  GET    /auth/status                    - Auth status");
-        println!("  POST   /auth/login/start               - Start OAuth login");
-        println!("  POST   /auth/login/:login_id/poll      - Poll login session");
-        println!("  DELETE /auth/login/:login_id           - Cancel login session");
+        println!("{}", t(Msg::WebGetHealthHealthCheck));
+        println!("{}", t(Msg::WebGetProjectGetCurrentWorkingDirectory));
+        println!("{}", t(Msg::WebPostCdChangeWorkingDirectoryLike));
+        println!("{}", t(Msg::WebGetProjectsListHistoricalProjects));
+        println!("{}", t(Msg::WebGetProjectsHashSessionsListSessions));
+        println!("{}", t(Msg::WebGetProjectsHashSessionsIdGet));
+        println!("{}", t(Msg::WebDeleteProjectsHashSessionsIdDelete));
+        println!("{}", t(Msg::WebPatchProjectsHashSessionsIdRename));
+        println!("{}", t(Msg::WebPostProjectsHashSessionsIdRepair));
+        println!("{}", t(Msg::WebGetSessionsListAllSessionsCross));
+        println!("{}", t(Msg::WebGetSessionsSearchQKeywordSearch));
+        println!("{}", t(Msg::WebGetModelsListAvailableModels));
+        println!("{}", t(Msg::WebPostChatStreamChatResponseSse));
+        println!("{}", t(Msg::WebGetConfigGetSanitizedConfig));
+        println!("{}", t(Msg::WebPostConfigReloadReloadConfigDisk));
+        println!("{}", t(Msg::WebGetProvidersListProviders));
+        println!("{}", t(Msg::WebPostProvidersCreateReplaceProvider));
+        println!("{}", t(Msg::WebPatchProvidersNamePartiallyUpdateProvider));
+        println!("{}", t(Msg::WebDeleteProvidersNameDeleteProvider));
+        println!("{}", t(Msg::WebPostProvidersNameDefaultSetDefault));
+        println!("{}", t(Msg::WebPatchProvidersNameThinkingUpdateThinking));
+        println!("{}", t(Msg::WebGetSkillsListUserInvocableSkills));
+        println!("{}", t(Msg::WebGetAuthStatusAuthStatus));
+        println!("{}", t(Msg::WebPostAuthLoginStartStartOauth));
+        println!("{}", t(Msg::WebPostAuthLoginLoginIdPoll));
+        println!("{}", t(Msg::WebDeleteAuthLoginLoginIdCancel));
         println!("  POST   /auth/logout                    - Logout");
-        println!("  POST   /codingplan/setup               - Run CodingPlan setup");
-        println!("  GET    /codingplan/usage/summary       - CodingPlan quota summary");
-        println!("  GET    /codingplan/usage/daily         - CodingPlan daily usage");
-        println!("\nChange directory body:");
-        println!("  {{\"path\": \"/path/to/project\"}}  or {{\"path\": \"-\"}} to go back");
-        println!("\nChat request body:");
-        println!("  {{\"message\": \"your question\", \"provider\": \"optional\"}}");
+        println!("{}", t(Msg::WebPostCodingplanSetupRunCodingplanSetup));
+        println!("{}", t(Msg::WebGetCodingplanUsageSummaryCodingplanQuota));
+        println!("{}", t(Msg::WebGetCodingplanUsageDailyCodingplanDaily));
+        println!("{}", t(Msg::WebChangeDirectoryBody));
+        println!("{}", t(Msg::WebPathPathProjectPathGoBack));
+        println!("{}", t(Msg::WebChatRequestBody));
+        println!("{}", t(Msg::WebMessageYourQuestionProviderOptional));
     }
 
     // Step 9: Bind listener (R4.1 gate). 进程内 webui 已预先绑定并传入 listener
@@ -10292,10 +10995,12 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             Err(e) => {
                 let path = daemon_token_file::token_file_path(daemon_token_port);
                 telemetry.shutdown(Duration::from_millis(500)).await;
-                return Err(anyhow::Error::new(e).context(format!(
-                    "Failed to publish the private daemon token at {}. IDE clients require this file. Check the directory permissions and use a filesystem that supports Windows ACLs",
-                    path.display()
-                )));
+                return Err(anyhow::Error::new(e).context(
+                    t(Msg::WebFailedPublishPrivateDaemonTokenIde {
+                        path: &path.display().to_string(),
+                    })
+                    .into_owned(),
+                ));
             }
             #[cfg(not(windows))]
             Err(e) => tracing::warn!("failed to write daemon token file: {e}"),
@@ -10534,6 +11239,110 @@ mod tests {
 
     use super::*;
 
+    /// The messages of a session with the log its storage holds, if any.
+    fn merge_catalog_session_messages_for_display(
+        session: &crate::legacy_convert::CatalogSessionView,
+        turn_timestamps: &TurnTimestamps,
+        storage: Option<&NativeSessionManager>,
+        include_reasoning: bool,
+    ) -> anyhow::Result<Vec<MessageInfo>> {
+        let own = NativeSessionManager::for_project(
+            std::path::Path::new(&session.meta.working_dir),
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        let storage = storage.unwrap_or(&own);
+        let log = storage.load_events(&session.meta.id).ok();
+        merge_session_messages_for_display(
+            session,
+            turn_timestamps,
+            storage,
+            log.as_deref(),
+            include_reasoning,
+        )
+    }
+
+    /// A page following a session another process runs asks every few seconds: while
+    /// nothing changed it is told so, instead of being sent the whole page again.
+    #[tokio::test]
+    async fn a_page_that_has_a_session_is_told_when_it_did_not_change() {
+        use atomcode_kernel::session::{LoggedEvent, SessionEvent};
+        let _home = ScopedChatHome::new();
+        let project = tempfile::tempdir().unwrap();
+        let dirs = atomcode_coding::config::product_dirs_from_env();
+        let manager = NativeSessionManager::for_project(project.path(), &dirs);
+        let lease = manager.acquire_lease("followed").unwrap();
+        let header = atomcode_kernel::session::SessionHeader::new("followed");
+        let mut meta = atomcode_capabilities::session::SessionMeta::new(
+            "followed",
+            project.path().to_string_lossy(),
+            0,
+        );
+        meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+        meta.name = "followed".into();
+        manager
+            .create_event_session(&lease, &header, &meta)
+            .unwrap();
+        let say = |seq: u64, text: &str| {
+            let event = |seq, event| LoggedEvent {
+                seq,
+                at: 1_000 + seq,
+                event,
+            };
+            let said = SessionEvent::UserMessage {
+                turn: seq,
+                text: text.into(),
+                images: vec![],
+            };
+            let events = [
+                event(seq, SessionEvent::TurnStart { turn: seq }),
+                event(seq + 1, said),
+            ];
+            manager.append_events(&lease, &events).unwrap();
+        };
+        let settle = || {
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            for file in std::fs::read_dir(manager.root()).unwrap().flatten() {
+                if file.file_type().unwrap().is_file() {
+                    let file = std::fs::File::options()
+                        .append(true)
+                        .open(file.path())
+                        .unwrap();
+                    file.set_modified(then).unwrap();
+                }
+            }
+        };
+        let hash = NativeSessionManager::project_hash(project.path(), &dirs);
+        let ask = |known: Option<String>| {
+            let path = Path((hash.clone(), "followed".to_string()));
+            async move {
+                let query = DisplayHistoryQuery {
+                    recent: true,
+                    known,
+                    ..Default::default()
+                };
+                let body = get_session_detail(path, Query(query)).await.into_body();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+
+        say(1, "first");
+        settle();
+        let page = ask(None).await;
+        assert_eq!(page["messages"][0]["content"], "first", "{page}");
+        assert_eq!(page["messages"][0]["created_at"], 1_001, "{page}");
+        assert_eq!(page["summary_count"], 0);
+        let mark = page["mark"].as_str().expect("a settled session has one");
+
+        let same = ask(Some(mark.into())).await;
+        assert_eq!(same, serde_json::json!({ "unchanged": true }));
+
+        say(3, "second");
+        let next = ask(Some(mark.into())).await;
+        assert_eq!(next["messages"][1]["content"], "second", "{next}");
+        assert!(next["mark"].is_null(), "written a moment ago: {next}");
+    }
+
     #[test]
     fn chat_projector_counts_the_lines_an_edit_changed() {
         use atomcode_kernel::event::AgentEvent;
@@ -10570,21 +11379,46 @@ mod tests {
     }
 
     #[test]
-    fn chat_projector_keeps_output_truncation_recovery_visible() {
+    fn a_reply_that_goes_on_by_itself_is_no_warning() {
+        use atomcode_kernel::event::AgentEvent;
         let mut projector = ChatRuntimeProjector::default();
-        let events = projector.project_agent(
-            atomcode_kernel::event::AgentEvent::OutputTruncationRecovery {
+        for event in [
+            AgentEvent::OutputTruncationRecovery {
                 attempt: 1,
                 max_attempts: 2,
                 reason: None,
             },
-        );
+            AgentEvent::StreamRecovery {
+                attempt: 1,
+                max_attempts: 2,
+                recovered: false,
+            },
+        ] {
+            let events = projector.project_agent(event);
+            assert!(events.is_empty(), "{events:?}");
+        }
+    }
 
-        assert!(matches!(
-            events.as_slice(),
-            [ChatEvent::Warning { message }]
-                if message == "output limit reached; automatically continuing (1/2)"
-        ));
+    #[test]
+    fn a_failed_request_is_explained_and_its_original_error_kept() {
+        let mut projector = ChatRuntimeProjector::default();
+        let raw = "HTTP 401: invalid API key";
+        let events = projector.project_agent(atomcode_kernel::event::AgentEvent::Error {
+            message: raw.into(),
+            http_status: Some(401),
+            code: None,
+            retryable: Some(false),
+            retry_after_secs: None,
+            ends_turn: true,
+        });
+        assert!(
+            matches!(
+                events.as_slice(),
+                [ChatEvent::Warning { message }]
+                    if message.contains("/provider") && message.ends_with(raw)
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -10609,22 +11443,27 @@ mod tests {
         live.messages
             .insert(0, Message::system("request-only context"));
         let timestamps = TurnTimestamps::new();
-        let mut recent = live_session_messages_for_display(&live, &session, &timestamps, &storage)
-            .unwrap()
-            .unwrap();
+        let mut recent =
+            live_session_messages_for_display(&live, &session, &timestamps, &storage, None)
+                .unwrap()
+                .unwrap();
         let cursor = display_history::window("project/live-paging", &mut recent, None)
             .unwrap()
             .unwrap();
-        let mut http =
-            merge_catalog_session_messages_for_display(&session, &timestamps, Some(&storage))
-                .unwrap();
+        let mut http = merge_catalog_session_messages_for_display(
+            &session,
+            &timestamps,
+            Some(&storage),
+            false,
+        )
+        .unwrap();
         display_history::window("project/live-paging", &mut http, Some(&cursor)).unwrap();
         assert_eq!(recent[0].content, "question 12");
         assert_eq!(http.last().unwrap().content, "answer 11");
         live.messages
             .push(Message::assistant("still generating", vec![]));
         assert!(
-            live_session_messages_for_display(&live, &session, &timestamps, &storage)
+            live_session_messages_for_display(&live, &session, &timestamps, &storage, None)
                 .unwrap()
                 .is_none()
         );
@@ -10669,9 +11508,13 @@ mod tests {
             },
         };
 
-        let displayed =
-            merge_catalog_session_messages_for_display(&session, &TurnTimestamps::new(), None)
-                .unwrap();
+        let displayed = merge_catalog_session_messages_for_display(
+            &session,
+            &TurnTimestamps::new(),
+            None,
+            false,
+        )
+        .unwrap();
         let text = displayed
             .iter()
             .map(|message| message.content.as_str())
@@ -10744,7 +11587,7 @@ mod tests {
         assert_eq!(live_messages[3].created_at, Some(1_700_000_100_000));
 
         let displayed =
-            merge_catalog_session_messages_for_display(&session, &timestamps, None).unwrap();
+            merge_catalog_session_messages_for_display(&session, &timestamps, None, false).unwrap();
         assert_eq!(displayed[0].created_at, Some(1_699_999_990_000));
         assert_eq!(displayed[1].created_at, Some(1_700_000_000_000));
         assert_eq!(displayed[2].created_at, Some(1_700_000_090_000));
@@ -10763,7 +11606,7 @@ mod tests {
         assert_eq!(live_messages[2].created_at, Some(1_700_000_090_000));
         assert_eq!(live_messages[3].created_at, None);
         let displayed =
-            merge_catalog_session_messages_for_display(&session, &running, None).unwrap();
+            merge_catalog_session_messages_for_display(&session, &running, None, false).unwrap();
         assert_eq!(displayed[1].created_at, Some(1_700_000_000_000));
         assert_eq!(displayed[2].created_at, Some(1_700_000_090_000));
         assert_eq!(displayed[3].created_at, None);
@@ -10801,6 +11644,37 @@ mod tests {
     }
 
     #[test]
+    fn display_reasoning_is_opt_in_and_bound_to_its_assistant() {
+        use atomcode_capabilities::session::{PresentationFile, SessionMeta};
+        use atomcode_kernel::message::{Message, SessionSnapshot};
+        let mut first = Message::assistant("first", vec![]);
+        first.reasoning = Some("late".into());
+        let session = crate::legacy_convert::CatalogSessionView {
+            snapshot: SessionSnapshot::new(vec![
+                Message::user("task"),
+                first,
+                Message::assistant("answer", vec![]),
+            ]),
+            meta: SessionMeta::new("reasoning-display", "/project", 1),
+            presentation: PresentationFile::default(),
+        };
+        let project = |include| {
+            let messages = merge_catalog_session_messages_for_display(
+                &session,
+                &TurnTimestamps::new(),
+                None,
+                include,
+            )
+            .unwrap();
+            serde_json::to_value(messages).unwrap()
+        };
+        assert!(project(false)[1].get("reasoning").is_none());
+        let full = project(true);
+        assert_eq!(full[1]["reasoning"], "late");
+        assert!(full[2].get("reasoning").is_none());
+    }
+
+    #[test]
     fn display_filter_keeps_assistant_explanations_of_reminder_markup() {
         use atomcode_capabilities::session::{
             DisplayAnchor, PresentationEntry, PresentationFile, PresentationRole, SessionMeta,
@@ -10821,9 +11695,13 @@ mod tests {
             },
         };
 
-        let displayed =
-            merge_catalog_session_messages_for_display(&session, &TurnTimestamps::new(), None)
-                .unwrap();
+        let displayed = merge_catalog_session_messages_for_display(
+            &session,
+            &TurnTimestamps::new(),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(displayed.len(), 2);
         assert!(displayed.iter().all(|message| message.content == wrapped));
     }
@@ -10842,9 +11720,13 @@ mod tests {
             presentation: PresentationFile::default(),
         };
 
-        let displayed =
-            merge_catalog_session_messages_for_display(&session, &TurnTimestamps::new(), None)
-                .unwrap();
+        let displayed = merge_catalog_session_messages_for_display(
+            &session,
+            &TurnTimestamps::new(),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(displayed.len(), 2);
         assert_eq!(
             displayed[1].internal_origin.as_deref(),
@@ -11622,6 +12504,319 @@ mod tests {
         )
     }
 
+    /// A page has no startup screen to read: what the file asked for and did not
+    /// get travels with the config, and to the terminal the server started from.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ignored_settings_reach_the_page_and_the_terminal() {
+        use axum::response::IntoResponse;
+        let _home = ScopedChatHome::new();
+        let read = || async {
+            let response = api_config::get_config().await.into_response();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (
+                status,
+                body,
+                config_startup_notice(api_config::load_config_with_warnings()),
+            )
+        };
+
+        let (status, body, notice) = read().await;
+        assert_eq!(status, StatusCode::OK, "no file yet is a fresh install");
+        assert_eq!(body["config_warnings"], serde_json::json!([]));
+        assert_eq!(notice, None);
+
+        let path = Config::default_path();
+        std::fs::write(
+            &path,
+            "[lsp.servers.rs]\ncommand = \"rust-analyzer\"\nretry_atempts = 31337\n\
+             [providers.broken]\napi_key = \"fixture-secret\"\n",
+        )
+        .unwrap();
+        let (status, body, notice) = read().await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["providers"].is_array(), "beside the config: {body}");
+        let warnings = body["config_warnings"].to_string();
+        let notice = notice.unwrap();
+        for told in ["retry_atempts", "retry_attempts", "[providers.broken]"] {
+            assert!(warnings.contains(told), "{told}: {warnings}");
+            assert!(notice.contains(told), "{told}: {notice}");
+        }
+        for private in ["31337", "fixture-secret"] {
+            assert!(!body.to_string().contains(private), "{body}");
+            assert!(!notice.contains(private), "{notice}");
+        }
+
+        std::fs::write(&path, "[lsp]\nenabled = \"sometimes\"\n").unwrap();
+        let (status, body, notice) = read().await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"].as_str(), notice.as_deref());
+        assert!(notice.is_some_and(|notice| notice.contains("config.toml")));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stale_provider_editor_cannot_redirect_another_tabs_saved_credentials() {
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let _home = ScopedChatHome::new();
+        let path = atomcode_config::config::Config::default_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"[provider_accounts.mine]
+provider = "openai-compatible"
+base_url = "https://a.example/v1"
+api_key = "fixture-a"
+"#,
+        )
+        .unwrap();
+        let app = Router::new().route(
+            "/provider-accounts/:account",
+            axum::routing::patch(api_provider_accounts::edit_account),
+        );
+        let patch = |body: serde_json::Value| {
+            app.clone().oneshot(
+                axum::http::Request::patch("/provider-accounts/mine")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let expected = json!({
+            "provider":"openai-compatible", "base_url":"https://a.example/v1", "has_api_key":true
+        });
+        let saved = patch(json!({
+            "expected_connection":expected, "base_url":"https://b.example/v1",
+            "api_key":"fixture-b", "headers":{"x-private":"fixture-header-b"}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("https://b.example/v1") && after.contains("fixture-b"));
+        assert!(after.contains("fixture-header-b"));
+        let stale = patch(json!({
+            "expected_connection":expected, "base_url":"https://a.example/v1",
+            "headers":{"x-private":null}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(stale.into_body(), 4096).await.unwrap();
+        let refusal = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        assert_eq!(refusal["code"], "connection_changed");
+        let unbound = patch(json!({"base_url":"https://a.example/v1"}))
+            .await
+            .unwrap();
+        assert_eq!(unbound.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        // A legacy rename still leaves the connection alone.
+        let legacy = patch(json!({"display_name":"Renamed"})).await.unwrap();
+        assert_eq!(legacy.status(), StatusCode::OK);
+        let config = api_config::load_config().unwrap();
+        let account = &config.provider_accounts["mine"];
+        assert_eq!(account.base_url.as_deref(), Some("https://b.example/v1"));
+        assert_eq!(account.api_key.as_deref(), Some("fixture-b"));
+    }
+
+    fn git_panel_router(state: AppState) -> Router {
+        Router::new()
+            .route("/sessions", post(create_session))
+            .route("/git/status", get(git_ops::status))
+            .route("/git/diff", get(git_ops::diff))
+            .route("/git/init", post(git_ops::init))
+            .route("/git/clone", post(git_ops::clone))
+            .route("/git/stage", post(git_ops::stage))
+            .route("/git/unstage", post(git_ops::unstage))
+            .route("/git/commit", post(git_ops::commit))
+            .route("/git/pull", post(git_ops::pull))
+            .route("/git/push", post(git_ops::push))
+            .with_state(state)
+    }
+
+    async fn git_panel_call(
+        app: &Router,
+        uri: &str,
+        body: serde_json::Value,
+        expected: StatusCode,
+    ) -> serde_json::Value {
+        use tower::ServiceExt;
+        let request = if body.is_null() {
+            axum::http::Request::get(uri).body(axum::body::Body::empty())
+        } else {
+            axum::http::Request::post(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+        }
+        .unwrap();
+        // Git is a real child process. Inhibit paused-clock auto-advance while
+        // waiting for its I/O, or the command timeout can elapse before it runs.
+        let app = app.clone();
+        let response = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(app.oneshot(request))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{uri}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn git_panel_rejects_unbound_operations_and_never_falls_back_from_an_unknown_session() {
+        use serde_json::json;
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let previous = home._dir.path().join("previous");
+        let current = home._dir.path().join("current");
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::create_dir(&current).unwrap();
+        state.project.write().await.working_dir = current.clone();
+        let app = git_panel_router(state);
+        for (uri, body) in [
+            ("/git/status?session_id=missing-session", json!(null)),
+            ("/git/diff?path=a&kind=worktree", json!(null)),
+            ("/git/init", json!({})),
+            ("/git/init", json!({"expected_working_dir": previous})),
+            (
+                "/git/clone",
+                json!({"url": "local", "expected_working_dir": previous}),
+            ),
+            ("/git/stage", json!({"paths": ["a"]})),
+            ("/git/unstage", json!({"paths": ["a"]})),
+            ("/git/commit", json!({"message": "do not commit"})),
+            ("/git/pull", json!({})),
+            ("/git/push", json!({})),
+            (
+                "/git/push",
+                json!({"session_id": "missing-session", "expected_root": current}),
+            ),
+        ] {
+            let error = git_panel_call(&app, uri, body, StatusCode::CONFLICT).await;
+            assert_eq!(error["code"], "git_target_changed", "{uri}");
+            assert_eq!(error["retryable"], false, "{uri}");
+        }
+        assert!(std::fs::read_dir(current).unwrap().next().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn git_panel_switching_projects_cannot_redirect_a_commit_or_push() {
+        use serde_json::json;
+        let home = ScopedChatHome::new();
+        let app = git_panel_router(chat_test_state(&home));
+        // The root is echoed through JSON and a query string. A newline in
+        // the path must not turn the first line into a different repository.
+        let a = home._dir.path().join(if cfg!(unix) {
+            "a\n & + one"
+        } else {
+            "a & + one"
+        });
+        let b = home._dir.path().join("b");
+        for dir in [&a, &b] {
+            std::fs::create_dir(dir).unwrap();
+            let result = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir)
+                .status();
+            match result {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                result => assert!(result.unwrap().success()),
+            }
+            std::fs::write(dir.join("shared.txt"), "local edit").unwrap();
+        }
+        let session = git_panel_call(
+            &app,
+            "/sessions",
+            json!({"working_dir": a}),
+            StatusCode::CREATED,
+        )
+        .await;
+        let panel_a = git_panel_call(&app, "/git/status", json!(null), StatusCode::OK).await;
+        let session_id = session["id"].as_str().unwrap();
+        assert_eq!(panel_a["repo"], true);
+        git_panel_call(
+            &app,
+            "/sessions",
+            json!({"working_dir": b}),
+            StatusCode::CREATED,
+        )
+        .await;
+        let panel_b = git_panel_call(&app, "/git/status", json!(null), StatusCode::OK).await;
+        assert_ne!(panel_a["root"], panel_b["root"]);
+        git_panel_call(
+            &app,
+            "/git/stage",
+            json!({"expected_root":panel_b["root"],"paths":["shared.txt"]}),
+            StatusCode::OK,
+        )
+        .await;
+        let before = git_panel_call(&app, "/git/status", json!(null), StatusCode::OK).await;
+        assert_eq!(before["changes"][0]["staged"], true);
+        assert_eq!(before["has_commits"], false);
+
+        for (uri, body) in [
+            (
+                "/git/commit",
+                json!({"expected_root":panel_a["root"],"message":"wrong repository"}),
+            ),
+            ("/git/push", json!({"expected_root":panel_a["root"]})),
+            (
+                "/git/unstage",
+                json!({"expected_root":panel_a["root"],"paths":["shared.txt"]}),
+            ),
+            (
+                "/git/commit",
+                json!({"session_id":session_id,"expected_root":panel_b["root"],"message":"wrong session"}),
+            ),
+        ] {
+            let error = git_panel_call(&app, uri, body, StatusCode::CONFLICT).await;
+            assert_eq!(error["code"], "git_target_changed");
+        }
+
+        // A scoped tab can still read and stage in A, even after B became current.
+        let scoped = format!("/git/status?session_id={session_id}");
+        assert_eq!(
+            git_panel_call(&app, &scoped, json!(null), StatusCode::OK).await,
+            panel_a
+        );
+        git_panel_call(
+            &app,
+            "/git/stage",
+            json!({"session_id":session_id,"expected_root":panel_a["root"],"paths":["shared.txt"]}),
+            StatusCode::OK,
+        )
+        .await;
+        let after = git_panel_call(&app, &scoped, json!(null), StatusCode::OK).await;
+        assert_eq!(after["changes"][0]["staged"], true);
+        let mut diff = reqwest::Url::parse("http://localhost/git/diff").unwrap();
+        diff.query_pairs_mut()
+            .append_pair("session_id", session_id)
+            .append_pair("expected_root", panel_a["root"].as_str().unwrap())
+            .append_pair("kind", "staged")
+            .append_pair("path", "shared.txt");
+        let uri = format!("/git/diff?{}", diff.query().unwrap());
+        let staged = git_panel_call(&app, &uri, json!(null), StatusCode::OK).await;
+        assert!(staged["patch"].as_str().unwrap().contains("+local edit"));
+        assert_eq!(
+            git_panel_call(&app, "/git/status", json!(null), StatusCode::OK).await,
+            before
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn git_branch_endpoint_reads_display_metadata_without_changing_the_project() {
         use axum::response::IntoResponse;
@@ -12367,6 +13562,114 @@ mod tests {
         assert!(event_rx.try_recv().is_err());
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn mcp_trust_follows_the_displayed_project_and_reports_reload_separately() {
+        use atomcode_capabilities::mcp::trust::is_project_trusted;
+        use atomcode_coding::{
+            CodingRuntimeHandle, DriverCommand, RuntimePhase, RuntimeStatus, RuntimeUnavailable,
+        };
+        use tower::ServiceExt;
+
+        // No runtime handle: a reload of the terminal's project will fail. A
+        // reload attempted for a different project would fail this test too.
+        struct Terminal;
+        impl live_hub::LiveRuntimeControl for Terminal {
+            fn status(&self) -> RuntimeStatus {
+                RuntimeStatus {
+                    generation: 1,
+                    phase: RuntimePhase::Ready,
+                }
+            }
+            fn dispatch(&self, _: DriverCommand) -> Result<(), RuntimeUnavailable> {
+                panic!("trust should not dispatch a command")
+            }
+            fn handle(&self) -> Option<CodingRuntimeHandle> {
+                None
+            }
+        }
+
+        let home = ScopedChatHome::new();
+        let mut state = chat_test_state(&home);
+        state.enforce_token = true;
+        let a = home._dir.path().join("terminal");
+        let b = home._dir.path().join("web");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(
+            b.join(".mcp.json"),
+            r#"{"mcpServers":{"web-only":{"command":"/bin/true"}}}"#,
+        )
+        .unwrap();
+        let terminal = native_live::register_embedded_runtime(
+            "terminal-session".into(),
+            a.clone(),
+            "test".into(),
+            "test".into(),
+            atomcode_kernel::message::SessionSnapshot::new(Vec::new()),
+            Arc::new(Terminal),
+        )
+        .unwrap();
+        state.project.write().await.working_dir = b.clone();
+        let Json(status) = mcp_status(State(state.clone())).await;
+        assert_eq!(status.working_dir.as_deref(), b.to_str());
+        assert_eq!(status.blocked, ["web-only"]);
+
+        let app = Router::new()
+            .route("/live/mcp/trust", post(live_api::live_mcp_trust))
+            .with_state(state.clone());
+        let trust = |body: Option<serde_json::Value>| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::post("/live/mcp/trust");
+                let request = match body {
+                    Some(body) => request
+                        .header("Content-Type", "application/json")
+                        .body(axum::body::Body::from(body.to_string())),
+                    None => request.body(axum::body::Body::empty()),
+                }
+                .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
+            }
+        };
+        let shown = serde_json::json!({"working_dir": status.working_dir});
+        let dirs = atomcode_coding::config::product_dirs_from_env();
+        state.project.write().await.working_dir = a.clone();
+        for missing in [None, Some(serde_json::json!({}))] {
+            let (code, result) = trust(missing).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+            assert_eq!(result["code"], "mcp_project_required");
+            assert!(!is_project_trusted(&a, dirs.user()));
+            assert!(!is_project_trusted(&b, dirs.user()));
+        }
+        let (code, result) = trust(Some(shown.clone())).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(result["code"], "mcp_project_changed");
+        assert!(!is_project_trusted(&a, dirs.user()));
+        assert!(!is_project_trusted(&b, dirs.user()));
+        state.project.write().await.working_dir = b.clone();
+        let (code, result) = trust(Some(shown)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(result, serde_json::json!({"ok":true,"trusted":true}));
+        assert!(is_project_trusted(&b, dirs.user()));
+        assert!(!is_project_trusted(&a, dirs.user()));
+        assert!(mcp_status(State(state.clone())).await.0.blocked.is_empty());
+
+        state.project.write().await.working_dir = a.clone();
+        let (code, result) = trust(Some(serde_json::json!({"working_dir":a}))).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(result, serde_json::json!({"ok":false,"trusted":true}));
+        assert!(is_project_trusted(&a, dirs.user()));
+        native_live::unregister_embedded_runtime(&terminal).unwrap();
+    }
+
     /// With no live session nothing is connected, and `/mcp/status` says so: the
     /// configured servers are listed `disconnected` (not `connecting`, which a front
     /// end polls on), and a server withheld by project trust stays out of the rows.
@@ -12697,6 +14000,42 @@ mod tests {
         assert!(registry.stop_alias("session-2").await);
         assert!(by_session.cancellation.is_cancelled());
         registry.complete(&by_session.operation_id).await;
+    }
+
+    /// A stop is answered at once, the session is free a little later. A message sent
+    /// in between waits for that instead of being refused as busy.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_message_after_stop_waits_for_the_stopping_turn() {
+        let registry = ActiveChatRegistry::default();
+        let first = registry
+            .admit(Some("session"), Some("request-1"))
+            .await
+            .unwrap();
+        assert!(
+            registry
+                .admit(Some("session"), Some("request-2"))
+                .await
+                .is_err(),
+            "a turn nobody stopped keeps its session"
+        );
+        assert!(registry.stop_alias("session").await);
+        let next = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.admit(Some("session"), Some("request-2")).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!next.is_finished());
+        registry.complete(&first.operation_id).await;
+        let next = next.await.unwrap().unwrap();
+        assert!(!next.cancellation.is_cancelled());
+
+        // One that never lets go does not hold the message forever.
+        assert!(registry.stop_alias("session").await);
+        assert!(registry
+            .admit(Some("session"), Some("request-3"))
+            .await
+            .is_err());
+        registry.complete(&next.operation_id).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13835,11 +15174,8 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         );
     }
 
-    // 回归 #1842：/chat 每条输入都重建一个临时 CodingRuntime，每个 runtime 都
-    // 重新推导同样的启动提示（如 claude.md 被 AGENTS.md 遮蔽），并作为首批
-    // ControllerWarning 重发 —— WebUI 里每发一句话就重复展示一次「claude.md …
-    // not loaded」。修复后：同一会话内已展示过的启动提示只在首个回合出现，
-    // 指令文件状态真的变化产生的新提示仍然展示。
+    // #1842: /chat rebuilds the runtime per turn. Only genuine diagnostics
+    // should surface, once per session until the diagnostic changes.
     #[tokio::test(flavor = "current_thread")]
     async fn chat_shows_each_startup_advisory_once_per_session_until_it_changes() {
         async fn run_turn(
@@ -13915,7 +15251,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         let dir = home._dir.path().join("project");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("AGENTS.md"), "agents rules").unwrap();
-        std::fs::write(dir.join("CLAUDE.md"), "claude rules").unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "@AGENTS.md").unwrap();
         let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
         // Seed a native session so every turn continues the SAME session id.
@@ -13945,6 +15281,17 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         }
 
         let advisories = live_api::StartupAdvisories::default();
+        let normal = warnings(
+            run_turn(&home, &dir, id, "chat-advisory-normal", "normal").await,
+            &advisories,
+        )
+        .await;
+        assert!(
+            !normal.iter().any(|w| w.contains("AGENTS.md")),
+            "{normal:?}"
+        );
+
+        std::fs::write(dir.join("AGENTS.md"), b"\xff").unwrap();
         // An unpolled response can be dropped before its queued warning reaches SSE.
         drop(run_turn(&home, &dir, id, "chat-advisory-abandoned", "abandoned").await);
 
@@ -13955,9 +15302,9 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         )
         .await;
         assert_eq!(
-            first.iter().filter(|w| w.contains("CLAUDE.md")).count(),
+            first.iter().filter(|w| w.contains("AGENTS.md")).count(),
             1,
-            "first turn must show the claude.md advisory once: {first:?}"
+            "first response must show the unreadable file once: {first:?}"
         );
 
         // 第 2 条输入：同一会话，同样的提示不再重复。
@@ -13967,12 +15314,13 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         )
         .await;
         assert!(
-            !second.iter().any(|w| w.contains("CLAUDE.md")),
-            "second turn must not repeat the claude.md advisory: {second:?}"
+            !second.iter().any(|w| w.contains("AGENTS.md")),
+            "second turn must not repeat the advisory: {second:?}"
         );
 
-        // 指令文件状态真的变化：AGENTS.md 变空产生新提示，必须再次展示。
-        std::fs::write(dir.join("AGENTS.md"), "").unwrap();
+        // Another unreadable file must still produce a new diagnostic.
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), [0xff]).unwrap();
         let third = warnings(
             run_turn(&home, &dir, id, "chat-advisory-turn-3", "three").await,
             &advisories,
@@ -13981,7 +15329,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert!(
             third
                 .iter()
-                .any(|w| w.contains("AGENTS.md") && w.contains("empty")),
+                .any(|w| w.contains("CLAUDE.md") && w.contains("UTF-8")),
             "a changed instruction state must surface its new advisory: {third:?}"
         );
     }
@@ -14268,6 +15616,178 @@ done
         (format!("http://{address}"), task)
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn independent_mode_only_switches_the_exact_running_chat_and_never_the_terminal() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build, Plan};
+        use tower::ServiceExt;
+
+        let home = ScopedChatHome::new();
+        let _mode_guard = live_api::ScopedApprovalModeForTest::new();
+        let state = chat_test_state(&home);
+        let mut config = Config::with_default_provider("main");
+        config.providers.insert(
+            "main".into(),
+            test_provider("test", "http://127.0.0.1:1/v1".into()),
+        );
+        config.save(&Config::default_path()).unwrap();
+        let start = || async {
+            let mut cfg = live_api::chat_runtime_config(
+                &config,
+                "main",
+                home._dir.path(),
+                state.telemetry.clone(),
+            );
+            cfg.mcp = false;
+            kernel_runtime::start_native_runtime(cfg).await.unwrap().0
+        };
+        let terminal = start().await;
+        let chat = start().await;
+        let terminal_id = terminal.handle.live_view().unwrap().session_id;
+        let chat_id = chat.handle.live_view().unwrap().session_id;
+        let binding = native_live::register_embedded_runtime(
+            terminal_id.clone(),
+            home._dir.path().to_path_buf(),
+            "main".into(),
+            "test".into(),
+            atomcode_kernel::message::SessionSnapshot::new(Vec::new()),
+            Arc::new(terminal.handle.clone()),
+        )
+        .unwrap();
+        let app = Router::new()
+            .route(
+                "/approval_mode",
+                get(live_api::approval_mode_get).post(live_api::approval_mode_set),
+            )
+            .route("/live/mode", post(live_api::live_mode))
+            .with_state(state.clone());
+        let call = |path: &'static str, data: Option<serde_json::Value>| {
+            let app = app.clone();
+            async move {
+                let request = match data {
+                    None => axum::http::Request::get(path).body(axum::body::Body::empty()),
+                    Some(data) => axum::http::Request::post(path)
+                        .header("Content-Type", "application/json")
+                        .body(axum::body::Body::from(data.to_string())),
+                }
+                .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        for session in [None, Some(&terminal_id), Some(&chat_id)] {
+            let receipt = call(
+                "/approval_mode",
+                Some(serde_json::json!({
+                    "independent":true, "session_id":session, "mode":"bypass", "persist":false
+                })),
+            )
+            .await;
+            assert_eq!(receipt["applied_to"], "next_chat", "{receipt}");
+            assert_eq!(receipt["mode"], "bypass");
+            assert_eq!(terminal.handle.mode().await.unwrap(), Build);
+            assert_eq!(chat.handle.mode().await.unwrap(), Build);
+            assert_eq!(live_current_approval_mode(), Build);
+        }
+        let admission = state
+            .active_chats
+            .admit(Some(&chat_id), Some("new-request"))
+            .await
+            .unwrap();
+        let change = |session: &str, request: Option<&str>| {
+            call(
+                "/live/mode",
+                Some(serde_json::json!({
+                    "independent":true, "running":true, "session_id":session, "request_id":request,
+                    "previous_mode":"build", "mode":"bypass"
+                })),
+            )
+        };
+        // An unbound handle cannot acknowledge a live change.
+        assert_eq!(change(&chat_id, Some("new-request")).await["ok"], false);
+        assert!(state
+            .active_chats
+            .mode_changes(&admission.operation_id)
+            .await
+            .borrow()
+            .is_none());
+        assert!(
+            state
+                .active_chats
+                .bind_runtime(&admission.operation_id, &chat_id, chat.handle.clone())
+                .await
+        );
+        for (session, request) in [
+            (&chat_id, None),
+            (&chat_id, Some("old-request")),
+            (&terminal_id, Some("new-request")),
+            (&chat_id, Some(chat_id.as_str())),
+        ] {
+            let receipt = change(session, request).await;
+            assert_eq!(receipt["ok"], false, "{receipt}");
+            assert_eq!(receipt["running_unchanged"][0], *session);
+            assert_eq!(receipt["mode"], "build");
+        }
+        let fan_out = call(
+            "/approval_mode",
+            Some(serde_json::json!({
+                "independent":true, "running_sessions":[chat_id], "mode":"bypass"
+            })),
+        )
+        .await;
+        assert_eq!(fan_out["ok"], true);
+        assert_eq!(fan_out["applied_to"], "next_chat");
+        assert_eq!(chat.handle.mode().await.unwrap(), Build);
+        let receipt = change(&chat_id, Some("new-request")).await;
+        assert_eq!(receipt["applied_to"], "running_chat", "{receipt}");
+        assert_eq!(chat.handle.mode().await.unwrap(), Auto);
+        assert_eq!(terminal.handle.mode().await.unwrap(), Build);
+        assert_eq!(live_current_approval_mode(), Build);
+        state.active_chats.complete(&admission.operation_id).await;
+        assert_eq!(change(&chat_id, Some("new-request")).await["ok"], false);
+
+        // Neither a late request from the previous turn nor a legacy caller
+        // reusing its session id as a stop alias proves ownership of this turn.
+        for request in ["replacement", chat_id.as_str()] {
+            let replacement = state
+                .active_chats
+                .admit(Some(&chat_id), Some(request))
+                .await
+                .unwrap();
+            assert!(
+                state
+                    .active_chats
+                    .bind_runtime(&replacement.operation_id, &chat_id, chat.handle.clone())
+                    .await
+            );
+            assert_eq!(change(&chat_id, Some("new-request")).await["ok"], false);
+            assert_eq!(change(&chat_id, Some(&chat_id)).await["ok"], false);
+            state.active_chats.complete(&replacement.operation_id).await;
+        }
+
+        let synced = call(
+            "/approval_mode",
+            Some(serde_json::json!({
+                "session_id":terminal_id, "mode":"plan"
+            })),
+        )
+        .await;
+        assert_eq!(synced["applied_to"], "live", "{synced}");
+        assert_eq!(terminal.handle.mode().await.unwrap(), Plan);
+        assert_eq!(chat.handle.mode().await.unwrap(), Auto);
+        assert_eq!(
+            call("/approval_mode?independent=true", None).await["mode"],
+            "build"
+        );
+        native_live::unregister_embedded_runtime(&binding).unwrap();
+        terminal.handle.shutdown().await.unwrap();
+        chat.handle.shutdown().await.unwrap();
+    }
+
     /// Runs a turn of three removals, switching its mode when it first asks (and,
     /// with `at_start`, before its runtime exists). Returns what the client saw:
     /// requests, resolutions, results.
@@ -14551,17 +16071,28 @@ done
     fn message_info_user_text_with_vl_marker_renders_missing_image_placeholder() {
         use atomcode_kernel::message::Message;
 
-        let msg = Message::user(
-            "识别图片内容\n\n[图片内容（由 AtomGit-Qwen-Qwen3-VL-8B-Instruct 识别）]\n这是一张图片",
-        );
+        use atomcode_i18n::product::{t_with, Locale};
 
-        let info = MessageInfo::from_kernel(&msg);
-
-        assert_eq!(info.content, "识别图片内容");
-        assert!(matches!(
-            info.images.as_deref(),
-            Some([ImageData { missing: true, .. }])
-        ));
+        for locale in [Locale::En, Locale::ZhCn] {
+            for marker in [
+                t_with(
+                    locale,
+                    Msg::VisionRecognised {
+                        model: "Qwen3-VL",
+                        text: "a cat",
+                    },
+                ),
+                t_with(locale, Msg::VisionFailed),
+            ] {
+                let msg = Message::user(format!("识别图片内容\n\n{marker}"));
+                let info = MessageInfo::from_kernel(&msg);
+                assert_eq!(info.content, "识别图片内容", "{marker}");
+                assert!(matches!(
+                    info.images.as_deref(),
+                    Some([ImageData { missing: true, .. }])
+                ));
+            }
+        }
     }
 
     #[test]
@@ -14653,6 +16184,56 @@ done
             close_events.as_slice(),
             [ChatEvent::ArtifactEnd { .. }]
         ));
+    }
+
+    /// Text and code as a client puts them back together, however it was cut.
+    fn detected(chunks: &[&str]) -> String {
+        let mut detector = ArtifactDetector::new();
+        let mut events: Vec<_> = chunks.iter().flat_map(|c| detector.process(c)).collect();
+        events.extend(detector.flush());
+        events.extend(detector.finish());
+        events
+            .into_iter()
+            .map(|event| match event {
+                ChatEvent::TextDelta { content } | ChatEvent::ArtifactContent { content, .. } => {
+                    content
+                }
+                ChatEvent::ArtifactStart { language, .. } => {
+                    format!("<{}>", language.unwrap_or_default())
+                }
+                ChatEvent::ArtifactEnd { .. } => "</>".into(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn artifact_detector_reads_a_fence_the_model_split_anywhere() {
+        let whole = "前文 `x`\n```python\nprint(1)\n```\n后文";
+        let expected = "前文 `x`\n<python>print(1)\n</>后文";
+        assert_eq!(detected(&[whole]), expected);
+        for (cut, _) in whole.char_indices() {
+            let (head, tail) = whole.split_at(cut);
+            assert_eq!(detected(&[head, tail]), expected, "cut at {cut}");
+        }
+        let single: Vec<String> = whole.chars().map(String::from).collect();
+        let single: Vec<&str> = single.iter().map(String::as_str).collect();
+        assert_eq!(detected(&single), expected);
+    }
+
+    #[test]
+    fn artifact_detector_keeps_backticks_inside_a_line_as_text() {
+        assert_eq!(detected(&["use ", "```", " here"]), "use ``` here");
+        assert_eq!(detected(&["`", "code", "` ends"]), "`code` ends");
+        assert_eq!(detected(&["  ", "indented"]), "  indented");
+    }
+
+    #[test]
+    fn a_finished_turn_reports_its_number_in_the_session() {
+        let mut snapshot = atomcode_kernel::message::SessionSnapshot::new(Vec::new());
+        assert_eq!(session_turn_id(&snapshot, 7), 7);
+        snapshot.turn_counter = 3;
+        assert_eq!(session_turn_id(&snapshot, 1), 3);
     }
 
     #[test]
@@ -14797,7 +16378,7 @@ done
                 auth_token::require_webui_token,
             ))
             .route_layer(axum::middleware::from_fn_with_state(
-                RelayGuard::for_server(state),
+                OriginGuard::for_server(state),
                 same_origin_guard,
             ));
         let request = |origin: &str, bearer: Option<&str>| {
@@ -14882,6 +16463,51 @@ done
         );
     }
 
+    /// A page whose own name was made to resolve to this machine is same-origin to
+    /// the browser. Where no token is asked for, its `Host` gives it away.
+    #[tokio::test]
+    async fn a_server_without_a_token_answers_only_to_this_machine_s_names() {
+        use tower::ServiceExt as _;
+
+        let app = |loopback_only| {
+            Router::new()
+                .route("/write", post(|| async { "ok" }).get(|| async { "ok" }))
+                .layer(axum::middleware::from_fn_with_state(
+                    OriginGuard {
+                        relay: None,
+                        loopback_only,
+                    },
+                    same_origin_guard,
+                ))
+        };
+        let status = |loopback_only, method, host: &'static str| async move {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("/write")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, format!("http://{host}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app(loopback_only).oneshot(request).await.unwrap().status()
+        };
+        for method in ["GET", "POST"] {
+            for host in ["127.0.0.1:13458", "localhost:13458", "[::1]:13458"] {
+                assert_eq!(status(true, method, host).await, StatusCode::OK, "{host}");
+            }
+            for host in ["evil.example:13458", "127.0.0.1.evil.example:13458", ""] {
+                assert_eq!(
+                    status(true, method, host).await,
+                    StatusCode::FORBIDDEN,
+                    "{host}"
+                );
+            }
+            assert_eq!(
+                status(false, method, "dev.example:13458").await,
+                StatusCode::OK
+            );
+        }
+    }
+
     #[tokio::test]
     async fn same_origin_guard_refuses_a_foreign_origin() {
         use tower::ServiceExt as _;
@@ -14892,7 +16518,7 @@ done
         let app = Router::new()
             .route("/write", axum::routing::get(ok).post(ok))
             .layer(axum::middleware::from_fn_with_state(
-                None::<RelayGuard>,
+                OriginGuard::default(),
                 same_origin_guard,
             ));
         let request = |method: &'static str, origin: Option<&'static str>, host: &'static str| {
@@ -15076,6 +16702,7 @@ done
                 source_seq: None,
                 turn_id: None,
                 task_spec_pinned: false,
+                reasoning: None,
                 role: role.into(),
                 content: String::new(),
                 synthetic: false,
@@ -15179,7 +16806,10 @@ done
         // the fix (`--port`), and how to tell whether the daemon actually started.
         let busy = std::io::Error::new(std::io::ErrorKind::AddrInUse, "address already in use");
         let m = daemon_bind_failure_message("127.0.0.1:13456", 13456, &busy);
-        assert!(m.contains("被占用"), "must say the port is occupied: {m}");
+        assert!(
+            m.contains("already in use, so"),
+            "must say the port is occupied: {m}"
+        );
         assert!(m.contains("--port"), "must suggest --port: {m}");
         assert!(m.contains("13456"), "must name the conflicting port: {m}");
         assert!(
@@ -15245,7 +16875,7 @@ done
             .await
             .unwrap_err();
             assert_eq!(attempts, expected);
-            assert!(bind_failure_hint(&error, true).contains("Windows 保留"));
+            assert!(bind_failure_hint(&error, true).contains("reserved by Windows"));
             assert!(format!("{error:#}").contains("10013"));
         }
     }
@@ -15333,7 +16963,7 @@ done
         for code in [10013, 10048] {
             let error = anyhow::Error::from(std::io::Error::from_raw_os_error(code));
             let hint = bind_failure_hint(&error, true);
-            assert!(hint.contains("Windows 保留"));
+            assert!(hint.contains("reserved by Windows"));
             assert!(hint.contains("`/webui --port 20000`"));
             assert!(hint.contains("`atomcode webui --port 20000`"));
         }

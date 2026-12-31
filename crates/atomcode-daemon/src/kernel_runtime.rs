@@ -4,6 +4,7 @@ use atomcode_coding::config::CodingAgentConfig;
 use atomcode_coding::parts::SessionMode;
 use atomcode_coding::runtime::CodingRuntimeEvent;
 use atomcode_coding::CodingRuntimeConfig;
+use atomcode_config::i18n::{t, Msg};
 use tokio::sync::{mpsc, watch};
 
 struct DaemonVlImagePreprocessor {
@@ -103,6 +104,26 @@ pub async fn start_native_runtime_with_session(
         atomcode_coding::ProviderBootstrap::Required,
         None,
         None,
+        None,
+    )
+    .await
+}
+
+/// [`start_native_runtime_with_session`] for one message of a session: `grants` are the
+/// "always allow" answers that outlive this runtime.
+pub(crate) async fn start_chat_runtime(
+    cfg: CodingRuntimeConfig,
+    session: SessionMode,
+    grants: atomcode_coding::SessionGrants,
+) -> Result<(atomcode_coding::CodingRuntime, CodingAgentConfig), atomcode_coding::RuntimeStartError>
+{
+    start_native_runtime_with_session_bootstrap(
+        cfg,
+        session,
+        atomcode_coding::ProviderBootstrap::Required,
+        None,
+        None,
+        Some(grants),
     )
     .await
 }
@@ -118,6 +139,7 @@ pub(crate) async fn start_fork_runtime(
         atomcode_coding::ProviderBootstrap::Required,
         None,
         Some(lease),
+        None,
     )
     .await
 }
@@ -128,6 +150,7 @@ async fn start_native_runtime_with_session_bootstrap(
     bootstrap: atomcode_coding::ProviderBootstrap,
     image_preprocessor: Option<std::sync::Arc<dyn atomcode_coding::ImagePreprocessor>>,
     fork_lease: Option<atomcode_capabilities::session::SessionLease>,
+    grants: Option<atomcode_coding::SessionGrants>,
 ) -> Result<(atomcode_coding::CodingRuntime, CodingAgentConfig), atomcode_coding::RuntimeStartError>
 {
     let image_preprocessor = daemon_image_preprocessor(&cfg, image_preprocessor);
@@ -145,7 +168,7 @@ async fn start_native_runtime_with_session_bootstrap(
             .map_err(|error| {
                 atomcode_coding::RuntimeStartError::Prepare(std::io::Error::from(error))
             })?;
-            crate::legacy_convert::converge_session(&manager, &lease).map_err(|error| {
+            crate::legacy_convert::ensure_native(&manager, &lease).map_err(|error| {
                 atomcode_coding::RuntimeStartError::Prepare(std::io::Error::other(error))
             })?;
             (SessionMode::Resume(id), Some(lease))
@@ -185,7 +208,7 @@ async fn start_native_runtime_with_session_bootstrap(
                 meta.message_count = u32::try_from(snapshot.messages.len()).map_err(|_| {
                     atomcode_coding::RuntimeStartError::Prepare(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        "external snapshot has too many messages",
+                        t(Msg::WebExternalSnapshotTooManyMessages),
                     ))
                 })?;
                 manager
@@ -217,6 +240,7 @@ async fn start_native_runtime_with_session_bootstrap(
     prepare.tools = true;
     prepare.skill_dirs = None;
     prepare.plugin_skill_dirs = crate::gather_plugin_skill_dirs_for(&cfg.working_dir);
+    prepare.grants = grants;
     prepare.rate_limit_source = Some(crate::coding_plan_rate_limit_source());
     prepare.front_end = None;
     let start = atomcode_coding::CodingRuntimeStart {
@@ -299,6 +323,7 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
             bootstrap,
             image_preprocessor,
             None,
+            None,
         )
         .await;
         let (runtime, _) = match runtime {
@@ -330,7 +355,10 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
                         &mut output_sequence,
                         0,
                         CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Error {
-                            message: format!("runtime unavailable: {message}"),
+                            message: t(Msg::WebRuntimeUnavailable {
+                                message: &message.to_string(),
+                            })
+                            .into_owned(),
                             http_status: None,
                             code: None,
                             retryable: None,
@@ -357,9 +385,12 @@ pub fn spawn_native_runtime_for_session_deferred_with_preprocessor(
                         break;
                     };
                     let event = match control {
-                        atomcode_coding::DriverCommand::UndoToPrompt(nth) => Some(
-                            CodingRuntimeEvent::UndoFinished(handle.undo_to_prompt(nth).await),
-                        ),
+                        // One that went through is said by the runtime itself.
+                        atomcode_coding::DriverCommand::UndoToPrompt(nth) => handle
+                            .undo_to_prompt(nth)
+                            .await
+                            .err()
+                            .map(|error| CodingRuntimeEvent::UndoFinished(Err(error))),
                         atomcode_coding::DriverCommand::RefreshContextStats => Some(
                             CodingRuntimeEvent::ContextStatsRefreshed(handle.context_stats().await),
                         ),

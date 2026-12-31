@@ -4,6 +4,7 @@ pub mod prompt_sections;
 pub mod provider;
 pub mod provider_preset;
 
+use crate::i18n::{t, Msg};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -106,9 +107,23 @@ pub struct CodingConfig {
     /// waited a minute or more is not counted either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_stop_rounds: Option<u32>,
+    /// What happens to a `bash` command still running at its timeout.
+    pub bash_timeout_action: BashTimeoutAction,
     /// Automatic retries after a reasoning-only response ends with a stop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_reasoning_continuations: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BashTimeoutAction {
+    /// Stop it and report the timeout.
+    Kill,
+    /// Keep it as a background job, where the host reports a job's completion to
+    /// the model; elsewhere (`-p`, one-shot requests) it is stopped all the same.
+    /// Default: stopping made models run the same command again from the start.
+    #[default]
+    Background,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +251,9 @@ pub struct SearchToolConfig {
     pub timeout_secs: u64,
     /// Clamped to 1..=1,000,000 visited entries at mounting.
     pub max_entries: usize,
+    /// Files Grep reads at once, clamped to 1..=8 at mounting; 1 reads them one
+    /// after another.
+    pub threads: usize,
 }
 impl Default for SearchToolConfig {
     fn default() -> Self {
@@ -245,6 +263,7 @@ impl Default for SearchToolConfig {
             follow_symlinks: false,
             timeout_secs: 30,
             max_entries: 100_000,
+            threads: 8,
         }
     }
 }
@@ -258,35 +277,47 @@ impl SearchToolConfig {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.clone()),
-            Err(e) => anyhow::bail!("cannot read project search config {}: {e}", path.display()),
+            Err(e) => anyhow::bail!(t(Msg::ConfigCannotReadProjectSearchConfig {
+                path: &path.display().to_string(),
+                error: &e.to_string()
+            })),
         };
         let mut text = String::new();
         file.take(64 * 1024 + 1)
             .read_to_string(&mut text)
-            .map_err(|_| anyhow::anyhow!("cannot read project search config {}", path.display()))?;
+            .map_err(|_| {
+                anyhow::anyhow!(t(Msg::ConfigCannotReadProjectSearchConfig2 {
+                    path: &path.display().to_string()
+                }))
+            })?;
         if text.len() > 64 * 1024 {
-            anyhow::bail!("project search config is too large: {}", path.display());
+            anyhow::bail!(t(Msg::ConfigProjectSearchConfigTooLarge {
+                path: &path.display().to_string()
+            }));
         }
         let overrides: toml::Value = toml::from_str(&text).map_err(|e: toml::de::Error| {
-            anyhow::anyhow!(
-                "invalid project search config {}: {}",
-                path.display(),
-                e.message()
-            )
+            anyhow::anyhow!(t(Msg::ConfigInvalidProjectSearchConfig {
+                path: &path.display().to_string(),
+                message: &e.message().to_string()
+            }))
         })?;
         let mut merged = serde_json::to_value(self)?;
         let fields = merged.as_object_mut().expect("search options are a table");
         for (key, value) in overrides
             .as_table()
-            .ok_or_else(|| anyhow::anyhow!("project search config must be a table"))?
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigProjectSearchConfigTable)))?
         {
             if !fields.contains_key(key) {
-                anyhow::bail!("unknown project search setting: {key}");
+                anyhow::bail!(t(Msg::ConfigUnknownProjectSearchSetting {
+                    key: &key.to_string()
+                }));
             }
             fields.insert(key.clone(), serde_json::to_value(value)?);
         }
         serde_json::from_value(merged).map_err(|_| {
-            anyhow::anyhow!("invalid project search setting type in {}", path.display())
+            anyhow::anyhow!(t(Msg::ConfigInvalidProjectSearchSettingType {
+                path: &path.display().to_string()
+            }))
         })
     }
 }
@@ -402,7 +433,8 @@ pub struct PermissionsConfig {
     /// Inherit permits schedule mutations without a click only in live Auto mode.
     #[serde(default, skip_serializing_if = "AutomationApproval::is_always")]
     pub automation_approval: AutomationApproval,
-    /// Startup mode; temporary mode changes never write this value back.
+    /// Startup mode; terminal mode changes stay temporary, while an explicit
+    /// WebUI selection of a non-Auto mode is saved here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<DefaultExecutionMode>,
     /// Calls matching any of these run WITHOUT an approval prompt.
@@ -431,6 +463,7 @@ impl Default for CodingConfig {
             max_rounds: 0,
             shell_guard_policy: ShellGuardPolicy::Prompt,
             repeat_stop_rounds: None,
+            bash_timeout_action: BashTimeoutAction::Background,
             max_reasoning_continuations: None,
         }
     }
@@ -534,6 +567,9 @@ pub struct ExternalSubagentConfig {
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Default reasoning effort for Codex or Claude Code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// `"read-only"` (default) / `"accept-edits"` / `"auto"` / `"bypass"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
@@ -635,12 +671,21 @@ pub struct CompactionConfig {
     /// so, or act on it, before that request goes out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_policy: Option<String>,
+    /// Model selection id that writes the compaction summaries, so the drain
+    /// bill lands on a cheap account instead of the conversation's paid one.
+    /// Omission keeps the conversation model exactly as before this setting
+    /// existed. ADR 0015: a summary model
+    /// must not be *too* cheap — a bad title is only ugly, a bad summary makes
+    /// the main conversation carry wrong memory from then on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_model: Option<String>,
 }
 impl CompactionConfig {
     fn is_default(&self) -> bool {
         self.token_limit.is_none()
             && self.stub_recent_budget.is_none()
             && self.resume_policy.is_none()
+            && self.summary_model.is_none()
     }
 }
 
@@ -1029,12 +1074,18 @@ pub struct UiConfig {
     /// events too, so a wheel cannot be confused with input-history arrows.
     /// Explicit PuTTY/browser terminals prefer native selection at startup;
     /// ATOMCODE_MOUSE=1 opts in there when enabled here. Ctrl+G toggles it live.
-    /// A confirmed tmux mouse=off disables capture until this process restarts.
+    /// In a tmux with `mouse off` it is taken while AtomCode's pane is the only
+    /// one showing, and left to the terminal beside other panes.
     #[serde(default = "default_mouse")]
     pub mouse: bool,
     /// Conversation scrollbar visibility in the full-screen UI; read at startup.
     #[serde(default)]
     pub scrollbar: ScrollbarMode,
+    /// One tick per prompt at the conversation's right edge: a click jumps to
+    /// it, the pointer over it previews the turn. Only where the terminal
+    /// reports the mouse and `scrollbar` is `hidden`; read at startup.
+    #[serde(default = "default_true")]
+    pub turn_rail: bool,
     /// Auto-copy a rendered code block's raw source to the clipboard when the
     /// AI finishes emitting it. OFF by default — it silently overwrote the
     /// user's clipboard on every code-block reply (issue #699 feedback). Env
@@ -1179,6 +1230,7 @@ impl Default for UiConfig {
             screen: Screen::default(),
             mouse: default_mouse(),
             scrollbar: ScrollbarMode::default(),
+            turn_rail: true,
             auto_copy_code_blocks: default_auto_copy_code_blocks(),
             ai_session_naming: default_ai_session_naming(),
             terminal_status_glyph: default_terminal_status_glyph(),
@@ -1432,48 +1484,82 @@ impl Config {
         let mut diags = Vec::new();
         for (id, account) in &self.provider_accounts {
             if account.provider.trim().is_empty() {
-                diags.push(format!("provider account `{id}` is missing `provider`"));
+                diags.push(
+                    t(Msg::ConfigProviderAccountMissingProvider {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
                 continue;
             }
             // A preset (or the custom-compatible fallback) without a built-in
             // base URL needs one supplied on the account.
             let preset = provider_preset::preset_or_compatible(&account.provider);
             if preset.default_base_url.is_none() && account.base_url.is_none() {
-                diags.push(format!(
-                    "provider account `{id}` uses `{}`, which has no default endpoint; set `base_url`",
-                    account.provider
-                ));
+                diags.push(
+                    t(Msg::ConfigProviderAccountUsesWhichDefaultEndpoint {
+                        id: &id.to_string(),
+                        provider: &account.provider.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         for (id, model) in &self.models {
             if model.model.trim().is_empty() {
-                diags.push(format!("model `{id}` is missing `model`"));
+                diags.push(
+                    t(Msg::ConfigModelMissingModel {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
             if model.account.trim().is_empty() {
-                diags.push(format!("model `{id}` is missing `account`"));
+                diags.push(
+                    t(Msg::ConfigModelMissingAccount {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             } else if !self.provider_accounts.contains_key(&model.account)
                 // A model may reference a legacy provider (which projects to a
                 // synthetic account of the same id) — that resolves, so accept it.
                 && !self.providers.contains_key(&model.account)
             {
-                diags.push(format!(
-                    "model `{id}` references unknown account `{}`",
-                    model.account
-                ));
+                diags.push(
+                    t(Msg::ConfigModelReferencesUnknownAccount {
+                        id: &id.to_string(),
+                        account: &model.account.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
             if model.context_window == 0 {
-                diags.push(format!("model `{id}` has context_window = 0"));
+                diags.push(
+                    t(Msg::ConfigModelContextWindow {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
             diags.extend(model.effective_window_problem(id));
             if model.max_tokens == Some(0) {
-                diags.push(format!("model `{id}` has max_tokens = 0"));
+                diags.push(
+                    t(Msg::ConfigModelMaxTokens {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         if let Some(sel) = &self.default_model {
             if !self.models.contains_key(sel) {
-                diags.push(format!(
-                    "default_model `{sel}` does not match any model profile"
-                ));
+                diags.push(
+                    t(Msg::ConfigDefaultModelMatchAnyModelProfile {
+                        sel: &sel.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         diags
@@ -1627,16 +1713,22 @@ impl Config {
         let mut diags = Vec::new();
         for id in self.provider_accounts.keys() {
             if self.providers.contains_key(id) {
-                diags.push(format!(
-                    "provider account `{id}` collides with a legacy provider of the same name; the new-schema account wins"
-                ));
+                diags.push(
+                    t(Msg::ConfigProviderAccountCollidesLegacyProviderSame {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         for id in self.models.keys() {
             if self.providers.contains_key(id) {
-                diags.push(format!(
-                    "model `{id}` collides with a legacy provider of the same name; the new-schema model wins"
-                ));
+                diags.push(
+                    t(Msg::ConfigModelCollidesLegacyProviderSameName {
+                        id: &id.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         diags
@@ -1658,14 +1750,15 @@ impl Config {
     /// mutation; the caller persists it through `ConfigStore` CAS. Errors if the
     /// provider is unknown or the target ids already exist in the new schema.
     pub fn upgrade_legacy_provider(&mut self, name: &str) -> Result<()> {
-        let provider = self
-            .providers
-            .get(name)
-            .ok_or_else(|| anyhow::anyhow!("legacy provider `{name}` not found"))?;
+        let provider = self.providers.get(name).ok_or_else(|| {
+            anyhow::anyhow!(t(Msg::ConfigLegacyProviderNotFound {
+                name: &name.to_string()
+            }))
+        })?;
         if self.provider_accounts.contains_key(name) || self.models.contains_key(name) {
-            anyhow::bail!(
-                "cannot upgrade `{name}`: a new-schema account or model already uses that id"
-            );
+            anyhow::bail!(t(Msg::ConfigUpgradeNewSchemaAccountModelAlready {
+                name: &name.to_string()
+            }));
         }
         let account = project_legacy_account(provider);
         let model = project_legacy_model(name, provider);
@@ -1723,19 +1816,19 @@ impl Config {
         let selection_id = selection
             .map(str::to_string)
             .or_else(|| self.effective_model_selection())
-            .ok_or_else(|| {
-                anyhow::anyhow!("no model selected (set `default_model` or `default_provider`)")
-            })?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigModelSelectedSetDefaultModelDefault)))?;
         let models = self.logical_models();
-        let model = models
-            .get(&selection_id)
-            .ok_or_else(|| anyhow::anyhow!("model `{selection_id}` not found"))?;
+        let model = models.get(&selection_id).ok_or_else(|| {
+            anyhow::anyhow!(t(Msg::ConfigModelNotFound {
+                selection_id: &selection_id.to_string()
+            }))
+        })?;
         let accounts = self.logical_accounts();
         let account = accounts.get(&model.account).ok_or_else(|| {
-            anyhow::anyhow!(
-                "model `{selection_id}` references unknown account `{}`",
-                model.account
-            )
+            anyhow::anyhow!(t(Msg::ConfigModelReferencesUnknownAccount2 {
+                selection_id: &selection_id.to_string(),
+                account: &model.account.to_string()
+            }))
         })?;
         let preset = provider_preset::preset_or_compatible(&account.provider);
         let base_url = account
@@ -1902,11 +1995,9 @@ pub struct MissingBoundApiKey(String);
 
 impl std::fmt::Display for MissingBoundApiKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "account `{}` has no value for its configured API key",
-            self.0
-        )
+        f.write_str(&crate::i18n::t(
+            crate::i18n::Msg::ConfigAccountHasNoApiKeyValue { id: &self.0 },
+        ))
     }
 }
 
@@ -2936,7 +3027,9 @@ fn render_hooks_json_section() -> String {
     out.push_str(
         "# Events (PascalCase or snake_case): PreToolUse, PostToolUse, PostToolUseFailure,\n",
     );
-    out.push_str("#   SessionStart, SessionEnd, UserPromptSubmit, Stop, StopFailure\n");
+    out.push_str(
+        "#   PermissionRequest, SessionStart, SessionEnd, UserPromptSubmit, Stop, StopFailure\n",
+    );
     out.push_str("# matcher: tool names, `|`-separated, `*` as a wildcard (e.g. \"Edit|Write\", \"mcp__github__*\")\n");
     out.push_str(
         "# Input: a JSON object on stdin — hook_event_name, session_id, cwd, and tool_name /\n",
@@ -2946,6 +3039,32 @@ fn render_hooks_json_section() -> String {
     out.push_str("#   or Claude Code's {\"hookSpecificOutput\":{\"permissionDecision\":\"allow|deny|ask\"}};\n");
     out.push_str("#   exiting with code 2 and a reason also blocks\n");
     out
+}
+
+/// One line for each key of a `[lsp.servers.<ext>]` table nothing reads.
+fn lsp_option_warnings(document: &toml::Value) -> Vec<String> {
+    let servers = document
+        .get("lsp")
+        .and_then(|lsp| lsp.get("servers"))
+        .and_then(toml::Value::as_table);
+    let mut warnings = Vec::new();
+    for (extension, server) in servers.into_iter().flatten() {
+        // A server that is no table fails the load of the whole file.
+        let Some(server) = server.as_table() else {
+            continue;
+        };
+        for (key, meant) in crate::lsp_registry::LspServerConfig::unknown_keys(server) {
+            warnings.push(
+                t(Msg::ConfigUnknownLspServerOption {
+                    extension,
+                    key: &key,
+                    meant: meant.as_deref(),
+                })
+                .into_owned(),
+            );
+        }
+    }
+    warnings
 }
 
 impl Config {
@@ -2970,8 +3089,12 @@ impl Config {
     /// Use this at persistence and seed-import boundaries where accepting a
     /// partially valid document would incorrectly bless malformed input.
     pub fn load_strict(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config: {}", path.display()))?;
+        let content = std::fs::read_to_string(path).with_context(|| {
+            t(Msg::ConfigFailedReadConfig {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
         Self::parse_disk_content(&content, path)
     }
 
@@ -2985,15 +3108,35 @@ impl Config {
         // legacy tables; keep startup readable when the file is read-only.
         let _ = crate::store::ConfigStore::new(path).remove_legacy_pricing();
         let _ = crate::store::ConfigStore::new(path).migrate_web_search_default();
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config: {}", path.display()))?;
+        let content = std::fs::read_to_string(path).with_context(|| {
+            t(Msg::ConfigFailedReadConfig {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
         Self::parse_disk_content_tolerant(&content, path)
+    }
+
+    /// What `[lsp.servers.*]` of the file at `path` says that nothing reads, as
+    /// [`Self::load_with_diagnostics`] tells it. Only reads: nothing when the
+    /// file cannot be, which the load itself reports.
+    pub fn lsp_option_warnings(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| toml::from_str(&content).ok())
+            .map(|document| lsp_option_warnings(&document))
+            .unwrap_or_default()
     }
 
     pub(crate) fn parse_disk_content(content: &str, path: &Path) -> Result<Self> {
         let mut config: Config = toml::from_str(content)
             .map_err(|e: toml::de::Error| anyhow::anyhow!("{}", e.message()))
-            .with_context(|| format!("Failed to parse config: {}", path.display()))?;
+            .with_context(|| {
+                t(Msg::ConfigFailedParseConfig {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?;
         migrate_legacy_lsp_default(&mut config);
         migrate_legacy_coding_round_default(&mut config);
         config.web_search.migrate_auto_default();
@@ -3007,7 +3150,12 @@ impl Config {
     ) -> Result<(Self, Vec<String>)> {
         let mut document: toml::Value = toml::from_str(content)
             .map_err(|e: toml::de::Error| anyhow::anyhow!("{}", e.message()))
-            .with_context(|| format!("Failed to parse config: {}", path.display()))?;
+            .with_context(|| {
+                t(Msg::ConfigFailedParseConfig {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?;
         let mut warnings = Vec::new();
         let mut quarantined: std::collections::BTreeMap<String, toml::Value> =
             std::collections::BTreeMap::new();
@@ -3025,15 +3173,26 @@ impl Config {
                 // be quarantined verbatim on the error path.
                 if let Err(error) = value.clone().try_into::<ProviderConfig>() {
                     providers.remove(&name);
-                    warnings.push(format!("[providers.{name}] was ignored: {error}"));
+                    warnings.push(
+                        t(Msg::ConfigProvidersIgnored {
+                            name: &name.to_string(),
+                            error: &error.to_string(),
+                        })
+                        .into_owned(),
+                    );
                     quarantined.insert(name, value);
                 }
             }
         }
 
-        let mut config: Config = document
-            .try_into()
-            .with_context(|| format!("Failed to parse config: {}", path.display()))?;
+        warnings.extend(lsp_option_warnings(&document));
+
+        let mut config: Config = document.try_into().with_context(|| {
+            t(Msg::ConfigFailedParseConfig {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
         config.quarantined_providers = quarantined;
         migrate_legacy_lsp_default(&mut config);
         migrate_legacy_coding_round_default(&mut config);
@@ -3046,13 +3205,20 @@ impl Config {
             let unavailable = config.default_provider.clone();
             if let Some(fallback) = config.providers.keys().min().cloned() {
                 config.default_provider = fallback.clone();
-                warnings.push(format!(
-                    "default_provider \"{unavailable}\" was unavailable; using \"{fallback}\""
-                ));
+                warnings.push(
+                    t(Msg::ConfigDefaultProviderUnavailableUsing {
+                        unavailable: &unavailable.to_string(),
+                        fallback: &fallback.to_string(),
+                    })
+                    .into_owned(),
+                );
             } else {
-                warnings.push(format!(
-                    "default_provider \"{unavailable}\" was unavailable; no valid providers remain"
-                ));
+                warnings.push(
+                    t(Msg::ConfigDefaultProviderUnavailableValidProvidersRemain {
+                        unavailable: &unavailable.to_string(),
+                    })
+                    .into_owned(),
+                );
             }
         }
         Ok((config, warnings))
@@ -3129,9 +3295,9 @@ impl Config {
         let name = selection
             .filter(|s| self.selection_exists(s))
             .or_else(first_catalog)
-            .ok_or_else(|| anyhow::anyhow!("No providers configured — run /login or /provider"))?;
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigProvidersConfiguredRunLoginProvider)))?;
         self.provider_config_for_selection(&name)
-            .ok_or_else(|| anyhow::anyhow!("No providers configured — run /login or /provider"))
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ConfigProvidersConfiguredRunLoginProvider)))
     }
 
     /// Resolve the atomcode config dir. Pure function for testability —
@@ -3198,10 +3364,12 @@ impl Config {
             return SeedOutcome::Invalid("seed config has no default_provider set".to_string());
         }
         if !seed.providers.contains_key(&seed.default_provider) {
-            return SeedOutcome::Invalid(format!(
-                "seed config default_provider \"{}\" does not match any [providers.*] entry",
-                seed.default_provider
-            ));
+            return SeedOutcome::Invalid(
+                t(Msg::ConfigSeedConfigDefaultProviderMatchAny {
+                    default_provider: &seed.default_provider.to_string(),
+                })
+                .into_owned(),
+            );
         }
         if let Some(parent) = config_path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
@@ -3273,6 +3441,7 @@ name = "codex-primary"
 kind = "codex"
 permission = "accept-edits"
 model = "gpt-5-codex"
+reasoning_effort = "high"
 
 [[subagent.external]]
 name = "claude-review"
@@ -3288,8 +3457,10 @@ kind = "claude-code"
         assert!(!a.allow_dangerous, "defaults to fail-closed");
         assert!(a.enabled, "defaults enabled");
         assert!(a.timeout_secs.is_none());
+        assert_eq!(a.reasoning_effort.as_deref(), Some("high"));
         let b = &cfg.subagent.external[1];
         assert_eq!(b.kind, "claude-code");
+        assert!(b.reasoning_effort.is_none());
         assert_eq!(
             b.permission, None,
             "absent permission stays None (→ read-only downstream)"
@@ -3690,6 +3861,47 @@ kind = "claude-code"
         let outcome = Config::seed_user_config(&target, Some(&seed));
         assert!(matches!(outcome, SeedOutcome::Invalid(_)));
         assert!(!target.exists(), "a bad seed must not create a config");
+    }
+
+    /// Issue #1942: a misspelled server option used to be dropped in silence.
+    /// It is told and the rest still counts: refusing the file over it would
+    /// cost the person every other setting.
+    #[test]
+    fn a_misspelled_lsp_server_option_is_told_and_costs_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let load = |servers: &str| {
+            std::fs::write(&path, format!("default_model = \"kept\"\n{servers}")).unwrap();
+            let (config, warnings) = Config::load_with_diagnostics(&path).unwrap();
+            assert_eq!(config.default_model.as_deref(), Some("kept"));
+            (config, warnings)
+        };
+
+        let (config, warnings) = load(
+            "[lsp.servers.rs]\ncommand = \"rust-analyzer\"\nretry_atempts = 31337\n\
+             retry_interval_ms = 10\n",
+        );
+        let options = &config.lsp.servers["rs"].options;
+        assert_eq!(options.retry_attempts, None);
+        assert_eq!(options.retry_interval_ms, Some(10));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        for part in ["lsp.servers.rs", "retry_atempts", "retry_attempts"] {
+            assert!(warnings[0].contains(part), "{part}: {warnings:?}");
+        }
+        assert!(!warnings[0].contains("31337"), "no value: {warnings:?}");
+
+        // Spelled right, and what goes to the language server as it is.
+        let (config, warnings) = load(
+            "[lsp.servers.rs]\ncommand = \"rust-analyzer\"\nretry_attempts = 3\n\
+             [lsp.servers.rs.settings]\nretry_atempts = 1\n\
+             [lsp.servers.rs.init_options.cargo]\nfeaturez = \"all\"\n",
+        );
+        assert_eq!(
+            config.lsp.servers["rs"].options.retry_attempts,
+            Some(3),
+            "{warnings:?}"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -6124,12 +6336,10 @@ impl QualityConfig {
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.gates.is_empty() {
-            return Err(
-                "Quality has no configured gates. Configure [[quality.gates]] first.".into(),
-            );
+            return Err(t(Msg::ConfigQualityConfiguredGatesConfigureQualityGates).into());
         }
         if self.gates.len() > 16 {
-            return Err("Quality supports at most 16 gates.".into());
+            return Err(t(Msg::ConfigQualitySupportsMostGates).into());
         }
         let mut names = std::collections::HashSet::new();
         for gate in &self.gates {
@@ -6137,12 +6347,10 @@ impl QualityConfig {
                 || gate.command.trim().is_empty()
                 || !names.insert(&gate.name)
             {
-                return Err(
-                    "Quality gates need unique nonempty names and nonempty commands.".into(),
-                );
+                return Err(t(Msg::ConfigQualityGatesNeedUniqueNonemptyNames).into());
             }
             if !(1..=300).contains(&gate.timeout_secs) {
-                return Err("Quality timeout_secs must be between 1 and 300.".into());
+                return Err(t(Msg::ConfigQualityTimeoutSecsBetween).into());
             }
         }
         Ok(())

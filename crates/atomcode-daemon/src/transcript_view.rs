@@ -16,6 +16,9 @@ pub(super) struct TranscriptTurn {
     user_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_images: Option<Vec<crate::ImageData>>,
+    /// How the turn's last reply opens; the record holds everything it said, joined.
+    #[serde(skip)]
+    last_reply: Option<String>,
 }
 #[derive(Serialize)]
 struct Step {
@@ -62,6 +65,7 @@ pub(super) fn load(
                     steps: None,
                     user_truncated: false,
                     user_images: shown.images,
+                    last_reply: None,
                 }
             })
             .collect());
@@ -96,6 +100,16 @@ pub(super) fn load(
             }
             atomcode_capabilities::session::events::TurnFiles::from_event(&logged.event)
                 .map(|files| (turn, files))
+        })
+        .collect();
+    let replies: HashMap<_, _> = events
+        .iter()
+        .filter_map(|logged| match &logged.event {
+            SessionEvent::AssistantMessage { turn, text, .. }
+            | SessionEvent::PartialReply { turn, text, .. } => {
+                (!text.trim().is_empty()).then_some((*turn, text))
+            }
+            _ => None,
         })
         .collect();
     let (identities, mut shown): (Vec<_>, Vec<_>) =
@@ -142,6 +156,11 @@ pub(super) fn load(
                 None
             };
             TranscriptTurn {
+                last_reply: replies.get(&record.turn_id).map(|text| {
+                    let mut opening = text.chars().take(161).collect();
+                    truncate_preview(&mut opening);
+                    opening
+                }),
                 file_changes: changes.remove(&record.turn_id),
                 user_images: if include_images { shown.images } else { None },
                 record,
@@ -187,6 +206,9 @@ pub(super) fn summarize(turns: &mut [TranscriptTurn]) {
     for turn in turns {
         turn.user_images = None;
         turn.user_truncated = truncate_preview(&mut turn.record.user);
+        if let Some(reply) = turn.last_reply.take() {
+            turn.record.assistant = reply;
+        }
         truncate_preview(&mut turn.record.assistant);
         turn.record.reasoning.clear();
         turn.record.tools.clear();
@@ -405,6 +427,68 @@ mod tests {
             meta: None,
         }
     }
+    /// The navigation previews the answer, not what was said on the way to it.
+    #[test]
+    fn the_navigation_index_carries_how_the_last_reply_opens() {
+        use atomcode_capabilities::session::{SessionMeta, StorageOwner};
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_root(root.path());
+        let id = "last-reply";
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut meta = SessionMeta::new(id, "/test", 1);
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(
+                &lease,
+                &atomcode_kernel::session::SessionHeader::new(id),
+                &meta,
+            )
+            .unwrap();
+        let answer = format!("## Done\n{}", "答".repeat(500));
+        let end = |turn| SessionEvent::TurnEnd {
+            turn,
+            stop: atomcode_kernel::event::StopReason::Stopped,
+            error: None,
+        };
+        let events: Vec<_> = [
+            SessionEvent::TurnStart { turn: 1 },
+            assistant(1, 1, "Let me look.", vec![]),
+            assistant(1, 2, &answer, vec![]),
+            assistant(1, 3, " \n", vec![]),
+            end(1),
+            SessionEvent::TurnStart { turn: 2 },
+            assistant(2, 1, "Looking again.", vec![]),
+            SessionEvent::PartialReply {
+                turn: 2,
+                round: 2,
+                text: "Half an ans".into(),
+                reasoning: String::new(),
+            },
+            end(2),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, event)| LoggedEvent {
+            seq: i as u64 + 1,
+            at: i as u64 + 1,
+            event,
+        })
+        .collect();
+        manager.append_events(&lease, &events).unwrap();
+        let load = || load(&manager, id, &[], None, false, false).unwrap();
+        let mut turns = load();
+        summarize(&mut turns);
+        let opening = turns[0].record.assistant.as_str();
+        assert!(opening.starts_with("## Done\n答"), "{opening}");
+        assert_eq!(opening.chars().count(), 161);
+        assert_eq!(turns[1].record.assistant, "Half an ans");
+        let whole = serde_json::to_value(load()).unwrap();
+        assert!(whole[0]["assistant"]
+            .as_str()
+            .unwrap()
+            .starts_with("Let me look."));
+        assert!(whole[0].get("last_reply").is_none());
+    }
     #[test]
     fn turn_files_survive_more_than_a_hundred_turns_without_a_rewind_ledger() {
         use atomcode_capabilities::session::{
@@ -555,6 +639,7 @@ mod tests {
             steps: None,
             user_truncated: false,
             user_images: None,
+            last_reply: None,
         })
         .unwrap();
         assert_eq!(wire["user"], "prompt");
@@ -595,6 +680,7 @@ mod tests {
                 data: "eA==".into(),
                 missing: false,
             }]),
+            last_reply: None,
         }];
         summarize(&mut turns);
         let wire = serde_json::to_value(&turns[0]).unwrap();

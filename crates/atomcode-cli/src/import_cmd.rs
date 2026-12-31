@@ -7,6 +7,7 @@ use atomcode_capabilities::migration::{
     ApiKeyRef, AssetKind, AssetScope, AssetStatus, MigrationReport, ProviderAccountDraft,
     ScanContext,
 };
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_config::provider_book::{AccountInput, BookError, ModelInput, ProviderBook};
 use std::path::{Path, PathBuf};
 
@@ -334,7 +335,7 @@ mod tests {
             source_name: "gateway".into(),
         };
         let error = super::write_account(&config, &draft, false).expect_err("a secret needs a yes");
-        assert!(error.contains("confirm"), "{error}");
+        assert!(error.contains("确认"), "{error}");
         assert!(
             !config.exists(),
             "nothing is written when the confirmation is missing"
@@ -811,7 +812,7 @@ pub fn write_account(
         return Err(format!("{}: {reason}", draft.id));
     }
     if requires_confirmation(draft) && !confirmed {
-        return Err("confirm this account before writing it".into());
+        return Err(pt(PMsg::CliConfirmAccountBeforeWriting).into());
     }
     let mut headers = None;
     let key = match &draft.api_key {
@@ -823,14 +824,17 @@ pub fn write_account(
             let changes = atomcode_config::provider_headers::HeaderChanges(
                 [("authorization".into(), Some(authorization))].into(),
             );
-            changes.validate().map_err(str::to_owned)?;
+            changes.validate().map_err(|error| error.into_owned())?;
             headers = Some(changes);
             None
         }
     };
     let base_url = draft.base_url.as_deref().unwrap_or_default();
     if base_url.is_empty() && draft.protocol == "openai-compatible" {
-        return Err(format!("{}: no endpoint was found to import", draft.id));
+        return Err(pt(PMsg::CliNoEndpointFoundImport {
+            id: &draft.id.to_string(),
+        })
+        .into_owned());
     }
     let models: Vec<ModelInput<'_>> = draft
         .models
@@ -865,16 +869,18 @@ pub fn write_account(
     // succeed — against the wrong wire format, and with the file now
     // claiming a protocol it does not speak.
     if atomcode_capabilities::migration::is_unsupported_protocol(&draft.protocol) {
-        return Err(format!(
-            "{}: this endpoint speaks a protocol we do not support ({}) — not imported",
-            draft.id, draft.protocol
-        ));
+        return Err(pt(PMsg::CliEndpointSpeaksProtocolWeSupportImported {
+            id: &draft.id.to_string(),
+            protocol: &draft.protocol.to_string(),
+        })
+        .into_owned());
     }
     match book.create_imported_account(&input, &models) {
         Ok((id, _)) => Ok(id),
-        Err(BookError::IdTaken(name)) => Err(format!(
-            "{name}: an account with that id already exists — not overwritten"
-        )),
+        Err(BookError::IdTaken(name)) => Err(pt(PMsg::CliAccountIdAlreadyExistsNotOverwritten {
+            name: &name.to_string(),
+        })
+        .into_owned()),
         // `BookError` has no `Display` impl (each screen words its own), so it is
         // rendered by shape rather than by `to_string()`.
         Err(other) => Err(format!("{other:?}")),
@@ -1042,9 +1048,12 @@ fn ask_to_confirm(draft: &ProviderAccountDraft, config_path: &Path) -> Result<bo
         .flush()
         .map_err(|error| error.to_string())?;
     let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("cannot read the answer: {e}"))?;
+    std::io::stdin().read_line(&mut line).map_err(|e| {
+        pt(PMsg::CliCannotReadAnswer {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(matches!(
         line.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"

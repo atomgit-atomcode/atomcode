@@ -1,7 +1,23 @@
 //! Self-contained configuration helpers. Home resolution honors a sudo caller
 //! only for a root process; ordinary users retain their own home directory.
 
+use crate::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
+
+/// Where this program is installed: the path it had when it was first asked, which a host
+/// does as it starts.
+///
+/// `current_exe()` answers for the file, wherever that is by now. An update renames the
+/// running program out of the way, and a window left open would then schedule tasks with
+/// the previous version, or update that instead of the installed one.
+pub fn installed_exe() -> std::io::Result<PathBuf> {
+    static STARTED_AS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(path) = STARTED_AS.get() {
+        return Ok(path.clone());
+    }
+    let now = std::env::current_exe()?;
+    Ok(STARTED_AS.get_or_init(|| now).clone())
+}
 
 /// Stable bucket key shared by session storage and project-scoped trust data.
 /// The `PathBuf` hash is part of the existing on-disk format and must not be
@@ -219,7 +235,7 @@ pub fn read_bounded_utf8_file(path: &Path, limit: usize) -> std::io::Result<(Str
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "not a regular file",
+                t(Msg::ConfigNotRegularFile),
             ))
         }
     };

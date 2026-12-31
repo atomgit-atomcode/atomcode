@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -186,7 +187,7 @@ pub(crate) async fn auth_login_start(
         return coded_json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "login_session_limit",
-            "Too many login sessions are active; cancel or wait for an existing login",
+            t(Msg::WebTooManyLoginSessionsActiveCancel),
             true,
         )
         .into_response();
@@ -212,7 +213,7 @@ pub(crate) async fn auth_login_start(
             return coded_json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "login_start_failed",
-                "Failed to start login",
+                t(Msg::WebFailedStartLogin),
                 true,
             )
             .into_response();
@@ -222,7 +223,7 @@ pub(crate) async fn auth_login_start(
             return coded_json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "login_task_failed",
-                "Login task failed",
+                t(Msg::WebLoginTaskFailed),
                 true,
             )
             .into_response();
@@ -307,7 +308,7 @@ pub(crate) async fn auth_login_cancel(
         return coded_json_error(
             StatusCode::BAD_REQUEST,
             "invalid_login_id",
-            "Invalid login session ID",
+            t(Msg::WebInvalidLoginSessionId),
             false,
         )
         .into_response();
@@ -351,7 +352,10 @@ pub(crate) async fn auth_logout(
             }
             Err(e) => json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Logout failed: {:#}", e),
+                t(Msg::WebLogoutFailed {
+                    error: &format!("{:#}", e),
+                })
+                .into_owned(),
             )
             .into_response(),
         }
@@ -367,7 +371,7 @@ pub(crate) async fn poll_login_session(
         return Err(LoginPollError {
             status: StatusCode::BAD_REQUEST,
             code: "invalid_login_id",
-            message: "Invalid login session ID".to_string(),
+            message: t(Msg::WebInvalidLoginSessionId).into_owned(),
             retryable: false,
         });
     }
@@ -382,7 +386,7 @@ pub(crate) async fn poll_login_session(
         .ok_or_else(|| LoginPollError {
             status: StatusCode::GONE,
             code: "login_session_gone",
-            message: "Login session no longer exists; start a new login".to_string(),
+            message: t(Msg::WebLoginSessionLongerExistsStartNew).into_owned(),
             retryable: false,
         })?;
 
@@ -404,7 +408,7 @@ pub(crate) async fn poll_login_session(
                     PollCompletion::Retryable {
                         session,
                         code: "login_poll_unavailable".to_string(),
-                        message: "Login service is temporarily unavailable".to_string(),
+                        message: t(Msg::WebLoginServiceTemporarilyUnavailable).into_owned(),
                     }
                 }
                 Ok(auth::PollOutcome::Authorized) => match session.finish(
@@ -415,7 +419,7 @@ pub(crate) async fn poll_login_session(
                         tracing::warn!(error = ?error, "OAuth token exchange failed");
                         PollCompletion::Failed {
                             code: "login_exchange_failed".to_string(),
-                            message: "Login authorization exchange failed".to_string(),
+                            message: t(Msg::WebLoginAuthorizationExchangeFailed).into_owned(),
                         }
                     }
                     Ok(auth_info) => PollCompletion::AuthorizationReady(auth_info),
@@ -426,7 +430,7 @@ pub(crate) async fn poll_login_session(
                 tracing::error!(error = ?error, "OAuth poll task failed");
                 PollCompletion::Failed {
                     code: "login_task_failed".to_string(),
-                    message: "Login task failed".to_string(),
+                    message: t(Msg::WebLoginTaskFailed).into_owned(),
                 }
             });
 
@@ -444,7 +448,7 @@ pub(crate) async fn poll_login_session(
                         PollCompletion::PersistFailed {
                             auth,
                             code: "auth_persist_failed".to_string(),
-                            message: "Failed to save login credentials".to_string(),
+                            message: t(Msg::WebFailedSaveLoginCredentials).into_owned(),
                         }
                     }
                 }
@@ -454,7 +458,7 @@ pub(crate) async fn poll_login_session(
                 tracing::error!(error = ?error, "OAuth credential persistence task failed");
                 PollCompletion::Failed {
                     code: "login_task_failed".to_string(),
-                    message: "Login task failed".to_string(),
+                    message: t(Msg::WebLoginTaskFailed).into_owned(),
                 }
             });
 
@@ -539,12 +543,12 @@ fn login_poll_response(result: LoginPollResult) -> axum::response::Response {
         LoginPollStep::Expired => terminal_login_response(
             StatusCode::GONE,
             "login_session_expired",
-            "Login session expired; start a new login",
+            t(Msg::WebLoginSessionExpiredStartNewLogin),
         ),
         LoginPollStep::Cancelled => terminal_login_response(
             StatusCode::GONE,
             "login_session_cancelled",
-            "Login session was cancelled",
+            t(Msg::WebLoginSessionCancelled),
         ),
         LoginPollStep::Failed { code, message } => {
             terminal_login_response(StatusCode::INTERNAL_SERVER_ERROR, code, message)

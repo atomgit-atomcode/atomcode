@@ -2,6 +2,7 @@
 //! mutation. Cursors validate the omitted prefix, so appends are safe while
 //! compaction/rewind cannot silently splice two different histories together.
 use crate::MessageInfo;
+use atomcode_config::i18n::{t, Msg};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -53,7 +54,7 @@ pub(crate) fn window(
     session: &str,
     messages: &mut Vec<MessageInfo>,
     cursor: Option<&Cursor>,
-) -> Result<Option<Cursor>, &'static str> {
+) -> Result<Option<Cursor>, std::borrow::Cow<'static, str>> {
     let end = if let Some(c) = cursor {
         if c.session != session
             || c.before == 0
@@ -62,7 +63,7 @@ pub(crate) fn window(
             || messages[c.before].synthetic
             || digest(&messages[..c.before]) != c.digest
         {
-            return Err("History changed; reopen the session to refresh its history");
+            return Err(t(Msg::WebHistoryChangedReopenSessionRefreshHistory));
         }
         c.before
     } else {

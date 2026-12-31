@@ -55,16 +55,28 @@ export type ChatEvent =
   | { type: 'artifact_start'; id: string; artifact_type: string; language?: string; title?: string }
   | { type: 'artifact_content'; id: string; content: string }
   | { type: 'artifact_end'; id: string }
-  | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: string }
+  | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: string; once?: boolean }
   | ({ type: 'user_input_request'; session_id: string; request_id: number } & UserInputPayload)
   | { type: 'permission_resolved'; call_id: string; approval_id: string }
   | { type: 'user_input_resolved'; request_id: number }
   | { type: 'warning'; message: string }
   | { type: 'persistence_warning'; message: string }
-  | { type: 'rate_limited'; message: string; retry_after_seconds?: number; attempt?: number; max_attempts?: number }
+  | { type: 'rate_limited'; reset_at_display: string; reset_label: string; secs_until_reset?: number | null; auto_resuming: boolean; server_message?: string | null }
   | { type: 'done'; tokens: number; tool_calls: number; session_id?: string; stop_reason?: ChatStopReason; message?: string }
   | { type: 'stopped' }
   | { type: 'error'; message: string };
+
+/** `rate_limited` as the webview receives it. Mirrored in webview-ui/src/state/types.ts. */
+export interface RateLimitNotice {
+  /** Wall-clock reset time; empty when the provider gave none. */
+  resetAtDisplay: string;
+  /** Server-written description of the quota window; empty when the 429 is not a plan quota. */
+  resetLabel: string;
+  secsUntilReset?: number;
+  /** true: the kernel waits and retries by itself. false: the turn has stopped. */
+  autoResuming: boolean;
+  serverMessage?: string;
+}
 
 export type PermissionDecision = 'allow' | 'deny' | 'always_allow' | 'allow_persist';
 
@@ -284,6 +296,7 @@ export interface SessionDetail {
 }
 
 export interface MessageInfo {
+  reasoning?: string;
   role: string;
   content: string;
   synthetic?: boolean;
@@ -356,14 +369,14 @@ export interface ChatStreamCallbacks {
   onToolStart: (id: string | undefined, name: string, args: string) => void;
   onToolProgress: (id: string, progress: string) => void;
   onToolResult: (id: string | undefined, name: string, output: string, success: boolean, durationMs: number) => void;
-  onPermissionRequest: (request: { sessionId: string; toolName: string; reason: string; callId: string; approvalId?: string; args: string }) => void;
+  onPermissionRequest: (request: { sessionId: string; toolName: string; reason: string; callId: string; approvalId?: string; args: string; once?: boolean }) => void;
   onTokens: (prompt: number, completion: number, total: number) => void;
   onArtifactStart: (id: string, type: string, language?: string, title?: string) => void;
   onArtifactContent: (id: string, content: string) => void;
   onArtifactEnd: (id: string) => void;
   onWarning: (message: string) => void;
   onPersistenceWarning?: (message: string) => void;
-  onRateLimited: (event: { message: string; retryAfterSeconds?: number; attempt?: number; maxAttempts?: number }) => void;
+  onRateLimited: (event: RateLimitNotice) => void;
   onDone: (tokens: number, toolCalls: number, sessionId?: string, stopReason?: ChatStopReason, message?: string) => void;
   onStopped: () => void;
   onError: (message: string) => void;

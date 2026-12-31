@@ -59,6 +59,22 @@ test('searchFiles URL-encodes the dir and the raw @ token, returns matches', asy
   }
 });
 
+test('a saved account edit echoes the original connection and never retries stale credentials', async () => {
+  const original = globalThis.fetch;
+  const calls: unknown[] = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([String(url), init?.method, JSON.parse(String(init?.body))]);
+    return Response.json({ code: 'connection_changed' }, { status: 409 });
+  };
+  try {
+    const { editAccount } = await import('./api.ts');
+    const expected = { provider: 'vendor-a', base_url: 'https://a.example/v1', has_api_key: true };
+    const change = { base_url: 'https://b.example/v1', headers: { authorization: null } };
+    await assert.rejects(editAccount({ id: 'saved', ...expected }, change), { status: 409, code: 'connection_changed' });
+    assert.deepEqual(calls, [['/provider-accounts/saved', 'PATCH', { ...change, expected_connection: expected }]]);
+  } finally { globalThis.fetch = original; }
+});
+
 test('gitDiff encodes the path and requested area', async () => {
   const calls: string[] = [];
   const originalFetch = globalThis.fetch;
@@ -75,12 +91,47 @@ test('gitDiff encodes the path and requested area', async () => {
 
   try {
     const { gitDiff } = await import('./api.ts');
-    const result = await gitDiff('src/a b.txt', 'worktree');
-    assert.equal(calls[0], '/git/diff?path=src%2Fa%20b.txt&kind=worktree');
+    const result = await gitDiff('src/a b.txt', 'worktree', { session_id: 'session/1', expected_root: '/a & b' });
+    assert.equal(calls[0], '/git/diff?path=src%2Fa%20b.txt&kind=worktree&expected_root=%2Fa%20%26%20b&session_id=session%2F1');
     assert.equal(result.patch, '@@ -1 +1 @@');
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('Git actions echo the displayed target and never retry against the current project', async () => {
+  const original = globalThis.fetch;
+  const calls: Array<[string, unknown]> = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([String(url), init?.body ? JSON.parse(String(init.body)) : null]);
+    if (url === '/git/push') return Response.json({ code: 'git_target_changed' }, { status: 409 });
+    return Response.json({ output: '' });
+  };
+  try {
+    const git = await import('./api.ts');
+    const repo = { session_id: 'session/A&B', expected_root: '/work/A' };
+    const directory = { expected_working_dir: '/new project' };
+    await git.gitStatus(repo.session_id);
+    await git.gitStatus();
+    await git.gitStage(['a.txt'], repo);
+    await git.gitUnstage(['a.txt'], repo);
+    await git.gitCommit('First', repo);
+    await git.gitPull(repo, 'origin', 'main');
+    await git.gitInit(directory);
+    await git.gitClone('example.git', 'copy', directory);
+    await assert.rejects(git.gitPush(repo), { status: 409, code: 'git_target_changed' });
+    assert.deepEqual(calls, [
+      ['/git/status?session_id=session%2FA%26B', null],
+      ['/git/status', null],
+      ['/git/stage', { paths: ['a.txt'], ...repo }],
+      ['/git/unstage', { paths: ['a.txt'], ...repo }],
+      ['/git/commit', { message: 'First', ...repo }],
+      ['/git/pull', { remote: 'origin', branch: 'main', ...repo }],
+      ['/git/init', directory],
+      ['/git/clone', { url: 'example.git', dir: 'copy', ...directory }],
+      ['/git/push', repo],
+    ]);
+  } finally { globalThis.fetch = original; }
 });
 
 test('a refused live stop keeps its session scope and does not retry', async () => {
@@ -92,7 +143,7 @@ test('a refused live stop keeps its session scope and does not retry', async () 
   };
   try {
     const { postLiveStop } = await import('./api.ts');
-    await assert.rejects(postLiveStop('session/A&B'), /rejected/);
+    await assert.rejects(postLiveStop('session/A&B'), /没有可以停止的回复/);
     assert.deepEqual(requests, [['/live/stop', {session_id:'session/A&B'}]]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -108,7 +159,7 @@ test('a stop bound to a turn never falls back to the current turn', async () => 
   };
   try {
     const {postLiveStop} = await import('./api.ts');
-    await assert.rejects(postLiveStop('s',{binding_id:'process:3',generation:1,turn_id:9}), /rejected/);
+    await assert.rejects(postLiveStop('s',{binding_id:'process:3',generation:1,turn_id:9}), /没有可以停止的回复/);
     assert.deepEqual(requests,[['/live/stop-turn',{session_id:'s',binding_id:'process:3',generation:1,turn_id:9}]]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -230,6 +281,7 @@ test('postLiveProvider scopes the runtime switch to the active session', async (
     assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
       provider: 'provider-b',
       session_id: 'session-1',
+      persist: true,
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -351,7 +403,7 @@ test('postModeSelection names the session whose mode it is', async () => {
     const result = await postModeSelection('plan', { session_id: 'session-b' });
     assert.equal(result.mode, 'plan');
     assert.equal(calls[0].url, '/approval_mode');
-    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { mode: 'plan', session_id: 'session-b' });
+    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { mode: 'plan', session_id: 'session-b', persist: true });
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -624,7 +676,7 @@ test('streamChat preserves partial output and identifies a disconnected response
     await assert.rejects(() => streamChat({ message: 'hello' }, event => events.push(event)), error => {
       assert.ok(error instanceof Error);
       assert.equal(error.name, 'ApiStreamInterruptedError');
-      assert.match(error.message, /正在接收回复时/);
+      assert.match(error.message, /接收回复时连接断了/);
       assert.doesNotMatch(error.message, /network error/);
       return true;
     });
@@ -849,6 +901,13 @@ test('a queued message is acted on in the session it is queued in', async () => 
   }
 });
 
+test('a live switch with nothing running yet leaves it to the stream to start the session', async () => {
+  const api = await import('./api.ts');
+  await serving(200, '{"ok":false,"active_turn":false,"code":"unbound","error":"Could not switch to this session"}', 'application/json', async () => {
+    assert.deepEqual(await api.postLiveSwitchSession('s1'), { ok: true, activeTurn: false });
+  });
+});
+
 test('a live switch says whose stream announces it, if any does', async () => {
   const api = await import('./api.ts');
   for (const [moved, expected] of [['"left-1"', 'left-1'], ['null', undefined]] as const) {
@@ -999,7 +1058,7 @@ test('workbench reports HTML fallback with an actionable diagnostic', async () =
     const { workbenchRequest } = await import('./api.ts');
     await assert.rejects(workbenchRequest('files?session_id=test&path='), (error: unknown) => {
       assert.equal((error as { code: string }).code, 'unexpected_html');
-      assert.match(String(error), /relay pairing/);
+      assert.match(String(error), /检查地址和配对/);
       assert.doesNotMatch(String(error), /<html>/);
       return true;
     });
@@ -1062,7 +1121,7 @@ test('mode switches preserve independent selection context and explicit API-defa
     const {postModeSelection}=await import('./api.ts');
     const result=await postModeSelection('plan',{independent:true,previous_mode:'build',current_model:{model:'fast',reasoning_effort:null},running:false});
     assert.deepEqual(result.selection,{model:'planner',reasoning_effort:'high'});
-    assert.deepEqual(submitted,{mode:'plan',independent:true,previous_mode:'build',current_model:{model:'fast',reasoning_effort:null},running:false});
+    assert.deepEqual(submitted,{mode:'plan',independent:true,previous_mode:'build',current_model:{model:'fast',reasoning_effort:null},running:false,persist:true});
   }finally{globalThis.fetch=originalFetch;}
 });
 
@@ -1084,6 +1143,29 @@ test('git branch lookup encodes the checkout path and forwards auth and cancella
   } finally { globalThis.fetch = original; }
 });
 
+test('MCP trust echoes the exact displayed project and preserves a saved trust on reload failure', async () => {
+  const original = globalThis.fetch;
+  const project = '/work/other project & tools';
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), init });
+    return Response.json(String(url) === '/mcp/status'
+      ? { working_dir: project, servers: [], blocked: ['private'] }
+      : { ok: false, trusted: true });
+  };
+  try {
+    const { getMcpStatus, postLiveMcpTrust } = await import('./api.ts');
+    const status = await getMcpStatus();
+    assert.equal(status.working_dir, project);
+    const result = await postLiveMcpTrust(status.working_dir!);
+    assert.deepEqual(result, { ok: false, trusted: true });
+    assert.equal(requests[1].url, '/live/mcp/trust');
+    assert.equal(requests[1].init?.method, 'POST');
+    assert.deepEqual(JSON.parse(String(requests[1].init?.body)), { working_dir: project });
+    assert.equal(new Headers(requests[1].init?.headers).get('Content-Type'), 'application/json');
+  } finally { globalThis.fetch = original; }
+});
+
 test('HTTP refusals preserve daemon messages and codes across API domains', async () => {
   const originalFetch = globalThis.fetch;
   const api = await import('./api.ts');
@@ -1093,7 +1175,7 @@ test('HTTP refusals preserve daemon messages and codes across API domains', asyn
     () => api.createSession('/workspace'), () => api.renameSession('project', 'session', 'name'),
     () => api.listDir('/workspace'), () => api.mkdir('/workspace/new'),
     () => api.openWorkspaceFile('file.ts'), () => api.startTunnelRelay(),
-    () => api.getMcpStatus(), () => api.postLiveMcpTrust(),
+    () => api.getMcpStatus(), () => api.postLiveMcpTrust('/workspace'),
     () => api.stopChat('request'), () => api.getSession('project', 'session'),
     () => api.postLiveProvider('provider'), () => api.postLiveReasoningEffort('high'),
     () => api.streamChat({ message: 'hi' }, () => {}), () => api.streamLive(() => {}),
@@ -1337,4 +1419,90 @@ test('streamChat keeps its authoritative terminal if later SSE data exceeds the 
     assert.deepEqual(events, [{ type: 'stopped' }]);
     assert.equal(cancelled, true);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('removing a Git credential names the account, not only the host', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init });
+    return new Response('{"success":true,"removed":true}', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const { removeGitCredential } = await import('./api.ts');
+    assert.equal(await removeGitCredential('git.example:8443', 'jo+ci@example'), true);
+    assert.equal(calls[0].url, '/git/credentials/git.example%3A8443?username=jo%2Bci%40example');
+    assert.equal(calls[0].init?.method, 'DELETE');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('/chat keeps delivering after a diagnostic and requires a terminal for subsequent output', async () => {
+  const originalFetch = globalThis.fetch;
+  const { streamChat } = await import('./api.ts');
+  const frames = [{ type: 'turn_started' }, { type: 'error', message: 'recovering' }, { type: 'text', content: 'more' }];
+  const done = { type: 'done', session_id: 'session-1', stop_reason: 'stopped' };
+  const encode = (events: object[]) => events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('');
+  try {
+    const events: unknown[] = [];
+    globalThis.fetch = async () => new Response(encode([...frames, done]));
+    await streamChat({ message: 'hello' }, event => events.push(event));
+    assert.deepEqual(events, [...frames, done]);
+    for (const disconnected of [false, true]) {
+      const bytes = new TextEncoder().encode(encode(frames));
+      const body = new ReadableStream({
+        start(controller) { controller.enqueue(bytes); },
+        pull(controller) { if (disconnected) controller.error(new TypeError('disconnected')); else controller.close(); },
+      }, { highWaterMark: 0 });
+      globalThis.fetch = async () => new Response(body);
+      const partial: unknown[] = [];
+      await assert.rejects(streamChat({ message: 'hello' }, event => partial.push(event)), { name: 'ApiStreamInterruptedError' });
+      assert.deepEqual(partial, frames);
+      assert.equal(body.locked, false);
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('mode reads distinguish independent defaults and named live sessions', async () => {
+  const original = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = async url => {
+    urls.push(String(url));
+    return Response.json({ok:true, mode:'plan'});
+  };
+  try {
+    const {getApprovalMode} = await import('./api.ts');
+    assert.equal(await getApprovalMode('new/tab', true), 'plan');
+    await getApprovalMode('terminal');
+    await getApprovalMode(null, true);
+    assert.deepEqual(urls, [
+      '/approval_mode?session_id=new%2Ftab&independent=true',
+      '/approval_mode?session_id=terminal',
+      '/approval_mode?independent=true',
+    ]);
+  } finally { globalThis.fetch = original; }
+});
+
+test('an independent running turn requires its own positive mode receipt', async () => {
+  const original = globalThis.fetch;
+  const context = {independent:true, session_id:'B', request_id:'turn-B', running:true, persist:false};
+  try {
+    const {postModeSelection, RunningModeUnchanged} = await import('./api.ts');
+    for (const receipt of [
+      {ok:true, mode:'bypass', running_unchanged:['B']},
+      {ok:false, mode:'build', applied_to:'unchanged', running_unchanged:['B']},
+      {ok:true, mode:'bypass', applied_to:'next_chat'},
+      {ok:true, mode:'bypass'},
+    ]) {
+      globalThis.fetch = async () => Response.json(receipt);
+      await assert.rejects(postModeSelection('bypass', context), RunningModeUnchanged);
+    }
+    globalThis.fetch = async (_, init) => {
+      assert.deepEqual(JSON.parse(String(init?.body)), {mode:'bypass', ...context});
+      return Response.json({ok:true, mode:'accept_edits', applied_to:'running_chat'});
+    };
+    assert.equal((await postModeSelection('bypass', context)).mode, 'accept_edits');
+  } finally { globalThis.fetch = original; }
 });

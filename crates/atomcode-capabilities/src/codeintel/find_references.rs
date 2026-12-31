@@ -1,14 +1,15 @@
 //! `find_references` — whole-word textual references to a symbol across the repo,
-//! gitignore-aware. Non-destructive ⇒ always `Safe`. Production shells out to ripgrep;
-//! the neutral port does a word-boundary scan with the `ignore` walker (no rg dependency).
+//! gitignore-aware. Non-destructive ⇒ always `Safe`. The search is the one `grep` runs
+//! ([`FileSystem::search`]): on several threads, stopped by a cancel, legacy encodings read.
 
 use super::{err, ok, resolve_path};
+use crate::world::{line_window_start, FileSystem, LocalFs, SearchLine, SearchQuery};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
-use ignore::WalkBuilder;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 
 const MAX_REFS: usize = 200;
 const MAX_LINE: usize = 300;
@@ -29,7 +30,7 @@ impl Tool for FindReferencesTool {
     }
     fn description(&self) -> &str {
         "Find all references to a symbol (function/class/variable) across the project as \
-         whole-word textual matches, gitignore-aware. Returns file:line: content. Relative \
+         whole-word textual matches, gitignore-aware (build/cache dirs are skipped). Returns file:line: content. Relative \
          paths resolve against the working directory."
     }
     fn parameters_schema(&self) -> serde_json::Value {
@@ -37,10 +38,15 @@ impl Tool for FindReferencesTool {
             "type": "object",
             "properties": {
                 "symbol": { "type": "string", "description": "Symbol name to find references for" },
-                "path": { "type": "string", "description": "Directory to search (default: the working directory)" }
+                "path": { "type": "string", "description": "Directory or file to search (default: the working directory)" }
             },
             "required": ["symbol"]
         })
+    }
+    /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
+    /// execution) and allowed in plan mode.
+    fn read_only_hint(&self) -> bool {
+        true
     }
     // read-only → risk() defaults to Safe.
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
@@ -52,99 +58,95 @@ impl Tool for FindReferencesTool {
                 ))
             }
         };
-        if a.symbol.trim().is_empty() {
+        let symbol = a.symbol.trim();
+        if symbol.is_empty() {
             return err("find_references: symbol must not be empty.".to_string());
         }
         let raw = a.path.clone().unwrap_or_else(|| ".".to_string());
         let dir = resolve_path(&raw, &ctx.working_dir);
-        let symbol = a.symbol.clone();
-        tokio::task::spawn_blocking(move || render(&dir, &raw, &symbol))
-            .await
-            .unwrap_or_else(|_| err("find_references: search task failed"))
+        search(&dir, &raw, symbol, ctx).await
     }
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+/// Everything but the letters, digits and `_` of an identifier may stand beside it. Asked
+/// of the neighbours alone, so `$scope` or `operator==` can be looked for too.
+fn whole_word(symbol: &str) -> String {
+    format!(r"\b{{start-half}}{}\b{{end-half}}", regex::escape(symbol))
 }
 
-/// Does `line` contain `word` as a whole word (not part of a larger identifier)?
-fn line_has_word(line: &str, word: &str) -> bool {
-    let mut from = 0;
-    while let Some(pos) = line[from..].find(word) {
-        let start = from + pos;
-        let end = start + word.len();
-        let before_ok = start == 0
-            || !line[..start]
-                .chars()
-                .next_back()
-                .map(is_word_char)
-                .unwrap_or(false);
-        let after_ok = end >= line.len()
-            || !line[end..]
-                .chars()
-                .next()
-                .map(is_word_char)
-                .unwrap_or(false);
-        if before_ok && after_ok {
-            return true;
+async fn search(dir: &Path, display_dir: &str, symbol: &str, ctx: &ToolContext) -> ToolResult {
+    let world = LocalFs::unfenced();
+    let is_dir = match world.info(dir).await {
+        Ok(info) if info.exists => info.is_dir,
+        Err(e) => return err(format!("find_references: {e}")),
+        _ => {
+            return err(format!(
+                "find_references: path not found: {}",
+                dir.display()
+            ))
         }
-        // Advance past the first char of this match — a CHAR-boundary step (a raw +1 byte
-        // could land inside a multibyte char and panic on the next `line[from..]` slice).
-        let step = line[start..]
-            .chars()
-            .next()
-            .map(|c| c.len_utf8())
-            .unwrap_or(1);
-        from = start + step;
+    };
+    let passed_over = crate::pathutil::PassedOver::default();
+    let query = SearchQuery {
+        pattern: whole_word(symbol),
+        case_insensitive: false,
+        context: 0,
+        max_matches: MAX_REFS,
+        cancel: ctx.cancel.child_token(),
+        walk: Default::default(),
+        skip_dir: passed_over.noting(crate::pathutil::skip_named(crate::pathutil::is_skip_dir)),
+        skip_file: Arc::new(|_: &Path| false),
+    };
+    let found = world.search(dir, &query).await;
+    if ctx.cancel.is_cancelled() {
+        return err("find_references: cancelled before completion.");
     }
-    false
-}
-
-fn render(dir: &Path, display_dir: &str, symbol: &str) -> ToolResult {
-    if std::fs::metadata(dir).is_err() {
-        return err(format!(
-            "find_references: path not found: {}",
-            dir.display()
-        ));
-    }
-    let mut refs: Vec<String> = Vec::new();
-    let mut capped = false;
-    'walk: for entry in WalkBuilder::new(dir)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .build()
-        .flatten()
-    {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let content = match std::fs::read_to_string(p) {
-            Ok(c) => c,
-            Err(_) => continue, // binary / unreadable
-        };
-        let rel = p.strip_prefix(dir).unwrap_or(p).display().to_string();
-        for (i, line) in content.lines().enumerate() {
-            if line_has_word(line, symbol) {
-                let mut text = line.trim().to_string();
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => return err(format!("find_references: {e}")),
+    };
+    let refs: Vec<String> = found
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            SearchLine::Match { path, line, text } => {
+                let text = String::from_utf8_lossy(text);
+                let mut text = text.trim().to_string();
                 if text.chars().count() > MAX_LINE {
-                    text = text.chars().take(MAX_LINE).collect::<String>() + "…";
+                    let at = text.find(symbol).unwrap_or(0);
+                    let start = line_window_start(text.as_bytes(), at, MAX_LINE);
+                    let shown: String = text[start..].chars().take(MAX_LINE).collect();
+                    let (before, after) = (start > 0, start + shown.len() < text.len());
+                    let ellipsis = |cut| if cut { "…" } else { "" };
+                    text = format!("{}{shown}{}", ellipsis(before), ellipsis(after));
                 }
-                refs.push(format!("  {}:{}: {}", rel, i + 1, text));
-                if refs.len() >= MAX_REFS {
-                    capped = true;
-                    break 'walk;
-                }
+                let path = match path.strip_prefix(dir) {
+                    Ok(inside) if is_dir => crate::pathnorm::to_display(inside),
+                    _ => display_dir.to_string(),
+                };
+                Some(format!("  {path}:{line}: {text}"))
             }
-        }
+            _ => None,
+        })
+        .collect();
+    let capped = refs.len() >= MAX_REFS;
+    // Not "there are none" when part of the tree was not looked at.
+    let mut partial = if found.scan.incomplete() && !capped {
+        format!("\n\n[{}]", found.scan.summary())
+    } else {
+        String::new()
+    };
+    if !found.scan.stopped_early() {
+        let bases = [
+            Some(ctx.working_dir.clone()),
+            ctx.working_dir.canonicalize().ok(),
+        ];
+        let bases: Vec<_> = bases.into_iter().flatten().collect();
+        partial.push_str(&passed_over.note(&bases));
     }
-
     if refs.is_empty() {
         return ok(format!(
-            "No references to '{symbol}' found in {display_dir}."
+            "No references to '{symbol}' found in {display_dir}.{partial}"
         ));
     }
     let mut out = format!(
@@ -153,8 +155,11 @@ fn render(dir: &Path, display_dir: &str, symbol: &str) -> ToolResult {
     );
     out.push_str(&refs.join("\n"));
     if capped {
-        out.push_str(&format!("\n\n[Results capped at {MAX_REFS} matches]"));
+        out.push_str(&format!(
+            "\n\n[Results capped at {MAX_REFS} matches; there may be more. Narrow the path.]"
+        ));
     }
+    out.push_str(&partial);
     ok(out)
 }
 
@@ -175,21 +180,41 @@ mod tests {
 
     #[test]
     fn whole_word_only() {
-        assert!(line_has_word("    foo();", "foo"));
-        assert!(line_has_word("let foo = 1", "foo"));
-        assert!(!line_has_word("let foobar = 1", "foo"));
-        assert!(!line_has_word("food()", "foo"));
-        assert!(line_has_word("a.foo.b", "foo"));
+        let has =
+            |line: &str, word: &str| regex::Regex::new(&whole_word(word)).unwrap().is_match(line);
+        assert!(has("    foo();", "foo"));
+        assert!(has("let foo = 1", "foo"));
+        assert!(!has("let foobar = 1", "foo"));
+        assert!(!has("food()", "foo"));
+        assert!(has("a.foo.b", "foo"));
+        assert!(has("foo 计算 bar", "计算"));
+        assert!(!has("xé", "x"));
+        assert!(has("bool operator==(T)", "operator=="));
+        assert!(has("var $scope = 1", "$scope") && !has("var $scoped", "$scope"));
     }
 
-    #[test]
-    fn word_match_is_utf8_safe() {
-        // Regression: a raw byte+1 advance panicked when a multibyte char abutted a match.
-        let _ = line_has_word("fnété", "é");
-        let _ = line_has_word("café_bar é x", "é");
-        let _ = line_has_word("aéaéaé", "x");
-        assert!(line_has_word("foo 计算 bar", "计算"));
-        assert!(!line_has_word("xé", "x")); // 'é' is a word char → 'x' not a whole word
+    /// "There are none" would not be true of what was not looked at, and a long line is
+    /// shown where the symbol is.
+    #[tokio::test]
+    async fn says_what_was_passed_over_and_shows_the_symbol_in_a_long_line() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("build")).unwrap();
+        std::fs::write(d.path().join("build/a.rs"), "fn helper() {}\n").unwrap();
+        let find = || async {
+            let args = r#"{"symbol":"helper"}"#;
+            let context = ctx(d.path());
+            FindReferencesTool.execute(args, &context).await.content
+        };
+        let none = find().await;
+        assert!(none.contains("No references"), "{none}");
+        assert!(none.contains(": build. To search one"), "{none}");
+        for before in [500, 5_000] {
+            let line = format!("{} helper {}", "x".repeat(before), "y".repeat(5_000));
+            std::fs::write(d.path().join("long.js"), line).unwrap();
+            let found = find().await;
+            assert!(found.contains("long.js:1: …xx"), "{found}");
+            assert!(found.contains("xx helper yy"), "{found}");
+        }
     }
 
     #[tokio::test]
@@ -223,5 +248,36 @@ mod tests {
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("No references"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn a_file_can_be_searched_on_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rs"), "fn helper() {}\r\n").unwrap();
+        std::fs::write(d.path().join("b.rs"), "helper();\n").unwrap();
+        let r = FindReferencesTool
+            .execute(r#"{"symbol":"helper","path":"a.rs"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            r.content.contains("USAGES (1):\n  a.rs:1: fn helper() {}"),
+            "{}",
+            r.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_search_is_not_an_answer() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rs"), "fn helper() {}\n").unwrap();
+        let ctx = ctx(d.path());
+        ctx.cancel.cancel();
+        let r = FindReferencesTool
+            .execute(r#"{"symbol":"helper"}"#, &ctx)
+            .await;
+        assert!(
+            r.is_error && r.content.contains("cancelled"),
+            "{}",
+            r.content
+        );
     }
 }

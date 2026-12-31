@@ -10,12 +10,13 @@
 
 use super::bash_workspace_gate::scan_redirect_writes;
 use super::sensitive_path::SensitivePaths;
-use super::{err, ok};
+use super::{err, ok, resolve_path};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -44,6 +45,10 @@ const _: () = assert!(
 #[cfg(feature = "dsh")]
 pub mod batch;
 mod exit_diagnostic;
+#[cfg(unix)]
+mod live;
+#[cfg(unix)]
+pub use live::{kill_commands_on, kill_running_commands};
 #[cfg(any(windows, test))]
 mod windows_diagnostics;
 #[cfg(all(windows, test))]
@@ -157,6 +162,7 @@ pub use background::{
     drop_job, job_detail, list_jobs, observe_completion, BackgroundCompletion, BashKillTool,
     BashPollTool, BashStartTool, DropOutcome, JobInfo, JobState,
 };
+pub use background::{job_finished, polled_status, started_job, PolledStatus};
 
 /// `bash`, run in whichever execution world it was handed.
 ///
@@ -180,7 +186,18 @@ pub trait ShellExecutionObserver: Send + Sync {
     fn completed(&self, ctx: &ToolContext, receipt: &ShellExecutionReceipt);
 }
 
+/// Whether a command still running at its `timeout` is kept as a background job
+/// instead of being stopped. Only the host can answer: somebody has to deliver the
+/// job's completion to the model, and the tools to follow it have to be there.
+pub trait TimeoutPolicy: Send + Sync {
+    fn keeps_running(&self) -> bool;
+}
+
+/// How much of what a command already wrote its background receipt shows.
+const TIMED_OUT_TAIL_CHARS: usize = 4000;
+
 pub struct BashTool {
+    timeout_policy: Option<Arc<dyn TimeoutPolicy>>,
     observer: Option<Arc<dyn ShellExecutionObserver>>,
     label: &'static str,
     world: Arc<dyn crate::world::Shell>,
@@ -210,6 +227,7 @@ impl BashTool {
             sensitive,
             output_preview: None,
             observer: None,
+            timeout_policy: None,
         }
     }
 
@@ -221,6 +239,18 @@ impl BashTool {
     pub(crate) fn with_label(mut self, label: &'static str) -> Self {
         self.label = label;
         self
+    }
+
+    /// Without one, a command is stopped at its `timeout`.
+    pub fn with_timeout_policy(mut self, policy: Arc<dyn TimeoutPolicy>) -> Self {
+        self.timeout_policy = Some(policy);
+        self
+    }
+
+    fn keeps_timed_out(&self) -> bool {
+        self.timeout_policy
+            .as_ref()
+            .is_some_and(|policy| policy.keeps_running())
     }
 
     /// Use the host's existing artifact store for optional per-call previews.
@@ -246,6 +276,32 @@ struct Args {
     timeout: Option<u64>,
     #[serde(default)]
     output_tail_lines: Option<u64>,
+    /// Not a parameter of this tool, see [`refuse_other_directory`].
+    #[serde(
+        default,
+        alias = "workdir",
+        alias = "working_dir",
+        alias = "working_directory"
+    )]
+    cwd: Option<String>,
+}
+
+/// Other tools take the directory as a parameter, and a model that gives it here too would
+/// have its command run in another place than it asked for, without a word: refused, unless
+/// it is where the command runs anyway. Not honored: what a command may touch is judged from
+/// the command and the working directory.
+fn refuse_other_directory(label: &str, cwd: Option<&str>, working_dir: &Path) -> Option<String> {
+    let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty())?;
+    let asked = resolve_path(cwd, working_dir);
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if real(&asked) == real(working_dir) {
+        return None;
+    }
+    Some(format!(
+        "{label}: there is no parameter for the directory, so nothing was run. Change to it in \
+         the command itself, e.g. `cd {cwd} && …`; this call would have run in {}.",
+        crate::pathnorm::to_display(working_dir)
+    ))
 }
 
 #[async_trait]
@@ -280,6 +336,12 @@ impl Tool for BashTool {
             },
             "required": ["command"]
         });
+        if self.keeps_timed_out() {
+            schema["properties"]["timeout"]["description"] = json!(
+                "Max seconds to wait here (default 60, max 300). A command still running then \
+                 is not stopped: it goes on as a background job and you get its job id."
+            );
+        }
         if self
             .output_preview
             .as_ref()
@@ -380,6 +442,11 @@ impl Tool for BashTool {
         if a.dsh_batch.is_some() {
             return err("Missing batch shell approval context");
         }
+        if let Some(refusal) =
+            refuse_other_directory(self.label, a.cwd.as_deref(), &ctx.working_dir)
+        {
+            return err(refusal);
+        }
         let output_preview = self
             .output_preview
             .as_ref()
@@ -422,6 +489,17 @@ impl Tool for BashTool {
             }
         };
 
+        let started_at = tokio::time::Instant::now();
+        let started_at_ms = background::now_unix_millis();
+        // Kept while reading, for a command that reaches its timeout: it goes on in the
+        // background with it, or is stopped and this is all there is to tell what it did.
+        let mut early = background::EarlyOutput::with_store(
+            output_preview
+                .as_ref()
+                .filter(|_| self.keeps_timed_out())
+                .map(|preview| preview.store.clone()),
+        );
+
         let result = tokio::select! {
             biased;
             // Cooperative cancel. `kill()` is tree-wide and takes no borrow, so it
@@ -438,7 +516,7 @@ impl Tool for BashTool {
             // The limit is on the command running, not on reading what it left
             // behind: a timeout landing in the post-exit drain would kill what the
             // command had just started and call a finished command a timeout.
-            res = collect_with_live_output(process.as_ref(), dur, &ctx.progress) => match res {
+            res = collect_with_live_output(process.as_ref(), dur, &ctx.progress, Some((&mut early, &*self.world))) => match res {
                 Ok(Some(collected)) => {
                     let stdout = self.world.decode_capture(collected.stdout);
                     let stderr = self.world.decode_capture(collected.stderr);
@@ -450,10 +528,19 @@ impl Tool for BashTool {
                         });
                     }
                     let mut result = format_output(&stdout, &stderr, collected.exit.code);
+                    let mut status = status_line(collected.exit.code);
+                    if collected.exit.code == Some(1) && stderr.trim().is_empty()
+                        && exit_diagnostic::answers_no(&a.command)
+                    {
+                        if let Some(body) = result.content.strip_suffix(status.as_str()) {
+                            result.content = format!("{body}{ANSWERED_NO}");
+                            status = ANSWERED_NO.into();
+                        }
+                    }
                     if let (Some(lines), Some(preview)) = (preview_lines, &output_preview) {
-                        let status = collected.exit.code.map(|code| format!("[exit code {code}]"))
-                            .unwrap_or_else(|| "[process terminated by signal]".into());
-                        preview.shell_tail(&mut result, lines, &status, collected.exit.code != Some(0), "");
+                        let written = result.content.strip_suffix(status.as_str())
+                            .is_some_and(|body| body.is_empty() || body.ends_with('\n'));
+                        preview.shell_tail(&mut result, lines, &status, written, "");
                     }
                     if self.label == "bash" && collected.exit.code == Some(0) && exit_diagnostic::may_mask_status(&a.command) {
                         exit_diagnostic::append_note(&mut result, output_preview.is_some());
@@ -468,9 +555,34 @@ impl Tool for BashTool {
                 // retries it. At the ceiling `timeout_message` names the ceiling and points at
                 // `bash_start`, the background path every platform has.
                 Ok(None) => {
-                    process.kill().await;
-                    let msg = timeout_message(secs, &a.command);
-                    err(if self.label == "pwsh" { retarget_pwsh(msg) } else { msg })
+                    // Nothing awaits between here and the job being registered, so
+                    // a cancel either stopped the command above or finds a job.
+                    let said = early.tail(&*self.world, TIMED_OUT_TAIL_CHARS);
+                    let kept = self.keeps_timed_out().then(|| {
+                        background::adopt(
+                            &process, &self.world, &a.command, early,
+                            started_at, started_at_ms, TIMED_OUT_TAIL_CHARS,
+                        )
+                    });
+                    match kept {
+                        Some(Ok((id, tail))) => ok(background::adopted_receipt(&id, secs, &tail)),
+                        refused => {
+                            process.kill().await;
+                            let mut msg = timeout_message(secs, &a.command);
+                            if let Some(Err(reason)) = refused {
+                                msg.push_str(&format!(" It could not go on in the background: {reason}"));
+                            }
+                            // Without it the model runs the whole thing again to see
+                            // which test hung.
+                            if said.trim().is_empty() {
+                                msg.push_str("\nIt had written nothing.");
+                            } else {
+                                msg.push_str("\nOutput before it was stopped (its end, if long):\n");
+                                msg.push_str(&said);
+                            }
+                            err(if self.label == "pwsh" { retarget_pwsh(msg) } else { msg })
+                        }
+                    }
                 }
             }
         };
@@ -492,10 +604,12 @@ async fn collect_with_live_output(
     process: &dyn crate::world::Process,
     limit: Duration,
     progress: &atomcode_kernel::tool::ProgressSink,
+    mut early: Option<(&mut background::EarlyOutput, &dyn crate::world::Shell)>,
 ) -> Result<Option<crate::world::CappedCollected>, String> {
     use crate::world::Chunk;
 
-    if !progress.is_active() {
+    let live = progress.is_active();
+    if !live && early.is_none() {
         return process
             .collect_within_capped(Some(limit), Some(MAX_CAPTURED_BYTES))
             .await;
@@ -504,8 +618,14 @@ async fn collect_with_live_output(
     let mut stdout = LivePipe::default();
     let mut stderr = LivePipe::default();
     let mut remaining = 128;
-    let mut emit = |mut text: String| {
-        if !text.is_empty() && remaining > 0 {
+    // Nothing is made ready to show once nothing more is shown: it takes longer than
+    // keeping the output does.
+    let mut emit = |pipe: &mut LivePipe, bytes: &[u8], eof, is_stderr| {
+        if !live || remaining == 0 {
+            return;
+        }
+        let mut text = pipe.push(bytes, eof, is_stderr);
+        if !text.is_empty() {
             const MAX_CHUNK_BYTES: usize = 16 * 1024;
             if text.len() > MAX_CHUNK_BYTES {
                 text.truncate(text.floor_char_boundary(MAX_CHUNK_BYTES));
@@ -522,14 +642,19 @@ async fn collect_with_live_output(
         .collect_within_capped_observing(
             Some(limit),
             Some(MAX_CAPTURED_BYTES),
-            Some(&mut |chunk: &Chunk| match chunk {
-                Chunk::Stdout(bytes) => emit(stdout.push(bytes, false, false)),
-                Chunk::Stderr(bytes) => emit(stderr.push(bytes, false, true)),
+            Some(&mut |chunk: &Chunk| {
+                if let Some((early, world)) = early.as_mut() {
+                    early.push(chunk, *world);
+                }
+                match chunk {
+                    Chunk::Stdout(bytes) => emit(&mut stdout, bytes, false, false),
+                    Chunk::Stderr(bytes) => emit(&mut stderr, bytes, false, true),
+                }
             }),
         )
         .await;
-    emit(stdout.push(&[], true, false));
-    emit(stderr.push(&[], true, true));
+    emit(&mut stdout, &[], true, false);
+    emit(&mut stderr, &[], true, true);
     result
 }
 
@@ -595,10 +720,10 @@ impl LivePipe {
 /// on THIS machine. The single source of truth for both the tool description AND the
 /// system-prompt `Shell:` line, so the model is told the shell IT ACTUALLY GETS instead
 /// of a hard-coded lie. `#[cfg(windows)]` consults the cached `detect_windows_bash()` —
-/// its FIRST call runs up to a few synchronous, console-suppressed probes (`where bash`,
-/// `where git`, then `reg query`), then memoizes; every later call (and `build_command`)
-/// reuses the cache. Elsewhere the tool always uses a real `bash`, so the Windows
-/// cmd-vs-bash fork does not apply and this is `false`.
+/// its FIRST call looks along PATH and may run a synchronous, console-suppressed `reg query`,
+/// then memoizes; every later call (and `build_command`) reuses the cache. Elsewhere the
+/// tool always uses a real `bash`, so the Windows cmd-vs-bash fork does not apply and this
+/// is `false`.
 pub(crate) fn windows_bash_active() -> bool {
     #[cfg(windows)]
     {
@@ -849,18 +974,28 @@ fn apply_askpass_env(cmd: &mut tokio::process::Command, env: &crate::askpass::se
 /// without this they hit "sudo: a terminal is required to read the password". Only called
 /// when the askpass helper is active (`current_env()` is `Some`).
 ///
+/// A heredoc is text for whoever reads it, a file or another machine, and is left as it
+/// was written — unless a shell here runs it.
+///
 /// `sudo` is matched only in COMMAND POSITION (string start, or after a shell separator
 /// `; | & ( { \n`), never inside quotes or as an argument. `-A` is skipped when the sudo
 /// invocation already carries `-A`/`--askpass`, `-n`/`--non-interactive` (explicit
 /// no-prompt — adding `-A` would wrongly make it prompt), or `-S`/`--stdin`.
 #[cfg(unix)]
 fn rewrite_sudo_for_askpass(command: &str) -> String {
+    let texts = heredoc_texts(command);
     let mut out = String::with_capacity(command.len() + 8);
     let mut in_single = false;
     let mut in_double = false;
     let mut cmd_start = true;
     let mut i = 0;
     while i < command.len() {
+        if let Some(text) = texts.iter().find(|text| text.contains(&i)) {
+            out.push_str(&command[i..text.end]);
+            i = text.end;
+            (in_single, in_double, cmd_start) = (false, false, true);
+            continue;
+        }
         let c = command[i..].chars().next().unwrap();
         let clen = c.len_utf8();
         if in_single {
@@ -920,6 +1055,36 @@ fn rewrite_sudo_for_askpass(command: &str) -> String {
         i += clen;
     }
     out
+}
+
+/// Where the heredocs of `command` are that no shell started here reads.
+#[cfg(unix)]
+fn heredoc_texts(command: &str) -> Vec<std::ops::Range<usize>> {
+    if !command.contains("<<") {
+        return Vec::new();
+    }
+    let Some(tree) = parse_bash(command) else {
+        return Vec::new();
+    };
+    let mut texts = Vec::new();
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        if node.kind() == "heredoc_body" {
+            let statement = std::iter::successors(node.parent(), |node| node.parent())
+                .find(|node| node.kind() == "redirected_statement");
+            let reader = statement
+                .and_then(|statement| statement.child_by_field_name("body"))
+                .and_then(|body| body.child_by_field_name("name"))
+                .and_then(|name| command.get(name.byte_range()));
+            if !matches!(reader, Some("bash" | "sh" | "zsh" | "dash" | "ksh")) {
+                texts.push(node.byte_range());
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        nodes.extend(node.children(&mut cursor));
+    }
+    texts
 }
 
 /// True if the option run immediately after `sudo` already contains `-A`/`--askpass`,
@@ -1033,57 +1198,53 @@ fn parse_reg_install_path(reg_stdout: &str) -> Option<&str> {
     })
 }
 
-/// Detect a Git Bash / MSYS2 bash on Windows. Checks PATH (`where bash`) then common
+/// Every `<name>.exe` / `<name>.com` on PATH, in PATH order. Absolute directories only and
+/// never the current one: `where <name>` searches that FIRST, so a project carrying its own
+/// `bash.exe` would have it run as the shell.
+#[cfg(windows)]
+pub(crate) fn programs_on_path(name: &str) -> Vec<std::path::PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| {
+            [".exe", ".com"].map(|suffix| directory.join(format!("{name}{suffix}")))
+        })
+        .filter(|candidate| candidate.is_file())
+        .collect()
+}
+
+/// Detect a Git Bash / MSYS2 bash on Windows. Checks PATH then common
 /// install locations. Deliberately EXCLUDES the WSL launcher (see `is_wsl_launcher`) —
 /// only shells that inherit the Windows PATH and honor a Windows cwd are usable here.
 /// Returns the resolved path so the caller can `Command::new(path)`; `None` if no usable
 /// bash is available (cmd.exe fallback).
 ///
-/// Cheap to call (one `where` + a few `stat`s); cached per-process via `std::sync::OnceLock`.
+/// Cheap to call (a few `stat`s, at worst a `reg query`); cached per-process via
+/// `std::sync::OnceLock`.
 #[cfg(windows)]
-fn detect_windows_bash() -> Option<std::path::PathBuf> {
+pub(crate) fn detect_windows_bash() -> Option<std::path::PathBuf> {
     use std::sync::OnceLock;
     static CACHED: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     CACHED
         .get_or_init(|| {
-            // 1. PATH lookup via `where bash` (cmd.exe builtin, always available). SKIP the
-            // WSL launcher — it is usually first on PATH but runs in the Linux distro.
-            // CREATE_NO_WINDOW: this now runs at prompt-build time (to label the shell), so a
-            // bare spawn would flash a console window on every launch (the daemon/headless
-            // flicker class). Suppress it — one probe per process, cached below.
-            let mut where_bash = std::process::Command::new("where");
-            where_bash.arg("bash");
-            crate::process_utils::suppress_console_window_sync(&mut where_bash);
-            let where_out = where_bash.output();
-            if let Ok(o) = where_out {
-                if o.status.success() {
-                    let txt = String::from_utf8_lossy(&o.stdout);
-                    for line in txt.lines() {
-                        let p = std::path::PathBuf::from(line.trim());
-                        if p.is_file() && !is_wsl_launcher(&p) {
-                            return Some(p);
-                        }
-                    }
-                }
+            // 1. PATH lookup. SKIP the WSL launcher — it is usually first on PATH but runs in
+            // the Linux distro.
+            if let Some(bash) = programs_on_path("bash")
+                .into_iter()
+                .find(|p| !is_wsl_launcher(p))
+            {
+                return Some(bash);
             }
             // 2. Derive from `git.exe` on PATH. Git for Windows installed ANYWHERE (incl. a
             // non-`C:` drive like `D:\program\git`) is found here even when its `bin\bash.exe`
             // is not on PATH — as long as `git` is (the common case). `bash.exe` lives beside
             // git under `<root>\bin`.
-            let mut where_git = std::process::Command::new("where");
-            where_git.arg("git");
-            crate::process_utils::suppress_console_window_sync(&mut where_git);
-            if let Ok(o) = where_git.output() {
-                if o.status.success() {
-                    let txt = String::from_utf8_lossy(&o.stdout);
-                    for line in txt.lines() {
-                        if let Some(b) = bash_beside_git(&std::path::PathBuf::from(line.trim())) {
-                            if b.is_file() && !is_wsl_launcher(&b) {
-                                return Some(b);
-                            }
-                        }
-                    }
-                }
+            if let Some(bash) = programs_on_path("git")
+                .iter()
+                .filter_map(|git| bash_beside_git(git))
+                .find(|b| b.is_file() && !is_wsl_launcher(b))
+            {
+                return Some(bash);
             }
             // 3. `GIT_INSTALL_ROOT` env var (some setups export it) → `<root>\bin\bash.exe`.
             if let Ok(root) = std::env::var("GIT_INSTALL_ROOT") {
@@ -1097,9 +1258,9 @@ fn detect_windows_bash() -> Option<std::path::PathBuf> {
                 r"HKLM\SOFTWARE\GitForWindows",
                 r"HKLM\SOFTWARE\WOW6432Node\GitForWindows",
             ] {
-                // Suppress the console window like the `where` probes above — this path is
-                // reached on eager (prompt-build) detection when NO bash/git is on PATH, i.e.
-                // exactly the cmd.exe users, who would otherwise see a `reg` window flash.
+                // CREATE_NO_WINDOW: this path is reached on eager (prompt-build) detection
+                // when NO bash/git is on PATH, i.e. exactly the cmd.exe users, who would
+                // otherwise see a `reg` window flash on every launch.
                 let mut reg = std::process::Command::new("reg");
                 reg.args(["query", key, "/v", "InstallPath"]);
                 crate::process_utils::suppress_console_window_sync(&mut reg);
@@ -1577,6 +1738,37 @@ pub(crate) fn decode_output(bytes: &[u8]) -> String {
     decode_oem(bytes, console_codepage())
 }
 
+/// [`decode_output`] for a piece out of the middle of a stream (see
+/// [`Shell::decode_piece`](crate::world::Shell::decode_piece)). The rest of a
+/// character it was cut in makes all of it invalid UTF-8, and a whole page of
+/// Chinese was then read in a legacy encoding. Those same bytes also begin a line in
+/// one, so they are skipped only when they complete `before`, or when that is gone
+/// and there is other text to tell by.
+pub(super) fn decode_piece(before: &[u8], bytes: &[u8]) -> String {
+    let cut = bytes
+        .iter()
+        .take(3)
+        .take_while(|byte| **byte & 0xC0 == 0x80)
+        .count();
+    let (end, rest) = bytes.split_at(cut);
+    let text = match std::str::from_utf8(rest) {
+        Err(error) if error.error_len().is_some() => return decode_output(bytes),
+        _ if cut == 0 => return decode_output(bytes),
+        _ => String::from_utf8_lossy(rest),
+    };
+    let whole = (1..=before.len().min(3)).find_map(|taken| {
+        let bytes = [&before[before.len() - taken..], end].concat();
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|whole| whole.chars().count() == 1)
+    });
+    match whole {
+        Some(whole) => whole + &text,
+        None if before.is_empty() && !rest.is_ascii() => text.into_owned(),
+        None => decode_output(bytes),
+    }
+}
+
 pub(super) fn decode_captured_output(output: crate::world::CapturedOutput) -> String {
     use crate::world::{with_capture_gap, CapturedOutput};
 
@@ -1990,6 +2182,56 @@ fn sanitize_terminal_output(s: &str) -> String {
         .collect()
 }
 
+/// A command that a signal ended has no code to give.
+const SIGNALLED: &str = "[process terminated by signal]";
+
+/// The status of a command whose `1` is an answer, not a failure; see
+/// [`exit_diagnostic::answers_no`]. Not of the shape [`failed_exit`] reads.
+const ANSWERED_NO: &str = "[exit code 1: no match or false, not a failure]";
+
+/// The line a command's status is written on, under its output.
+fn status_line(code: Option<i32>) -> String {
+    code.map_or_else(|| SIGNALLED.into(), |code| format!("[exit code {code}]"))
+}
+
+/// Where the last line that opens like a command's status starts.
+fn last_status(output: &str) -> Option<usize> {
+    let line_at = |start: &str| {
+        output
+            .rmatch_indices(start)
+            .map(|(at, _)| at)
+            .find(|at| *at == 0 || output.as_bytes()[at - 1] == b'\n')
+    };
+    line_at("[exit code ").max(line_at(SIGNALLED))
+}
+
+/// How a finished command failed, read back from its result: the code it exited
+/// with, or `-1` when a signal ended it. `None` for one that did not fail.
+///
+/// `is_error` is about the tool, which did its job by running the command, so
+/// whoever shows how the *command* went asks here. [`polled_status`] is the same
+/// question about one in the background.
+///
+/// The last status line is the tool's own: [`format_output`] writes one under any
+/// output that has such a line in it, however the command went.
+pub fn failed_exit(output: &str) -> Option<i32> {
+    let said = &output[last_status(output)?..];
+    let (line, after) = match said.split_once('\n') {
+        Some((line, after)) => (line, Some(after)),
+        None => (said, None),
+    };
+    // Ours ends the result, or has only notes under it. In a session kept from
+    // before a command that worked was given a line too, it may be the command's.
+    if after.is_some_and(|after| !after.starts_with('\n') && !after.starts_with("[hint] ")) {
+        return None;
+    }
+    if line == SIGNALLED {
+        return Some(-1);
+    }
+    let code = line.strip_prefix("[exit code ")?.strip_suffix(']')?;
+    code.parse::<i32>().ok().filter(|code| *code != 0)
+}
+
 /// Frame a finished command for the model.
 ///
 /// Takes text, not bytes: decoding is the *world's* answer (see
@@ -2010,25 +2252,24 @@ fn format_output(stdout: &str, stderr: &str, code: Option<i32>) -> ToolResult {
         s.push_str("[stderr]\n");
         s.push_str(&stderr);
     }
+    // What it printed must not pass for our own words: neither for the receipt of
+    // a job still running, nor, under a silent success, for how it ended.
+    if started_job(&s).is_some() {
+        s.insert_str(0, "[stdout]\n");
+    }
     match code {
-        Some(0) => {
+        Some(0) if last_status(&s).is_none() => {
             if s.trim().is_empty() {
                 s = "(no output)".to_string();
             }
         }
-        Some(code) => {
-            if !s.is_empty() && !s.ends_with('\n') {
-                s.push('\n');
-            }
-            s.push_str(&format!("[exit code {code}]"));
-        }
         // On Unix, code()==None means the child was terminated by a signal (NOT our
         // cancel/timeout paths, which return early before reaching here).
-        None => {
+        code => {
             if !s.is_empty() && !s.ends_with('\n') {
                 s.push('\n');
             }
-            s.push_str("[process terminated by signal]");
+            s.push_str(&status_line(code));
         }
     }
     append_git_auth_hint(&mut s, code, is_git_auth_failure(&stderr));
@@ -2410,6 +2651,17 @@ pub(super) fn normalize_invocation_for_grant(invocation: BashInvocation) -> Stri
 /// normalizes simple quoting, strips wrappers, and recurses into subshells / eval /
 /// compound parts / pipe-to-shell so a destructive command cannot hide one layer down.
 pub fn check_destructive_command(command: &str) -> Option<String> {
+    classify_command_text(command).or_else(|| {
+        // The text checks read a line from its first word on, so a command
+        // inside a group, a loop or another program's arguments is judged here.
+        super::shell_commands::shell_commands(command)
+            .commands
+            .iter()
+            .find_map(|nested| classify_command_text(nested))
+    })
+}
+
+fn classify_command_text(command: &str) -> Option<String> {
     if super::git_index::risky(command) {
         return Some("Git index mutation requires review of the staging/commit scope".into());
     }
@@ -2567,7 +2819,7 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
     }
     let stripped = strip_wrappers(&cmd);
     if stripped != cmd && !stripped.is_empty() {
-        if let Some(r) = check_destructive_command(&stripped) {
+        if let Some(r) = classify_command_text(&stripped) {
             return Some(r);
         }
     }
@@ -2617,7 +2869,7 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
     ] {
         if cmd.contains(&format!("{shell} -c")) || cmd.contains(&format!("{shell} -lc")) {
             if let Some(script) = extract_script(&cmd, shell) {
-                if let Some(r) = check_destructive_command(&script) {
+                if let Some(r) = classify_command_text(&script) {
                     return Some(format!("destructive in subshell ({shell} -c): {r}"));
                 }
             }
@@ -2625,7 +2877,7 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
     }
     // eval recursion.
     if let Some(rest) = cmd.strip_prefix("eval ") {
-        if let Some(r) = check_destructive_command(rest.trim()) {
+        if let Some(r) = classify_command_text(rest.trim()) {
             return Some(format!("destructive via eval: {r}"));
         }
     }
@@ -2638,7 +2890,7 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
                 if t.is_empty() || t.split_whitespace().count() == 1 {
                     continue;
                 }
-                if let Some(r) = check_destructive_command(t) {
+                if let Some(r) = classify_command_text(t) {
                     return Some(r);
                 }
             }
@@ -2664,13 +2916,13 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
             if ["sh", "bash", "zsh", "dash", "ash", "ksh"].contains(&fb) {
                 for prev in &parts[..i] {
                     let p = prev.trim();
-                    if let Some(r) = check_destructive_command(p) {
+                    if let Some(r) = classify_command_text(p) {
                         return Some(format!("destructive command piped to shell: {r}"));
                     }
                     if p.starts_with("echo ") || p.starts_with("printf ") {
                         let payload = join_command_words(p.split_whitespace().skip(1), p.len());
                         let inner = payload.trim_matches(|c| c == '"' || c == '\'');
-                        if let Some(r) = check_destructive_command(inner) {
+                        if let Some(r) = classify_command_text(inner) {
                             return Some(format!(
                                 "destructive command piped to shell (via echo/printf): {r}"
                             ));
@@ -2863,6 +3115,23 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
         if cmd.contains("net.sockets.tcpclient") {
             return Some("PowerShell TCPClient reverse shell".to_string());
         }
+        if let Some(script) = powershell_script(&cmd) {
+            if script
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .any(|word| POWERSHELL_DELETES.contains(&word))
+            {
+                return Some("deleting through PowerShell".to_string());
+            }
+            if script
+                .split_whitespace()
+                .any(|word| word.starts_with("-enc") || word == "-e" || word == "-ec")
+            {
+                return Some("encoded PowerShell command".to_string());
+            }
+        }
+    }
+    if let Some(verb) = cmd_recursive_delete(&cmd) {
+        return Some(format!("recursive delete ({verb} /s)"));
     }
     if cmd.contains("netsh ") && cmd.contains("portproxy") {
         return Some("netsh port forwarding".to_string());
@@ -2872,9 +3141,6 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
         ("takeown ", "ownership change (takeown)"),
         ("icacls ", "ACL change (icacls)"),
         ("diskpart", "disk partition operation (diskpart)"),
-        ("rmdir /s", "recursive directory removal (rmdir /s)"),
-        ("rd /s", "recursive directory removal (rd /s)"),
-        ("del /s", "recursive delete (del /s)"),
     ] {
         if cmd.contains(pat) {
             return Some(reason.to_string());
@@ -2924,6 +3190,66 @@ pub fn check_destructive_command(command: &str) -> Option<String> {
     None
 }
 
+/// What deletes or empties a file in PowerShell, and the aliases for it.
+const POWERSHELL_DELETES: &[&str] = &[
+    "remove-item",
+    "ri",
+    "rm",
+    "rd",
+    "rmdir",
+    "del",
+    "erase",
+    "clear-content",
+    "format-volume",
+];
+
+/// What `cmd` (lowercased) hands to a PowerShell it starts. One that is only mentioned, as
+/// in a search for the word, is not started.
+fn powershell_script(cmd: &str) -> Option<&str> {
+    ["powershell", "pwsh"].into_iter().find_map(|name| {
+        cmd.match_indices(name).find_map(|(at, _)| {
+            let script = &cmd[at + name.len()..];
+            let script = script.strip_prefix(".exe").unwrap_or(script);
+            if !script.starts_with([' ', '\t', '"', '\'']) {
+                return None;
+            }
+            // Up to where its own path begins, then what stands before it.
+            let before = cmd[..at]
+                .trim_end_matches(|c: char| !c.is_whitespace() && !"\"'&|;(".contains(c))
+                .trim_end();
+            let starts = before.is_empty()
+                || before.ends_with(['&', '|', ';', '(', '"', '\'', '\n'])
+                || [
+                    "/c", "/k", "start", "exec", "call", "sudo", "env", "time", "then", "do",
+                ]
+                .into_iter()
+                .any(|word| before.split_whitespace().next_back() == Some(word));
+            starts.then_some(script)
+        })
+    })
+}
+
+/// The `cmd.exe` command in `cmd` (lowercased) that deletes a whole tree: its `/s` may come
+/// after other switches, or be written together with them (`/f/s/q`).
+fn cmd_recursive_delete(cmd: &str) -> Option<&'static str> {
+    cmd.split(['&', '|', ';', '\n', '(', ')']).find_map(|part| {
+        let mut words = part.split([' ', '\t', '"', '\'', '@', ',', '=']);
+        let verb = words.find_map(|word| {
+            // `del/s x` is one word as well.
+            let word = word.split('/').next()?;
+            ["del", "erase", "rd", "rmdir"]
+                .into_iter()
+                .find(|verb| *verb == word)
+        })?;
+        let after = &part[part.find(verb)? + verb.len()..];
+        after
+            .split([' ', '\t', '"', '\'', ','])
+            .filter(|word| word.starts_with('/'))
+            .any(|word| word.split('/').any(|switch| switch == "s"))
+            .then_some(verb)
+    })
+}
+
 /// The strict read-only command allowlist: the FIRST word of every pipeline
 /// segment must be one of these for the command to be considered parallel-safe.
 /// Deliberately tiny — these commands do not write files, mutate state, or run
@@ -2947,7 +3273,7 @@ pub(crate) fn parse_bash(command: &str) -> Option<tree_sitter::Tree> {
         let mut opt = slot.borrow_mut();
         if opt.is_none() {
             let mut p = tree_sitter::Parser::new();
-            p.set_language(&tree_sitter_bash::LANGUAGE.into()).ok()?;
+            p.set_language(&atomcode_grammars::BASH.into()).ok()?;
             *opt = Some(p);
         }
         opt.as_mut().unwrap().parse(command, None)
@@ -3422,6 +3748,9 @@ struct PgroupChild {
     child: tokio::process::Child,
     pgid: i32,
     terminated: bool,
+    /// While this process ending has to stop the group (see [`live`]).
+    #[cfg(unix)]
+    running: Option<live::Running>,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -3437,6 +3766,8 @@ impl PgroupChild {
             child,
             pgid,
             terminated: false,
+            #[cfg(unix)]
+            running: live::Running::new(pgid),
         }
     }
 
@@ -3456,6 +3787,8 @@ impl PgroupChild {
     pub(crate) async fn wait_and_disarm(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let status = self.child.wait().await;
         self.terminated = true;
+        #[cfg(unix)]
+        drop(self.running.take());
         status
     }
 }
@@ -3582,7 +3915,7 @@ struct ChildState {
 async fn pump<R>(
     mut pipe: R,
     tx: tokio::sync::mpsc::UnboundedSender<PipeChunk>,
-    slots: Option<Arc<tokio::sync::Semaphore>>,
+    slots: Arc<tokio::sync::Semaphore>,
     wrap: fn(Vec<u8>) -> crate::world::Chunk,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -3597,10 +3930,7 @@ async fn pump<R>(
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if let Some(sender) = &tx {
-                    let slot = match &slots {
-                        Some(slots) => slots.clone().acquire_owned().await.ok(),
-                        None => None,
-                    };
+                    let slot = slots.clone().acquire_owned().await.ok();
                     if sender.send((wrap(buf[..n].to_vec()), slot)).is_err() {
                         tx = None;
                     }
@@ -3659,6 +3989,10 @@ impl crate::world::Shell for LocalShell {
 
     fn decode(&self, bytes: &[u8]) -> String {
         decode_output(bytes)
+    }
+
+    fn decode_piece(&self, before: &[u8], bytes: &[u8]) -> String {
+        decode_piece(before, bytes)
     }
 
     fn decode_capture(&self, output: crate::world::CapturedOutput) -> String {
@@ -3743,7 +4077,7 @@ pub(crate) async fn spawn_local_command(
     if let Some(env) = crate::askpass::current_env() {
         apply_askpass_env(&mut cmd, env);
     }
-    spawn_child(cmd, options, None, None).await
+    spawn_child(cmd, options, None, false).await
 }
 
 pub(crate) async fn spawn_local_batch(
@@ -3753,20 +4087,14 @@ pub(crate) async fn spawn_local_batch(
 ) -> Result<Arc<dyn crate::world::Process>, crate::world::SpawnError> {
     cmd.env_clear()
         .envs(options.env.iter().map(|(k, v)| (k, v)));
-    spawn_child(
-        cmd,
-        options,
-        stdin,
-        Some(Arc::new(tokio::sync::Semaphore::new(16))),
-    )
-    .await
+    spawn_child(cmd, options, stdin, true).await
 }
 
 async fn spawn_child(
     mut cmd: tokio::process::Command,
     options: &crate::world::SpawnOptions,
     stdin: Option<Vec<u8>>,
-    slots: Option<Arc<tokio::sync::Semaphore>>,
+    batch: bool,
 ) -> Result<Arc<dyn crate::world::Process>, crate::world::SpawnError> {
     // No console-window flash per command on Windows: in headless/daemon mode (e.g.
     // the WeChat clawbot bridge) there's no console to inherit, so each cmd.exe would
@@ -3799,7 +4127,7 @@ async fn spawn_child(
 
     let spawn_error = |e| crate::world::SpawnError::Failed(format!("failed to spawn shell: {e}"));
     #[cfg(windows)]
-    let (mut child, job) = if slots.is_some() {
+    let (mut child, job) = if batch {
         let (child, job) =
             crate::process_utils::spawn_batch_in_job(&mut cmd).map_err(spawn_error)?;
         (child, Some(job))
@@ -3826,6 +4154,11 @@ async fn spawn_child(
         })
     });
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    // What was read and nobody has taken yet, at most 64 KB each. A program that prints
+    // without end (`yes`, a menu that finds its input closed) is faster than its reader
+    // and has to wait for it, or all of it is kept in memory. Far more than a command
+    // that is waited for before its output is read prints.
+    let slots = Arc::new(tokio::sync::Semaphore::new(if batch { 16 } else { 1024 }));
     let mut pumps = Vec::with_capacity(2);
     if let Some(out) = child.stdout.take() {
         pumps.push(tokio::spawn(pump(
@@ -3939,12 +4272,15 @@ impl crate::world::Process for LocalProcess {
             return Ok(exit);
         }
         #[cfg(unix)]
-        {
-            state.background_leader_held = false;
-        }
+        let already_exited = std::mem::take(&mut state.background_leader_held);
         let Some(child) = state.child.as_mut() else {
             return Err("the process handle was already consumed".to_string());
         };
+        // The wait below only reaps, which frees the group's id for reuse.
+        #[cfg(unix)]
+        if already_exited {
+            drop(child.running.take());
+        }
         // Unix: `wait_and_disarm` reaps AND disarms the Drop killpg, closing the
         // PID-reuse window a bare `wait()` would leave open.
         #[cfg(not(target_os = "windows"))]
@@ -5294,6 +5630,49 @@ mod tests {
         }
     }
 
+    /// A project that carries its own `bash.exe` / `git.exe` must not become the shell.
+    /// The working directory belongs to the whole process, so the lookup runs in a copy of
+    /// this test started inside such a project.
+    #[cfg(windows)]
+    #[test]
+    fn windows_bash_lookup_ignores_the_working_directory() {
+        const INSIDE: &str = "ATOMCODE_TEST_BASH_LOOKUP_INSIDE";
+        if std::env::var_os(INSIDE).is_some() {
+            let here = std::env::current_dir().unwrap();
+            assert!(here.join("bash.exe").is_file());
+            for name in ["bash", "git"] {
+                for found in programs_on_path(name) {
+                    assert!(!found.starts_with(&here), "{}", found.display());
+                }
+            }
+            if let Some(bash) = detect_windows_bash() {
+                assert!(!bash.starts_with(&here), "{}", bash.display());
+            }
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        let bin = project.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for program in ["bash.exe", "git.exe"] {
+            std::fs::write(bin.join(program), "").unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::bash::tests::windows_bash_lookup_ignores_the_working_directory",
+            ])
+            .env(INSIDE, "1")
+            .current_dir(&bin)
+            .output()
+            .unwrap();
+        let stdout = decode_output(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            decode_output(&output.stderr)
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn git_bash_prefers_gnu_find_and_sort_over_system32() {
@@ -5593,6 +5972,28 @@ mod tests {
     // macOS sudo (and some Linux configs) does NOT auto-use SUDO_ASKPASS just because
     // there is no tty — it needs an explicit `-A`. When the askpass helper is active we
     // rewrite `sudo` command words to `sudo -A` so a plain `sudo` pops our password modal.
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_sudo_leaves_a_heredoc_as_it_was_written() {
+        for (command, expected) in [
+            (
+                "sudo true && cat > install.sh <<'EOF'\n#!/bin/bash\nsudo apt install it's\nEOF\nsudo sh install.sh",
+                "sudo -A true && cat > install.sh <<'EOF'\n#!/bin/bash\nsudo apt install it's\nEOF\nsudo -A sh install.sh",
+            ),
+            (
+                "ssh host 'bash -s' <<EOF\nsudo reboot\nEOF",
+                "ssh host 'bash -s' <<EOF\nsudo reboot\nEOF",
+            ),
+            // Run here, by a shell that was given no options for sudo either.
+            (
+                "bash <<'EOF'\nsudo true\nEOF",
+                "bash <<'EOF'\nsudo -A true\nEOF",
+            ),
+        ] {
+            assert_eq!(rewrite_sudo_for_askpass(command), expected);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn rewrite_sudo_inserts_dash_a_only_when_appropriate() {
@@ -6203,6 +6604,40 @@ mod tests {
     }
 
     #[test]
+    fn windows_deletes_are_flagged_however_the_switches_are_written() {
+        for c in [
+            "del /f /s /q build",
+            "DEL /F/S/Q build",
+            "del/s x",
+            "rd /q /s node_modules",
+            "rmdir build /s /q",
+            "erase /s *.log",
+            r#"cmd /c "rd /s /q build""#,
+            "echo x & rd /q /s y",
+            r#"powershell -Command "Remove-Item -Recurse -Force build""#,
+            r#"pwsh -c "gci x | ri -r""#,
+            "powershell -EncodedCommand AAAA",
+            r#"cd x && powershell.exe -c "del a.txt""#,
+            r#"cmd /c powershell -c "rm a.txt""#,
+            r#""/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" -c "rm a""#,
+        ] {
+            assert!(check_destructive_command(c).is_some(), "must flag: {c}");
+        }
+        for c in [
+            "ls /s",
+            "grep -rn 'del /src' .",
+            "echo del a/s",
+            "cargo build --model-dir /srv/s",
+            r#"powershell -Command "Get-ChildItem -Recurse""#,
+            "grep -rn -e powershell -e del src",
+            "rg pwsh docs/rm.md",
+            "cat powershell.rs | grep del",
+        ] {
+            assert!(check_destructive_command(c).is_none(), "must not flag: {c}");
+        }
+    }
+
+    #[test]
     fn safe_git_is_not_flagged_destructive() {
         // Read-only git + branch/tag operations must NOT prompt (no false positives — branch
         // names with slashes/version-dots like `release/v5.0.0` are the tricky case).
@@ -6371,6 +6806,26 @@ mod tests {
     fn decode_output_passes_utf8_through_and_detects_legacy_encoding() {
         assert_eq!(decode_output("héllo".as_bytes()), "héllo");
 
+        // Cut anywhere, it is still UTF-8: the character it was cut in is whole again when
+        // its beginning is known, and left out when not.
+        let text = "héllo，构建完成\n第二行";
+        for at in 1..text.len() {
+            let (before, piece) = text.as_bytes().split_at(at);
+            let whole = (0..=at)
+                .rev()
+                .find(|at| text.is_char_boundary(*at))
+                .unwrap();
+            let next = (at..).find(|at| text.is_char_boundary(*at)).unwrap();
+            assert_eq!(decode_piece(before, piece), &text[whole..], "{at}");
+            // Two or three bytes on their own could be anything.
+            if next < text.len() {
+                assert_eq!(decode_piece(&[], piece), &text[next..], "{at}");
+            }
+        }
+        // GBK has the same bytes at the beginning of a character.
+        let gbk = encoding_rs::GBK.encode("啊模\n").0;
+        assert_eq!(decode_piece(b"ok\n", &gbk), decode_output(&gbk));
+
         let source = "<html><meta charset=\"gb2312\">福建省新闻正文，已移送司法机关处理。</html>";
         let (gbk, _, had_errors) = encoding_rs::GBK.encode(source);
         assert!(!had_errors);
@@ -6522,6 +6977,109 @@ mod tests {
         assert_eq!(query.content, "y\n");
     }
 
+    /// What whoever shows the step reads back, from what the tool really wrote.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn how_a_command_failed_can_be_read_back_from_its_result() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.txt"), "hay\n").unwrap();
+        let store = Arc::new(super::super::ArtifactStore::new(d.path().join("artifacts")));
+        let tool = BashTool::default().with_output_preview(store);
+        for (args, failed) in [
+            (json!({"command":"echo fine"}), None),
+            (json!({"command":"printf FAILED_OUTPUT && exit 7"}), Some(7)),
+            (json!({"command":"exit 1"}), Some(1)),
+            (
+                json!({"command":"echo a; echo b; exit 7","output_tail_lines":1}),
+                Some(7),
+            ),
+            // A note under the status does not hide it.
+            (json!({"command":"exit 7","timeout":999}), Some(7)),
+            (json!({"command":"kill -9 $$"}), Some(-1)),
+            (json!({"command":"grep needle a.txt"}), None),
+            (
+                json!({"command":"echo look; grep needle a.txt","output_tail_lines":1}),
+                None,
+            ),
+            (
+                json!({"command":"cd . && grep needle a.txt 2>/dev/null"}),
+                None,
+            ),
+            // It never came to the question, whether or not it was let say so.
+            (json!({"command":"cd nope && grep needle a.txt"}), Some(1)),
+            (
+                json!({"command":"cd nope 2>/dev/null && grep needle a.txt"}),
+                Some(1),
+            ),
+            (
+                json!({"command":"(cd nope && grep needle a.txt) 2>/dev/null"}),
+                Some(1),
+            ),
+            (
+                json!({"command":"cat nope 2>&1 && grep needle a.txt"}),
+                Some(1),
+            ),
+            // Asked wrongly, it says so and has failed.
+            (json!({"command":"grep needle missing.txt"}), Some(2)),
+            // Printed by the command, whatever stands around it.
+            (json!({"command":"printf '[exit code 7]'"}), None),
+            (
+                json!({"command":"printf '[exit code 7]\\n\\nplain text\\n'"}),
+                None,
+            ),
+            (json!({"command":"printf '[exit code 7]' >&2"}), None),
+            (
+                json!({"command":"printf '[process terminated by signal]'"}),
+                None,
+            ),
+            (
+                json!({"command":"printf '[exit code 7]\\n'","timeout":999}),
+                None,
+            ),
+            (
+                json!({"command":"printf 'a\\n[exit code 7]'","output_tail_lines":1}),
+                None,
+            ),
+            (
+                json!({"command":"printf '[exit code 7]\\n\\n'; grep needle a.txt"}),
+                None,
+            ),
+            (json!({"command":"printf '[exit code 7]'; exit 3"}), Some(3)),
+            (json!({"command":"printf '[exit code 0]'; exit 3"}), Some(3)),
+        ] {
+            let result = tool.execute(&args.to_string(), &ctx(d.path())).await;
+            assert!(!result.is_error, "{args}");
+            assert_eq!(
+                failed_exit(&result.content),
+                failed,
+                "{args}: {}",
+                result.content
+            );
+        }
+        // The line of output asked for is kept beside the status.
+        let tail = tool
+            .execute(
+                r#"{"command":"printf 'a\n[exit code 7]'","output_tail_lines":1}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            tail.content.ends_with("]\n[exit code 7]\n[exit code 0]"),
+            "{}",
+            tail.content
+        );
+        // Nor is what it printed the receipt of a job that is still running.
+        let receipt = r#"Started background job bash-1. Collect output with bash_poll {"#;
+        assert!(started_job(receipt).is_some());
+        let printed = format_output(receipt, "", Some(0)).content;
+        assert_eq!(started_job(&printed), None);
+        assert!(printed.ends_with(receipt), "{printed}");
+        let none = tool
+            .execute(r#"{"command":"grep needle a.txt"}"#, &ctx(d.path()))
+            .await;
+        assert_eq!(none.content, ANSWERED_NO, "the model is told as well");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn native_tail_preserves_failure_without_a_pipeline() {
@@ -6631,6 +7189,33 @@ mod tests {
 
     /// Below the ceiling the message still points at the `timeout` knob, and now names the
     /// ceiling so the caller cannot ask for something that will be silently clamped.
+    /// `rm -rf build` meant for one directory must not run in another.
+    #[tokio::test]
+    async fn a_directory_given_as_a_parameter_is_not_passed_over() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |args: serde_json::Value| {
+            let ctx = ctx(d.path());
+            async move { BashTool::default().execute(&args.to_string(), &ctx).await }
+        };
+        for name in ["cwd", "workdir", "working_directory"] {
+            let r = run(json!({"command": "echo ran", name: "elsewhere"})).await;
+            assert!(
+                r.is_error && r.content.contains("nothing was run"),
+                "{name}: {}",
+                r.content
+            );
+        }
+        let here = d.path().to_string_lossy().to_string();
+        for same in ["", ".", here.as_str()] {
+            let r = run(json!({"command": "echo ran", "cwd": same})).await;
+            assert!(
+                r.content.contains("ran") && !r.is_error,
+                "{same}: {}",
+                r.content
+            );
+        }
+    }
+
     #[tokio::test]
     async fn timeout_message_below_ceiling_points_at_the_knob() {
         let d = tempfile::tempdir().unwrap();
@@ -6647,6 +7232,23 @@ mod tests {
             "the message must name the ceiling: {}",
             r.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_stopped_at_its_timeout_still_says_what_it_had_written() {
+        let d = tempfile::tempdir().unwrap();
+        let r = BashTool::default()
+            .execute(
+                r#"{"command":"echo running test_hangs; sleep 30","timeout":1}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            r.is_error && r.content.contains("timed out"),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("running test_hangs"), "{}", r.content);
     }
 
     /// At the ceiling the `timeout` knob is gone (it's clamped there), so the message must not
@@ -7149,5 +7751,38 @@ mod capture_cap_tests {
             "each flooded stream needs its own marker: {:?}",
             &result.content[..result.content.len().min(200)]
         );
+    }
+
+    #[test]
+    fn a_recursive_delete_is_risky_however_it_is_wrapped() {
+        for command in [
+            "(rm -rf src)",
+            "{ rm -rf src; }",
+            "for i in 1; do rm -rf src; done",
+            "if true; then rm -rf src; fi",
+            "exec rm -rf src",
+            "! rm -rf src",
+            "echo `rm -rf src`",
+            "f() { rm -rf src; }; f",
+            "trap 'rm -rf src' EXIT",
+            "git -C sub push --force",
+        ] {
+            assert!(
+                super::check_destructive_command(command).is_some(),
+                "{command}"
+            );
+        }
+        for command in [
+            "(cargo test)",
+            "for f in a b; do cat $f; done",
+            "(rm -rf target)",
+            "echo '(rm -rf src)'",
+            "git log --grep \"$(cat <<'EOF'\nfix (rm -rf src)\nEOF\n)\"",
+        ] {
+            assert!(
+                super::check_destructive_command(command).is_none(),
+                "{command}"
+            );
+        }
     }
 }

@@ -9,6 +9,7 @@
 //! id round-trips to the single native session catalog shared with the
 //! CLI/TUI — no second persistence model.
 
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::event::AgentCommand;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
@@ -263,9 +264,12 @@ pub async fn handle_resume_session(
 /// never a reason to silently fresh-start).
 fn map_resume_start_error(e: RuntimeStartError) -> agent_client_protocol::Error {
     match e {
-        RuntimeStartError::SessionInUse { .. } => AcpError::invalid_params()
-            .data("session is active in another atomcode process; close it before resuming"),
-        other => agent_client_protocol::util::internal_error(format!("resume failed: {other}")),
+        RuntimeStartError::SessionInUse { .. } => {
+            AcpError::invalid_params().data(t(Msg::AcpInUseResume))
+        }
+        other => agent_client_protocol::util::internal_error(t(Msg::AcpResumeFailed {
+            error: &other.to_string(),
+        })),
     }
 }
 
@@ -631,6 +635,10 @@ impl TurnWire for V1Wire {
             )
             .await
             {
+                let crate::acp::commands::SlashReply { text: reply, plan } = reply;
+                if let Some(plan) = plan {
+                    self.notify(crate::acp::commands::plan_update_from_todos(&plan))?;
+                }
                 self.cx.send_notification(SessionNotification::new(
                     self.sid.clone(),
                     SessionUpdate::AgentMessageChunk(
@@ -775,7 +783,7 @@ impl TurnWire for V1Wire {
         // for commands that ran in AtomCode's own runtime.
         if self.zed_shell_output && shell && !display_delta.is_empty() {
             let mut text = if first {
-                "Command output\n\n".to_owned()
+                t(Msg::AcpCommandOutput).into_owned()
             } else {
                 String::new()
             };
@@ -823,7 +831,7 @@ impl TurnWire for V1Wire {
         self.responder
             .take()
             .expect("v1 responder use is exclusive")
-            .respond_with_internal_error("acp: kernel agent is no longer running")
+            .respond_with_internal_error(t(Msg::AcpAgentStopped))
     }
 
     fn respond_prompt(&mut self, outcome: super::turn::Outcome) -> Result<(), AcpError> {
@@ -1181,7 +1189,7 @@ mod tests {
     fn a_normal_stop_stays_a_normal_terminal() {
         let stop = prompt_terminal(
             StopReason::Stopped,
-            Some("这一回合没能存下来:磁盘满了".into()),
+            Some("这一回合没能存下来：磁盘满了".into()),
         )
         .expect("a turn that stopped normally is not a protocol failure");
         assert_eq!(

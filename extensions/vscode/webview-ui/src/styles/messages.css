@@ -579,12 +579,6 @@
   cursor: default;
 }
 
-.assistant-status-meta {
-  flex-shrink: 0;
-  color: var(--app-secondary-foreground);
-  font-size: calc(var(--app-font-size, 13px) * 11 / 13);
-}
-
 .msg-copy-btn {
   display: inline-flex;
   align-items: center;

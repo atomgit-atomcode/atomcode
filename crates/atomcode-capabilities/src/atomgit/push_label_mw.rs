@@ -12,7 +12,7 @@ use atomcode_kernel::request::RequestCtx;
 use atomcode_kernel::tool::{Tool, ToolCall, ToolResult};
 
 use super::remote::{detect_push_target, PushTarget};
-use super::{AtomgitClient, AtomgitConfig, StaticTokenProvider};
+use super::{AtomgitClient, AtomgitConfig, LiveTokenProvider};
 
 /// True when the bash args' `command` runs a `git push` — including a `git push` buried in a
 /// compound `cd … && git add … && git push` chain or prefixed with a `GIT_SSH_COMMAND=…` env var,
@@ -30,17 +30,18 @@ fn is_git_push(arguments: &str) -> bool {
 
 pub struct GitPushLabelMiddleware {
     working_dir: PathBuf,
-    /// The user tree whose `auth.toml` holds the login used for the label.
-    user_dir: PathBuf,
+    /// The login used for the label. One for all pushes: it knows what it just renewed.
+    login: Arc<LiveTokenProvider>,
     pending: Arc<Mutex<HashSet<String>>>, // call_ids of in-flight git push
     ensured: Arc<Mutex<HashSet<String>>>, // "owner/repo@base" already labelled
 }
 
 impl GitPushLabelMiddleware {
+    /// `user_dir` is the user tree whose `auth.toml` holds the login.
     pub fn new(working_dir: PathBuf, user_dir: PathBuf) -> Self {
         Self {
             working_dir,
-            user_dir,
+            login: Arc::new(LiveTokenProvider::new(user_dir)),
             pending: Arc::default(),
             ensured: Arc::default(),
         }
@@ -56,27 +57,10 @@ impl GitPushLabelMiddleware {
         {
             return;
         }
-        // Fetch the token OFF the async runtime (blocking auth I/O).
-        let user_dir = self.user_dir.clone();
-        let token = match tokio::task::spawn_blocking(move || {
-            atomcode_auth::oauth::get_valid_token(&user_dir)
-        })
-        .await
-        {
-            Ok(Ok(tok)) => tok,
-            Ok(Err(e)) => {
-                tracing::warn!("atomcode-label: no token: {e:#}");
-                return;
-            }
-            Err(e) => {
-                tracing::warn!("atomcode-label: token task failed: {e}");
-                return;
-            }
-        };
         let client = match AtomgitClient::new(AtomgitConfig {
             base_url: t.base_url.to_string(),
             user_agent: format!("atomcode/{}", env!("CARGO_PKG_VERSION")),
-            token: Arc::new(StaticTokenProvider(token)),
+            token: self.login.clone(),
         }) {
             Ok(c) => c,
             Err(e) => {
@@ -148,6 +132,11 @@ impl ToolMiddleware for GitPushLabelMiddleware {
         }
         if result.is_error {
             tracing::debug!("atomcode-label: git push tool reported error; not labelling");
+            return AfterOutcome::Proceed;
+        }
+        // Outlived its timeout and went on as a background job: nothing is pushed yet.
+        if crate::tools::bash::started_job(&result.content).is_some() {
+            tracing::debug!("atomcode-label: git push still running in the background");
             return AfterOutcome::Proceed;
         }
         // Log the decision at INFO so a successful push always leaves a trace, whether or not it

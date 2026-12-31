@@ -40,7 +40,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const browser = await e2eLaunch({ executablePath: process.env.PROVIDER_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const errors = [];
 try {
-  for (const [width, lang, modelMenu] of [[1200, 'en', 'Model configuration'], [390, 'zh', '模型配置']]) {
+  for (const [width, lang, modelMenu] of [[1200, 'en', 'Models'], [390, 'zh', '模型']]) {
     config.vision_preprocessor_provider = 'removed-model'; config.vision_preprocessor_status = 'unresolvable';
     const context = await browser.newContext({ viewport: { width, height: 1000 } });
     await context.addInitScript(lang => { localStorage.setItem('atomcode.lang', lang); localStorage.setItem('atomcode.onboarding.done', '1'); }, lang);
@@ -48,7 +48,7 @@ try {
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     if (width < 768) await page.locator('.mobile-menu-btn').click();
     await page.locator('.sidebar-settings-btn:visible, .rail-btn-settings:visible').first().click();
-    await page.getByRole('button', { name: modelMenu, exact: true }).click();
+    await page.locator('.settings-seat').getByRole('button', { name: modelMenu, exact: true }).click();
     const section = page.locator('.vision-preprocessor'), select = section.locator('select');
     await select.waitFor();
     assert.equal(await select.inputValue(), 'removed-model');

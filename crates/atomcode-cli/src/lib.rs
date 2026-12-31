@@ -159,6 +159,7 @@ pub mod background;
 /// `atomcode --tui`: the full-screen UI of `atomcode-tui`, in an App of its own,
 /// driving the product runtime through the handle protocol and host control.
 pub mod tui_front {
+    use atomcode_config::i18n::{t as pt, Msg as PMsg};
     use std::sync::Arc;
 
     use atomcode_coding::front_end::FrontEnd;
@@ -334,18 +335,12 @@ pub mod tui_front {
             crate::tui_places::row_layer(),
             crate::tui_share::row_layer(),
         ];
-        let hint_root = working_dir.clone();
-        let hint_dirs = dirs.clone();
         let sessions_root = atomcode_capabilities::session::SessionManager::sessions_root(&dirs);
         let notice_root = sessions_root.clone();
-        let (capabilities, low_space) = tokio::task::spawn_blocking(move || {
-            (
-                crate::project_setup::startup_hint(&hint_root, &hint_dirs),
-                crate::tui_gc::low_space_notice(&notice_root),
-            )
-        })
-        .await
-        .unwrap_or_default();
+        let low_space =
+            tokio::task::spawn_blocking(move || crate::tui_gc::low_space_notice(&notice_root))
+                .await
+                .unwrap_or_default();
         let opening_notice = match (opening_notice, low_space) {
             (Some(notice), Some(low_space)) => Some(format!("{notice}\n{low_space}")),
             (notice, low_space) => notice.or(low_space),
@@ -379,7 +374,6 @@ pub mod tui_front {
                 notice: opening_notice,
                 keys: keys_note,
                 news,
-                capabilities,
             }),
             Arc::new(crate::tui_upgrade::UpgradeRow),
             Arc::new(crate::tui_gc::GcRow { sessions_root }),
@@ -460,6 +454,34 @@ pub mod tui_front {
     }
 
     impl ConfigFile {
+        /// Change the file in place: comments and order stay, the change is made to
+        /// what the file says under the store's lock, and the new text replaces the
+        /// old at once. Written over the old text, a full disk left an empty file
+        /// where the person's accounts had been.
+        fn edit(
+            &self,
+            change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
+        ) -> Result<(), String> {
+            use atomcode_config::i18n::{t as pt, Msg as PMsg};
+            let mut refused = None;
+            atomcode_config::store::ConfigStore::new(&self.path)
+                .update_document(|document| {
+                    change(document).map_err(|error| {
+                        refused = Some(error.clone());
+                        anyhow::Error::msg(error)
+                    })
+                })
+                .map(|_| ())
+                .map_err(|error| {
+                    refused.unwrap_or_else(|| {
+                        pt(PMsg::ConfigFileUnreadable {
+                            error: &format!("{error:#}"),
+                        })
+                        .into_owned()
+                    })
+                })
+        }
+
         fn persist_reasoning(
             &self,
             selection: &str,
@@ -481,30 +503,46 @@ pub mod tui_front {
                     {
                         "providers"
                     } else {
-                        anyhow::bail!("no persistent configuration entry for model `{selection}`");
+                        anyhow::bail!(pt(PMsg::CliNoPersistentConfigurationEntryModel {
+                            selection: &selection.to_string()
+                        }));
                     };
                     if key == "reasoning_effort" {
                         let effort = value.as_str().expect("effort is stored as a string");
                         let provider = snapshot
-                            .and_then(|snapshot| snapshot.config.provider_config_for_selection(selection))
-                            .ok_or_else(|| anyhow::anyhow!("cannot resolve persistent model `{selection}`"))?;
+                            .and_then(|snapshot| {
+                                snapshot.config.provider_config_for_selection(selection)
+                            })
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(pt(PMsg::CliCannotResolvePersistentModel {
+                                    selection: &selection.to_string()
+                                }))
+                            })?;
                         // Resetting an unconfigured endpoint must not create a capability flag.
                         if effort == "auto" && provider.reasoning_effort.is_none() {
                             return Ok(());
                         }
                         if atomcode_config::config::clamp_effort_to_levels(
-                            Some(effort), provider.reasoning_effort_levels.as_deref(),
-                        ).is_none() {
-                            anyhow::bail!("reasoning effort `{effort}` is no longer allowed for model `{selection}`");
+                            Some(effort),
+                            provider.reasoning_effort_levels.as_deref(),
+                        )
+                        .is_none()
+                        {
+                            anyhow::bail!(pt(PMsg::CliReasoningEffortNoLongerAllowedModel {
+                                effort: &effort.to_string(),
+                                selection: &selection.to_string()
+                            }));
                         }
                     }
                     document[section][selection][key] = value;
                     Ok(())
                 })
-                .map(|(base, commit)| base.map(|base| crate::host::ConfigFingerprintChange {
-                    before: self.fingerprint_for(Some(base)),
-                    after: self.fingerprint_for(Some(commit.snapshot.revision)),
-                }))
+                .map(|(base, commit)| {
+                    base.map(|base| crate::host::ConfigFingerprintChange {
+                        before: self.fingerprint_for(Some(base)),
+                        after: self.fingerprint_for(Some(commit.snapshot.revision)),
+                    })
+                })
                 .map_err(|error| format!("{error:#}"))
         }
 
@@ -530,9 +568,12 @@ pub mod tui_front {
             // A file edited by hand takes effect on `/reload` like the rest of it.
             atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
             if let Some(model) = model {
-                config
-                    .resolve_model(Some(model))
-                    .map_err(|_| format!("no model `{model}` is configured"))?;
+                config.resolve_model(Some(model)).map_err(|_| {
+                    pt(PMsg::CliNoModelConfigured {
+                        model: &model.to_string(),
+                    })
+                    .into_owned()
+                })?;
             }
             let runtime = atomcode_coding::CodingRuntimeConfig::from_config(
                 &config,
@@ -545,8 +586,7 @@ pub mod tui_front {
             );
             // As the interactive runtime's is built at start.
             let mut agent = crate::automation_agent_config(&runtime);
-            agent.round_cap_checkpoint = true;
-            agent.background_wakeups = true;
+            crate::interactive_agent(&mut agent);
             Ok(agent)
         }
     }
@@ -620,25 +660,15 @@ pub mod tui_front {
                 .iter()
                 .find(|spec| spec.id == id)
                 .ok_or_else(|| pt(PMsg::NoSuchSettingCli { id }).into_owned())?;
-            let text = std::fs::read_to_string(&self.path).unwrap_or_default();
-            let mut document: toml_edit::DocumentMut =
-                text.parse().map_err(|e: toml_edit::TomlError| {
-                    pt(PMsg::ConfigFileUnreadable {
+            self.edit(|document| {
+                spec.patch(document, value).map_err(|e| {
+                    pt(PMsg::SettingValueRejected {
+                        value,
                         error: &e.to_string(),
                     })
                     .into_owned()
-                })?;
-            spec.patch(&mut document, value).map_err(|e| {
-                pt(PMsg::SettingValueRejected {
-                    value,
-                    error: &e.to_string(),
                 })
-                .into_owned()
             })?;
-            if let Some(dir) = self.path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())?;
             crate::tui_settings::apply_network(&self.path, id)
         }
 
@@ -654,18 +684,13 @@ pub mod tui_front {
                 .iter()
                 .find(|spec| spec.id == id)
                 .ok_or_else(|| pt(PMsg::NoSuchSettingCli { id }).into_owned())?;
-            let Ok(text) = std::fs::read_to_string(&self.path) else {
+            if !self.path.exists() {
                 return Ok(());
-            };
-            let mut document: toml_edit::DocumentMut =
-                text.parse().map_err(|e: toml_edit::TomlError| {
-                    pt(PMsg::ConfigFileUnreadable {
-                        error: &e.to_string(),
-                    })
-                    .into_owned()
-                })?;
-            spec.reset(&mut document);
-            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())?;
+            }
+            self.edit(|document| {
+                spec.reset(document);
+                Ok(())
+            })?;
             crate::tui_settings::apply_network(&self.path, id)
         }
 
@@ -711,21 +736,10 @@ pub mod tui_front {
                 // Runtime-only selection — keep the switch live-only.
                 return Ok(());
             }
-            // Propagate a read error rather than `unwrap_or_default()`: the file
-            // was readable a line ago (the load above), so a failure here is a
-            // real one, and defaulting to "" would parse an empty document and
-            // write it back — wiping every provider, model and setting to leave
-            // a bare `default_model`.
-            let text = std::fs::read_to_string(&self.path).map_err(|e| e.to_string())?;
-            let mut document: toml_edit::DocumentMut =
-                text.parse().map_err(|e: toml_edit::TomlError| {
-                    atomcode_config::i18n::t(atomcode_config::i18n::Msg::ConfigFileUnreadable {
-                        error: &e.to_string(),
-                    })
-                    .into_owned()
-                })?;
-            atomcode_config::provider_edit::set_default_model(&mut document, Some(model));
-            std::fs::write(&self.path, document.to_string()).map_err(|e| e.to_string())
+            self.edit(|document| {
+                atomcode_config::provider_edit::set_default_model(document, Some(model));
+                Ok(())
+            })
         }
 
         /// The configured providers, as choices — id, kind, model.
@@ -931,7 +945,7 @@ model = "vendor-b"
                 }).unwrap();
                 let before = std::fs::read_to_string(&path).unwrap();
                 let error = file.set_reasoning_effort(selection, Some(ReasoningEffort::High)).unwrap_err();
-                assert!(error.contains("no longer allowed"), "{error}");
+                assert!(error.contains("不再允许"), "{error}");
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
                 file.set_reasoning_effort(selection, Some(ReasoningEffort::Low)).unwrap();
                 assert_eq!(file.for_model(selection).unwrap().chat_options.reasoning_effort, Some(ReasoningEffort::Low));
@@ -1285,6 +1299,15 @@ mod exit_output_tests {
 }
 
 /// Host-owned automation is offered only where a person can approve changes.
+/// What a runtime with a person at its terminal does besides, whenever its
+/// configuration is built: at start, and again for `/model`, a reload or a login.
+/// Set in one place because the ones that were not came back switched off.
+pub fn interactive_agent(agent: &mut atomcode_coding::CodingAgentConfig) {
+    agent.round_cap_checkpoint = true;
+    agent.background_wakeups = true;
+    agent.next_prompt_suggestions = true;
+}
+
 pub fn automation_agent_config(
     cfg: &atomcode_coding::CodingRuntimeConfig,
 ) -> atomcode_coding::CodingAgentConfig {

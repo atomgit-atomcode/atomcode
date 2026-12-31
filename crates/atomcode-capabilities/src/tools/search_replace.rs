@@ -4,7 +4,8 @@
 //! the L1 `ToolContext` has none of that. Reads, writes and compensation all go
 //! through the same execution world's filesystem.
 
-use super::{coerce_eol, err, ok, resolve_path};
+use super::encoding::FileEncoding;
+use super::{coerce_eol, err, looks_binary, ok, resolve_path};
 use crate::world::{FileSystem, LocalFs};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
@@ -12,6 +13,7 @@ use globset::{Glob, GlobMatcher};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -241,7 +243,7 @@ impl Tool for SearchReplaceTool {
         "Find and replace text across MANY files at once — replaces every occurrence in \
          every matching file. Use for project-wide renames (a CSS class, an import, a \
          config key, a string literal). For a single file, prefer `edit_file`. \
-         `regex:true` enables regex (with `$1`/`$2` capture groups in `replace`; write \
+         `regex:true` enables regex (`^` and `$` match at every line; with `$1`/`$2` capture groups in `replace`; write \
          `${1}` when the number is followed by name characters, e.g. `${1}_DONE` — \
          `$1_DONE` is read as the group name `1_DONE` and is now rejected); the \
          default is literal matching. `glob` limits scope (e.g. \"*.rs\", \"src/**/*.ts\"); \
@@ -315,7 +317,8 @@ impl Tool for SearchReplaceTool {
         // (no regex, so `$1` in the replacement stays literal and an EOL mismatch can be
         // tolerated per-file — see sr_scan).
         let re = if a.regex {
-            match regex::Regex::new(&a.search) {
+            // As `grep` finds it: `^` and `$` are the ends of a line.
+            match compile_search(&a.search) {
                 Ok(r) => Some(r),
                 Err(e) => return err(format!("search_replace: invalid regex '{}': {e}", a.search)),
             }
@@ -338,9 +341,10 @@ impl Tool for SearchReplaceTool {
         };
 
         // Phase 1: walk + read + compute replacements, all through the world.
-        let (modified, scanned) = match sr_scan(
+        let passed_over = crate::pathutil::PassedOver::default();
+        let (modified, scanned, skipped) = match sr_scan(
             self.world.as_ref(),
-            crate::pathutil::skip_dir_for(&self.dirs),
+            passed_over.noting(crate::pathutil::skip_dir_for(&self.dirs)),
             &root,
             re.as_ref(),
             &a,
@@ -353,6 +357,10 @@ impl Tool for SearchReplaceTool {
             Ok(_) => return err("search_replace: cancelled. No files written."),
             Err(e) => return err(format!("search_replace: {e}")),
         };
+
+        let mut shown_from = vec![ctx.working_dir.clone()];
+        shown_from.extend(self.world.canonicalize(&ctx.working_dir).await.ok());
+        let left_out = format!("{skipped}{}", passed_over.note(&shown_from));
 
         let total: usize = modified.iter().map(|edit| edit.count).sum();
         // Conservative bulk-operation heuristics, not syntax validation. Small
@@ -382,7 +390,8 @@ impl Tool for SearchReplaceTool {
         if let Some(token) = token {
             if !modified.is_empty() && (a.dry_run || a.preview_token.is_none()) {
                 self.remember_preview(IssuedPreview::new(&token, &a, &root, &modified));
-                return ok(preview_report(&a, &root, &modified, total, &token));
+                let report = preview_report(&a, &root, &modified, total, &token);
+                return ok(format!("{report}{left_out}"));
             }
         }
 
@@ -392,7 +401,7 @@ impl Tool for SearchReplaceTool {
 
         if modified.is_empty() {
             return ok(format!(
-                "No matches for '{}' in {} ({scanned} files scanned).",
+                "No matches for '{}' in {} ({scanned} files scanned).{left_out}",
                 a.search,
                 crate::pathnorm::to_display(&root)
             ));
@@ -403,12 +412,17 @@ impl Tool for SearchReplaceTool {
         // The standalone kernel may drop execute on cancellation. Once a write
         // starts, keep polling it and its compensation to completion.
         let report = match tokio::spawn(async move {
-            commit_edits(world.as_ref(), &modified, &cancel).await?;
-            Ok::<_, String>(modified)
+            let targets = commit_edits(world.as_ref(), &modified, &cancel).await?;
+            Ok::<_, String>((modified, targets))
         })
         .await
         {
-            Ok(Ok(edits)) => {
+            Ok(Ok((edits, targets))) => {
+                // Here and not where they are written: that is another task, which
+                // does not know whose call this is.
+                for (edit, target) in edits.iter().zip(&targets) {
+                    super::git_index::note_write(target, &edit.bytes(&edit.after));
+                }
                 // Show at most 8 diffs, and stop judging after 32 files so a
                 // tree of mostly sensitive matches costs no more than that.
                 let sensitive = super::SensitivePaths::of(&self.dirs);
@@ -431,7 +445,7 @@ impl Tool for SearchReplaceTool {
             Err(error) => return err(format!("search_replace: commit task failed ({error}); file states are unknown. Inspect the workspace before retrying.")),
         };
         ok(format!(
-            "Replaced '{}' → '{}': {total} replacements across {} files.\n{}",
+            "Replaced '{}' → '{}': {total} replacements across {} files.\n{}{left_out}",
             a.search,
             a.replace,
             report.len(),
@@ -440,11 +454,64 @@ impl Tool for SearchReplaceTool {
     }
 }
 
+/// What to say of the files left out, nothing when there are none.
+impl std::fmt::Display for NotSearched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let too_large = format!(
+            "larger than {} MB",
+            super::read::MAX_IN_MEMORY_BYTES / (1024 * 1024)
+        );
+        for (why, files) in [
+            (too_large.as_str(), &self.too_large),
+            ("neither UTF-8 nor GBK text", &self.unknown_encoding),
+        ] {
+            if files.is_empty() {
+                continue;
+            }
+            let named: Vec<String> = files
+                .iter()
+                .take(5)
+                .map(|path| crate::pathnorm::to_display(path).to_string())
+                .collect();
+            let more = if files.len() > named.len() {
+                ", …"
+            } else {
+                ""
+            };
+            write!(
+                f,
+                "\nNot searched, {why}: {} files ({}{more}).",
+                files.len(),
+                named.join(", ")
+            )?;
+        }
+        Ok(())
+    }
+}
+
 struct PlannedEdit {
     path: PathBuf,
     before: String,
     after: String,
     count: usize,
+    /// What the file is written in, and stays written in.
+    encoding: FileEncoding,
+}
+
+impl PlannedEdit {
+    /// `before` came from these bytes, and every character of `after` exists in either
+    /// encoding: nothing is lost on the way back.
+    fn bytes(&self, text: &str) -> Vec<u8> {
+        super::encoding::encode(text, self.encoding).unwrap_or_else(|| text.as_bytes().to_vec())
+    }
+}
+
+/// The files that would have been searched, but could not be.
+#[derive(Default)]
+struct NotSearched {
+    too_large: Vec<PathBuf>,
+    /// Text of an encoding this tool cannot write back.
+    unknown_encoding: Vec<PathBuf>,
 }
 
 fn check_cancelled(cancel: &CancellationToken) -> Result<(), String> {
@@ -454,11 +521,12 @@ fn check_cancelled(cancel: &CancellationToken) -> Result<(), String> {
     Ok(())
 }
 
+/// The file each edit was written to, links resolved.
 async fn commit_edits(
     world: &dyn FileSystem,
     edits: &[PlannedEdit],
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<Vec<PathBuf>, String> {
     // Verify every original before the first write and remember the world path
     // so a retargeted path cannot be used for compensation.
     let mut targets = Vec::with_capacity(edits.len());
@@ -469,7 +537,7 @@ async fn commit_edits(
                 .canonicalize(&edit.path)
                 .await
                 .map_err(|e| e.to_string())?;
-            verify_bytes(world, &edit.path, edit.before.as_bytes()).await?;
+            verify_bytes(world, &edit.path, &edit.bytes(&edit.before)).await?;
             Ok::<_, String>(target)
         }
         .await;
@@ -490,15 +558,16 @@ async fn commit_edits(
                 _ = cancel.cancelled() => return Err("cancelled".into()),
             };
             verify_target(world, &edit.path, target).await?;
-            verify_bytes(world, &edit.path, edit.before.as_bytes()).await?;
+            verify_bytes(world, &edit.path, &edit.bytes(&edit.before)).await?;
             check_cancelled(cancel)?;
+            let after = edit.bytes(&edit.after);
             attempted += 1;
             world
-                .write_text(&edit.path, &edit.after)
+                .write_bytes(&edit.path, &after)
                 .await
                 .map_err(|e| format!("write failed: {e}"))?;
             verify_target(world, &edit.path, target).await?;
-            verify_bytes(world, &edit.path, edit.after.as_bytes()).await?;
+            verify_bytes(world, &edit.path, &after).await?;
             check_cancelled(cancel)
         }
         .await;
@@ -529,7 +598,7 @@ async fn commit_edits(
             ));
         }
     }
-    Ok(())
+    Ok(targets)
 }
 
 async fn verify_target(world: &dyn FileSystem, path: &Path, target: &Path) -> Result<(), String> {
@@ -552,17 +621,13 @@ async fn restore_original(world: &dyn FileSystem, edit: &PlannedEdit, target: &P
     if verify_target(world, &edit.path, target).await.is_err() {
         return false;
     }
+    let before = edit.bytes(&edit.before);
     match world.read_bytes(&edit.path).await {
-        Ok(current) if current == edit.before.as_bytes() => true,
-        Ok(current) if current == edit.after.as_bytes() => {
-            world
-                .write_bytes(&edit.path, edit.before.as_bytes())
-                .await
-                .is_ok()
+        Ok(current) if current == before => true,
+        Ok(current) if current == edit.bytes(&edit.after) => {
+            world.write_bytes(&edit.path, &before).await.is_ok()
                 && verify_target(world, &edit.path, target).await.is_ok()
-                && verify_bytes(world, &edit.path, edit.before.as_bytes())
-                    .await
-                    .is_ok()
+                && verify_bytes(world, &edit.path, &before).await.is_ok()
         }
         _ => false,
     }
@@ -645,8 +710,8 @@ fn preview_report(
 }
 
 /// Walk + read + replace computation, through the world. Does NOT write — returns
-/// the original, replacement and match count per changed file plus the count of files
-/// scanned. `re.is_some()` ⇒ regex mode (capture-group `replace`); else literal mode
+/// the original, replacement and match count per changed file, the count of files
+/// scanned, and those that could not be searched. `re.is_some()` ⇒ regex mode (capture-group `replace`); else literal mode
 /// (verbatim `search`/`replace`, with per-file CRLF/LF tolerance).
 async fn sr_scan(
     world: &dyn FileSystem,
@@ -656,35 +721,71 @@ async fn sr_scan(
     args: &Args,
     glob_filter: Option<&FileGlob>,
     cancel: &CancellationToken,
-) -> Result<(Vec<PlannedEdit>, usize), crate::world::FsError> {
-    let mut modified = Vec::new();
+) -> Result<(Vec<PlannedEdit>, usize, NotSearched), crate::world::FsError> {
+    let mut modified: Vec<PlannedEdit> = Vec::new();
+    // Which of them each file is: a link to one found as well is the same file, and what
+    // is written through the one would not be what the other was planned on.
+    let mut planned: HashMap<PathBuf, usize> = HashMap::new();
+    let mut skipped = NotSearched::default();
     let mut scanned = 0usize;
+    // A fenced walk can return entries under the resolved root (including
+    // Windows' verbatim prefix). Resolve the root once, never each entry.
+    let resolved = if glob_filter.is_some_and(|glob| glob.has_path) {
+        world.canonicalize(root).await.ok()
+    } else {
+        None
+    };
     // The caller discards the plan on cancellation, including a partial walk.
     for path in world.walk(root, &skip, cancel).await? {
         if cancel.is_cancelled() {
             break;
         }
         if let Some(g) = glob_filter {
-            if !g.is_match(&path, root) {
+            if !g.is_match(&path, root, resolved.as_deref()) {
                 continue;
             }
         }
-        let content = match world.read_text(&path).await {
-            Ok(c) => c,
-            Err(_) => continue, // skip binary / unreadable
+        // A log or a dump of gigabytes in the tree would be read whole, and kept twice.
+        if matches!(world.info(&path).await, Ok(info) if info.len > super::read::MAX_IN_MEMORY_BYTES)
+        {
+            skipped.too_large.push(path);
+            continue;
+        }
+        let Ok(bytes) = world.read_bytes(&path).await else {
+            continue; // unreadable
         };
+        // Asked first: an archive of plain text files is valid UTF-8 and still no text, and
+        // a word of another length in it makes the rest unreadable.
+        if looks_binary(&bytes) {
+            continue;
+        }
+        let Some(decoded) = super::encoding::decode_for_edit(&path, &bytes) else {
+            // Said, or a rename looks complete that is not.
+            skipped.unknown_encoding.push(path);
+            continue;
+        };
+        let (content, encoding) = (decoded.text, decoded.encoding);
         scanned += 1;
         if let Some((new_content, count)) = replace_in(&content, re, &args.search, &args.replace) {
+            let real = world.canonicalize(&path).await.unwrap_or(path.clone());
+            if let Some(at) = planned.get(&real) {
+                if path == real {
+                    modified[*at].path = path;
+                }
+                continue;
+            }
+            planned.insert(real, modified.len());
             modified.push(PlannedEdit {
                 path,
                 before: content,
                 after: new_content,
                 count,
+                encoding,
             });
         }
     }
     modified.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok((modified, scanned))
+    Ok((modified, scanned, skipped))
 }
 
 /// Capture-group references a replacement string makes, following the `regex`
@@ -755,6 +856,49 @@ fn validate_replacement(re: &regex::Regex, replace: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// `content` as a regex `search` is run over it. In a file that ends every line with CRLF,
+/// `$` is not before the `\r`, `.*` takes it along, and the lines a replacement adds would
+/// end differently. So the line ends are put aside (the text is a copy then), unless the
+/// pattern is about them.
+fn without_crlf<'a>(content: &'a str, search: &str) -> std::borrow::Cow<'a, str> {
+    let named = search.contains('\r') || search.contains("\\r");
+    if !named && super::edit::crlf_only(content) {
+        std::borrow::Cow::Owned(content.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    }
+}
+
+/// Whether a call looking for `search` finds it in the file at `path`: what [`sr_scan`] and
+/// [`replace_in`] ask of each file, for the rules that say which ones it may touch.
+pub(super) fn found_in(path: &Path, re: Option<&regex::Regex>, search: &str) -> bool {
+    let small =
+        std::fs::metadata(path).is_ok_and(|info| info.len() <= super::read::MAX_IN_MEMORY_BYTES);
+    let Some(bytes) = small.then(|| std::fs::read(path).ok()).flatten() else {
+        return false;
+    };
+    if looks_binary(&bytes) {
+        return false;
+    }
+    let Some(decoded) = super::encoding::decode_for_edit(path, &bytes) else {
+        return false;
+    };
+    let content = decoded.text;
+    match re {
+        Some(re) => re.is_match(&without_crlf(&content, search)),
+        None => {
+            super::edit::literal_matches(&content, search) > 0
+                || content.contains(&coerce_eol(search, "\r\n"))
+                || content.contains(&coerce_eol(search, "\n"))
+        }
+    }
+}
+
+/// The regex a call looks for: `^` and `$` stand at every line.
+pub(super) fn compile_search(search: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(search).multi_line(true).build()
+}
+
 /// The replacement for one file's content, or `None` when nothing changes. Pure, so
 /// the world only ever sees a read and a write.
 fn replace_in(
@@ -765,13 +909,17 @@ fn replace_in(
 ) -> Option<(String, usize)> {
     let (new_content, count) = match re {
         Some(re) => {
-            if !re.is_match(content) {
+            let text = without_crlf(content, search);
+            let count = re.find_iter(&text).count();
+            if count == 0 {
                 return None;
             }
-            (
-                re.replace_all(content, replace).to_string(),
-                re.find_iter(content).count(),
-            )
+            let replaced = re.replace_all(&text, replace);
+            let replaced = match text {
+                std::borrow::Cow::Owned(_) => coerce_eol(&replaced, "\r\n"),
+                std::borrow::Cow::Borrowed(_) => replaced.into_owned(),
+            };
+            (replaced, count)
         }
         None => {
             // Literal mode. Match verbatim first; on a literal hit the search already
@@ -779,9 +927,14 @@ fn replace_in(
             // that fails do we coerce BOTH to THIS file's EOL — rescuing an LF-copied
             // multi-line search against a CRLF file without injecting mixed endings.
             // Plain string replace keeps `$1` etc. verbatim (no capture-group expansion).
-            let literal = content.matches(search).count();
+            let literal = super::edit::literal_matches(content, search);
             let (needle, repl, count) = if literal > 0 {
-                (search.to_string(), replace.to_string(), literal)
+                let replace = if super::edit::crlf_only(content) {
+                    coerce_eol(replace, "\r\n")
+                } else {
+                    replace.to_string()
+                };
+                (search.to_string(), replace, literal)
             } else {
                 let file_eol = if content.contains("\r\n") {
                     "\r\n"
@@ -804,13 +957,13 @@ fn replace_in(
 /// A file-scope glob. A pattern with a `/` matches against the path RELATIVE to the
 /// search root (e.g. `src/**/*.ts`); a bare pattern matches the FILE NAME only (e.g.
 /// `*.rs`).
-struct FileGlob {
+pub(super) struct FileGlob {
     has_path: bool,
     matcher: GlobMatcher,
 }
 
 impl FileGlob {
-    fn new(pattern: &str) -> Result<Self, globset::Error> {
+    pub(super) fn new(pattern: &str) -> Result<Self, globset::Error> {
         let normalized = pattern.replace('\\', "/");
         Ok(Self {
             has_path: normalized.contains('/'),
@@ -818,9 +971,15 @@ impl FileGlob {
         })
     }
 
-    fn is_match(&self, file_path: &Path, root: &Path) -> bool {
+    pub(super) fn is_match(&self, file_path: &Path, root: &Path, resolved: Option<&Path>) -> bool {
         if self.has_path {
-            let rel = file_path.strip_prefix(root).unwrap_or(file_path);
+            let Some(rel) = file_path
+                .strip_prefix(root)
+                .ok()
+                .or_else(|| file_path.strip_prefix(resolved?).ok())
+            else {
+                return false;
+            };
             self.matcher
                 .is_match(rel.to_string_lossy().replace('\\', "/"))
         } else {
@@ -1280,6 +1439,32 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_and_a_link_to_it_are_changed_once() {
+        let d = tempfile::tempdir().unwrap();
+        for (file, link) in [("AGENTS.md", "CLAUDE.md"), ("b.md", "a.md")] {
+            std::fs::write(d.path().join(file), "term, term\n").unwrap();
+            std::os::unix::fs::symlink(file, d.path().join(link)).unwrap();
+        }
+        let args = json!({"search": "term", "replace": "a term", "glob": "*.md"});
+        let result = SearchReplaceTool::default()
+            .execute(&args.to_string(), &ctx(d.path()))
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("4 replacements across 2 files"),
+            "{}",
+            result.content
+        );
+        for (file, link) in [("AGENTS.md", "CLAUDE.md"), ("b.md", "a.md")] {
+            let text = std::fs::read_to_string(d.path().join(file)).unwrap();
+            assert_eq!(text, "a term, a term\n");
+            let link = std::fs::symlink_metadata(d.path().join(link)).unwrap();
+            assert!(link.file_type().is_symlink());
+        }
+    }
+
     #[tokio::test]
     async fn broad_literal_replacements_require_a_preview_too() {
         for (files, content) in [(21, "foo".to_owned()), (1, "foo ".repeat(1001))] {
@@ -1546,6 +1731,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_relative_glob_stays_inside_the_named_tree_after_the_walk_resolves_its_root() {
+        let d = tempfile::tempdir().unwrap();
+        let files = [
+            "src/a.ts",
+            "src/deep/b.ts",
+            "src/skip.js",
+            "src2/c.ts",
+            "lib/src/d.ts",
+        ];
+        for fs in [LocalFs::unfenced(), LocalFs::new(d.path())] {
+            for name in files {
+                let path = d.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "before\r\n").unwrap();
+            }
+            let tool =
+                SearchReplaceTool::with_world(Arc::new(fs), crate::product_dirs::test_dirs());
+            let result = tool
+                .execute(
+                    r#"{"search":"before","replace":"after","glob":"src/**/*.ts"}"#,
+                    &ctx(d.path()),
+                )
+                .await;
+            assert!(!result.is_error, "{}", result.content);
+            for (i, name) in files.iter().enumerate() {
+                let expected = if i < 2 { "after\r\n" } else { "before\r\n" };
+                assert_eq!(
+                    std::fs::read_to_string(d.path().join(name)).unwrap(),
+                    expected,
+                    "{name}: {}",
+                    result.content
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn glob_scopes_by_extension() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("keep.md"), "color").unwrap();
@@ -1715,10 +1937,82 @@ mod tests {
             "foo",
             "target/ skipped"
         );
+        // Or a rename looks complete that is not.
+        assert!(
+            r.content.contains(": target. To search one"),
+            "{}",
+            r.content
+        );
     }
 
     #[test]
     fn risk_is_risky() {
         assert_eq!(SearchReplaceTool::default().risk("{}"), RiskLevel::Risky);
+    }
+
+    /// Files of a Windows project: nothing about their line ends changes but what was asked.
+    #[tokio::test]
+    async fn a_regex_works_on_the_lines_of_a_crlf_file() {
+        for (search, replace, after) in [
+            (";$", "", "let a = 1\r\n// note\r\nlet b = 2\r\n"),
+            ("^// .*", "//", "let a = 1;\r\n//\r\nlet b = 2;\r\n"),
+            (r"// note\n", "", "let a = 1;\r\nlet b = 2;\r\n"),
+            (
+                "^(// note)$",
+                "$1\n// more",
+                "let a = 1;\r\n// note\r\n// more\r\nlet b = 2;\r\n",
+            ),
+            (r"// note\r\n", "", "let a = 1;\r\nlet b = 2;\r\n"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let file = d.path().join("a.js");
+            std::fs::write(&file, "let a = 1;\r\n// note\r\nlet b = 2;\r\n").unwrap();
+            let args = json!({"search": search, "replace": replace, "regex": true}).to_string();
+            let r = SearchReplaceTool::default()
+                .execute(&args, &ctx(d.path()))
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), after, "{search}");
+        }
+    }
+
+    /// A rename has to reach them too, and must not turn them into another encoding.
+    #[tokio::test]
+    async fn gbk_files_are_replaced_in_their_own_encoding_and_others_are_named() {
+        let d = tempfile::tempdir().unwrap();
+        let gbk = |text: &str| encoding_rs::GBK.encode(text).0.into_owned();
+        std::fs::write(d.path().join("old.c"), gbk("foo(); // 计数\n")).unwrap();
+        std::fs::write(d.path().join("new.c"), "foo(); // 计数\n").unwrap();
+        std::fs::write(d.path().join("latin.unknown"), b"foo caf\xe9 \xff\n").unwrap();
+        std::fs::write(d.path().join("binary.bin"), b"foo\0\xff\n").unwrap();
+        // An archive of text files: nothing in it that is not UTF-8.
+        std::fs::write(d.path().join("texts.tar"), b"a.c\0\0\0foo(\n").unwrap();
+        let r = SearchReplaceTool::default()
+            .execute(r#"{"search":"foo(","replace":"求和("}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content.contains("2 replacements across 2 files"),
+            "{}",
+            r.content
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("old.c")).unwrap(),
+            gbk("求和(); // 计数\n")
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("new.c")).unwrap(),
+            "求和(); // 计数\n".as_bytes()
+        );
+        assert_eq!(
+            std::fs::read(d.path().join("texts.tar")).unwrap(),
+            b"a.c\0\0\0foo(\n"
+        );
+        assert!(
+            r.content.contains("neither UTF-8 nor GBK text: 1 files"),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("latin.unknown"), "{}", r.content);
     }
 }

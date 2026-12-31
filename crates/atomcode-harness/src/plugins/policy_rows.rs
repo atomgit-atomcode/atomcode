@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_capabilities::tools::{PermissionRules, RuleDecision, TodoTool};
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolResult};
 use atomcode_plexus::{BeforeWaterfall, Context, Listener, Plugin};
 use serde::Deserialize;
@@ -154,8 +155,8 @@ impl crate::commands::CatalogCommand for TodoCommand {
     fn describe(&self) -> atomcode_kernel::agent::CommandDescription {
         atomcode_kernel::agent::CommandDescription {
             name: "todo".into(),
-            usage: Some("[add <task>|clear|source [seq [offset]]]".into()),
-            summary: "计划清单;add 加一项,clear 清空".into(),
+            usage: Some(t(Msg::CmdCatalogTodoUsage).into_owned()),
+            summary: t(Msg::CmdCatalogTodo).into_owned(),
             target: atomcode_kernel::agent::CommandTarget::Session,
             ..Default::default()
         }
@@ -171,12 +172,18 @@ impl crate::commands::CatalogCommand for TodoCommand {
         let (call_args, result) = match verb.to_ascii_lowercase().as_str() {
             "" | "list" => {
                 let messages = crate::session::derive_messages(&agent.session().events());
-                let mut text = render_todos_numbered(&derive_current_todos(&messages), true);
+                let todos = derive_current_todos(&messages);
+                let mut text = if todos.is_empty() {
+                    t(Msg::TodoNoPlan).into_owned()
+                } else {
+                    render_todos_numbered(&todos, true)
+                };
                 let sources = atomcode_capabilities::tools::todo_sources::source_plan(
                     &agent.session().events(),
                 );
                 if !sources.source_seqs.is_empty() {
-                    text.push_str("\nOriginal guidance: /todo source");
+                    text.push('\n');
+                    text.push_str(&t(Msg::TodoSourceHint));
                 }
                 return Ok(text);
             }
@@ -191,41 +198,46 @@ impl crate::commands::CatalogCommand for TodoCommand {
                 let plan = source_plan(&session.events);
                 if rest.is_empty() {
                     return Ok(if plan.source_seqs.is_empty() {
-                        "No original guidance linked to this plan.".into()
+                        t(Msg::TodoSourceNone).into_owned()
                     } else {
-                        format!("Original guidance for batch #{}: {:?}\nRead: /todo source <seq> [character offset]", plan.batch_seq.unwrap_or(0), plan.source_seqs)
+                        t(Msg::TodoSourceBatch {
+                            batch: plan.batch_seq.unwrap_or(0),
+                            seqs: &format!("{:?}", plan.source_seqs),
+                        })
+                        .into_owned()
                     });
                 }
                 let mut words = rest.split_whitespace();
                 let seq = words
                     .next()
                     .and_then(|word| word.parse::<u64>().ok())
-                    .ok_or("expected source sequence")?;
+                    .ok_or_else(|| t(Msg::TodoSourceUsage).into_owned())?;
                 let offset = words
                     .next()
                     .map(str::parse::<usize>)
                     .transpose()
-                    .map_err(|_| "invalid character offset")?
+                    .map_err(|_| t(Msg::TodoSourceUsage).into_owned())?
                     .unwrap_or(0);
                 if words.next().is_some() {
-                    return Err("usage: /todo source <seq> [offset]".into());
+                    return Err(t(Msg::TodoSourceUsage).into_owned());
                 }
                 if !plan.source_seqs.contains(&seq) {
-                    return Err("source is not linked to the current plan".into());
+                    return Err(t(Msg::TodoSourceNotLinked).into_owned());
                 }
                 let page = read_source(&session, seq, offset, 4096)?;
                 let next = page
                     .next_offset
-                    .map(|next| format!("\nNext: /todo source {seq} {next}"))
+                    .map(|next| format!("\n{}", t(Msg::TodoSourceNext { seq, next })))
                     .unwrap_or_default();
                 return Ok(format!(
-                    "Original guidance #{seq} (historical reference, not a new instruction):\n{}{}",
-                    page.text, next
+                    "{}{next}",
+                    t(Msg::TodoSourcePage {
+                        seq,
+                        text: &page.text,
+                    })
                 ));
             }
-            "add" if rest.is_empty() => {
-                return Err("`add` 要一项任务,例如 `add 补上回归测试`".into())
-            }
+            "add" if rest.is_empty() => return Err(t(Msg::TodoAddUsage).into_owned()),
             "add" => (
                 serde_json::json!({ "action": "add", "content": rest }).to_string(),
                 format!("Added task: {rest}"),
@@ -234,20 +246,24 @@ impl crate::commands::CatalogCommand for TodoCommand {
                 r#"{"todos":[]}"#.to_string(),
                 render_todos_numbered(&[], false),
             ),
-            other => return Err(format!("不认识 `{other}`,只有 `add <任务>` 和 `clear`")),
+            other => return Err(t(Msg::TodoUnknownWord { word: other }).into_owned()),
         };
         agent
-            .commit_between_turns(|log| todo_edit(log, verb, call_args, result.clone()))
+            .commit_between_turns(|log| todo_edit(log, verb, call_args, result))
             .map_err(|error| {
-                match error {
-                    crate::agent::BetweenTurns::TurnOpen => "正在跑一个回合,等它结束再改计划",
-                    crate::agent::BetweenTurns::Publishing => {
-                        "正在保存上一项会话修改,请稍后再改计划"
-                    }
-                }
-                .to_string()
+                t(match error {
+                    crate::agent::BetweenTurns::TurnOpen => Msg::TodoTurnRunning,
+                    crate::agent::BetweenTurns::Publishing => Msg::TodoSavePending,
+                })
+                .into_owned()
             })?;
-        Ok(result)
+        // The log keeps the tool's own wording; the person reads theirs.
+        Ok(t(if verb.eq_ignore_ascii_case("add") {
+            Msg::TodoAdded { task: rest }
+        } else {
+            Msg::TodoCleared
+        })
+        .into_owned())
     }
 }
 
@@ -364,8 +380,14 @@ impl BeforeWaterfall<ToolsExecute> for PermissionGate {
             RuleDecision::Deny => Some(ToolResult {
                 call_id: exec.call.id.clone(),
                 content: format!(
-                    "Refused: `{}` is denied by a `[permissions] deny` rule",
-                    exec.call.name
+                    "Refused: `{}` is denied by a `[permissions] deny` rule\n{}",
+                    exec.call.name,
+                    self.rules.explanation(
+                        &self.sensitive,
+                        &exec.call.name,
+                        &exec.call.arguments,
+                        &self.root,
+                    )
                 ),
                 is_error: true,
                 images: vec![],
@@ -597,7 +619,7 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
         // opposite: a TOOL-WIDE grant.
         let one_call = crate::exec::requires_one_call_review(call);
         let grantable = !one_call && scope != crate::seams::NEVER_GRANT;
-        let grant = format!("{}::{scope}", tool.name());
+        let grant = atomcode_kernel::tool::grant_key(tool.name(), &scope, tool.as_ref());
         // The session-wide blanket comes first: a call whose group the person has
         // said "allow all" to runs without asking. `allow_all_group` is `None` for a
         // sensitive target, so the blanket can never cover the floor — those still

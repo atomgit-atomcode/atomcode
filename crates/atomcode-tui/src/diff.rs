@@ -31,9 +31,8 @@ struct Entry {
     text: String,
 }
 
-/// What a diff render produced: the rows, how many lines it added and removed,
-/// and whether the change was cut before it reached this screen (`partial`),
-/// so those counts cover only what was kept.
+/// A cut edit has only the counts that reached this screen. A write keeps the
+/// full line count in `added`; `partial` means its preview omitted some lines.
 pub struct Rendered {
     pub lines: Vec<Line>,
     pub added: usize,
@@ -85,8 +84,9 @@ pub fn render_written_with_wrap(
     max: usize,
     wrap: bool,
 ) -> Rendered {
-    let entries: Vec<Entry> = content
-        .lines()
+    let mut source = content.lines();
+    let entries: Vec<Entry> = source
+        .by_ref()
         .take(max)
         .enumerate()
         .map(|(i, text)| Entry {
@@ -96,7 +96,12 @@ pub fn render_written_with_wrap(
             text: text.to_string(),
         })
         .collect();
-    render(&entries, w, indent, wrap)
+    let mut rendered = render(&entries, w, indent, wrap);
+    // Count source lines, not wrapped display rows. Only the preview allocates.
+    let omitted = source.count();
+    rendered.added += omitted;
+    rendered.partial = omitted > 0;
+    rendered
 }
 
 fn render(entries: &[Entry], w: u16, indent: &str, wrap: bool) -> Rendered {
@@ -533,5 +538,19 @@ mod tests {
         let big: String = (0..500).map(|i| format!("l{i}\n")).collect();
         let r = render_written(&big, 80, "", 50);
         assert_eq!(r.lines.len(), 50, "capped at max");
+        assert_eq!((r.added, r.removed, r.partial), (500, 0, true));
+    }
+
+    #[test]
+    fn a_write_counts_source_lines_even_when_the_preview_wraps() {
+        let content = "a long first line\r\n\r\nlast\r\n";
+        let preview = render_written(content, 10, "", 2);
+        assert!(preview.lines.len() > 2);
+        assert_eq!((preview.added, preview.partial), (3, true));
+        let exact = render_written(content, 10, "", 3);
+        assert_eq!((exact.added, exact.partial), (3, false));
+        let none = render_written(content, 10, "", 0);
+        assert!(none.lines.is_empty());
+        assert_eq!((none.added, none.partial), (3, true));
     }
 }

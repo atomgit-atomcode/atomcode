@@ -9,7 +9,7 @@ GATE="$PWD/gates/tui-i18n.sh"
 fail=0
 
 run() {                                   # run <dir> → 退出码
-  TUI_I18N_SRC="$1/src" TUI_I18N_BASELINE="$1/baseline" \
+  TUI_I18N_SRC="$1/src" TUI_I18N_ENGINE_SRC="$1/engine" TUI_I18N_BASELINE="$1/baseline" \
     TUI_I18N_TABLES="$1/tables" bash "$GATE" >/dev/null 2>&1
 }
 
@@ -54,6 +54,18 @@ d=$(fixture); run "$d" >/dev/null
 printf 'fn oops() -> &%sstatic str { "已中断" }\n' "'" >> "$d/src/panel.rs"
 check "生产代码里写死一句中文" fail "$d"
 
+d=$(fixture); mkdir -p "$d/engine"; run "$d" >/dev/null
+printf 'fn oops() -> &%sstatic str { "已停止" }\n' "'" > "$d/engine/notice.rs"
+check "引擎侧写死一句中文" fail "$d"
+
+d=$(fixture); mkdir -p "$d/engine"; run "$d" >/dev/null
+printf 'fn oops() -> anyhow::Result<()> {\n    anyhow::bail!("no session is open")\n}\n' > "$d/engine/error.rs"
+check "报错里写死一句英文" fail "$d"
+
+d=$(fixture); mkdir -p "$d/engine"; run "$d" >/dev/null
+printf 'fn oops(p: &str) {\n    println!(\n        "Saved the file to {p}"\n    );\n}\n' > "$d/engine/out.rs"
+check "输出里写死一句英文（折行）" fail "$d"
+
 d=$(fixture); run "$d" >/dev/null
 printf 'fn oops() -> String { format!("第 {} 轮", 3) }\n' >> "$d/src/panel.rs"
 check "写死在 format! 里" fail "$d"
@@ -83,6 +95,25 @@ d=$(fixture); run "$d" >/dev/null
 printf '// 这一行是注释,里面有中文,而且提到了 "已中断" 这个词\n' >> "$d/src/panel.rs"
 printf 'fn fine() {} // 行尾注释:已中断\n' >> "$d/src/panel.rs"
 check "注释里的中文" pass "$d"
+
+# 测试里的英文、写明理由的英文、不成句的英文，都不算。
+d=$(fixture); mkdir -p "$d/engine"; run "$d" >/dev/null
+cat > "$d/engine/fine.rs" <<'RS'
+fn fine(name: &str) -> anyhow::Result<()> {
+    // i18n-exempt: 给模型看的工具错误
+    anyhow::ensure!(!name.is_empty(), "a name is required");
+    println!("{name}: ok");
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn it_refuses() {
+        panic_unless(super::fine("").context("an empty name is refused"));
+    }
+}
+RS
+check "测试里的和写明理由的英文" pass "$d"
 
 # 豁免的两个文件不算,理由写在闸门里。
 d=$(fixture); run "$d" >/dev/null

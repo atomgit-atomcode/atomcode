@@ -25,6 +25,7 @@
 //! does not run: its creation is refused. A failed write stops that agent, not
 //! the session it was delegated from.
 
+use atomcode_config::i18n::{t, Msg};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,10 @@ use atomcode_harness::session::{Committed, LoggedEvent, SessionEvent, SessionHea
 use atomcode_plexus::{Context, Plugin};
 use serde_json::Value;
 
+/// The facts opening a session read, taken by the first agent that replays them.
+pub(crate) type OpenedLogSlot =
+    Arc<Mutex<Option<atomcode_capabilities::session::events::OpenedLog>>>;
+
 /// The session the runtime opened, and what writing it needs.
 #[derive(Clone)]
 pub struct StoredSession {
@@ -49,6 +54,7 @@ pub struct StoredSession {
     pub lease: SessionLease,
     /// Where a failed write is reported, so the runtime stops.
     pub status: Option<SnapshotPersistenceStatus>,
+    pub(crate) opened_log: OpenedLogSlot,
 }
 
 pub(crate) struct Store {
@@ -138,10 +144,10 @@ impl Store {
             .map_err(|e| e.to_string())?
             != id
         {
-            return Err(format!(
-                "session {} changed while acquiring its lease",
-                header.id
-            ));
+            return Err(t(Msg::RunSessionChangedWhileAcquiringLease {
+                id: &header.id.to_string(),
+            })
+            .into_owned());
         }
         if !store.is_event_session(&id) {
             let working_dir = store
@@ -160,7 +166,7 @@ impl Store {
             store
                 .create_event_session(&lease, &header, &meta)
                 .map_err(|e| e.to_string())?;
-        } else if let Some(mut summary) = store
+        } else if let Some(summary) = store
             .recover_interrupted_turn(&lease)
             .map_err(|e| e.to_string())?
         {
@@ -168,13 +174,9 @@ impl Store {
             // lease has just been acquired; refresh the seed from the log so
             // the next commit uses the sequence after the recovery facts.
             let events = store.load_events(&id).map_err(|e| e.to_string())?;
-            let messages = atomcode_kernel::session::derive_messages_with_meta(&events);
-            if let Some(tasks) = crate::todo::recovery_task_summary(&messages, store, &id) {
-                summary.push('\n');
-                summary.push_str(&tasks);
-            }
             agent.session().restore(events);
-            self.warn(format!("{}: {summary}", header.id));
+            let name = header.member.as_ref().map_or(&header.id, |m| &m.name);
+            self.warn(format!("{name}: {summary}"));
         }
         self.delegated
             .lock()
@@ -272,9 +274,10 @@ impl Store {
         let mut delegated = self.delegated.lock().expect("delegated sessions poisoned");
         let kept = delegated.get_mut(session_id)?;
         if kept.broken {
-            return Some(Err(format!(
-                "session {session_id}: an earlier write failed; nothing more is kept"
-            )));
+            return Some(Err(t(Msg::RunSessionEarlierWriteFailedNothingMore {
+                session_id: &session_id.to_string(),
+            })
+            .into_owned()));
         }
         Some(
             self.session
@@ -287,7 +290,11 @@ impl Store {
                 })
                 .map_err(|error| {
                     kept.broken = true;
-                    format!("session {session_id}: writing its log failed: {error}")
+                    t(Msg::RunSessionWritingLogFailed {
+                        session_id: &session_id.to_string(),
+                        error: &error.to_string(),
+                    })
+                    .into_owned()
                 }),
         )
     }
@@ -303,10 +310,10 @@ impl Store {
 
     fn append_now(&self, events: &[LoggedEvent]) -> Result<(), String> {
         if self.broken.load(Ordering::SeqCst) {
-            return Err(format!(
-                "session {}: an earlier write failed; nothing more is kept",
-                self.id()
-            ));
+            return Err(t(Msg::RunSessionEarlierWriteFailedNothingMore2 {
+                id: &self.id().to_string(),
+            })
+            .into_owned());
         }
         self.session
             .store
@@ -318,7 +325,11 @@ impl Store {
             })
             .map_err(|error| {
                 self.broken.store(true, Ordering::SeqCst);
-                let message = format!("session {}: writing its log failed: {error}", self.id());
+                let message = t(Msg::RunSessionWritingLogFailed2 {
+                    id: &self.id().to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned();
                 if let Some(status) = &self.session.status {
                     status.report_uncertain_commit(message.clone());
                 }
@@ -365,9 +376,10 @@ impl SessionPersistence for Store {
         }
         self.append_delegated(session_id, events)
             .unwrap_or_else(|| {
-                Err(format!(
-                    "session {session_id}: this runtime holds no lease on it"
-                ))
+                Err(t(Msg::RunSessionRuntimeHoldsNoLease {
+                    session_id: &session_id.to_string(),
+                })
+                .into_owned())
             })
     }
 
@@ -381,6 +393,19 @@ impl SessionPersistence for Store {
             .map_err(|e| e.to_string())?;
         if !self.session.store.is_event_session(session_id) {
             return Ok(Vec::new());
+        }
+        if self.holds(session_id) {
+            let opened = self
+                .session
+                .opened_log
+                .lock()
+                .expect("opened log poisoned")
+                .take();
+            if let Some(events) =
+                opened.and_then(|opened| self.session.store.still_current(session_id, opened))
+            {
+                return Ok(events);
+            }
         }
         self.session
             .store
@@ -396,6 +421,14 @@ impl SessionPersistence for Store {
             .map(|meta| meta.id)
             .filter(|id| self.session.store.is_event_session(id))
             .collect())
+    }
+
+    async fn in_use(&self, session_id: &str) -> bool {
+        let store = &self.session.store;
+        store
+            .resolve_storage_id(session_id)
+            .and_then(|id| store.lease_is_held(&id))
+            .unwrap_or(false)
     }
 
     async fn children(&self, parent: &str) -> Result<Vec<SessionHeader>, String> {
@@ -497,10 +530,13 @@ impl Plugin for SessionStorePlugin {
                 return;
             }
             if let Err(e) = created_store.keep(&agent) {
-                created_store.warn(format!(
-                    "session {}: its log cannot be kept, so it does not run: {e}",
-                    agent.session_id()
-                ));
+                created_store.warn(
+                    t(Msg::RunSessionLogCannotKeptNotRun {
+                        session_id: &agent.session_id().to_string(),
+                        error: &e.to_string(),
+                    })
+                    .into_owned(),
+                );
                 agent.reject_creation(e);
             }
         });
@@ -531,7 +567,12 @@ impl Plugin for SessionStorePlugin {
                 match written {
                     Some(Ok(())) => {}
                     Some(Err(e)) => {
-                        store.warn(format!("{e}; stopping it"));
+                        store.warn(
+                            t(Msg::RunStopping {
+                                error: &e.to_string(),
+                            })
+                            .into_owned(),
+                        );
                         agent.cancel();
                     }
                     // Its log could not be kept when it was created.
@@ -556,9 +597,12 @@ impl Plugin for SessionStorePlugin {
                             text,
                             images,
                         ) {
-                            store.warn(format!(
-                                "original images could not be kept for display: {error}"
-                            ));
+                            store.warn(
+                                t(Msg::RunOriginalImagesNotKeptDisplay {
+                                    error: &error.to_string(),
+                                })
+                                .into_owned(),
+                            );
                         }
                     }
                     atomcode_harness::session::SessionEvent::TurnEnd { turn, .. } => {
@@ -587,6 +631,7 @@ mod lease_owner_tests {
                 lease: manager.acquire_lease("lead").unwrap(),
                 store: manager.clone(),
                 status: None,
+                opened_log: Default::default(),
             },
             broken: AtomicBool::new(false),
             delegated: Mutex::new(HashMap::from([(
@@ -663,6 +708,54 @@ mod lease_owner_tests {
         });
         assert!(!store.confirmed(member, "two"));
         assert!(store.confirmed("lead", "one"));
+    }
+
+    #[tokio::test]
+    async fn opening_the_session_and_replaying_it_read_its_log_once() {
+        let (_dir, manager, store) = leased_sessions();
+        let lease = &store.session.lease;
+        let mut meta = SessionMeta::new("lead", "", 0);
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(lease, &SessionHeader::new("lead"), &meta)
+            .unwrap();
+        let said = |seq| LoggedEvent {
+            seq,
+            at: 1,
+            event: SessionEvent::Notice {
+                turn: 0,
+                notice: atomcode_kernel::session::NoticeKind::SessionInterrupted,
+                detail: "kept".into(),
+                retry: None,
+            },
+        };
+        store.append_now(&[said(1)]).unwrap();
+        let open = || {
+            let (.., log) = manager
+                .open_for_resume_with_log(lease, &mut Vec::new())
+                .unwrap();
+            *store.session.opened_log.lock().unwrap() = log;
+        };
+
+        open();
+        // Same length, different words: only a second read could tell.
+        let path = manager.events_path("lead").unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, on_disk.replace("kept", "read")).unwrap();
+        assert_eq!(store.load("lead").await.unwrap(), [said(1)]);
+        std::fs::write(&path, &on_disk).unwrap();
+
+        // Taken once, so a later agent reads what the log says by then.
+        store.append_now(&[said(2)]).unwrap();
+        assert_eq!(store.load("lead").await.unwrap(), [said(1), said(2)]);
+
+        // A log that grew after it was opened is read again.
+        open();
+        store.append_now(&[said(3)]).unwrap();
+        assert_eq!(
+            store.load("lead").await.unwrap(),
+            [said(1), said(2), said(3)]
+        );
     }
 
     #[test]

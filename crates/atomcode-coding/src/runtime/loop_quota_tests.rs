@@ -635,3 +635,150 @@ async fn a_driver_that_shows_no_unasked_turn_is_not_resumed() {
     assert_eq!(quota.calls.load(Ordering::SeqCst), 0);
     handle.shutdown().await.unwrap();
 }
+
+fn failed(retryable: bool) -> AgentEvent {
+    AgentEvent::Error {
+        message: "the model service failed".into(),
+        http_status: Some(if retryable { 503 } else { 401 }),
+        code: None,
+        retryable: Some(retryable),
+        retry_after_secs: None,
+        ends_turn: true,
+    }
+}
+async fn next_round(commands: &mut mpsc::UnboundedReceiver<AgentCommand>) -> String {
+    match commands.recv().await {
+        Some(AgentCommand::SendMessage { text, .. }) => text,
+        other => panic!("not a round of the loop: {other:?}"),
+    }
+}
+async fn loop_runtime(
+    config: CodingAgentConfig,
+) -> (
+    CodingRuntimeHandle,
+    mpsc::UnboundedReceiver<AgentCommand>,
+    mpsc::UnboundedSender<AgentEvent>,
+    mpsc::UnboundedReceiver<CodingRuntimeEvent>,
+    mpsc::UnboundedSender<WakeupRequest>,
+    Arc<std::sync::atomic::AtomicBool>,
+    KernelRuntimeAdapter,
+) {
+    super::tests::controller_test_runtime_with_config(Arc::new(Factory), config).await
+}
+
+/// One round lost to the network is not the end of the loop: the same thing is asked
+/// again, never sooner than the cadence, and the next good round is back on it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_round_the_provider_failed_is_followed_by_another() {
+    for every in [Some(600), None] {
+        let (handle, mut commands, events, mut output, wakeups, active, _adapter) =
+            loop_runtime(super::tests::native_start(false).agent).await;
+        handle.start_loop("check CI", every).await.unwrap();
+        assert_eq!(next_round(&mut commands).await, "check CI");
+        for longest in [30, 60] {
+            events.send(AgentEvent::TurnStarted { turn: None }).unwrap();
+            events.send(failed(true)).unwrap();
+            close(&events, &mut commands, StopReason::ProviderError).await;
+            let began = tokio::time::Instant::now();
+            assert_eq!(next_round(&mut commands).await, "check CI");
+            let waited = began.elapsed().as_secs();
+            match every {
+                Some(every) => assert_eq!(waited, u64::from(every)),
+                None => assert!((longest / 2..=longest).contains(&waited), "{waited}"),
+            }
+            assert!(active.load(Ordering::SeqCst));
+        }
+        // What the model asks for next is still its own.
+        events.send(AgentEvent::TurnStarted { turn: None }).unwrap();
+        if every.is_none() {
+            wakeups
+                .send(WakeupRequest {
+                    delay_seconds: 42,
+                    prompt: "model next".into(),
+                    reason: "next requested".into(),
+                })
+                .unwrap();
+            while !matches!(output.recv().await, Some(CodingRuntimeEvent::LoopChanged(p)) if p.last_reason.as_deref().is_some_and(|reason| reason.starts_with("scheduled in")))
+            {
+            }
+        }
+        close(&events, &mut commands, StopReason::Stopped).await;
+        let began = tokio::time::Instant::now();
+        let expected = if every.is_some() {
+            "check CI"
+        } else {
+            "model next"
+        };
+        assert_eq!(next_round(&mut commands).await, expected);
+        assert_eq!(began.elapsed().as_secs(), u64::from(every.unwrap_or(42)));
+        handle.shutdown().await.unwrap();
+    }
+}
+
+/// A failure that will not pass ends the loop, and so do too many in a row.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_loop_stops_at_a_lasting_failure_or_too_many_in_a_row() {
+    for (retryable, rounds) in [(false, 1), (true, 4)] {
+        let mut config = super::tests::native_start(false).agent;
+        let mut registry = atomcode_config::config::Config::default();
+        registry.goal.recovery.max_attempts = 3;
+        config.subagent_config = Some(Arc::new(registry));
+        let (handle, mut commands, events, mut output, _wakeups, active, _adapter) =
+            loop_runtime(config).await;
+        handle.start_loop("check CI", Some(60)).await.unwrap();
+        for _ in 0..rounds {
+            assert_eq!(next_round(&mut commands).await, "check CI");
+            events.send(AgentEvent::TurnStarted { turn: None }).unwrap();
+            events.send(failed(retryable)).unwrap();
+            close(&events, &mut commands, StopReason::ProviderError).await;
+        }
+        let mut said = false;
+        loop {
+            match output.recv().await.expect("the runtime is up") {
+                CodingRuntimeEvent::ControllerWarning(text) => said |= text.contains("/loop"),
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                _ => {}
+            }
+        }
+        assert!(said, "the loop ended without a word");
+        assert!(!active.load(Ordering::SeqCst));
+        assert!(handle.autonomy().await.unwrap().looping.is_none());
+        handle.shutdown().await.unwrap();
+    }
+}
+
+/// `/fork` and an MCP pause wait for a background command, and say which.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_refusal_names_the_background_command_in_the_way() {
+    let (handle, mut commands, events, mut output, _wake, _active, adapter) =
+        super::tests::waking_test_runtime().await;
+    let (call, result, finish) = crate::background_jobs::tests::job(true).await;
+    events.send(AgentEvent::TurnStarted { turn: None }).unwrap();
+    events.send(AgentEvent::ToolStarted { call }).unwrap();
+    events.send(AgentEvent::ToolResult { result }).unwrap();
+    close(&events, &mut commands, StopReason::Stopped).await;
+    while !matches!(
+        output.recv().await,
+        Some(CodingRuntimeEvent::TurnFinished(_))
+    ) {}
+    for refused in [
+        handle.fork_session("this-session").await.map(|_| ()),
+        handle
+            .set_mcp_paused("this-session".into(), true)
+            .await
+            .map(|_| ()),
+        handle
+            .quality_for_session(None, "on".into())
+            .await
+            .map(|_| ()),
+    ] {
+        let refused = refused.unwrap_err();
+        assert!(
+            matches!(&refused, RuntimeError::BackgroundJobsRunning { jobs } if jobs.contains("controlled build")),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("controlled build"));
+    }
+    finish.cancel();
+    adapter.shutdown().await.unwrap();
+}

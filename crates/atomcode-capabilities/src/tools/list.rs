@@ -5,10 +5,9 @@ use super::{err, not_found_hint, ok, resolve_path};
 use crate::world::{FileSystem, LocalFs};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
-use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::json;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const MAX_ENTRIES: usize = 200;
@@ -105,70 +104,116 @@ impl Tool for ListDirTool {
             }
         }
 
-        let mut lines = Vec::new();
         let skip = crate::pathutil::skip_dir_for(&self.dirs);
-        walk(self.world.as_ref(), &skip, &root, 0, depth, &mut lines).await;
-
-        let truncated = lines.len() > MAX_ENTRIES;
-        let mut shown = lines;
-        if truncated {
-            shown.truncate(MAX_ENTRIES);
+        let nodes = read_tree(self.world.as_ref(), &skip, root, depth).await;
+        let mut lines = Vec::new();
+        render(&nodes, &nodes[0], 0, &mut lines);
+        if nodes.iter().any(|node| node.left_out > 0) {
+            lines.push(format!("  ... (truncated at {MAX_ENTRIES} entries)"));
         }
-        let mut out = shown.join("\n");
-        if truncated {
-            out.push_str(&format!("\n  ... (truncated at {MAX_ENTRIES} entries)"));
-        }
-        ok(out)
+        ok(lines.join("\n"))
     }
 }
 
-/// Boxed because it recurses across an `await`: the traversal is depth-first
-/// pre-order (print a directory, descend, then continue with its siblings), and
-/// flattening it to an explicit stack would reorder the output.
+/// One entry of the tree; the first is the listed directory itself.
+struct Node {
+    name: String,
+    /// The directory to look into; `None` for files and skipped directories.
+    dir: Option<PathBuf>,
+    children: Vec<usize>,
+    /// How many of its entries are not among the children.
+    left_out: usize,
+}
+
+/// Read level by level, so that the entries there is room for are the ones closest to
+/// the root: a large directory near the front must not hide what comes after it.
 ///
 /// The skip-list stays here rather than in the world: `list_directory` prints
 /// `target/ (skipped)`, which it could not do if the world had already dropped
 /// the entry.
-fn walk<'a>(
-    world: &'a dyn FileSystem,
-    skip: &'a crate::world::SkipDir,
-    dir: &'a Path,
+async fn read_tree(
+    world: &dyn FileSystem,
+    skip: &crate::world::SkipDir,
+    root: PathBuf,
     depth: usize,
-    max: usize,
-    out: &'a mut Vec<String>,
-) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
-        if depth > max || out.len() > MAX_ENTRIES {
-            return;
-        }
-        // unreadable subtree → silently skip (e.g. permission denied)
-        let Ok(entries) = world.list(dir).await else {
-            return;
-        };
-        let indent = "  ".repeat(depth);
-        for e in entries {
-            if out.len() > MAX_ENTRIES {
-                return;
-            }
-            let name = e
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let is_dir = e.is_dir;
-            if is_dir {
-                if skip(&name) {
-                    out.push(format!("{indent}{name}/ (skipped)"));
-                    continue;
-                }
-                out.push(format!("{indent}{name}/"));
-                let child = e.path.clone();
-                walk(world, skip, &child, depth + 1, max, out).await;
-            } else {
-                out.push(format!("{indent}{name}"));
+) -> Vec<Node> {
+    let mut nodes = vec![Node {
+        name: String::new(),
+        dir: Some(root),
+        children: Vec::new(),
+        left_out: 0,
+    }];
+    let mut level = 0..1;
+    let mut room = MAX_ENTRIES;
+    for _ in 0..=depth {
+        let mut listed = Vec::new();
+        for at in level {
+            let Some(dir) = &nodes[at].dir else { continue };
+            // unreadable subtree → silently skip (e.g. permission denied)
+            if let Ok(entries) = world.list(dir).await {
+                listed.push((at, entries));
             }
         }
-    })
+        let sizes: Vec<usize> = listed.iter().map(|(_, entries)| entries.len()).collect();
+        let start = nodes.len();
+        for ((at, entries), shown) in listed.into_iter().zip(shares(&sizes, room)) {
+            nodes[at].left_out = entries.len() - shown;
+            room -= shown;
+            for entry in entries.into_iter().take(shown) {
+                let name = entry
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let (name, dir) = match (entry.is_dir, skip(&entry.path)) {
+                    (true, true) => (format!("{name}/ (skipped)"), None),
+                    (true, false) => (format!("{name}/"), Some(entry.path)),
+                    (false, _) => (name, None),
+                };
+                let child = nodes.len();
+                nodes[at].children.push(child);
+                nodes.push(Node {
+                    name,
+                    dir,
+                    children: Vec::new(),
+                    left_out: 0,
+                });
+            }
+        }
+        level = start..nodes.len();
+    }
+    nodes
+}
+
+/// How many entries of each directory are shown when there is room for `room` in all:
+/// what small ones do not need goes to the larger ones.
+fn shares(sizes: &[usize], mut room: usize) -> Vec<usize> {
+    let mut smallest_first: Vec<usize> = (0..sizes.len()).collect();
+    smallest_first.sort_by_key(|at| sizes[*at]);
+    let mut shares = vec![0; sizes.len()];
+    for (served, at) in smallest_first.into_iter().enumerate() {
+        shares[at] = sizes[at].min(room / (sizes.len() - served));
+        room -= shares[at];
+    }
+    shares
+}
+
+fn render(nodes: &[Node], node: &Node, depth: usize, out: &mut Vec<String>) {
+    let indent = "  ".repeat(depth);
+    for child in node.children.iter().map(|at| &nodes[*at]) {
+        if child.children.is_empty() && child.left_out > 0 {
+            out.push(format!(
+                "{indent}{} ({} entries not shown)",
+                child.name, child.left_out
+            ));
+            continue;
+        }
+        out.push(format!("{indent}{}", child.name));
+        render(nodes, child, depth + 1, out);
+    }
+    if node.left_out > 0 {
+        out.push(format!("{indent}... ({} more)", node.left_out));
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +244,46 @@ mod tests {
         assert!(r.content.contains("src/"), "{}", r.content);
         assert!(r.content.contains("  main.rs"), "{}", r.content);
         assert!(r.content.contains("README.md"), "{}", r.content);
+    }
+
+    /// The room goes to what is closest to the root, and to every directory of a level.
+    #[tokio::test]
+    async fn a_large_directory_does_not_hide_the_ones_after_it() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in ["assets/icons", "src/ui"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+        }
+        for i in 0..500 {
+            std::fs::write(d.path().join(format!("assets/img{i:03}.svg")), "").unwrap();
+        }
+        std::fs::write(d.path().join("src/main.rs"), "").unwrap();
+        std::fs::write(d.path().join("src/ui/a.rs"), "").unwrap();
+        std::fs::write(d.path().join("zz.toml"), "").unwrap();
+
+        let r = ListDirTool::default().execute("{}", &ctx(d.path())).await;
+        let lines: Vec<&str> = r.content.lines().collect();
+        for line in ["assets/", "src/", "  main.rs", "zz.toml"] {
+            assert!(lines.contains(&line), "{line}: {}", r.content);
+        }
+        assert!(
+            lines.contains(&"  ui/ (1 entries not shown)"),
+            "{}",
+            r.content
+        );
+        let images = lines.iter().filter(|l| l.contains("img")).count();
+        let more = format!("  ... ({} more)", 500 - images);
+        assert!(lines.contains(&more.as_str()), "{}", r.content);
+        assert!(lines.last().unwrap().contains("truncated at 200"));
+        assert!(lines.len() < 210, "{}", lines.len());
+    }
+
+    #[test]
+    fn room_is_shared_by_need() {
+        assert_eq!(shares(&[3, 100, 5], 1000), [3, 100, 5]);
+        assert_eq!(shares(&[3, 100, 60], 53), [3, 25, 25]);
+        assert_eq!(shares(&[500], 200), [200]);
+        assert_eq!(shares(&[4, 4], 0), [0, 0]);
+        assert!(shares(&[], 10).is_empty());
     }
 
     #[tokio::test]

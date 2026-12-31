@@ -4,8 +4,9 @@
 //! a neutral tool holds no shared index; the cross-file graph layer comes later).
 
 use crate::codeintel::lang::Lang;
+use std::collections::HashMap;
 use std::path::Path;
-use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Parser, QueryCursor, StreamingIterator, Tree};
 
 /// Per-signature display cap in a skeleton — mirrors `read_file`'s line cap so the
 /// skeleton never shows MORE of a (pathologically long, minified) line than a full read.
@@ -20,6 +21,8 @@ pub struct Symbol {
     /// 1-based inclusive line range of the definition.
     pub start_line: usize,
     pub end_line: usize,
+    /// The line of the declaration itself, below its decorators.
+    pub decl_line: usize,
     /// Byte range of the definition in the source.
     pub start_byte: usize,
     pub end_byte: usize,
@@ -29,12 +32,18 @@ pub struct Symbol {
 /// methods, …) via the language's tree-sitter query. `None` only if parsing or query
 /// compilation fails; an empty `Vec` means a clean parse with no symbols.
 pub fn extract_symbols(source: &str, lang: Lang) -> Option<Vec<Symbol>> {
-    let grammar = lang.grammar();
-    let mut parser = Parser::new();
-    parser.set_language(&grammar).ok()?;
-    let tree = parser.parse(source, None)?;
+    symbols_in(&parse(source, lang)?, source, lang)
+}
 
-    let query = Query::new(&grammar, lang.symbols_query()).ok()?;
+pub(super) fn parse(source: &str, lang: Lang) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&lang.grammar()).ok()?;
+    parser.parse(source, None)
+}
+
+/// The symbol definitions of an already parsed file.
+pub(super) fn symbols_in(tree: &Tree, source: &str, lang: Lang) -> Option<Vec<Symbol>> {
+    let query = lang.compiled_symbols_query()?;
     let def_idx = query.capture_index_for_name("definition")?;
     let name_idx = query.capture_index_for_name("name")?;
 
@@ -43,7 +52,7 @@ pub fn extract_symbols(source: &str, lang: Lang) -> Option<Vec<Symbol>> {
     // Dedup by byte range — a query may match the same definition via multiple patterns.
     let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
 
-    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
     loop {
         matches.advance();
         let m = match matches.get() {
@@ -75,13 +84,34 @@ pub fn extract_symbols(source: &str, lang: Lang) -> Option<Vec<Symbol>> {
                     kind: kind.to_string(),
                     start_line: dsr + 1,
                     end_line: der + 1,
+                    decl_line: dsr + 1,
                     start_byte: ds,
                     end_byte: de,
                 });
             }
         }
     }
-    Some(symbols)
+    Some(join_decorated(symbols))
+}
+
+/// Python: a decorated definition is found twice, with its decorators and without. That is
+/// one symbol, which starts at the decorators.
+fn join_decorated(mut symbols: Vec<Symbol>) -> Vec<Symbol> {
+    const DECORATED: &str = "decorated_definition";
+    let starts: HashMap<(usize, String), (usize, usize)> = symbols
+        .iter()
+        .filter(|s| s.kind == DECORATED)
+        .map(|s| ((s.end_byte, s.name.clone()), (s.start_line, s.start_byte)))
+        .collect();
+    if !starts.is_empty() {
+        symbols.retain(|s| s.kind != DECORATED);
+        for s in &mut symbols {
+            if let Some(start) = starts.get(&(s.end_byte, s.name.clone())) {
+                (s.start_line, s.start_byte) = *start;
+            }
+        }
+    }
+    symbols
 }
 
 /// Extract the first symbol named `name` from `source`.
@@ -136,7 +166,7 @@ pub fn skeleton(path: &Path, source: &str, display_path: &str) -> Option<String>
     }
     for s in &syms {
         let mut sig = lines
-            .get(s.start_line.saturating_sub(1))
+            .get(s.decl_line.saturating_sub(1))
             .map(|l| l.trim_end().to_string())
             .unwrap_or_else(|| s.name.clone());
         if sig.chars().count() > SIG_MAX {
@@ -148,7 +178,7 @@ pub fn skeleton(path: &Path, source: &str, display_path: &str) -> Option<String>
         // tempt a weak model to copy it verbatim and hit "missing file_path".
         out.push_str(&format!(
             "{:>6}| {}  // L{}-{} → offset={}, limit={}\n",
-            s.start_line, sig, s.start_line, s.end_line, s.start_line, n
+            s.decl_line, sig, s.start_line, s.end_line, s.start_line, n
         ));
     }
     Some(out)
@@ -177,6 +207,79 @@ mod tests {
         let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"A"), "{names:?}");
         assert!(names.contains(&"top"), "{names:?}");
+    }
+
+    /// Once each, from the decorators to the end, however it is written.
+    #[test]
+    fn a_definition_is_one_symbol() {
+        let found = |src: &str, lang| -> Vec<(String, usize, usize)> {
+            let found = extract_symbols(src, lang).expect("parse");
+            let mut found: Vec<_> = found
+                .into_iter()
+                .map(|s| (s.name, s.start_line, s.end_line))
+                .collect();
+            found.sort();
+            found
+        };
+        let named = |all: &[(&str, usize, usize)]| -> Vec<(String, usize, usize)> {
+            all.iter().map(|s| (s.0.to_string(), s.1, s.2)).collect()
+        };
+        assert_eq!(
+            found(
+                "class A:\n    @property\n    def v(self):\n        pass\n@cache\ndef f(): pass\n",
+                Lang::Python
+            ),
+            named(&[("A", 1, 4), ("f", 5, 6), ("v", 2, 4)])
+        );
+        let ts = "export function f() {}\nexport default class C {}\nexport const a = () => 1;\n\
+                  const g = function () {};\nexport const M = memo(() => 1);\n\
+                  abstract class B { go = () => 1; }\nconst n = 1;\n";
+        let all = [
+            ("B", 6, 6),
+            ("C", 2, 2),
+            ("M", 5, 5),
+            ("a", 3, 3),
+            ("f", 1, 1),
+            ("g", 4, 4),
+            ("go", 6, 6),
+        ];
+        assert_eq!(found(ts, Lang::TypeScript), named(&all));
+        assert_eq!(found(ts, Lang::Tsx), named(&all));
+        assert_eq!(
+            found(&ts.replace("abstract ", ""), Lang::JavaScript),
+            named(&all)
+        );
+        assert_eq!(
+            found(
+                "char *a(void) {}\nint **b(void) {}\nint c(void) {}\n",
+                Lang::C
+            ),
+            named(&[("a", 1, 1), ("b", 2, 2), ("c", 3, 3)])
+        );
+        assert_eq!(
+            found(
+                "struct S { void in() {} };\nvoid S::out() {}\nint &r() {}\nS *p() {}\n",
+                Lang::Cpp
+            ),
+            named(&[
+                ("S", 1, 1),
+                ("S::out", 2, 2),
+                ("in", 1, 1),
+                ("p", 4, 4),
+                ("r", 3, 3)
+            ])
+        );
+    }
+
+    /// The line shown is the one with the name, the range includes the decorators.
+    #[test]
+    fn a_skeleton_shows_the_declaration_not_its_decorator() {
+        let src = "@app.route('/')\ndef index():\n    pass\n";
+        let sk = skeleton(std::path::Path::new("a.py"), src, "a.py").expect("skeleton");
+        assert!(
+            sk.contains("     2| def index():  // L1-3 → offset=1, limit=3"),
+            "{sk}"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! trust <name>`). Changing a hook command changes the hash → re-trust required,
 //! which blocks a benign-at-install plugin from silently adding hooks in an update.
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -71,10 +72,12 @@ pub fn plugin_hook_set_hash(hooks: &[PluginCcHook]) -> String {
     #[cfg(feature = "cc-hooks")]
     for hook in hooks {
         if let Err(error) = crate::cc_hooks::validate_plugin_hook(hook) {
-            let reason = format!(
-                "{}: {}: {error}; use a plugin-relative script with python/python3/node/sh/bash",
-                hook.event, hook.command
-            );
+            let reason = t(Msg::CapUsePluginRelativeScriptPythonPython {
+                event: &hook.event.to_string(),
+                command: &hook.command.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned();
             return format!("invalid:{metadata}: {}", reason.escape_debug());
         }
     }
@@ -110,13 +113,14 @@ pub(super) fn plugin_content_hash_with(
             let target = std::fs::canonicalize(&path)?;
             anyhow::ensure!(
                 target.starts_with(root),
-                "plugin bundle link escapes its directory: {}",
-                relative.display()
+                t(Msg::CapPluginBundleLinkEscapesDirectory {
+                    relative: &relative.display().to_string()
+                })
             );
             let meta = std::fs::symlink_metadata(&path)?;
             let name = relative
                 .to_str()
-                .context("plugin paths must be UTF-8")?
+                .context(t(Msg::CapPluginPathsUtf))?
                 .replace('\\', "/");
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
@@ -126,8 +130,9 @@ pub(super) fn plugin_content_hash_with(
             } else {
                 anyhow::ensure!(
                     target.is_file(),
-                    "plugin bundle entry is not a regular file: {}",
-                    relative.display()
+                    t(Msg::CapPluginBundleEntryNotRegularFile {
+                        relative: &relative.display().to_string()
+                    })
                 );
                 hash.update(b"file");
                 let mut file = std::fs::File::open(&target)?;
@@ -147,7 +152,7 @@ pub(super) fn plugin_content_hash_with(
         }
         Ok(())
     }
-    let root = std::fs::canonicalize(root).context("plugin directory cannot be read")?;
+    let root = std::fs::canonicalize(root).context(t(Msg::CapPluginDirectoryCannotRead))?;
     let mut hash = Sha256::new();
     walk(&root, &root, &mut hash, observe)?;
     Ok(format!("{:x}", hash.finalize()))
@@ -174,18 +179,20 @@ pub fn is_trusted(map: &TrustMap, plugin_id: &str, hash: &str) -> bool {
 }
 
 fn save_trust(user_dir: &Path, map: &TrustMap) -> Result<()> {
-    let path = trust_store_path(user_dir).context("plugin home not configured")?;
+    let path = trust_store_path(user_dir).context(t(Msg::CapPluginHomeNotConfigured))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let json = serde_json::to_vec_pretty(map).context("serialize trust map")?;
-    crate::fs::atomic_write(&path, &json, 0o600).context("write trust store")
+    let json = serde_json::to_vec_pretty(map).context(t(Msg::CapSerializeTrustMap))?;
+    crate::fs::atomic_write(&path, &json, 0o600).context(t(Msg::CapWriteTrustStore))
 }
 
 pub fn trust(user_dir: &Path, plugin_id: &str, hash: &str) -> Result<()> {
     anyhow::ensure!(
         !hash.starts_with("invalid:"),
-        "plugin {plugin_id} hook configuration is incompatible; update or repair its script entry points. Run atomcode hooks list for details; reauthorization cannot fix this."
+        t(Msg::CapPluginHookConfigurationIncompatibleUpdateRepair {
+            plugin_id: &plugin_id.to_string()
+        })
     );
     let mut map = load_trust(user_dir);
     map.insert(plugin_id.to_string(), hash.to_string());

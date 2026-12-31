@@ -1,5 +1,5 @@
 //! Project capability inspection and confirmed local setup. No agent or connection owner.
-use std::collections::BTreeMap;
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,11 +11,7 @@ use atomcode_capabilities::setup::recommendations::{
 use atomcode_capabilities::setup::{fs_atomic::atomic_write, lock, scan};
 use atomcode_capabilities::ProductDirs;
 use atomcode_tui::setup::{CapabilityEntry, CapabilityPlan, CapabilityReport};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-const NOTICE_FILE: &str = "capability-notices.json";
-const NOTICE_VERSION: u32 = 1;
 
 pub(crate) fn words<'a>(en: &'a str, zh: &'a str) -> &'a str {
     if atomcode_i18n::current_locale() == atomcode_i18n::Locale::ZhCn {
@@ -40,94 +36,9 @@ enum PreparedAction {
     },
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct Notices {
-    version: u32,
-    #[serde(default)]
-    seen: BTreeMap<String, u32>,
-}
-
-fn read_notices(project_dir: &Path) -> Result<Notices> {
-    match std::fs::read(project_dir.join(NOTICE_FILE)) {
-        Ok(bytes) => {
-            let state: Notices = serde_json::from_slice(&bytes)?;
-            if state.version != NOTICE_VERSION {
-                bail!("unsupported capability notice version");
-            }
-            Ok(state)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Notices {
-            version: NOTICE_VERSION,
-            ..Default::default()
-        }),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// A notice is acknowledged only by the screen's existing drawn-welcome callback.
-#[derive(Debug, Clone)]
-pub struct CapabilityHint {
-    pub text: String,
-    project_dir: PathBuf,
-    recommendations: Vec<Recommendation>,
-}
-
-impl CapabilityHint {
-    pub fn shown(&self) -> Result<()> {
-        remember(&self.project_dir, &self.recommendations)
-    }
-}
-
-fn remember(project_dir: &Path, recommendations: &[Recommendation]) -> Result<()> {
-    let _lock = lock::acquire_local(project_dir, false)?;
-    let mut notices = read_notices(project_dir)?;
-    for rec in recommendations {
-        notices.seen.insert(rec.id.into(), rec.revision);
-    }
-    atomic_write(
-        &project_dir.join(NOTICE_FILE),
-        &serde_json::to_vec_pretty(&notices)?,
-        0o600,
-    )
-}
-
-pub fn startup_hint(root: &Path, dirs: &ProductDirs) -> Option<CapabilityHint> {
-    let signals = scan::scan(root);
-    if signals.stacks.is_empty() {
-        return None;
-    }
-    let project_dir = dirs.project(root).join("local");
-    // Unreadable/future state is preserved rather than reset on every startup.
-    let state = read_notices(&project_dir).ok()?;
-    let recommendations: Vec<_> = recommendations_for(&signals.stacks)
-        .into_iter()
-        .filter(|r| state.seen.get(r.id).copied().unwrap_or(0) < r.revision)
-        .collect();
-    if recommendations.is_empty() {
-        return None;
-    }
-    Some(CapabilityHint {
-        text: words("Code project detected. Run /setup to check language tools and optional documentation access.", "检测到代码项目，可运行 /setup 检查语言工具与可选的库文档能力。").into(),
-        project_dir,
-        recommendations,
-    })
-}
-
 impl ProjectSetup {
     fn catalog(&self) -> Vec<Recommendation> {
         recommendations_for(&scan::scan(&self.root).stacks)
-    }
-
-    pub fn dismiss(&self) -> Result<String> {
-        remember(
-            &self.dirs.project(&self.root).join("local"),
-            &self.catalog(),
-        )?;
-        Ok(words(
-            "These recommendations were acknowledged. /setup can check again at any time.",
-            "已记录这些推荐；随时可用 /setup 重新检查。",
-        )
-        .into())
     }
 
     pub async fn check(&self, _force: bool) -> Result<CapabilityReport> {
@@ -135,7 +46,7 @@ impl ProjectSetup {
         let (catalog, lsp, mcp) = tokio::task::spawn_blocking(move || -> Result<_> {
             let config = if this.config_path.exists() {
                 atomcode_config::config::Config::load_strict(&this.config_path)
-                    .context("Cannot read settings for capability inspection")?
+                    .context(t(Msg::CliReadSettingsCapabilityInspection))?
             } else {
                 atomcode_config::config::Config::default()
             };
@@ -226,13 +137,6 @@ impl ProjectSetup {
             }
             entries.push(entry);
         }
-        // Explicit inspection acknowledges the current catalog, independent of seed state.
-        // Force always recomputes; no stale capability cache is used.
-        if let Err(error) = remember(&self.dirs.project(&self.root).join("local"), &catalog) {
-            // A read-only project or newer notice format must not prevent inspection.
-            // Preserve the notice document and allow an explicit skip to report failure.
-            tracing::warn!(%error, "could not remember capability inspection");
-        }
         Ok(CapabilityReport { summary: words("Project capabilities — select a missing tool to review its setup plan. Inspection does not start language servers or connect MCP.", "项目能力检查——选择缺失工具查看安装计划。检查不会启动语言服务器或连接 MCP。").into(), entries })
     }
 
@@ -242,13 +146,15 @@ impl ProjectSetup {
 
     async fn prepare(&self, id: &str) -> Result<(CapabilityPlan, PreparedAction)> {
         if !self.catalog().iter().any(|r| r.id == id) {
-            bail!("Unknown project capability: {id}");
+            bail!(t(Msg::CliUnknownProjectCapability {
+                id: &id.to_string()
+            }));
         }
         let action;
         let detail = match id {
             "ast-grep" => {
                 if ast_grep_binary(&self.root).await?.is_some() {
-                    bail!("ast-grep is already available");
+                    bail!(t(Msg::CliAstGrepAlreadyAvailable));
                 }
                 let (program, args) = install_command()?;
                 action = PreparedAction::InstallAstGrep {
@@ -261,7 +167,7 @@ impl ProjectSetup {
                 action = PreparedAction::ConfigureContext7(self.context7_edit()?);
                 format!("{}\n{}\n{}", self.root.join(".mcp.json").display(), CONTEXT7_URL, words("Add Context7 as disabled, without credentials or auto-approval. Existing entries are preserved. Use /mcp to reload and explicitly enable it; project trust is still required. No network connection is made now.", "添加默认禁用、不带凭据和自动审批权限的 Context7，保留现有条目。随后在 /mcp 重载并显式启用，仍须满足项目信任要求；现在不会建立网络连接。"))
             }
-            _ => bail!("This capability requires manual configuration"),
+            _ => bail!(t(Msg::CliCapabilityRequiresManualConfiguration)),
         };
         // Include the command, location and exact project config being confirmed.
         let mut hash = Sha256::new();
@@ -288,7 +194,7 @@ impl ProjectSetup {
             .iter()
             .any(|s| s.name == "context7" || is_context7(&s.config))
         {
-            bail!("Context7 is already configured or its name is in use; inspect /mcp");
+            bail!(t(Msg::CliContext7AlreadyConfiguredNameUseInspect));
         }
         let text = match std::fs::read_to_string(self.root.join(".mcp.json")) {
             Ok(text) => Some(text),
@@ -306,7 +212,7 @@ impl ProjectSetup {
         let _lock = lock::acquire_project_change(&self.dirs.project(&self.root), false)?;
         let (plan, action) = self.prepare(id).await?;
         if plan.token != token {
-            bail!("Setup plan changed. Review the new plan before confirming.");
+            bail!(t(Msg::CliSetupPlanChangedReviewNewPlan));
         }
         match action {
             PreparedAction::ConfigureContext7(content) => {
@@ -318,7 +224,7 @@ impl ProjectSetup {
                 let staging = tempfile::tempdir()?;
                 run_installer(&program, &args, staging.path(), Duration::from_secs(600)).await?;
                 if ast_grep_binary(&self.root).await?.is_none() {
-                    bail!("Installer exited successfully but ast-grep is not available on this process PATH; check the installation and restart if PATH changed");
+                    bail!(t(Msg::CliInstallerExitedSuccessfullyAstGrepAvailable));
                 }
                 Ok(words("ast-grep installed and verified. The built-in ast_grep tool is ready; no MCP configuration is needed.", "ast-grep 已安装并通过校验，内置 ast_grep 工具可直接使用，无需 MCP 配置。").into())
             }
@@ -404,8 +310,7 @@ async fn run_installer(
     if matches!(waited, Ok(Ok(_))) {
         tree.disarm();
     }
-    let status =
-        waited.context("Installation timed out; inspect the package manager before retrying")??;
+    let status = waited.context(t(Msg::CliInstallationTimedOutInspectPackageManager))??;
     if !status.success() {
         let length = errors.metadata()?.len();
         errors.seek(SeekFrom::Start(length.saturating_sub(8192)))?;
@@ -420,7 +325,10 @@ async fn run_installer(
             .chars()
             .rev()
             .collect();
-        bail!("ast-grep installation failed ({status}): {tail}");
+        bail!(t(Msg::CliAstGrepInstallationFailed {
+            status: &status.to_string(),
+            tail: &tail.to_string()
+        }));
     }
     Ok(())
 }
@@ -470,9 +378,7 @@ async fn ast_grep_binary(root: &Path) -> Result<Option<PathBuf>> {
         // The runtime also prefers ast-grep when present. Never claim its sg
         // fallback is usable while a broken canonical binary shadows it.
         if name == "ast-grep" {
-            bail!(
-                "The ast-grep executable failed its identity/version check; repair it before setup"
-            );
+            bail!(t(Msg::CliAstGrepExecutableFailedIdentityVersion));
         }
     }
     Ok(None)
@@ -487,7 +393,7 @@ fn install_command() -> Result<(PathBuf, Vec<&'static str>)> {
     if let Ok(program) = which::which("cargo") {
         return Ok((program, vec!["install", "ast-grep", "--locked"]));
     }
-    bail!("No supported installer found (Homebrew on macOS, or Cargo). Install manually: https://ast-grep.github.io/guide/quick-start")
+    bail!(t(Msg::CliSupportedInstallerFoundHomebrewMacosCargo))
 }
 
 fn is_context7(config: &McpTransportConfig) -> bool {
@@ -586,7 +492,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("timed out"));
+        assert!(error.to_string().contains("超时"));
     }
 
     #[test]
@@ -611,31 +517,6 @@ mod tests {
         );
         assert!(configured_lsp(&config, "py").is_none());
     }
-    #[test]
-    fn notice_survives_manifest_changes_and_preserves_future_state() {
-        let root = tempfile::tempdir().unwrap();
-        let user = tempfile::tempdir().unwrap();
-        let setup = service(root.path(), user.path());
-        std::fs::write(root.path().join("Cargo.toml"), "[package]\nname='a'\n").unwrap();
-        let hint = startup_hint(&setup.root, &setup.dirs).unwrap();
-        // Merely preparing a hint does not acknowledge it.
-        assert!(startup_hint(&setup.root, &setup.dirs).is_some());
-        hint.shown().unwrap();
-        std::fs::write(root.path().join("Cargo.toml"), "[package]\nname='b'\n").unwrap();
-        assert!(startup_hint(&setup.root, &setup.dirs).is_none());
-        std::fs::write(root.path().join("package.json"), "{}").unwrap();
-        assert!(startup_hint(&setup.root, &setup.dirs).is_some());
-        let path = setup
-            .dirs
-            .project(&setup.root)
-            .join("local")
-            .join(NOTICE_FILE);
-        std::fs::write(&path, r#"{"version":99,"seen":{}}"#).unwrap();
-        assert!(setup.dismiss().is_err());
-        assert!(startup_hint(&setup.root, &setup.dirs).is_none());
-        assert!(std::fs::read_to_string(path).unwrap().contains("99"));
-    }
-
     #[test]
     fn context7_edits_are_disabled_and_preserve_existing_servers_and_trust() {
         let root = tempfile::tempdir().unwrap();

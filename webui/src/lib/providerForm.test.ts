@@ -7,6 +7,7 @@ import {
   apiKeyProblem,
   validAccountId,
   validBaseUrl,
+  providerConnection,
   switchConnectionUrl,
   firstBlocker,
   modelsBlocker,
@@ -91,6 +92,50 @@ function draft(over: Partial<ProviderDraft> = {}): ProviderDraft {
     ...over,
   };
 }
+
+function withCredentials() {
+  const initial = draft({ mode: 'preset', provider: 'vendor-a', baseUrl: '', apiKey: '' });
+  const { draft: bound } = providerConnection(initial, 'https://gw.example/v1', 'openai');
+  return {
+    ...bound,
+    apiKey: 'fixture-key',
+    headers: [{ name: 'Authorization', value: 'Bearer fixture' }, { name: 'X-Private', value: 'fixture' }],
+  };
+}
+
+test('another vendor or custom protocol cannot inherit credentials even on a shared gateway', () => {
+  const original = withCredentials();
+  for (const next of [{ provider: 'vendor-b' }, { mode: 'custom' as const }]) {
+    const { draft: moved, request } = providerConnection({ ...original, ...next }, 'https://gw.example/v1', 'openai');
+    assert.equal(moved.apiKey, '');
+    assert.equal(moved.headers, undefined);
+    assert.deepEqual(JSON.parse(JSON.stringify(request)), { type: 'openai', base_url: 'https://gw.example/v1', headers: {} });
+  }
+});
+
+test('Ollama discovery uses only headers entered for this target', () => {
+  const url = 'http://localhost:11434';
+  const initial = providerConnection({ ...withCredentials(), provider: 'ollama' }, url, 'ollama');
+  assert.deepEqual(initial.request, { type: 'ollama', base_url: url, api_key: undefined, headers: {} });
+  const local = { ...initial.draft, headers: [{ name: 'X-Token', value: 'local-only' }] };
+  assert.deepEqual(providerConnection(local, url, 'ollama').request.headers, { 'x-token': 'local-only' });
+  assert.deepEqual(providerConnection(local, 'http://localhost:11435', 'ollama').request.headers, {});
+});
+
+test('only the normalized HTTP origin can keep credentials across path, model and protocol changes', () => {
+  const original = withCredentials();
+  const same = providerConnection({ ...original, models: [emptyModelDraft('other')] }, 'https://GW.example:443/api', 'anthropic');
+  assert.equal(same.request.api_key, 'fixture-key');
+  assert.deepEqual(same.request.headers, { authorization: 'Bearer fixture', 'x-private': 'fixture' });
+  for (const url of ['https://gw.example:8443/v1', 'http://gw.example', 'https://other.example', 'https://user@gw.example', 'bad', '']) {
+    const moved = providerConnection(original, url, 'openai');
+    assert.equal(moved.request.api_key, undefined, url);
+    assert.deepEqual(moved.request.headers, {}, url);
+    const back = providerConnection(moved.draft, 'https://gw.example/v1', 'openai');
+    assert.equal(back.request.api_key, undefined);
+    assert.deepEqual(back.request.headers, {});
+  }
+});
 
 test('the form names the first thing that blocks it, in order', () => {
   assert.equal(firstBlocker(draft(), ctx), null);
@@ -199,6 +244,14 @@ test('a discovery pick adds new rows with what the endpoint reported, never twic
   assert.equal(rows[1].window, '1M');
   assert.equal(rows[1].maxTokens, '32K');
   assert.equal(rows[2].displayName, '', 'a name equal to the id adds nothing');
+});
+
+test('a manual output limit overrides discovery and stays in the daemon format', () => {
+  const [picked] = adoptPicked([], [{ id: 'gpt-6.3-astra', max_tokens: 128000 }]);
+  assert.equal(picked.maxTokens, '128K');
+  const edited = updateModelDraft(picked, { maxTokens: '32K' });
+  assert.deepEqual(modelBody(edited), { model: 'gpt-6.3-astra', max_tokens: 32000 });
+  assert.deepEqual(modelBody(updateModelDraft(edited, { maxTokens: '' })), { model: 'gpt-6.3-astra' });
 });
 
 test('discovery carries declared vision, reasoning and capacities into the saved model', () => {

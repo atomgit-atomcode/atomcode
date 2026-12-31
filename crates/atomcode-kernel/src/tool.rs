@@ -250,6 +250,16 @@ impl ToolContext {
     }
 }
 
+/// The key an "always" grant for `tool` is remembered under: `name` as the asking
+/// gate knows it, the `scope` it was given for, and what answers under that name
+/// ([`Tool::grant_identity`]). One rule for every gate that remembers grants.
+pub fn grant_key(name: &str, scope: &str, tool: &dyn Tool) -> String {
+    match tool.grant_identity() {
+        identity if identity.is_empty() => format!("{name}::{scope}"),
+        identity => format!("{name}::{scope}\u{0}{identity}"),
+    }
+}
+
 /// A mounted tool. Its `execute` runs with the host process's FULL ambient
 /// authority — the kernel does not sandbox it (see the module-level trust-model
 /// contract). The kernel's only built-in bound on a tool is the size of the
@@ -324,6 +334,16 @@ pub trait Tool: Send + Sync + std::any::Any {
     /// itself never gates.
     fn always_grant_scope(&self, args: &str) -> String {
         args.to_string()
+    }
+    /// What answers under this tool's name right now, for a tool whose name does
+    /// not settle it: an external server can be pointed at another program and
+    /// keep offering the same tool. An "always" grant is remembered together with
+    /// it (see [`grant_key`]), so what was granted to one program is not honoured
+    /// for the next. Opaque, never shown to a person, and it must not carry a
+    /// credential. Empty (the default) for a tool that is what its name says.
+    /// A wrapper forwards it. Advisory metadata only, like the scope above.
+    fn grant_identity(&self) -> String {
+        String::new()
     }
     /// The "allow all of THIS group this session" family this call belongs to, if
     /// the person may grant a session-wide blanket for it — `Some("bash")` for an

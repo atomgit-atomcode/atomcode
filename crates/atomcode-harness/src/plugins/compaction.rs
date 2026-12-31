@@ -234,7 +234,28 @@ pub fn stub_on_overflow(log: &SessionLog, ask: &CompactionAsk) -> Option<Compact
         .flat_map(|t| t.message.tool_calls.iter())
         .map(|call| (call.id.as_str(), call.name.as_str()))
         .collect();
-    let rewrites: Vec<RewrittenText> = traced
+    // What came after the model's last message it has not read yet. Folding that
+    // makes it ask again, so it goes only when nothing else is left to fold.
+    let unseen = traced
+        .iter()
+        .rposition(|t| t.message.role == Role::Assistant)
+        .map_or(traced.len(), |i| i + 1);
+    let (seen, unseen) = traced.split_at(unseen);
+    let rewrites: Vec<RewrittenText> = [seen, unseen]
+        .into_iter()
+        .map(|part| stubs(part, &names))
+        .find(|rewrites| !rewrites.is_empty())?;
+    Some(CompactionDecision {
+        rewrites,
+        ..CompactionDecision::default()
+    })
+}
+
+fn stubs(
+    traced: &[crate::session::TracedMessage],
+    names: &std::collections::HashMap<&str, &str>,
+) -> Vec<RewrittenText> {
+    traced
         .iter()
         .filter(|t| t.message.role == Role::Tool && t.message.text.len() > WORTH_STUBBING)
         .filter_map(|t| {
@@ -254,11 +275,7 @@ pub fn stub_on_overflow(log: &SessionLog, ask: &CompactionAsk) -> Option<Compact
             // the compactor proceed to folding the settled history.
             (text.len() < t.message.text.len()).then_some(RewrittenText { seq, text })
         })
-        .collect();
-    (!rewrites.is_empty()).then(|| CompactionDecision {
-        rewrites,
-        ..CompactionDecision::default()
-    })
+        .collect()
 }
 
 // ---- a kernel strategy, deciding against the log ------------------------
@@ -438,15 +455,32 @@ pub async fn attempt_with_sent_prompt(
         );
         return CompactionAttempt::default();
     };
+    let held = log.failed_summary();
     let plan = strategy.plan(&view.kernel_view(ask)).await;
     let diagnostic = plan.diagnostic;
+    match diagnostic {
+        Some(CompactionDiagnostic::NotSmaller) => {}
+        // A strategy told to hold back repeats the old reason; that is not a new
+        // failure, and must not keep extending the hold.
+        Some(reason) if held != Some(reason) => log.note_summary(Some(reason)),
+        Some(_) => {}
+        None if plan.summary.is_some() => log.note_summary(None),
+        None => {}
+    }
 
     let len = view.messages.len();
     let floor = view.floor.min(len);
     let drain_from = plan.drain_from.max(floor).min(len);
     let drain_to = plan.drain_to.min(len).max(drain_from);
     let mut decision = CompactionDecision {
-        note: plan.resume_note,
+        note: match (plan.resume_note, diagnostic) {
+            // The strategy's own wording is for a model and in one language.
+            (Some(_), Some(reason)) => Some(atomcode_config::i18n::format_compaction_diagnostic(
+                reason.code(),
+                true,
+            )),
+            (note, _) => note,
+        },
         ..CompactionDecision::default()
     };
 
@@ -463,7 +497,7 @@ pub async fn attempt_with_sent_prompt(
             Some(first_kept) => first_kept - 1,
             None => events.last().map(|e| e.seq).unwrap_or(0),
         };
-        if let Some(through) = keep_calls_with_results(&events, from, through) {
+        if let Some(through) = keep_calls_with_results(&view, from, through) {
             decision.from = from;
             decision.through = through;
             decision.summary = plan.summary.unwrap_or_else(|| {
@@ -505,7 +539,26 @@ pub async fn attempt_with_sent_prompt(
         };
     }
     let before = context_size(&crate::session::derive_messages(&events));
-    let projected = crate::session::derive_messages(&with_decision(&events, &decision));
+    let projected = crate::session::derive_messages(&with_decision(events, &decision));
+    // The kernel owns visibility (including retention and rewinds). Refuse
+    // an unexpected orphan even if the planning view could not predict it.
+    if decision.through != 0 {
+        let mut called = std::collections::HashSet::new();
+        for message in &projected {
+            called.extend(message.tool_calls.iter().map(|call| call.id.as_str()));
+            if message.role == Role::Tool
+                && message
+                    .tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| !called.contains(id))
+            {
+                return CompactionAttempt {
+                    decision: None,
+                    diagnostic,
+                };
+            }
+        }
+    }
     // Source-order mapping and pairing protection can move the cut. Refuse
     // a lossy fallback if the actual log projection still cannot be sent.
     if decision.through != 0 && diagnostic == Some(CompactionDiagnostic::SummaryIncomplete) {
@@ -539,51 +592,48 @@ pub async fn attempt_with_sent_prompt(
 /// Where a cut can go without leaving a result whose call it removed. `None`
 /// when no cut above `from` can.
 fn keep_calls_with_results(
-    events: &[LoggedEvent],
+    view: &StrategyView,
     from: crate::session::SeqNo,
     mut through: crate::session::SeqNo,
 ) -> Option<crate::session::SeqNo> {
-    loop {
-        if through <= from {
-            return None;
+    // The projection delays notes and image carriers, never tool results.
+    // Pair each real result with the latest visible call (IDs can be reused).
+    // Cancellation placeholders are derived afresh from surviving calls.
+    let mut calls = std::collections::HashMap::new();
+    let mut pairs = Vec::new();
+    for (message, source) in view.messages.iter().zip(&view.sources) {
+        let Provenance::Event(seq) = *source else {
+            continue;
+        };
+        for call in &message.tool_calls {
+            calls.insert(call.id.as_str(), seq);
         }
-        let trial = CompactionDecision {
-            through,
-            from,
-            summary: String::new(),
-            ..CompactionDecision::default()
-        };
-        let projected = crate::session::derive_messages(&with_decision(events, &trial));
-        let mut called = std::collections::HashSet::new();
-        let orphan = projected.iter().find_map(|message| {
-            called.extend(message.tool_calls.iter().map(|c| c.id.as_str()));
-            match (&message.role, message.tool_call_id.as_deref()) {
-                (Role::Tool, Some(id)) if !called.contains(id) => Some(id.to_string()),
-                _ => None,
+        if message.role == Role::Tool {
+            if let Some(id) = message.tool_call_id.as_deref() {
+                pairs.push((seq, calls.get(id).copied()));
             }
-        });
-        let Some(orphan) = orphan else {
-            return Some(through);
-        };
-        let asked = events.iter().find_map(|logged| match &logged.event {
-            SessionEvent::AssistantMessage { tool_calls, .. }
-                if tool_calls.iter().any(|c| c.id == orphan) =>
-            {
-                Some(logged.seq)
-            }
-            _ => None,
-        })?;
-        through = asked - 1;
+        }
     }
+    // Moving left can only expose earlier results. One reverse sweep
+    // handles cascading cuts without cloning and reprojecting each trial.
+    for (result, call) in pairs.into_iter().rev() {
+        if result <= through {
+            break;
+        }
+        let call = call?;
+        if call > from && call <= through {
+            through = call - 1;
+        }
+    }
+    (through > from).then_some(through)
 }
 
-/// The log as it would be with `decision` committed.
-fn with_decision(events: &[LoggedEvent], decision: &CompactionDecision) -> Vec<LoggedEvent> {
-    let mut out = events.to_vec();
+/// Consume the private planning snapshot, never the live log.
+fn with_decision(mut events: Vec<LoggedEvent>, decision: &CompactionDecision) -> Vec<LoggedEvent> {
     let mut seq = events.last().map(|e| e.seq).unwrap_or(0);
     if !decision.rewrites.is_empty() {
         seq += 1;
-        out.push(LoggedEvent {
+        events.push(LoggedEvent {
             seq,
             at: 0,
             event: SessionEvent::MessagesRewritten {
@@ -594,7 +644,7 @@ fn with_decision(events: &[LoggedEvent], decision: &CompactionDecision) -> Vec<L
     }
     if decision.through != 0 {
         seq += 1;
-        out.push(LoggedEvent {
+        events.push(LoggedEvent {
             seq,
             at: 0,
             event: SessionEvent::Compacted {
@@ -605,9 +655,45 @@ fn with_decision(events: &[LoggedEvent], decision: &CompactionDecision) -> Vec<L
             },
         });
     }
-    out
+    events
 }
 
 fn context_size(messages: &[Message]) -> usize {
     messages.iter().map(Message::compaction_size).sum()
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    #[test]
+    fn retreat_cascades_and_uses_the_latest_call_with_a_reused_id() {
+        let call = |id: &str| {
+            Message::assistant(
+                "",
+                vec![atomcode_kernel::tool::ToolCall {
+                    id: id.into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            )
+        };
+        let result = |id: &str| Message::tool_result(id, "ok", false);
+        let view = StrategyView {
+            messages: vec![
+                call("a"),
+                result("a"),
+                call("a"),
+                call("b"),
+                result("a"),
+                result("b"),
+            ],
+            sources: (1..=6).map(Provenance::Event).collect(),
+            floor: 0,
+            parent: None,
+        };
+        assert_eq!(keep_calls_with_results(&view, 1, 5), Some(2));
+        assert_eq!(keep_calls_with_results(&view, 2, 5), None);
+        assert_eq!(keep_calls_with_results(&view, 1, 6), Some(6));
+    }
 }

@@ -52,3 +52,38 @@ export function failModeSwitch(state: ApprovalModeState): ApprovalModeState {
 export function modeForQueuedPrompt(state: ApprovalModeState): ApprovalMode | undefined {
   return state.pendingMode ? undefined : state.confirmedMode;
 }
+
+/** One page view owns both the startup read and any pending change. Re-entering
+ * the same id creates a new view. A new selection also supersedes a late GET. */
+export class ModeRequests {
+  private revision = 0;
+
+  invalidate() {
+    this.revision++;
+  }
+
+  async load(read: () => Promise<ApprovalMode>, accept: (mode: ApprovalMode) => void) {
+    const revision = ++this.revision;
+    const mode = await read();
+    if (revision === this.revision) accept(mode);
+  }
+
+  async change<T extends { mode: ApprovalMode }>(
+    current: () => boolean,
+    effort: () => Promise<string | null>,
+    post: (beforeEffort: string | null) => Promise<T>,
+    accept: (result: T, beforeEffort: string | null) => void,
+    reject: (reason: unknown) => void,
+  ) {
+    const revision = ++this.revision;
+    const valid = () => revision === this.revision && current();
+    try {
+      const beforeEffort = await effort();
+      if (!valid()) return;
+      const result = await post(beforeEffort);
+      if (valid()) accept(result, beforeEffort);
+    } catch (error) {
+      if (valid()) reject(error);
+    }
+  }
+}

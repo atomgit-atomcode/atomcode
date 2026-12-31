@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.MessageInfo
 import com.atomcode.jetbrains.ui.input.slashCommandPrefix
 import kotlin.test.Test
@@ -9,8 +10,18 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ChatPanelHelpersTest {
-    private val reviewTemplate = "请审查这段代码，重点关注潜在问题、改进建议和最佳实践。"
+    private val reviewTemplate = AtomCodeBundle.message("prompt.review")
 
+
+    @Test
+    fun `permissionArgumentsPreview keeps both ends of a long command`() {
+        assertEquals("short", permissionArgumentsPreview("short"))
+        val preview = permissionArgumentsPreview("a".repeat(5000) + "; rm -rf build")
+        assertTrue(preview.startsWith("aaa"))
+        assertTrue(preview.endsWith("; rm -rf build"))
+        assertTrue(preview.contains("3814 characters not shown"))
+        assertTrue(preview.length < 1300)
+    }
 
     @Test
     fun `decodeHistoryUserMessage preserves a plain prompt`() {

@@ -1,29 +1,23 @@
-//! Issue endpoints (capabilities-local; intentionally separate from
-//! `core::atomgit`, which L1 cannot reach — see spec §7). Paths/bodies mirror
-//! `ag-cli` (pkg/cmd/issue). Comment edit/delete use `/issues/comments/{id}`.
+//! AtomGit Issue endpoints. Paths and request bodies mirror `ag-cli`
+//! (pkg/cmd/issue). Comment edit/delete use `/issues/comments/{id}`.
 
 use serde_json::json;
 
-use super::client::AtomgitClient;
+use super::client::{AtomgitClient, Listed};
+use super::comments::{CommentQuery, CommentWrite};
 use super::models::{Comment, Issue};
 
 impl AtomgitClient {
-    /// `GET /repos/{o}/{r}/issues?state={state}`.
+    /// `GET /repos/{o}/{r}/issues` with the filters that are given a value.
     pub async fn issue_list(
         &self,
         owner: &str,
         repo: &str,
-        state: &str,
+        filters: &[(&str, Option<String>)],
         limit: usize,
-    ) -> Result<Vec<Issue>, String> {
-        let mut issues: Vec<Issue> = self
-            .get_json(
-                &format!("/repos/{owner}/{repo}/issues"),
-                &[("state", state.to_string())],
-            )
-            .await?;
-        issues.truncate(limit);
-        Ok(issues)
+    ) -> Result<Listed<Issue>, String> {
+        let path = format!("/repos/{owner}/{repo}/issues");
+        self.get_list(&path, &super::given(filters), limit).await
     }
 
     /// `GET /repos/{o}/{r}/issues/{number}`.
@@ -77,6 +71,18 @@ impl AtomgitClient {
     ///
     /// [`issue_update`]: Self::issue_update
     pub async fn issue_close(&self, owner: &str, repo: &str, number: u64) -> Result<Issue, String> {
+        let title = self.issue_title(owner, repo, number).await?;
+        self.issue_update(owner, repo, number, &title, None, Some("close"))
+            .await
+    }
+
+    /// The title an update that does not change it has to send along.
+    pub(crate) async fn issue_title(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<String, String> {
         let current = self.issue_view(owner, repo, number).await?;
         // Guard: `title` is `#[serde(default)]`, so a degraded upstream response could
         // yield an empty title. Re-sending it in the PATCH would either be rejected or
@@ -84,12 +90,11 @@ impl AtomgitClient {
         if current.title.is_empty() {
             return Err(format!(
                 "atomgit issue #{number} has no title in the fetched response; \
-                 refusing to close (would overwrite the title). Use `update` with an \
-                 explicit title + state=close instead."
+                 refusing to change it (would overwrite the title). Use `update` with an \
+                 explicit title instead."
             ));
         }
-        self.issue_update(owner, repo, number, &current.title, None, Some("close"))
-            .await
+        Ok(current.title)
     }
 
     /// `POST /repos/{o}/{r}/issues/{number}/comments`.
@@ -100,9 +105,10 @@ impl AtomgitClient {
         number: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        self.post_json(
+        self.write_comment(
             &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
-            &json!({ "body": body }),
+            body,
+            CommentWrite::Create,
         )
         .await
     }
@@ -114,9 +120,20 @@ impl AtomgitClient {
         repo: &str,
         number: u64,
     ) -> Result<Vec<Comment>, String> {
+        self.issue_comment_page(owner, repo, number, &CommentQuery::default())
+            .await
+    }
+
+    pub(crate) async fn issue_comment_page(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        query: &CommentQuery,
+    ) -> Result<Vec<Comment>, String> {
         self.get_json(
             &format!("/repos/{owner}/{repo}/issues/{number}/comments"),
-            &[],
+            &query.params("order")?,
         )
         .await
     }
@@ -129,9 +146,10 @@ impl AtomgitClient {
         comment_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        self.patch_json(
+        self.write_comment(
             &format!("/repos/{owner}/{repo}/issues/comments/{comment_id}"),
-            &json!({ "body": body }),
+            body,
+            CommentWrite::Edit(comment_id),
         )
         .await
     }
@@ -143,6 +161,9 @@ impl AtomgitClient {
         repo: &str,
         comment_id: u64,
     ) -> Result<(), String> {
+        if comment_id == 0 {
+            return Err("comment_id must be positive".into());
+        }
         self.delete(&format!(
             "/repos/{owner}/{repo}/issues/comments/{comment_id}"
         ))
@@ -180,10 +201,10 @@ mod tests {
             .mount(&server)
             .await;
         let issues = client(&server)
-            .issue_list("o", "r", "all", 30)
+            .issue_list("o", "r", &[("state", Some("all".into()))], 30)
             .await
             .unwrap();
-        assert_eq!(issues[0].number, 1);
+        assert_eq!(issues.rows[0].number, 1);
     }
 
     #[tokio::test]

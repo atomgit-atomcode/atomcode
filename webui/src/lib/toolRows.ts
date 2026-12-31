@@ -1,5 +1,5 @@
 import type { WebSourceUpdate } from './webSources.ts';
-import type { DiffStats, ImageData } from '../api.ts';
+import type { DiffStats, ImageData, ToolCallInfo, ToolResultInfo } from '../api.ts';
 
 // Tool-row model + the dedup primitive shared by the chat view.
 //
@@ -30,6 +30,8 @@ export interface ToolRow {
   status: 'pending' | 'done' | 'error' | 'incomplete' | 'waiting_approval';
   duration_ms?: number;
   output?: string;
+  /** Older session responses can supply just the first-line preview. */
+  outputIsSummary?: boolean;
   dshPresentation?: import('../api').DshPresentation;
   webSource?: WebSourceUpdate;
   images?: ImageData[];
@@ -70,12 +72,12 @@ export function presentationFor(tool: ToolRow, owner: string, digest?: string): 
 }
 
 /** One ordered conversation segment: a run of assistant text, one tool call, or a
- *  non-fatal advisory notice (e.g. "conversation compacted"). Arrival order is
+ *  structured notice (e.g. "conversation compacted"). Arrival order is
  *  preserved so the text→tool→notice interleaving matches the TUI. */
 export type MsgPart =
   | { kind: 'text'; text: string }
   | { kind: 'tool'; tool: ToolRow }
-  | { kind: 'notice'; text: string }
+  | { kind: 'notice'; text: string; tone?: 'info' | 'warning' | 'error'; reason?: string }
   | { kind: 'rate_limited'; text: string };
 
 /**
@@ -100,11 +102,31 @@ export function updateToolProgress(
   id: string,
   progress: string,
 ): MsgPart[] {
-  return parts.map((part) =>
-    part.kind === 'tool' && part.tool.id === id && part.tool.status === 'pending'
-      ? { kind: 'tool' as const, tool: { ...part.tool, progress } }
-      : part,
-  );
+  if (!id) return parts;
+  const index = parts.findIndex(part => part.kind === 'tool' && part.tool.id === id);
+  const part = parts[index];
+  if (part?.kind !== 'tool' || part.tool.status !== 'pending' || part.tool.progress === progress) return parts;
+  const next = parts.slice();
+  next[index] = { kind: 'tool', tool: { ...part.tool, progress } };
+  return next;
+}
+
+/** tool_output has no call ID. Only one open call can safely own a chunk.
+ * The subsequent keyed result always replaces the provisional output. */
+export function appendToolOutput(parts: MsgPart[], chunk: string): MsgPart[] {
+  if (!chunk) return parts;
+  let index = -1;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part.kind !== 'tool' || (part.tool.status !== 'pending' && part.tool.status !== 'waiting_approval')) continue;
+    if (index !== -1) return parts;
+    index = i;
+  }
+  const part = parts[index];
+  if (part?.kind !== 'tool') return parts;
+  const next = parts.slice();
+  next[index] = { kind: 'tool', tool: { ...part.tool, output: (part.tool.output ?? '') + chunk } };
+  return next;
 }
 
 export function toolResultStatus(success: boolean, output: string): ToolRow['status'] {
@@ -125,6 +147,20 @@ export function settlePendingToolParts(parts: MsgPart[]): MsgPart[] {
 
 /** One result projection shared by live updates and persisted history. */
 export function completedToolPatch(success: boolean, output: string, images?: ImageData[], duration_ms?: number, diffStats?: DiffStats): Partial<ToolRow> {
-  return { status: toolResultStatus(success, output), output, duration_ms,
+  return { status: toolResultStatus(success, output), output, outputIsSummary: undefined, duration_ms,
     images: images?.length ? images : undefined, diffStats: success ? diffStats : undefined, progress: undefined };
+}
+
+/** A historical call proves only that the tool was requested. Its separate
+ * result, if present, supplies both the outcome and the display payload. */
+export function historyToolRow(call: ToolCallInfo): ToolRow {
+  const args = call.arguments || call.display || '';
+  return { id: call.id, name: call.name, args, intent: toolIntent(args), status: 'incomplete' };
+}
+
+export function historyToolPatch(result: ToolResultInfo, content?: string): Partial<ToolRow> {
+  const output = content || result.summary || '';
+  const patch = completedToolPatch(result.success, output, result.images, undefined, result.diff_stats);
+  if (!content && result.summary) patch.outputIsSummary = true;
+  return patch;
 }

@@ -1,5 +1,7 @@
 //! Filesystem scan that classifies real on-disk paths into uninstall groups.
 
+use atomcode_config::i18n::{t, Msg};
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,8 +17,16 @@ pub struct Plan {
     pub atomcode_dir: PathBuf,
 }
 
+impl Plan {
+    /// Whether the data folder is the product's from top to bottom. One of another name,
+    /// chosen with `ATOMCODE_HOME`, may hold more than its files.
+    pub fn owns_data_dir(&self) -> bool {
+        self.atomcode_dir.file_name() == Some(atomcode_config::distribution::HOME_DIR_NAME.as_ref())
+    }
+}
+
 /// Walk the filesystem and produce a Plan. Missing paths are silently skipped.
-/// Order: Group::Binary first, then Credentials, then State.
+/// Order: Group::Binary first, then Credentials, then State, then the rest.
 pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
     let mut items = Vec::new();
 
@@ -33,7 +43,7 @@ pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
         };
         let p = dir.join(&bak_name);
         if p.exists() {
-            items.push(item(Group::Binary, p, "self-update backup")?);
+            items.push(item(Group::Binary, p, t(Msg::CliSelfUpdateBackup))?);
         }
 
         // Named by `atomcode-config::distribution`, the same source
@@ -41,8 +51,14 @@ pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
         // this sweep quietly matching nothing.
         use atomcode_config::distribution as dist;
         for (name, note) in [
-            (dist::update_download_name(), "self-update partial download"),
-            (dist::update_probe_name(), "self-update probe leftover"),
+            (
+                dist::update_download_name(),
+                t(Msg::CliSelfUpdatePartialDownload),
+            ),
+            (
+                dist::update_probe_name(),
+                t(Msg::CliSelfUpdateProbeLeftover),
+            ),
         ] {
             let p = dir.join(name);
             if p.exists() {
@@ -67,7 +83,7 @@ pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
             .unwrap_or_default();
         slots.sort();
         for p in slots {
-            items.push(item(Group::Binary, p, "self-update rename slot")?);
+            items.push(item(Group::Binary, p, t(Msg::CliSelfUpdateRenameSlot))?);
         }
     }
 
@@ -76,7 +92,7 @@ pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
     for fname in m.credential_files {
         let p = atomcode_dir.join(fname);
         if p.exists() {
-            items.push(item(Group::Credentials, p, fname)?);
+            items.push(item(Group::Credentials, p, *fname)?);
         }
     }
 
@@ -84,13 +100,13 @@ pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
     for fname in m.state_files {
         let p = atomcode_dir.join(fname);
         if p.exists() {
-            items.push(item(Group::State, p, fname)?);
+            items.push(item(Group::State, p, *fname)?);
         }
     }
     for dname in m.state_dirs {
         let p = atomcode_dir.join(dname);
         if p.exists() {
-            items.push(item(Group::State, p, dname)?);
+            items.push(item(Group::State, p, *dname)?);
         }
     }
     if atomcode_dir.exists() {
@@ -100,10 +116,23 @@ pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
             let name_str = name.to_string_lossy();
             for prefix in m.state_prefixes {
                 if name_str.starts_with(prefix) {
-                    items.push(item(Group::State, entry.path(), "notice marker")?);
+                    items.push(item(Group::State, entry.path(), t(Msg::CliNoticeMarker))?);
                     break;
                 }
             }
+        }
+    }
+
+    // ---- Group::Rest ----
+    if atomcode_dir.exists() {
+        let mut rest: Vec<_> = fs::read_dir(atomcode_dir)?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !items.iter().any(|known| known.path == *path))
+            .collect();
+        rest.sort();
+        for path in rest {
+            items.push(item(Group::Rest, path, "data")?);
         }
     }
 
@@ -114,7 +143,7 @@ pub fn scan(binary_path: &Path, atomcode_dir: &Path) -> Result<Plan> {
     })
 }
 
-fn item(group: Group, path: PathBuf, note: &'static str) -> Result<Item> {
+fn item(group: Group, path: PathBuf, note: impl Into<Cow<'static, str>>) -> Result<Item> {
     let size = if path.is_dir() {
         dir_size(&path).unwrap_or(0)
     } else {
@@ -125,7 +154,7 @@ fn item(group: Group, path: PathBuf, note: &'static str) -> Result<Item> {
         group,
         path,
         size_bytes: size,
-        note,
+        note: note.into(),
         needs_privilege,
     })
 }

@@ -22,6 +22,17 @@ use crate::session::{LoggedEvent, SessionLog, SessionProjections};
 pub use atomcode_capabilities::tools::Opener;
 pub use atomcode_capabilities::world::{FileSystem, Shell};
 
+/// Host policy may require a fresh answer even for calls that would otherwise
+/// be covered by session grants. The execution path owns binding it to the call.
+pub trait CallReview: Send + Sync {
+    fn reason(
+        &self,
+        cwd: &std::path::Path,
+        tool: &dyn atomcode_kernel::tool::Tool,
+    ) -> Option<String>;
+}
+plexus_service!(CallReviewSvc => dyn CallReview, "call-review", Seam, "Host policy for one-time approval of individual calls");
+
 plexus_service!(ProductDirsSvc => atomcode_capabilities::ProductDirs, "product-dirs", Core, "Where the product keeps its data: the user tree and the per-project dir");
 plexus_service!(TurnRequestsSvc => TurnRequests, "turn-requests", Core, "Per-turn provider invocation accounting for the owning agent");
 
@@ -1005,6 +1016,12 @@ pub trait SessionPersistence: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Whether somebody has this session open to write to it: another program, or the
+    /// agents this one is about to replace.
+    async fn in_use(&self, _session_id: &str) -> bool {
+        false
+    }
+
     /// Where this session's events actually land, in whatever terms the backend
     /// uses — a path, a URL, a table name.
     ///
@@ -1102,7 +1119,8 @@ impl CompactionDecision {
 #[derive(Clone, Debug)]
 pub struct CompactionAsk {
     /// Exclusive budget for session messages after reserving the request's
-    /// system prefix, output and estimation margin. None outside preflight/retry.
+    /// system prefix, output and estimation margin. None outside preflight/retry:
+    /// on an `Auto` ask it means the request about to go out does not fit.
     pub history_limit: Option<u32>,
     /// Pressure before a request, the provider refusing one as too long, or a
     /// person asking (with the topic they gave).
@@ -1665,3 +1683,4 @@ mod prompt_fragment_tests {
 }
 
 plexus_service!(ShellExecutionSvc => dyn atomcode_capabilities::tools::bash::ShellExecutionObserver, "shell-execution-observer", Seam, "Read-only foreground process completion receipts");
+plexus_service!(ShellTimeoutSvc => dyn atomcode_capabilities::tools::bash::TimeoutPolicy, "shell-timeout-policy", Seam, "Whether a command that outlives its timeout is kept as a background job");

@@ -1,4 +1,5 @@
 import type { MsgPart } from './toolRows';
+import { selfStartedTurns } from './turnBoundary.ts';
 
 export interface TurnFile {
   path: string;
@@ -54,6 +55,8 @@ export function workspaceRelativePath(path: string, cwd?: string): string | null
 }
 
 interface ArtifactMessage {
+  replyId?: string;
+  selfStarted?: boolean;
   turnId?: number;
   ts?: number;
   retainedHistory?: boolean;
@@ -143,6 +146,7 @@ export function resolveArtifactPath(path: string, cwd: string): string {
  */
 export function artifactsByAssistantIndex(messages: ArtifactMessage[]): Map<number, TurnArtifact[]> {
   const result = new Map<number, TurnArtifact[]>();
+  const selfStarted = selfStartedTurns(messages);
   let assistantIndexes: number[] = [];
   let paths: string[] = [];
 
@@ -165,6 +169,7 @@ export function artifactsByAssistantIndex(messages: ArtifactMessage[]): Map<numb
     if (message.role === 'user') {
       flush();
     } else if (message.role === 'assistant') {
+      if (selfStarted.has(index)) flush();
       assistantIndexes.push(index);
       paths.push(...(message.archiveArtifacts?.map(artifact => artifact.path) ?? successfulMutationPaths(message.parts)));
     }
@@ -189,7 +194,9 @@ export function filesByAssistantIndex(messages: ArtifactMessage[], turns: Record
     }
   }
   let files: TurnFiles | undefined;
+  const selfStarted = selfStartedTurns(messages);
   messages.forEach((message, index) => {
+    if (selfStarted.has(index)) files = undefined;
     if (message.role === 'user') {
       const turn = message.turnId != null ? ids.get(message.turnId)
         : message.ts != null ? times.get(message.ts) : undefined;

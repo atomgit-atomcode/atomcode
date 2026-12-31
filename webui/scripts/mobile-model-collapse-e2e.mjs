@@ -47,6 +47,7 @@ const server = createServer(async (req, res) => {
     return json({ ok: true });
   }
   if (path === '/live/mode') return json({ mode: 'build' });
+  if (path.startsWith('/model-profiles/') && path.endsWith('/default')) return json({ ok: true, config: {} });
   if (path === '/live/message') {
     const body = await readBody(req);
     sentMessages.push(body);
@@ -157,6 +158,14 @@ try {
     await page.waitForTimeout(120);
     await page.locator('.mode-selector .model-selector-trigger').tap();
     await page.waitForTimeout(200);
+    const modePopup = await page.locator('.mode-selector .model-dropdown').evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: innerWidth, height: innerHeight };
+    });
+    assert.ok(modePopup.left >= 0 && modePopup.right <= modePopup.width,
+      `${width}px: the mode menu stays inside the viewport horizontally`);
+    assert.ok(modePopup.top >= 0 && modePopup.bottom <= modePopup.height,
+      `${width}px: the mode menu stays inside the viewport vertically`);
     const afterModeTap = await composer();
     assert.equal(afterModeTap.collapsed, false, `${width}px: the composer stays expanded while the mode menu is tapped`);
     assert.equal(afterModeTap.modeMenu, true, `${width}px: tapping the mode entry opens its menu`);

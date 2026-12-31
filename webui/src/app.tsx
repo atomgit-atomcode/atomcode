@@ -1,31 +1,50 @@
+import { SaidError, pageText } from './lib/httpFailure';
+import { sessionLabel } from './lib/sessionLabel';
 import type { DshCardAssets, PanelPlacement } from './components/DshToolCard';
 import { DshCardCatalog } from './components/DshCardCatalog';
 // Two-column layout: sidebar + chat, header with cwd breadcrumb + config.
 // VSCode design system: timeline messages, violet brand, floating input.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { AUTO_CONTINUE_SETTLE_MS, createBrowseRefresh, heldElsewhere, leavesRunning, sessionSelectionDisposition } from './lib/sessionBrowse';
 import { terminalFollow } from './lib/terminalFollow';
 import { Chat } from './components/Chat';
 import { TeamMembers } from './components/TeamMembers';
 import { Workbench, hasUnsavedWorkbenchDrafts, persistWorkbenchState } from './components/Workbench';
 import { Sidebar } from './components/Sidebar';
-import { Automation } from './components/Automation';
-import { DshPluginsDialog, ThemeDialog, LanguageDialog, RemoteAccessDialog, NotificationsDialog } from './components/SettingsDialogs';
-import { ModelConfigDialog } from './components/ModelProviders';
 import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
 import { CwdPicker } from './components/CwdPicker';
-import { SourceControl } from './components/SourceControl';
-import { PackageBrowser } from './components/PackageBrowser';
 import type { ProjectState } from './api';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
-import { getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, SessionMetaWithProject, type SessionActivity } from './api';
+import { ApiCallError, getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, SessionMetaWithProject, type SessionActivity } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
+import { Notice } from './components/Notice';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { ListIcon, MenuIcon, RightPanelIcon } from './components/icons';
+import { McpPage, SkillsPage } from './components/CapabilityPages';
+import { SessionInfo, type ConversationInfo } from './components/SessionInfo';
+import { infoPlacement as placeInfo, type InfoPlacement } from './lib/sessionInfo';
+import { useMcp } from './mcp';
+import { SettingsNavContext, type SettingsNavigation } from './components/SettingsShell';
+import { showToast } from './lib/toast';
+import { lazyPanel, preloadPanels } from './lib/lazyPanel';
+import { loadMathEngine } from './lib/mathEngine';
 import { applyConfigDefaults, initNotificationPermissionPrompt } from './lib/notifications';
+import { configUnreadable } from './lib/configNotice';
 import { sessionMessagesToMarkdownLines } from './lib/historyMessages';
 import { ArtifactWorkspaceProvider } from './components/TurnArtifactsCard';
 import { FileViewerContext, type FileViewerRoute, type FileViewerView } from './lib/fileViewer';
 import { workspaceRelativePath } from './lib/turnArtifacts';
+
+const settingsDialogs = () => import('./components/SettingsDialogs');
+const DshPluginsDialog = lazyPanel(() => settingsDialogs().then(m => m.DshPluginsDialog));
+const GeneralDialog = lazyPanel(() => settingsDialogs().then(m => m.GeneralDialog));
+const RemoteAccessDialog = lazyPanel(() => settingsDialogs().then(m => m.RemoteAccessDialog));
+const NotificationsDialog = lazyPanel(() => settingsDialogs().then(m => m.NotificationsDialog));
+const ModelConfigDialog = lazyPanel(() => import('./components/ModelProviders').then(m => m.ModelConfigDialog));
+const Automation = lazyPanel(() => import('./components/Automation').then(m => m.Automation));
+const SourceControl = lazyPanel(() => import('./components/SourceControl').then(m => m.SourceControl));
+const PackageBrowser = lazyPanel(() => import('./components/PackageBrowser').then(m => m.PackageBrowser));
 
 // 从 URL (?session=<id>) 读取要打开的会话 id（短 id），用于刷新后恢复。
 function readSessionIdFromUrl(): string | null {
@@ -39,6 +58,11 @@ function readSessionIdFromUrl(): string | null {
 // URL 里只放 UUID 前 8 位以缩短地址；刷新时按前缀在会话列表里还原成完整 id。
 function shortSessionId(id: string): string {
   return id.slice(0, 8);
+}
+
+const SESSION_INFO_HIDDEN_KEY = 'atomcode-session-info-hidden';
+function readSessionInfoHidden(): boolean {
+  try { return localStorage.getItem(SESSION_INFO_HIDDEN_KEY) === '1'; } catch { return false; }
 }
 
 // Persistent sidebar width (localStorage-backed).
@@ -144,9 +168,45 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   // working_dir can't leak into the wrong project. Tracked alongside `cwd`.
   const [projectHash, setProjectHash] = useState(initialProject?.project_hash ?? '');
   const [pending, setPending] = useState<any | null>(null);
-  const [showCwd, setShowCwd] = useState(false);
-  const [showAutomation, setShowAutomation] = useState(false);
+  const [showCwd, setShowCwd] = useState<'switch' | 'add' | false>(false);
+  // Skills and MCP are pages of the main column. The chat stays mounted behind.
+  const [page, setPage] = useState<'automation' | 'skills' | 'mcp' | null>(null);
+  const closePage = useCallback(() => setPage(null), []);
+  /** A page with an unsaved draft asks before it is left. */
+  const leaveGuard = useRef<((leave: () => void) => void) | null>(null);
+  const leavePage = (leave: () => void) => leaveGuard.current ? leaveGuard.current(leave) : leave();
+  const mcp = useMcp(browseSession?.id ?? sessionId, page === 'mcp');
+  // Beside the chat it is there until someone closes it, which is remembered.
+  // Where it would cover the chat it opens only when asked, like a menu.
+  const [infoHidden, setInfoHidden] = useState(readSessionInfoHidden);
+  const [infoOver, setInfoOver] = useState(false);
+  const [infoPlacement, setInfoPlacement] = useState<InfoPlacement>('over');
+  const [chatColumn, setChatColumn] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!chatColumn) return;
+    const measure = () => {
+      // Zero while the column is hidden: keep the last answer.
+      if (chatColumn.offsetWidth) setInfoPlacement(placeInfo(chatColumn.offsetWidth));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(chatColumn);
+    return () => observer.disconnect();
+  }, [chatColumn]);
+  useEffect(() => setInfoOver(false), [infoPlacement]);
+  const infoOpen = infoPlacement === 'over' ? infoOver : !infoHidden;
+  const [conversationInfo, setConversationInfo] = useState<ConversationInfo | null>(null);
+  const [teamCount, setTeamCount] = useState(0);
+  const [teamRosterHost, setTeamRosterHost] = useState<HTMLElement | null>(null);
+  const closeInfo = useCallback(() => setInfoOver(false), []);
+  function chooseInfo(open: boolean) {
+    if (infoPlacement === 'over') { setInfoOver(open); return; }
+    setInfoHidden(!open);
+    try { localStorage.setItem(SESSION_INFO_HIDDEN_KEY, open ? '0' : '1'); } catch { /* optional storage */ }
+  }
+  // Leaving the page drops what it was still opening.
   const automationNavigation = useRef(0);
+  useLayoutEffect(() => { automationNavigation.current++; }, [page]);
   const composerSequence = useRef(0);
   const [composerInsert, setComposerInsert] = useState<{text: string; seq: number; sessionId: string} | null>(null);
   const [showSourceControl, setShowSourceControl] = useState(false);
@@ -154,6 +214,12 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   // 插件只会越来越多，它需要自己的地址、自己的返回，也要能直接从外部打开。
   const [routeHash, setRouteHash] = useState(() => window.location.hash);
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
+  useEffect(() => preloadPanels([loadMathEngine]), []);
+  // Moving between sections swaps the dialog but not the panel people see, so
+  // only the first one arrives with the opening animation.
+  const [settingsMoved, setSettingsMoved] = useState(false);
+  const moveSettings = useCallback((section: SettingsSection) => { setSettingsMoved(true); setSettingsSection(section); }, []);
+  useEffect(() => { if (!settingsSection) setSettingsMoved(false); }, [settingsSection]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sessionListVersion, setSessionListVersion] = useState(0);
@@ -190,6 +256,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     window.history.replaceState(null, '', url.pathname + url.search);
     setRouteHash('');
   }
+  const settingsNav = useMemo<SettingsNavigation>(() => ({
+    go: moveSettings,
+    openPackages: runtimePackages ? () => { setSettingsSection(null); openPackages(); } : undefined,
+  }), [moveSettings, runtimePackages]);
   const [headerDialog, setHeaderDialog] = useState<'rename' | 'delete' | null>(null);
   const [headerExporting, setHeaderExporting] = useState(false);
   const headerMenuRef = useRef<HTMLDivElement>(null);
@@ -264,11 +334,14 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         setHeaderMenuOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
     document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
     window.addEventListener('resize', close);
     window.addEventListener('scroll', close, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
       window.removeEventListener('resize', close);
       window.removeEventListener('scroll', close, true);
     };
@@ -279,7 +352,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     // 把乐观条目的 id 对齐到后端真实 id（落地页发送时乐观条目用的是临时 id），
     // 这样接下来的列表刷新能按 id 去重，用真实条目（含自动命名）覆盖乐观条目。
     setOptimisticSession((prev) => (prev && prev.id !== id ? { ...prev, id } : prev));
-    if (id !== sessionId) {
+    // The live subscription outlives the render that opened it, so `sessionId`
+    // here can be one the terminal left since. Compared with that one, coming
+    // back to it changed nothing and the composer stayed locked.
+    if (id !== sessionIdentityRef.current) {
       setSessionId(id);
       setSessionListVersion((v) => v + 1);
     }
@@ -341,8 +417,9 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         if (cancelled) return;
         applyConfigDefaults(cfg.notifications);
       })
-      .catch(() => {
-        /* 配置不可用时继续使用前端默认值 */
+      .catch((error) => {
+        // 继续使用前端默认值。连不上另有提示；500 是文件读不了，此时没有模型可用，要说明原因。
+        if (!cancelled && error instanceof ApiCallError && error.status === 500) configUnreadable(error.message);
       });
     if (!initialProject) getProject()
       .then((p) => {
@@ -430,7 +507,10 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   }, [sessionId]);
 
   // A delayed URL lookup (including a relay retry) must not undo explicit navigation.
+  // Nor may a conversation still being created replace the one chosen since.
+  const navigation = useRef(0);
   function supersedeRestore() {
+    navigation.current++;
     urlSessionRef.current = null;
     setRestoring(false);
   }
@@ -439,6 +519,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   // 先重置画布回落地页给即时反馈，再异步建会话；失败则停在落地页。
   function openNewSession(targetCwd: string | undefined) {
     supersedeRestore();
+    const generation = navigation.current;
     setBrowseSession(null);
     setSessionId(null);
     setActiveSession(null);
@@ -447,8 +528,16 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     // 关闭同步时 webui 新建对话不应牵连 TUI 新建（issue #850）。
     let sync = false;
     try { sync = new URLSearchParams(location.search).get('sync') === '1'; } catch { /* ignore */ }
+    // The turn of the conversation left is not one sent from the new page. That page
+    // reports for itself, but on this machine the answer can come before it does.
+    if (!sync) executionActiveRef.current = false;
+    // Slow over a relay: the person may have gone elsewhere, or sent a first
+    // message, which without sync opens a conversation of its own.
+    const waiting = () => generation === navigation.current
+      && (sync || (!sessionIdentityRef.current && !executionActiveRef.current));
     createSession(targetCwd || undefined, undefined, sync)
       .then((data) => {
+        if (!waiting()) return;
         if (data.project_hash) setProjectHash(data.project_hash);
         setSessionId(data.id);
         setActiveSession({
@@ -463,8 +552,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         setSessionListVersion((v) => v + 1);
       })
       .catch((err) => {
-        // 创建失败时已在前端落地页，仅打印日志
-        console.warn('[newSession] create session failed:', err);
+        if (waiting()) showToast(t('sidebar.newFailed', { error: err instanceof Error ? err.message : String(err) }), 'error');
       });
   }
 
@@ -719,11 +807,14 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     } catch {
-      alert(t('sidebar.exportFailed'));
+      showToast(t('sidebar.exportFailed'), 'error');
     } finally {
       setHeaderExporting(false);
     }
   }
+
+  const boundHeader = activeSession?.name && !isLanding && !browseSession ? activeSession : null;
+  const infoSession = infoOpen && boundHeader?.id === sessionId ? boundHeader : null;
 
   // 独立页面：只渲染插件页。对话仍在服务端继续，返回时按会话恢复。
   if (packagesPage) {
@@ -737,14 +828,14 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       <Sidebar
         activeSessionId={browseSession?.id ?? sessionId}
         runningSessionId={executionActive ? sessionId : null}
-        onSelect={handleSelectSession}
-        onNew={handleNewSession}
-        onOpenAutomation={() => { automationNavigation.current++; setSidebarOpen(false); setShowAutomation(true); }}
-        onNewInProject={handleNewInProject}
+        onSelect={(session) => leavePage(() => { closePage(); handleSelectSession(session); })}
+        onNew={() => leavePage(() => { closePage(); handleNewSession(); })}
+        onNewInProject={(dir) => leavePage(() => { closePage(); handleNewInProject(dir); })}
         open={sidebarOpen}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         onOpenSettings={(section) => setSettingsSection(section)}
+        onOpenPackages={runtimePackages ? () => leavePage(openPackages) : undefined}
         reloadKey={sessionListVersion}
         optimisticSession={optimisticSession}
         onActiveSessionMeta={handleActiveSessionMeta}
@@ -752,11 +843,11 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         projectHash={projectHash}
         onSessionRenamed={handleSessionRenamed}
         onSessionDeleted={handleSessionDeleted}
-        onPickSkill={(name) => { setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); }}
-        onOpenRemote={() => setSettingsSection('remote')}
-        onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
+        page={page}
+        onOpenPage={(next) => { setSidebarOpen(false); if (next !== page) leavePage(() => setPage(next)); }}
+        mcpCount={mcp.status?.servers?.length ?? 0}
+        onOpenCwd={() => { if (!heldByCompaction()) setShowCwd('add'); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
-        onOpenPackages={runtimePackages ? openPackages : undefined}
       />
       {/* Resize handle: invisible drag strip on the sidebar's right edge.
           Hidden on mobile (sidebar is a drawer) and when collapsed (icon rail). */}
@@ -784,12 +875,34 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       />
 
       {/* ===== Main column: sticky session-title header + chat (no top bar) ===== */}
-      <div class="main-column">
+      <div class={'main-column' + (page ? ' has-page' : '')}>
+        {page === 'skills' && <SkillsPage leaveGuard={leaveGuard} onClose={() => leavePage(closePage)}
+          onPick={(name) => leavePage(() => { closePage(); setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); })} />}
+        {page === 'automation' && <Automation cwd={cwd} leaveGuard={leaveGuard} onCreateInChat={async () => {
+          const generation = automationNavigation.current;
+          let sync = false;
+          try { sync = new URLSearchParams(location.search).get('sync') === '1'; } catch { /* no URL context */ }
+          const data = await createSession(cwd || undefined, undefined, sync);
+          if (generation !== automationNavigation.current) return;
+          handleSelectSession({ id: data.id, name: data.name, working_dir: data.working_dir, project_hash: data.project_hash, created_at: data.created_at, updated_at: data.created_at, message_count: 0 });
+          setComposerInsert({ seq: ++composerSequence.current, sessionId: data.id, text: lang === 'zh'
+            ? '帮我创建一个自动化任务：\n任务内容：\n执行频率与时间（主机本地时区）：\n默认只读分析，每次在独立会话中运行。'
+            : 'Help me create an automation:\nInstructions:\nRepeat and time (execution host local zone):\nUse read-only analysis by default, with a fresh session for each run.' });
+          setSessionListVersion(version => version + 1);
+          closePage();
+        }} onClose={closePage} onSession={async (id, isCurrent) => {
+          const generation = automationNavigation.current;
+          const session = await resolveSession(id);
+          if (generation !== automationNavigation.current || isCurrent?.() === false) return;
+          if (!session) throw new SaidError(pageText('net.sessionGone'));
+          handleSelectSession(session); closePage();
+        }} />}
+        {page === 'mcp' && <McpPage mcp={mcp} leaveGuard={leaveGuard} onClose={() => leavePage(closePage)} />}
         {browseSession
           // Browsing never activates the session: its workspace opens read-only.
           ? historyWorkbench !== browseSession.id && <button class="workbench-toggle" aria-expanded={false}
-              onClick={() => setHistoryWorkbench(browseSession.id)}>{lang === 'zh' ? '工作区' : 'Workspace'}</button>
-          : (!workbenchOpen || !sessionId) && <button class="workbench-toggle" disabled={restoring} onClick={() => { if (!sessionId) openNewSession(cwd || undefined); setWorkbenchOpen(true); }} aria-expanded={workbenchOpen && !!sessionId}>{lang === 'zh' ? '工作区' : 'Workspace'}</button>}
+              onClick={() => setHistoryWorkbench(browseSession.id)}><RightPanelIcon /><span class="workbench-toggle-label">{lang === 'zh' ? '工作区' : 'Workspace'}</span></button>
+          : (!workbenchOpen || !sessionId) && <button class="workbench-toggle" disabled={restoring} onClick={() => { if (!sessionId) openNewSession(cwd || undefined); setWorkbenchOpen(true); }} aria-expanded={workbenchOpen && !!sessionId}><RightPanelIcon /><span class="workbench-toggle-label">{lang === 'zh' ? '工作区' : 'Workspace'}</span></button>}
         {/* Mobile-only floating menu button (the old top bar carried the ☰; the
             redesign has no top bar, so a fixed button gives mobile drawer access). */}
         <button
@@ -798,14 +911,14 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
           aria-label={t('header.menu')}
           title={t('header.sessionList')}
         >
-          ☰
+          <MenuIcon />
         </button>
 
-        {activeSession?.name && !isLanding && !browseSession && (
-          <header class="session-header" ref={headerMenuRef}>
+        {boundHeader && activeSession && (
+          <header class={"session-header" + (activeSession.id === sessionId ? " has-info" : "")} ref={headerMenuRef}>
             <button
               class="session-title-btn"
-              title={activeSession.name}
+              title={sessionLabel(activeSession, t('mention.unnamedSession'))}
               onClick={(e) => {
                 if (headerMenuOpen) {
                   setHeaderMenuOpen(false);
@@ -816,7 +929,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
                 setHeaderMenuOpen(true);
               }}
             >
-              <span class="session-title-text">{activeSession.name}</span>
+              <span class="session-title-text">{sessionLabel(activeSession, t('mention.unnamedSession'))}</span>
               <svg
                 class="session-title-chevron"
                 width="11"
@@ -835,8 +948,11 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
               </svg>
             </button>
             {activeSession.id === sessionId && activeSession.project_hash && (
-              <TeamMembers key={`${activeSession.project_hash}/${activeSession.id}`} project={activeSession.project_hash} lead={activeSession.id} panelHost={teamPanelHost} />
+              <TeamMembers key={`${activeSession.project_hash}/${activeSession.id}`} project={activeSession.project_hash} lead={activeSession.id} panelHost={teamPanelHost}
+                rosterHost={infoSession ? teamRosterHost : null} onCount={setTeamCount} onPick={closeInfo} />
             )}
+            {activeSession.id === sessionId && <button type="button" class="session-info-toggle" aria-expanded={!!infoSession}
+              onClick={() => chooseInfo(!infoOpen)}><ListIcon size={16} /><span class="session-info-toggle-label">{t('info.title')}</span></button>}
             {headerMenuOpen && headerMenuPos && (
               <div
                 class="item-menu"
@@ -852,7 +968,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
                   <span>{t('sidebar.rename')}</span>
                 </button>
                 <button class="item-menu-row" disabled={forking || executionActive || !!browseSession}
-                  onClick={() => void handleForkSession().catch(error => alert(String(error)))}>
+                  onClick={() => void handleForkSession().catch(error => showToast(error instanceof Error ? error.message : String(error), 'error'))}>
                   <span>{t(forking ? 'cmd.fork.pending' : 'cmd.fork.desc')}</span>
                 </button>
                 <button
@@ -881,13 +997,17 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         </header>}
         <div class="session-body app-sidebar">
           <FileViewerContext.Provider value={fileViewer}>
-          <div class="session-chat-column">
-          {newChatHeld && <div class="session-fork-notice" role="status"><span>{t('context.newChatHeld')}</span></div>}
-          {forkNotice?.id === sessionId && <div class="session-fork-notice" role="status"><span>{forkNotice.text}</span></div>}
+          <div ref={setChatColumn} class={'session-chat-column' + (infoSession ? ` info-${infoPlacement}` : '')}>
+          {infoSession && <SessionInfo sessionId={infoSession.id} projectHash={infoSession.project_hash} cwd={infoSession.working_dir || cwd}
+            info={conversationInfo} running={executionActive} teamCount={teamCount} onTeamHost={setTeamRosterHost}
+            placement={infoPlacement} onClose={infoPlacement === 'over' ? closeInfo : () => chooseInfo(false)} />}
+          {newChatHeld && <Notice class="session-fork-notice">{t('context.newChatHeld')}</Notice>}
+          {forkNotice?.id === sessionId && <Notice class="session-fork-notice" onDismiss={() => setForkNotice(null)}>{forkNotice.text}</Notice>}
           <ArtifactWorkspaceProvider version={`${sessionListVersion}:${executionActive}:${browseActivity}`} value={{
             sessionId: displayedSessionId,
             cwd: displayedCwd,
           }}>
+          <ErrorBoundary resetKey={displayedSessionId} class="view-failed-chat">
           <Chat
             browseSession={browseSession}
             onExecutionState={reportExecution}
@@ -912,15 +1032,18 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             restoring={restoring}
             onLiveTurnDone={() => setSessionListVersion((v) => v + 1)}
             onOptimisticSession={handleOptimisticSession}
-            onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
+            onOpenCwd={() => { if (!heldByCompaction()) setShowCwd('switch'); }}
             onCwdChanged={handleCwdChanged}
             onLanding={setIsLanding}
+            onConversationInfo={setConversationInfo}
             skillInsert={skillInsert}
+            onOpenPage={setPage}
             composerInsert={composerInsert}
             onForkSession={handleForkSession}
             onSessionRenamed={(name) => setActiveSession((prev) => prev ? { ...prev, name } : prev)}
             onOpenPackages={runtimePackages ? openPackages : undefined}
           />
+          </ErrorBoundary>
           </ArtifactWorkspaceProvider>
           </div>
           {Array.from(new Set([...retainedWorkbenches,...((workbenchOpen || pluginRequest?.sessionId === sessionId) && sessionId ? [sessionId] : [])])).map(owner => {
@@ -944,44 +1067,27 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       </div>
 
       {/* ===== Modals ===== */}
-      {showAutomation && <Automation cwd={cwd} onCreateInChat={async () => {
-        const generation = automationNavigation.current;
-        let sync = false;
-        try { sync = new URLSearchParams(location.search).get('sync') === '1'; } catch { /* no URL context */ }
-        const data = await createSession(cwd || undefined, undefined, sync);
-        if (generation !== automationNavigation.current) return;
-        handleSelectSession({ id: data.id, name: data.name, working_dir: data.working_dir, project_hash: data.project_hash, created_at: data.created_at, updated_at: data.created_at, message_count: 0 });
-        setComposerInsert({ seq: ++composerSequence.current, sessionId: data.id, text: lang === 'zh'
-          ? '帮我创建一个自动化任务：\n任务内容：\n执行频率与时间（主机本地时区）：\n默认只读分析，每次在独立会话中运行。'
-          : 'Help me create an automation:\nInstructions:\nRepeat and time (execution host local zone):\nUse read-only analysis by default, with a fresh session for each run.' });
-        setSessionListVersion(version => version + 1);
-        automationNavigation.current++; setShowAutomation(false);
-      }} onClose={() => { automationNavigation.current++; setShowAutomation(false); }} onSession={async (id, isCurrent) => {
-        const generation = automationNavigation.current;
-        const session = await resolveSession(id);
-        if (generation !== automationNavigation.current || isCurrent?.() === false) return;
-        if (!session) throw new Error('Execution session is unavailable');
-        handleSelectSession(session); setShowAutomation(false);
-      }} />}
       {showCwd && (
         <CwdPicker
           current={cwd}
+          adding={showCwd === 'add'}
           onPick={handlePickCwd}
           onClose={() => setShowCwd(false)}
         />
       )}
       {showSourceControl && (
         <SourceControl
+          key={displayedSessionId ?? ''}
+          sessionId={displayedSessionId ?? undefined}
           onPick={handlePickCwd}
           onClose={() => setShowSourceControl(false)}
         />
       )}
+      <SettingsNavContext.Provider value={settingsNav}>
+      <div class={settingsMoved ? 'settings-seat is-moved' : 'settings-seat'}>
       {settingsSection === 'plugins' && <DshPluginsDialog onClose={() => setSettingsSection(null)} />}
-      {settingsSection === 'theme' && (
-        <ThemeDialog onClose={() => setSettingsSection(null)} />
-      )}
-      {settingsSection === 'language' && (
-        <LanguageDialog onClose={() => setSettingsSection(null)} />
+      {settingsSection === 'general' && (
+        <GeneralDialog onClose={() => setSettingsSection(null)} />
       )}
       {settingsSection === 'model' && (
         <ModelConfigDialog onClose={() => setSettingsSection(null)} />
@@ -992,6 +1098,8 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
       {settingsSection === 'notifications' && (
         <NotificationsDialog onClose={() => setSettingsSection(null)} />
       )}
+      </div>
+      </SettingsNavContext.Provider>
       {headerDialog === 'rename' && activeSession && (
         <RenameDialog
           session={activeSession}

@@ -34,6 +34,7 @@ fn prepare_options() -> PrepareOptions {
     PrepareOptions {
         session: SessionMode::Disabled,
         tools: true,
+        read_only: false,
         skill_dirs: None,
         plugin_skill_dirs: Vec::new(),
         mcp: false,
@@ -47,8 +48,10 @@ fn prepare_options() -> PrepareOptions {
         review: false,
         subagents: atomcode_coding::SubagentPolicy::Disabled,
         request_user_input: true,
+        grants: None,
         rate_limit_source: None,
         front_end: None,
+        restrict_undecided_projects: false,
         review_delegate: None,
         host_plugins: Default::default(),
         identity: Default::default(),

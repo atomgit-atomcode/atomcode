@@ -425,6 +425,84 @@ pub fn kill_windows_tree(job: &Option<JobHandle>, pid: Option<u32>) {
     }
 }
 
+/// What a program's file may be called on Windows. An npm install puts `codex.cmd`
+/// on `PATH`, beside a `codex` without an extension that only a Unix shell can run.
+#[cfg(any(feature = "tools", feature = "mcp"))]
+pub(crate) const WINDOWS_EXTENSIONS: &[&str] = &["exe", "cmd", "bat"];
+
+/// The file that running `bin` by its bare name starts, `None` when `PATH` has none.
+///
+/// On Unix the file must have an execute bit: a plain data file named `codex` (a
+/// download nobody `chmod`ed) is not a runnable agent.
+#[cfg(any(feature = "tools", feature = "mcp"))]
+pub(crate) fn find_on_path(bin: &str) -> Option<std::path::PathBuf> {
+    find_in_path(bin, &std::env::var_os("PATH")?)
+}
+
+/// [`find_on_path`] in a `PATH` that is not this process's.
+#[cfg(any(feature = "tools", feature = "mcp"))]
+pub(crate) fn find_in_path(bin: &str, path: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    let dirs = std::env::split_paths(path);
+    if cfg!(windows) {
+        // A relative entry would start whatever the opened project calls itself.
+        find_in(
+            dirs.filter(|dir| dir.is_absolute()),
+            bin,
+            WINDOWS_EXTENSIONS,
+        )
+    } else {
+        find_in(dirs, bin, &[""])
+    }
+}
+
+/// The first directory that has the program wins, then the first extension.
+#[cfg(any(feature = "tools", feature = "mcp"))]
+pub(crate) fn find_in(
+    dirs: impl Iterator<Item = std::path::PathBuf>,
+    bin: &str,
+    extensions: &[&str],
+) -> Option<std::path::PathBuf> {
+    dirs.flat_map(|dir| {
+        extensions.iter().map(move |ext| match *ext {
+            "" => dir.join(bin),
+            ext => dir.join(format!("{bin}.{ext}")),
+        })
+    })
+    .find(|file| is_executable_file(file))
+}
+
+#[cfg(all(unix, any(feature = "tools", feature = "mcp")))]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(all(not(unix), any(feature = "tools", feature = "mcp")))]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    // On Windows executability is implied by the extension (probed above).
+    path.is_file()
+}
+
+/// What to hand `Command::new` to start `command`. Windows completes a bare name with
+/// `.exe` only, and npm installs `npx`, `sg` or a language server as a `.cmd`: named in
+/// full, the standard library runs that through `cmd.exe` and quotes its arguments for it.
+#[cfg(any(feature = "tools", feature = "mcp"))]
+pub(crate) fn program_to_start(
+    command: &str,
+    path: Option<&std::ffi::OsStr>,
+) -> std::path::PathBuf {
+    let program = std::path::PathBuf::from(command);
+    let bare = program.components().count() == 1 && program.extension().is_none();
+    if !cfg!(windows) || !bare {
+        return program;
+    }
+    path.and_then(|path| find_in_path(command, path))
+        .or_else(|| find_on_path(command))
+        .unwrap_or(program)
+}
+
 /// Build a shell command that runs `command` through the platform shell.
 ///
 /// - Windows: `cmd.exe /C <command>` — the command string is passed via
@@ -647,6 +725,39 @@ pub(crate) fn apply_utf8_locale_env_sync(cmd: &mut std::process::Command) {
             }
         }
     }
+}
+
+/// Hand memory that has been freed back to the system. glibc keeps what a long
+/// session's load or request freed for later allocations, which for an idle
+/// process can be more than it uses. Other allocators do this themselves, or
+/// offer no way to ask; there this does nothing.
+///
+/// A process that holds little is left alone. For the others this takes
+/// milliseconds, so it does not belong on a thread that must answer.
+pub fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const WORTH_IT_BYTES: u64 = 32 * 1024 * 1024;
+        if private_resident_bytes().is_some_and(|bytes| bytes >= WORTH_IT_BYTES) {
+            // SAFETY: `malloc_trim` takes no pointers and may be called from any
+            // thread.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+    }
+}
+
+/// Memory this process holds that is not backed by a file.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn private_resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let mut pages = statm.split_whitespace().skip(1);
+    let resident: u64 = pages.next()?.parse().ok()?;
+    let shared: u64 = pages.next()?.parse().ok()?;
+    // SAFETY: reads a constant of the system.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    Some(resident.saturating_sub(shared) * page)
 }
 
 #[cfg(test)]

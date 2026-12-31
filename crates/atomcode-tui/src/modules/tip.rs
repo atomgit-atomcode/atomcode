@@ -37,6 +37,7 @@
 //! live line reads its clock.
 
 use atomcode_harness::session::SessionEvent;
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 
 use crate::el::El;
 use crate::frame::{Line, Span};
@@ -192,13 +193,16 @@ impl View for Tip {
                 .filter(|a| a.kind == "goal" || (a.kind == "loop" && a.waiting_for_quota))
             {
                 let duration = goal_duration(vp.moment, goal);
-                let paused_bare = "Goal paused · /goal report";
+                let paused_bare = pt(PMsg::TuiGoalPausedGoalReport2);
                 // The badge without its elapsed time, for the fallback below.
                 let (mut label, bare, badge_role) = if goal.paused.is_some() && !goal.recovering {
                     (
                         match duration {
-                            Some(duration) => format!("Goal paused · {duration} · /goal report"),
-                            None => paused_bare.to_owned(),
+                            Some(duration) => pt(PMsg::TuiGoalPausedGoalReport {
+                                duration: &duration.to_string(),
+                            })
+                            .into_owned(),
+                            None => paused_bare.clone().into_owned(),
                         },
                         Some(paused_bare),
                         Role::Warning,
@@ -231,31 +235,41 @@ impl View for Tip {
                             .into_owned(),
                             Role::Warning,
                         ),
-                        Some(secs) if secs > 0 => {
-                            (format!("Goal retrying · {secs}s"), Role::Warning)
-                        }
+                        Some(secs) if secs > 0 => (
+                            pt(PMsg::TuiGoalRetryingS {
+                                secs: &secs.to_string(),
+                            })
+                            .into_owned(),
+                            Role::Warning,
+                        ),
                         _ if goal.goal_stage == Some(atomcode_host_api::GoalStage::Evaluating) => {
-                            ("Goal evaluating".to_owned(), Role::Accent)
+                            (pt(PMsg::TuiGoalEvaluating).into_owned(), Role::Accent)
                         }
-                        _ => ("Goal recovering".to_owned(), Role::Accent),
+                        _ => (pt(PMsg::TuiGoalRecovering).into_owned(), Role::Accent),
                     };
                     (label, None, role)
                 } else if goal.goal_stage == Some(atomcode_host_api::GoalStage::Continuing) {
                     (
                         match duration {
-                            Some(duration) => format!("Goal continuing · {duration}"),
-                            None => "Goal continuing".to_owned(),
+                            Some(duration) => pt(PMsg::TuiGoalContinuing {
+                                duration: &duration.to_string(),
+                            })
+                            .into_owned(),
+                            None => pt(PMsg::TuiGoalContinuing2).into_owned(),
                         },
-                        Some("Goal continuing"),
+                        Some(pt(PMsg::TuiGoalContinuing2)),
                         Role::Accent,
                     )
                 } else {
                     (
                         match duration {
-                            Some(duration) => format!("Goal active · {duration}"),
-                            None => "Goal active".to_owned(),
+                            Some(duration) => pt(PMsg::TuiGoalActive {
+                                duration: &duration.to_string(),
+                            })
+                            .into_owned(),
+                            None => pt(PMsg::TuiGoalActive2).into_owned(),
                         },
-                        Some("Goal active"),
+                        Some(pt(PMsg::TuiGoalActive2)),
                         Role::Accent,
                     )
                 };
@@ -270,10 +284,12 @@ impl View for Tip {
                 // at 27–34 columns a paused goal keeps `/goal report` instead of
                 // losing it to the clock. Only a row too narrow for the bare
                 // badge falls back to the short form.
-                let bare = bare.filter(|bare| crate::width::str_width(bare) <= available);
+                let bare = bare
+                    .as_deref()
+                    .filter(|bare| crate::width::str_width(bare) <= available);
                 if crate::width::str_width(&label) > available {
                     if let Some(bare) = bare {
-                        label = bare.to_owned();
+                        label = bare.to_string();
                     }
                 }
                 if crate::width::str_width(&label) > available {
@@ -285,11 +301,11 @@ impl View for Tip {
                         })
                         .into_owned()
                     } else if goal.recovering {
-                        "Goal recovering".to_owned()
+                        pt(PMsg::TuiGoalRecovering).into_owned()
                     } else if goal.paused.is_some() {
-                        "Goal paused".to_owned()
+                        pt(PMsg::TuiGoalPaused).into_owned()
                     } else {
-                        "Goal active".to_owned()
+                        pt(PMsg::TuiGoalActive2).into_owned()
                     };
                 }
                 // Keep the existing quiet restart reminder when it fits,
@@ -369,6 +385,20 @@ impl View for Tip {
     fn height(_state: &State, _moment: &crate::moment::Moment, _width: u16) -> Height {
         Height::Hug(1)
     }
+
+    /// A goal's running time and the countdown to a retry are drawn in seconds;
+    /// a few looks a second keep them from skipping one.
+    fn tick(_: &State, moment: &crate::moment::Moment) -> Option<std::time::Duration> {
+        moment
+            .autonomy
+            .as_ref()
+            .is_some_and(|running| {
+                running.recovering
+                    || running.waiting_for_quota
+                    || (running.kind == "goal" && running.paused.is_none())
+            })
+            .then_some(std::time::Duration::from_millis(250))
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +422,43 @@ mod tests {
             .iter()
             .map(|l| l.plain())
             .collect()
+    }
+
+    #[test]
+    fn only_a_clock_that_runs_asks_for_frames() {
+        let tick = |running: Option<atomcode_host_api::Running>| {
+            let moment = Moment {
+                autonomy: running,
+                ..Moment::default()
+            };
+            <Tip as View>::tick(&State, &moment).is_some()
+        };
+        let goal = |edit: fn(&mut atomcode_host_api::Running)| {
+            let mut running = atomcode_host_api::Running {
+                usage: None,
+                recovering: false,
+                waiting_for_quota: false,
+                retry_in_secs: None,
+                goal_stage: None,
+                goal_detail: None,
+                kind: "goal".into(),
+                what: "objective".into(),
+                round: 1,
+                of: None,
+                elapsed_secs: 1,
+                paused: None,
+            };
+            edit(&mut running);
+            Some(running)
+        };
+        assert!(!tick(None));
+        assert!(tick(goal(|_| {})));
+        assert!(tick(goal(|g| g.recovering = true)));
+        assert!(!tick(goal(|g| g.paused = Some(Default::default()))));
+        assert!(tick(goal(|g| {
+            g.kind = "loop".into();
+            g.waiting_for_quota = true;
+        })));
     }
 
     #[test]
@@ -465,7 +532,7 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert!(rows[0].width() <= w as usize);
             if w >= 14 {
-                assert!(rows[0].plain().contains("Goal active"));
+                assert!(rows[0].plain().contains("目标进行中"));
             }
         }
     }
@@ -490,7 +557,7 @@ mod tests {
             }),
             ..Moment::default()
         };
-        let badge = "Goal active · 1m01s";
+        let badge = "目标进行中 · 1m01s";
         moment.autonomy_samples.insert(
             moment.viewing.clone(),
             (moment.autonomy.clone().unwrap(), moment.now),
@@ -511,12 +578,12 @@ mod tests {
         );
 
         let narrow = draw_at(&moment, 14, 1)[0].plain();
-        assert_eq!(narrow.trim(), "Goal active");
+        assert_eq!(narrow.trim(), "目标进行中");
         moment.clipboard_hint = false;
         moment.now = Timestamp::millis(3_000);
         let rows = draw_at(&moment, 100, 1);
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].plain().ends_with("Goal active · 1m04s"));
+        assert!(rows[0].plain().ends_with("目标进行中 · 1m04s"));
     }
 
     #[test]
@@ -539,12 +606,12 @@ mod tests {
         moment.restart_hint = Some("restart to apply".into());
         let wide = draw_at(&moment, 80, 1)[0].plain();
         assert!(
-            wide.contains("Goal active") && wide.ends_with("restart to apply"),
+            wide.contains("目标进行中") && wide.ends_with("restart to apply"),
             "{wide:?}"
         );
         let narrow = draw_at(&moment, 14, 1)[0].plain();
         assert!(
-            narrow.contains("Goal active") && !narrow.contains("restart"),
+            narrow.contains("目标进行中") && !narrow.contains("restart"),
             "{narrow:?}"
         );
     }
@@ -616,12 +683,12 @@ mod tests {
             .insert(m.viewing.clone(), (goal.clone(), m.now));
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal active · 1m01s"));
+            .contains("目标进行中 · 1m01s"));
 
         m.now = Timestamp::millis(11_000);
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal active · 1m02s"));
+            .contains("目标进行中 · 1m02s"));
 
         goal.paused = Some("paused by user".into());
         goal.elapsed_secs = 62;
@@ -630,13 +697,13 @@ mod tests {
             .insert(m.viewing.clone(), (goal.clone(), m.now));
         let frozen = draw_at(&m, 100, 1)[0].plain();
         assert!(
-            frozen.contains("Goal paused · 1m02s · /goal report"),
+            frozen.contains("目标已暂停 · 1m02s · /goal report"),
             "{frozen:?}"
         );
         m.now = Timestamp::millis(21_000);
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal paused · 1m02s · /goal report"));
+            .contains("目标已暂停 · 1m02s · /goal report"));
 
         goal.paused = None;
         goal.elapsed_secs = 62;
@@ -646,22 +713,22 @@ mod tests {
         m.now = Timestamp::millis(22_000);
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal active · 1m03s"));
+            .contains("目标进行中 · 1m03s"));
 
         goal.elapsed_secs = 3_599;
         m.autonomy = Some(goal.clone());
         m.autonomy_samples.insert(m.viewing.clone(), (goal, m.now));
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal active · 59m59s"));
+            .contains("目标进行中 · 59m59s"));
         m.now = Timestamp::millis(23_000);
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal active · 1h 00m 00s"));
+            .contains("目标进行中 · 1h 00m 00s"));
         m.now = Timestamp::millis(24_000);
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal active · 1h 00m 01s"));
+            .contains("目标进行中 · 1h 00m 01s"));
     }
 
     #[test]
@@ -689,7 +756,7 @@ mod tests {
             .insert(m.viewing.clone(), (running, m.now));
         let line = draw_at(&m, 100, 1)[0].plain();
         assert!(
-            !line.contains("Goal active") && !line.contains("1m"),
+            !line.contains("目标进行中") && !line.contains("1m"),
             "{line:?}"
         );
     }
@@ -718,11 +785,11 @@ mod tests {
         m.autonomy_samples.insert(m.viewing.clone(), (goal, m.now));
         // 27..=34 columns used to lose `/goal report` along with the clock.
         let narrow = draw_at(&m, 30, 1)[0].plain();
-        assert!(narrow.contains("Goal paused · /goal report"), "{narrow:?}");
+        assert!(narrow.contains("目标已暂停 · /goal report"), "{narrow:?}");
         assert!(!narrow.contains("1m02s"), "{narrow:?}");
         let wide = draw_at(&m, 40, 1)[0].plain();
         assert!(
-            wide.contains("Goal paused · 1m02s · /goal report"),
+            wide.contains("目标已暂停 · 1m02s · /goal report"),
             "{wide:?}"
         );
     }
@@ -754,7 +821,7 @@ mod tests {
         // 29..=35 columns: the bare badge plus the reminder still fit.
         let line = draw_at(&m, 30, 1)[0].plain();
         assert!(line.ends_with("restart to apply"), "{line:?}");
-        assert!(line.contains("Goal active"), "{line:?}");
+        assert!(line.contains("目标进行中"), "{line:?}");
         assert!(!line.contains('·'), "{line:?}");
         assert!(crate::width::str_width(&line) <= 30, "{line:?}");
 
@@ -764,16 +831,14 @@ mod tests {
         m.autonomy_samples.insert(m.viewing.clone(), (goal, m.now));
         let narrow = draw_at(&m, 47, 1)[0].plain();
         assert!(
-            narrow
-                .trim_start()
-                .starts_with("Goal paused · /goal report"),
+            narrow.trim_start().starts_with("目标已暂停 · /goal report"),
             "{narrow:?}"
         );
         assert!(narrow.ends_with("restart to apply"), "{narrow:?}");
         let wide = draw_at(&m, 70, 1)[0].plain();
         assert!(
             wide.trim_start()
-                .starts_with("Goal paused · 1m01s · /goal report"),
+                .starts_with("目标已暂停 · 1m01s · /goal report"),
             "{wide:?}"
         );
         assert!(wide.ends_with("restart to apply"), "{wide:?}");
@@ -812,7 +877,7 @@ mod tests {
         // The row is the lead's goal, even though the member's clock is on
         // screen — 100s + 10s, not the member's 200s + 10s.
         let line = draw_at(&m, 100, 1)[0].plain();
-        assert!(line.contains("Goal active · 1m50s"), "{line:?}");
+        assert!(line.contains("目标进行中 · 1m50s"), "{line:?}");
         assert!(!line.contains("3m30s"), "{line:?}");
     }
 
@@ -839,28 +904,28 @@ mod tests {
             .insert(m.viewing.clone(), (m.autonomy.clone().unwrap(), m.now));
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal retrying · 30s"));
+            .contains("目标正在重试 · 30 秒"));
         m.now = Timestamp::millis(11000);
         assert!(draw_at(&m, 100, 1)[0]
             .plain()
-            .contains("Goal retrying · 20s"));
+            .contains("目标正在重试 · 20 秒"));
         m.now = Timestamp::millis(31000);
         let line = draw_at(&m, 100, 1)[0].plain();
-        assert!(line.contains("Goal recovering"));
-        assert!(!line.contains("paused"));
+        assert!(line.contains("正在恢复目标"));
+        assert!(!line.contains("暂停"));
         m.autonomy.as_mut().unwrap().goal_stage = Some(atomcode_host_api::GoalStage::Evaluating);
         m.autonomy.as_mut().unwrap().retry_in_secs = Some(0);
-        assert!(draw_at(&m, 100, 1)[0].plain().contains("Goal evaluating"));
+        assert!(draw_at(&m, 100, 1)[0].plain().contains("正在评估目标"));
         let goal = m.autonomy.as_mut().unwrap();
         goal.recovering = false;
         goal.retry_in_secs = None;
         goal.paused = Some("provider recovery budget exhausted".into());
         let line = draw_at(&m, 140, 1)[0].plain();
-        assert!(line.contains("Goal paused"));
+        assert!(line.contains("目标已暂停"));
         assert!(line.contains("provider recovery budget exhausted"));
         assert!(line.contains("/goal report"));
         m.autonomy.as_mut().unwrap().paused = None;
-        assert!(draw_at(&m, 100, 1)[0].plain().contains("Goal active"));
+        assert!(draw_at(&m, 100, 1)[0].plain().contains("目标进行中"));
     }
 
     #[test]

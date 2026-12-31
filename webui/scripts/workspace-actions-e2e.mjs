@@ -50,6 +50,7 @@ const server = createServer(async (req,res) => {
   if(path==='/models')return json([{name:'fixture',model:'fixture',provider:'fixture',effort_levels:[]}]);
   if(path.startsWith('/sessions/resolve/'))return json(sessions[0]);
   if(path==='/live/mode')return json({mode:'build'});
+  if(path==='/live/switch_session')return json({ok:true,session_id:'active'});
   if(path==='/live/session')return json({success:true,session_id:'active'});
   if(path==='/chat/active'||path==='/skills')return json([]);
   if(path==='/fs/list')return json({path:url.searchParams.get('path')||'/fixture/alpha',dirs:[]});
@@ -131,7 +132,7 @@ try {
     await page.locator('.cwd-picker').waitFor({state:'detached'});await openSidebar();
     await row('Alpha').waitFor();assert.equal(projects[0].hidden,false,'explicit re-add restores group');
     for(const client of clients)client.write('data: {"type":"state","running":true}\n\n');
-    await page.getByText('Running', {exact:false}).first().waitFor();
+    await page.getByRole('img', {name:'Running', exact:true}).first().waitFor({state:'attached'});
     await openMenu('Alpha');await page.getByRole('menuitem',{name:'Clear sessions',exact:true}).click();
     const runningDialog=page.getByRole('dialog',{name:'Clear sessions',exact:true});
     const deletesBefore=writes.filter(w=>w[0]==='delete-session').length;

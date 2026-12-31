@@ -1,3 +1,5 @@
+import type { MsgKey } from '../i18n.ts';
+
 export interface ChatDoneTerminal {
   stopReason?: string;
   message?: string;
@@ -49,6 +51,29 @@ export function classifyChatDone(terminal: ChatDoneTerminal): ChatDoneDispositio
     discardQueued: true,
     detail: message || terminal.stopReason || 'unknown_terminal',
   };
+}
+
+/** What a stop reason sent without a sentence of its own means. */
+const STOP_WORDS: Record<string, MsgKey> = {
+  max_rounds: 'stop.maxRounds', repeat_loop: 'stop.repeating', tool_loop_detected: 'stop.repeating',
+  max_continuations: 'stop.tooLong', provider_error: 'stop.model', timeout: 'stop.timeout',
+  rate_limited: 'stop.rateLimited', internal_error: 'stop.internal', prompt_rejected: 'stop.rejected',
+  policy_denied: 'stop.policy',
+};
+/** Failures the turn has already reported when it stops for them. */
+const REPORTED = new Set(['provider_error', 'timeout', 'rate_limited', 'internal_error']);
+
+/**
+ * How to say why a turn did not finish: the words for a bare stop reason, the
+ * service's own sentence otherwise, or nothing when the error that ended it is
+ * already on the page.
+ */
+export function incompleteReason(
+  stopReason: string | undefined, detail: string, errorShown: boolean,
+): { key: MsgKey } | { text: string } | undefined {
+  if (detail !== stopReason) return { text: detail };
+  if (errorShown && REPORTED.has(detail)) return undefined;
+  return { key: STOP_WORDS[detail] ?? 'stop.unknown' };
 }
 
 export interface LiveLifecycleState {
@@ -260,8 +285,9 @@ export function retainContinuedUserInput<T extends { goal_question_pending?: boo
 /**
  * Whether a runtime failure is a session another atomcode holds (a terminal
  * window, VS Code). The session store's own wording is all the wire carries,
- * so this is where it is read — one place, not a `.includes` per caller.
+ * so this is where it is read — one place, not a `.includes` per caller. The
+ * daemon words it in its own language, which need not be this page's.
  */
 export function sessionHeldElsewhere(message: string | undefined): boolean {
-  return !!message && message.includes('already in use');
+  return !!message && (message.includes('already in use') || /已被另一个运行环境使用|已在另一个窗口或编辑器中打开/.test(message));
 }

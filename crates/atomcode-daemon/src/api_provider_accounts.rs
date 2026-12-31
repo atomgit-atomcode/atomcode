@@ -12,6 +12,7 @@
 //!
 //! The older `/providers` endpoints stay for the IDE extensions that call them.
 
+use atomcode_config::i18n::{t, Msg};
 use axum::{extract::Path, http::StatusCode, response::IntoResponse, Json};
 use serde::Deserialize;
 
@@ -64,9 +65,18 @@ pub(crate) struct CreateAccountRequest {
     pub set_default: bool,
 }
 
+/// The connection as displayed by /config, without any secret values.
+#[derive(Debug, Deserialize)]
+struct ExpectedConnection {
+    provider: String,
+    base_url: Option<String>,
+    has_api_key: bool,
+}
+
 /// PATCH /provider-accounts/:id — a field left out is kept.
 #[derive(Debug, Deserialize)]
 pub(crate) struct EditAccountRequest {
+    expected_connection: Option<ExpectedConnection>,
     /// Empty clears the name.
     pub display_name: Option<String>,
     /// Empty falls back to the protocol's own endpoint.
@@ -117,21 +127,31 @@ pub(crate) struct ProbeRequest {
 
 /// A refusal from the book, as an HTTP answer with a code the page words.
 fn refused(error: BookError) -> axum::response::Response {
-    let (status, code, message) = match error {
+    let (status, code, message) = words(error);
+    coded_json_error(status, code, message, false).into_response()
+}
+
+/// The same refusal as a sentence.
+pub(crate) fn said(error: BookError) -> String {
+    words(error).2
+}
+
+fn words(error: BookError) -> (StatusCode, &'static str, String) {
+    match error {
         BookError::NameRules => (
             StatusCode::BAD_REQUEST,
             "name_rules",
-            "The account id needs at least one letter or digit".to_string(),
+            t(Msg::WebAccountIdNeedsLeastOneLetter).into_owned(),
         ),
         BookError::ProtocolNeedsEndpoint => (
             StatusCode::BAD_REQUEST,
             "needs_endpoint",
-            "This protocol has no default endpoint; a base URL is required".to_string(),
+            t(Msg::WebProtocolDefaultEndpointBaseUrlRequired).into_owned(),
         ),
         BookError::ModelNameEmpty => (
             StatusCode::BAD_REQUEST,
             "model_empty",
-            "At least one model with a name is required".to_string(),
+            t(Msg::WebLeastOneModelNameRequired).into_owned(),
         ),
         BookError::ManagedAccountEdit(id)
         | BookError::ManagedAccountDelete(id)
@@ -140,31 +160,45 @@ fn refused(error: BookError) -> axum::response::Response {
         | BookError::ManagedModelDelete(id) => (
             StatusCode::FORBIDDEN,
             "managed",
-            format!("'{id}' is managed by /login and cannot be changed here"),
+            t(Msg::WebManagedLoginCannotChangedHere {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::NotFound(id) => (
             StatusCode::NOT_FOUND,
             "not_found",
-            format!("'{id}' is not in the configuration"),
+            t(Msg::WebNotConfiguration {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::IdTaken(id) => (
             StatusCode::CONFLICT,
             "id_taken",
-            format!("'{id}' is already in the configuration"),
+            t(Msg::WebAlreadyConfiguration {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::ModelExists(model) => (
             StatusCode::CONFLICT,
             "model_exists",
-            format!("'{model}' is already under this account"),
+            t(Msg::WebAlreadyUnderAccount {
+                model: &model.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::LegacyNoDisplayName(id) => (
             StatusCode::BAD_REQUEST,
             "legacy_display_name",
-            format!("'{id}' is a legacy entry and has no display name; add a model to upgrade it"),
+            t(Msg::WebLegacyEntryDisplayNameAddModel {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
         BookError::Write(why) => (StatusCode::INTERNAL_SERVER_ERROR, "write_failed", why),
-    };
-    coded_json_error(status, code, message, false).into_response()
+    }
 }
 
 /// A level list and a default level as the configuration stores them: every
@@ -184,7 +218,10 @@ pub(crate) fn normalized_effort(
                     .iter()
                     .any(|k| k.eq_ignore_ascii_case(level.trim()));
                 if !known {
-                    return Err(format!("Unknown reasoning level '{}'", level.trim()));
+                    return Err(t(Msg::WebUnknownReasoningLevel {
+                        level: &level.trim().to_string(),
+                    })
+                    .into_owned());
                 }
             }
             let ordered: Vec<String> = REASONING_EFFORT_LEVELS
@@ -202,10 +239,11 @@ pub(crate) fn normalized_effort(
         Some(e) => {
             let allowed = atomcode_config::config::allowed_effort_levels(levels.as_deref());
             let Some(level) = allowed.iter().find(|k| k.eq_ignore_ascii_case(e)) else {
-                return Err(format!(
-                    "Reasoning level '{e}' is not one this model offers ({})",
-                    allowed.join(", ")
-                ));
+                return Err(t(Msg::WebReasoningLevelNotOneModelOffers {
+                    error: &e.to_string(),
+                    allowed: &allowed.join(", ").to_string(),
+                })
+                .into_owned());
             };
             Some(level.to_string())
         }
@@ -224,10 +262,7 @@ fn has_control(text: &str) -> bool {
 /// chosen selection id, and no model twice in one batch.
 fn validate_new_models(models: &[NewModelRequest]) -> Result<(), axum::response::Response> {
     if models.is_empty() || models.len() > 100 {
-        return Err(bad_request(
-            "model_count",
-            "Select between 1 and 100 models",
-        ));
+        return Err(bad_request("model_count", t(Msg::WebSelectBetweenModels2)));
     }
     let mut seen = std::collections::HashSet::new();
     for m in models {
@@ -238,20 +273,20 @@ fn validate_new_models(models: &[NewModelRequest]) -> Result<(), axum::response:
         if has_control(name) {
             return Err(bad_request(
                 "invalid_model",
-                "A model name may not contain control characters or a backslash",
+                t(Msg::WebModelNameContainControlCharactersBackslash),
             ));
         }
         if m.context_window == Some(0) || m.max_tokens == Some(0) {
             return Err(bad_request(
                 "invalid_capacity",
-                "context_window and max_tokens must be greater than zero",
+                t(Msg::WebContextWindowMaxTokensGreaterZero),
             ));
         }
         if let Some(id) = m.selection_id.as_deref() {
             if id.trim().is_empty() || has_control(id) {
                 return Err(bad_request(
                     "invalid_selection_id",
-                    "A selection id is empty or contains an invalid character",
+                    t(Msg::WebSelectionIdEmptyContainsInvalidCharacter),
                 ));
             }
         }
@@ -385,7 +420,13 @@ pub(crate) async fn create_account(Json(mut req): Json<CreateAccountRequest>) ->
     }
     let provider = req.provider.trim();
     let Some(preset) = provider_preset::preset(provider) else {
-        return bad_request("unknown_provider", format!("Unknown provider '{provider}'"));
+        return bad_request(
+            "unknown_provider",
+            t(Msg::WebUnknownProvider {
+                provider: &provider.to_string(),
+            })
+            .into_owned(),
+        );
     };
     let connection = if let Some(wire) = req.protocol.as_deref() {
         let choice = provider_preset::connections(provider)
@@ -394,7 +435,7 @@ pub(crate) async fn create_account(Json(mut req): Json<CreateAccountRequest>) ->
         if choice.is_none() && wire != preset.provider_type.wire() {
             return bad_request(
                 "unsupported_protocol",
-                "This provider does not offer the selected protocol",
+                t(Msg::WebProviderNotOfferSelectedProtocol),
             );
         }
         choice
@@ -429,15 +470,12 @@ pub(crate) async fn create_account(Json(mut req): Json<CreateAccountRequest>) ->
     let (name, exact_id) = match typed_id {
         Some(id) => {
             if !valid_account_id(id) {
-                return bad_request(
-                    "invalid_id",
-                    "Account id may only use letters, digits, '-', '_' and '.'",
-                );
+                return bad_request("invalid_id", t(Msg::WebAccountIdUseLettersDigits));
             }
             (id, true)
         }
         None if is_custom_protocol(preset.id) && preset.default_base_url.is_none() => {
-            return bad_request("id_required", "A custom account needs an id")
+            return bad_request("id_required", t(Msg::WebCustomAccountNeedsId))
         }
         None => (preset.id, false),
     };
@@ -454,6 +492,7 @@ pub(crate) async fn create_account(Json(mut req): Json<CreateAccountRequest>) ->
         return refusal;
     }
     let models = model_inputs(&req.models, req.set_default);
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     match ProviderBook::default_book().create_account(
         &AccountInput {
             name,
@@ -482,36 +521,72 @@ pub(crate) async fn edit_account(
     if let Err(refusal) = refuse_gateway(req.base_url.as_deref()) {
         return refusal;
     }
-    let book = ProviderBook::default_book();
-    let config = book.load();
-    let Some(account) = config.logical_accounts().remove(&id) else {
-        return refused(BookError::NotFound(id));
-    };
+    // Left out, the protocol and the endpoint are the ones it has — read by the
+    // book under the lock, so a change made meanwhile is not written back over.
     let protocol = req
         .provider
         .as_deref()
         .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| account.provider.clone());
-    if provider_preset::preset(&protocol).is_none() {
-        return bad_request("unknown_provider", format!("Unknown provider '{protocol}'"));
+        .filter(|p| !p.is_empty());
+    if let Some(protocol) = protocol.filter(|p| provider_preset::preset(p).is_none()) {
+        return bad_request(
+            "unknown_provider",
+            t(Msg::WebUnknownProvider2 {
+                protocol: &protocol.to_string(),
+            })
+            .into_owned(),
+        );
     }
-    // Left out, the endpoint is the one it has — not "back to the default".
-    let endpoint = match req.base_url.as_deref() {
-        Some(url) => url.to_string(),
-        None => account.base_url.clone().unwrap_or_default(),
-    };
     let display_name = match req.display_name.as_deref().map(str::trim) {
         None => Edit::Keep,
         Some("") => Edit::Clear,
         Some(name) => Edit::Set(name),
     };
+    // A stale tab could otherwise put its old URL back while retaining the
+    // key that another tab saved for the new URL. Serialize daemon account
+    // changes from comparison through the book's normal transaction.
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
+    let book = ProviderBook::default_book();
+    if req.expected_connection.is_some() || req.base_url.is_some() || protocol.is_some() {
+        let current = config_response(&book.load());
+        // A missing account falls through to the book so it still answers 404;
+        // only an existing account with a different connection is a conflict.
+        if let Some(account) = current
+            .provider_accounts
+            .iter()
+            .find(|account| account.id == id)
+        {
+            let matches = match &req.expected_connection {
+                Some(expected) => {
+                    account.provider == expected.provider
+                        && account.base_url == expected.base_url
+                        && account.has_api_key == expected.has_api_key
+                }
+                // A legacy patch may echo its existing connection, but
+                // cannot move stored credentials to an unverified target.
+                None => {
+                    protocol.is_none_or(|p| p == account.provider)
+                        && req.base_url.as_deref().is_none_or(|url| {
+                            url.trim() == account.base_url.as_deref().unwrap_or_default()
+                        })
+                }
+            };
+            if !matches {
+                return coded_json_error(
+                    StatusCode::CONFLICT,
+                    "connection_changed",
+                    t(Msg::WebSavedProviderConnectionChangedReloadBefore),
+                    false,
+                )
+                .into_response();
+            }
+        }
+    }
     match book.edit_account(
         &id,
         &AccountEdit {
-            protocol: &protocol,
-            endpoint: &endpoint,
+            protocol,
+            endpoint: req.base_url.as_deref(),
             key: req.api_key.as_deref(),
             headers: req.headers.as_ref(),
             display_name,
@@ -524,6 +599,7 @@ pub(crate) async fn edit_account(
 
 /// DELETE /provider-accounts/:id — the account and every model on it.
 pub(crate) async fn delete_account(Path(id): Path<String>) -> impl IntoResponse {
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     match ProviderBook::default_book().delete_account(&id) {
         Ok(()) => written(StatusCode::OK, serde_json::json!({})),
         Err(error) => refused(error),
@@ -547,7 +623,7 @@ pub(crate) fn add_models(
     let inputs = model_inputs(models, false);
     // The same model twice under one account is a second row nobody can tell
     // apart from the first: refused, decided by the book under the lock.
-    match ProviderBook::default_book().add_models(account, &inputs, true) {
+    match ProviderBook::default_book().add_models(account, &inputs) {
         Ok(created) => written(
             StatusCode::CREATED,
             serde_json::json!({ "created": created }),
@@ -571,13 +647,13 @@ pub(crate) async fn edit_model(
     if req.context_window == Some(0) || req.max_tokens == Some(0) {
         return bad_request(
             "invalid_capacity",
-            "context_window and max_tokens must be greater than zero",
+            t(Msg::WebContextWindowMaxTokensGreaterZero),
         );
     }
     if req.model.as_deref().is_some_and(has_control) {
         return bad_request(
             "invalid_model",
-            "A model name may not contain control characters or a backslash",
+            t(Msg::WebModelNameContainControlCharactersBackslash),
         );
     }
     let reasoning_history = match (
@@ -591,7 +667,10 @@ pub(crate) async fn edit_model(
         (false, Some(value)) => {
             return bad_request(
                 "invalid_reasoning_history",
-                format!("reasoning_history '{value}' is not preserve, exclude or include"),
+                t(Msg::WebReasoningHistoryNotPreserveExcludeInclude {
+                    value: &value.to_string(),
+                })
+                .into_owned(),
             )
         }
         (false, None) => Edit::Keep,
@@ -600,9 +679,7 @@ pub(crate) async fn edit_model(
         .model
         .as_deref()
         .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(str::to_string)
-        .unwrap_or(existing.model.clone());
+        .filter(|m| !m.is_empty());
     let display_name = match req.display_name.as_deref().map(str::trim) {
         None => Edit::Keep,
         Some("") => Edit::Clear,
@@ -670,7 +747,7 @@ pub(crate) async fn edit_model(
     match book.edit_model(
         &id,
         &ModelEdit {
-            model: &model,
+            model,
             window: req.context_window,
             vision,
             display_name,
@@ -696,6 +773,7 @@ pub(crate) async fn delete_model(Path(id): Path<String>) -> impl IntoResponse {
 
 /// POST /model-profiles/:id/default
 pub(crate) async fn set_default(Path(id): Path<String>) -> impl IntoResponse {
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     match ProviderBook::default_book().set_default(&id) {
         Ok(()) => written(StatusCode::OK, serde_json::json!({})),
         Err(error) => refused(error),
@@ -1092,6 +1170,42 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# kept by hand"), "{text}");
+
+        // The WebUI keeps a single output budget even when OpenAI uses a
+        // different wire field. Supply all metadata to avoid a catalog lookup.
+        let created = http
+            .post(format!("{base}/provider-accounts"))
+            .json(&serde_json::json!({
+                "provider": "openai", "api_key": "fixture-key",
+                "models": [{
+                    "model": "gpt-6.3-astra", "context_window": 1050000, "max_tokens": 128000,
+                    "supports_vision": true, "reasoning_effort_levels": ["high"]
+                }]
+            }));
+        let url = format!("{base}/model-profiles/openai%2Fgpt-6.3-astra");
+        let edited = http
+            .patch(&url)
+            .json(&serde_json::json!({"max_tokens": 32000}));
+        let cleared = http
+            .patch(&url)
+            .json(&serde_json::json!({"clear_max_tokens": true}));
+        for (request, status, expected) in [
+            (created, StatusCode::CREATED, Some(128_000)),
+            (edited, StatusCode::OK, Some(32_000)),
+            (cleared, StatusCode::OK, None),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), status);
+            let body: serde_json::Value = response.json().await.unwrap();
+            let model = &body["config"]["providers"][0];
+            assert_eq!(model["name"], "openai/gpt-6.3-astra");
+            assert_eq!(model["max_tokens"], serde_json::json!(expected));
+            assert!(model.get("max_completion_tokens").is_none());
+            let saved = config()
+                .resolve_model(Some("openai/gpt-6.3-astra"))
+                .unwrap();
+            assert_eq!(saved.max_tokens, expected);
+        }
 
         // The vendor identity names the account, while its selected protocol
         // and explicit plan endpoint survive the actual write/reload boundary.

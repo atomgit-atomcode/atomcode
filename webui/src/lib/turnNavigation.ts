@@ -23,6 +23,23 @@ export function navigationSummary(text: string, limit = 160): string {
   const plain = text.trimStart().slice(0, Math.max(512, limit * 8)).replace(/\s+/g, ' ').trim();
   return plain.length > limit ? `${plain.slice(0, limit)}…` : plain;
 }
+/** How a reply opens, as text: its first three lines without the Markdown marks.
+ * Line breaks stay, so a heading does not run into what follows it. */
+export function replyOpening(text: string): string {
+  const lines = text.slice(0, 2048).split('\n').map(line => line.trim())
+    .filter(line => !line.startsWith('```') && /[\p{L}\p{N}]/u.test(line));
+  const opening = lines.slice(0, 3).map(line => line.replace(/^#+\s*/, '').replace(/\*\*|`/g, '')).join('\n');
+  return lines.length > 3 ? `${opening}…` : opening;
+}
+/** When a prompt was sent: the time, and the date with it for another day. */
+export function navigationTime(at: number | undefined, now = Date.now()): string {
+  const sent = new Date(at || NaN);
+  if (Number.isNaN(sent.getTime())) return '';
+  const two = (n: number) => String(n).padStart(2, '0');
+  const time = `${two(sent.getHours())}:${two(sent.getMinutes())}`;
+  return sent.toDateString() === new Date(now).toDateString() ? time
+    : `${two(sent.getMonth() + 1)}-${two(sent.getDate())} ${time}`;
+}
 function textOf(message: NavigationMessage): string {
   let result = '';
   for (const part of message.parts) {
@@ -41,9 +58,10 @@ export function deriveTurnNavigation(messages: readonly NavigationMessage[], pen
     } else if (turns.length) {
       const turn = turns[turns.length - 1];
       turn.endIndex = index;
-      if (message.role === 'assistant' && turn.assistant.length < 160) {
-        const text = textOf(message);
-        if (text) turn.assistant = navigationSummary(`${turn.assistant} ${text}`);
+      // The last reply is the answer; what came before it was said on the way.
+      if (message.role === 'assistant') {
+        const last = message.parts.reduce((said, part) => part.kind === 'text' && part.text?.trim() ? part.text : said, '');
+        if (last) turn.assistant = replyOpening(last);
       }
     }
   });

@@ -20,6 +20,7 @@
 //! Neither replaces the system recogniser: that one needs no permission, no
 //! package and no network round trip, so the page still tries it first.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 
 use atomcode_config::config::Config;
@@ -73,15 +74,13 @@ pub(crate) async fn capabilities() -> impl IntoResponse {
 pub(crate) async fn transcribe(Json(request): Json<TranscribeRequest>) -> impl IntoResponse {
     let field = request.path.trim();
     if field.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "no recording path given").into_response();
+        return json_error(StatusCode::BAD_REQUEST, t(Msg::WebNoRecordingPathGiven))
+            .into_response();
     }
     let path = PathBuf::from(field);
     if !path.is_absolute() {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "the recording path must be absolute",
-        )
-        .into_response();
+        return json_error(StatusCode::BAD_REQUEST, t(Msg::WebRecordingPathAbsolute))
+            .into_response();
     }
     let audio = match read_recording(&path) {
         Ok(audio) => audio,
@@ -110,7 +109,11 @@ async fn transcribe_audio(path: &std::path::Path, audio: &[u8]) -> Response {
             .into_response(),
             Err(error) => json_error(
                 StatusCode::BAD_GATEWAY,
-                format!("the transcription package `{package}` failed: {error}"),
+                t(Msg::WebTranscriptionPackageFailed {
+                    package: &package.to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             )
             .into_response(),
         };
@@ -120,8 +123,7 @@ async fn transcribe_audio(path: &std::path::Path, audio: &[u8]) -> Response {
     let Some(source) = model_source(&config) else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "no transcription engine: install a local transcription package from the plugin page, \
-             or configure a model provider that offers /audio/transcriptions",
+            t(Msg::WebTranscriptionEngineInstallLocalTranscriptionPackage),
         )
         .into_response();
     };
@@ -169,22 +171,36 @@ fn read_recording_in(root: &std::path::Path, path: &std::path::Path) -> Result<V
     // "no recordings yet" case from looking like a broken install.
     let _ = std::fs::create_dir_all(root);
     let root = std::fs::canonicalize(root).map_err(|error| {
-        format!(
-            "the recording directory {} is not available: {error}",
-            root.display()
-        )
+        t(Msg::WebRecordingDirectoryNotAvailable {
+            root: &root.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
     })?;
-    let resolved = std::fs::canonicalize(path)
-        .map_err(|error| format!("cannot read the recording {}: {error}", path.display()))?;
+    let resolved = std::fs::canonicalize(path).map_err(|error| {
+        t(Msg::WebCannotReadRecording {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if !resolved.starts_with(&root) {
-        return Err(format!("the recording is outside {}", root.display()));
+        return Err(t(Msg::WebRecordingOutside {
+            root: &root.display().to_string(),
+        })
+        .into_owned());
     }
     // Check and read **the same handle**. Deciding on a path and then opening that
     // path again leaves a window: whatever can write inside `voice/` can swap the
     // file — or its final component — for a symlink in between, and the read
     // follows it out of the root, into bytes that are then sent to the provider.
-    let mut file = open_without_following(&resolved)
-        .map_err(|error| format!("cannot read the recording {}: {error}", resolved.display()))?;
+    let mut file = open_without_following(&resolved).map_err(|error| {
+        t(Msg::WebCannotReadRecording2 {
+            resolved: &resolved.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     // `O_NOFOLLOW` (and its Windows counterpart below) guards only the last
     // component. A directory swapped on the way is invisible to it, so ask the
     // kernel what this handle really is and re-check that — the answer comes
@@ -201,14 +217,24 @@ fn read_recording_in(root: &std::path::Path, path: &std::path::Path) -> Result<V
         let opened = std::fs::canonicalize(&opened).unwrap_or(opened);
         let root = std::fs::canonicalize(&root).unwrap_or(root);
         if !opened.starts_with(&root) {
-            return Err(format!("the recording is outside {}", root.display()));
+            return Err(t(Msg::WebRecordingOutside {
+                root: &root.display().to_string(),
+            })
+            .into_owned());
         }
     }
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot read the recording {}: {error}", resolved.display()))?;
+    let metadata = file.metadata().map_err(|error| {
+        t(Msg::WebCannotReadRecording2 {
+            resolved: &resolved.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if !metadata.is_file() {
-        return Err(format!("not a file: {}", resolved.display()));
+        return Err(t(Msg::WebNotFile {
+            resolved: &resolved.display().to_string(),
+        })
+        .into_owned());
     }
     if metadata.len() < 44 {
         // A WAV cannot be shorter than its own header, but "empty" is the wrong
@@ -216,19 +242,20 @@ fn read_recording_in(root: &std::path::Path, path: &std::path::Path) -> Result<V
         // take nobody spoke into, and a path that is not a recording — stay
         // distinguishable without trying again.
         return Err(if metadata.len() == 0 {
-            "the recording is empty".to_string()
+            t(Msg::WebRecordingEmpty).into_owned()
         } else {
-            format!(
-                "the recording is {} bytes, too short to be a WAV file",
-                metadata.len()
-            )
+            t(Msg::WebRecordingBytesTooShortWavFile {
+                size: &metadata.len().to_string(),
+            })
+            .into_owned()
         });
     }
     if metadata.len() > MAX_RECORDING_BYTES {
-        return Err(format!(
-            "the recording is {} bytes; the limit is {MAX_RECORDING_BYTES}",
-            metadata.len()
-        ));
+        return Err(t(Msg::WebRecordingBytesLimit {
+            size: &metadata.len().to_string(),
+            max_recording_bytes: &MAX_RECORDING_BYTES.to_string(),
+        })
+        .into_owned());
     }
     // Bound the read as well as the size check: the same inode can grow between
     // the two (another writer appending), and `read_to_end` would then run past
@@ -238,15 +265,22 @@ fn read_recording_in(root: &std::path::Path, path: &std::path::Path) -> Result<V
         &mut std::io::Read::take(&mut file, MAX_RECORDING_BYTES + 1),
         &mut audio,
     )
-    .map_err(|error| format!("cannot read the recording {}: {error}", resolved.display()))?;
+    .map_err(|error| {
+        t(Msg::WebCannotReadRecording2 {
+            resolved: &resolved.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if audio.len() as u64 > MAX_RECORDING_BYTES {
-        return Err(format!(
-            "the recording grew past the {MAX_RECORDING_BYTES} byte limit while being read"
-        ));
+        return Err(t(Msg::WebRecordingGrewPastByteLimitWhile {
+            max_recording_bytes: &MAX_RECORDING_BYTES.to_string(),
+        })
+        .into_owned());
     }
     let is_wav = audio.len() >= 12 && &audio[0..4] == b"RIFF" && &audio[8..12] == b"WAVE";
     if !is_wav {
-        return Err("the recording is not a WAV file".to_string());
+        return Err(t(Msg::WebRecordingNotWavFile).into_owned());
     }
     Ok(audio)
 }
@@ -437,7 +471,12 @@ async fn run_plugin(package: &str, wav: &std::path::Path) -> Result<String, Stri
     let staged = wav.to_path_buf();
     tokio::task::spawn_blocking(move || crate::packages::transcribe_audio(&package, &staged))
         .await
-        .map_err(|error| format!("the transcription task panicked: {error}"))?
+        .map_err(|error| {
+            t(Msg::WebTranscriptionTaskPanicked {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?
 }
 
 /// POST the audio to the provider's transcription endpoint.
@@ -448,16 +487,29 @@ async fn call_model(
 ) -> Result<String, String> {
     let provider = config
         .provider_config_for_selection(&source.provider)
-        .ok_or_else(|| format!("provider `{}` is no longer configured", source.provider))?;
+        .ok_or_else(|| {
+            t(Msg::WebProviderNoLongerConfigured {
+                provider: &source.provider.to_string(),
+            })
+            .into_owned()
+        })?;
     let base = provider
         .base_url
         .as_deref()
         .map(str::trim)
         .filter(|base| !base.is_empty())
-        .ok_or_else(|| format!("provider `{}` has no base URL", source.provider))?;
-    let key = provider
-        .resolved_api_key()
-        .ok_or_else(|| format!("provider `{}` has no usable credential", source.provider))?;
+        .ok_or_else(|| {
+            t(Msg::WebProviderNoBaseUrl {
+                provider: &source.provider.to_string(),
+            })
+            .into_owned()
+        })?;
+    let key = provider.resolved_api_key().ok_or_else(|| {
+        t(Msg::WebProviderNoUsableCredential {
+            provider: &source.provider.to_string(),
+        })
+        .into_owned()
+    })?;
 
     // Built by hand rather than through reqwest's `multipart` feature: one audio
     // part and one model part do not justify a dependency change, and the Cargo
@@ -470,7 +522,12 @@ async fn call_model(
         .no_proxy()
         .timeout(std::time::Duration::from_secs(120))
         .build()
-        .map_err(|error| format!("cannot build the HTTP client: {error}"))?;
+        .map_err(|error| {
+            t(Msg::WebCannotBuildHttpClient {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     let response = client
         .post(&url)
         .header(
@@ -481,26 +538,43 @@ async fn call_model(
         .body(body)
         .send()
         .await
-        .map_err(|error| format!("cannot reach {url}: {error}"))?;
+        .map_err(|error| {
+            t(Msg::WebCannotReach {
+                url: &url.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
 
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
         // The provider's own words: "model not found" and "unsupported audio"
         // are different problems and only the endpoint knows which one it is.
-        return Err(format!(
-            "{url} answered {status}: {}",
-            text.trim().chars().take(400).collect::<String>()
-        ));
+        return Err(t(Msg::WebAnswered {
+            url: &url.to_string(),
+            status: &status.to_string(),
+            detail: &text
+                .trim()
+                .chars()
+                .take(400)
+                .collect::<String>()
+                .to_string(),
+        })
+        .into_owned());
     }
-    let parsed: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| format!("the transcription endpoint returned unreadable JSON: {error}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        t(Msg::WebTranscriptionEndpointReturnedUnreadableJson {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     parsed
         .get("text")
         .and_then(|value| value.as_str())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| "the transcription endpoint returned no text".to_string())
+        .ok_or_else(|| t(Msg::WebTranscriptionEndpointReturnedNoText).into_owned())
 }
 
 fn multipart(boundary: &str, model: &str, wav: &[u8]) -> Vec<u8> {

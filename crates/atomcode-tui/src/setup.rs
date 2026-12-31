@@ -3,6 +3,7 @@
 //! Seed bootstrap remains available for the model-driven automation recommender.
 //! This crate does not enable the capabilities `setup` feature or own MCP clients.
 
+use atomcode_i18n::product::{t, Msg};
 /// Local capability setup and the existing seed-skill bootstrap.
 ///
 /// 由启动屏幕的那一方填，和 [`crate::plugins::Plugins`] 同一个形状、同一条理由。
@@ -31,7 +32,7 @@ pub trait Setup: Send + Sync {
         Ok(None)
     }
     async fn plan(&self, _root: &std::path::Path, _id: &str) -> Result<CapabilityPlan, String> {
-        Err("Capability installation is unavailable".into())
+        Err(t(Msg::TuiCapabilityInstallationUnavailable).into())
     }
     async fn apply(
         &self,
@@ -39,13 +40,10 @@ pub trait Setup: Send + Sync {
         _id: &str,
         _token: &str,
     ) -> Result<String, String> {
-        Err("Capability installation is unavailable".into())
+        Err(t(Msg::TuiCapabilityInstallationUnavailable).into())
     }
     async fn cancel(&self) -> Result<String, String> {
-        Err("No setup operation is running".into())
-    }
-    async fn dismiss(&self, _root: &std::path::Path) -> Result<String, String> {
-        Ok(String::new())
+        Err(t(Msg::CliSetupOperationRunning).into())
     }
 }
 

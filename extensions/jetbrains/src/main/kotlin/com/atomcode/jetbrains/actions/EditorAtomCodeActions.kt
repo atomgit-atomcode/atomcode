@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.actions
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.security.PathSensitivity
 import com.atomcode.jetbrains.security.SensitivePathClassifier
 import com.atomcode.jetbrains.settings.AtomCodeSettingsState
@@ -22,14 +23,14 @@ internal object EditorAtomCodeActions {
 
     fun sendSelectionCommand(project: Project, editor: Editor, instruction: String) {
         if (!settings.state.allowSelectedTextContext) {
-            Messages.showWarningDialog(project, "Selected text context is disabled in AtomCode settings.", "AtomCode")
+            Messages.showWarningDialog(project, AtomCodeBundle.message("context.selectionDisabled"), "AtomCode")
             return
         }
         val selection = editor.selectionModel.selectedText?.takeIf { it.isNotBlank() } ?: return
         val virtualFile = FileDocumentManager.getInstance().getFile(editor.document)
         val path = virtualFile?.path.orEmpty()
 
-        if (!confirmPath(project, path, "AtomCode will not send this sensitive file selection.", "This selection is from a sensitive file. Send it to the configured model provider?")) {
+        if (!confirmPath(project, path, AtomCodeBundle.message("context.selectionBlocked"), AtomCodeBundle.message("context.selectionConfirm"))) {
             return
         }
 
@@ -61,7 +62,7 @@ internal object EditorAtomCodeActions {
         val virtualFile = FileDocumentManager.getInstance().getFile(editor.document) ?: return
         val path = virtualFile.path
 
-        if (!confirmPath(project, path, "AtomCode will not attach this sensitive file.", "This file may contain sensitive information. Attach it to the next AtomCode message?")) {
+        if (!confirmPath(project, path, AtomCodeBundle.message("context.sensitiveBlocked"), AtomCodeBundle.message("context.sensitiveConfirm"))) {
             return
         }
 
@@ -71,7 +72,7 @@ internal object EditorAtomCodeActions {
         val content = selectedText ?: editor.document.text
         if (content.isBlank()) return
         if (content.length > MAX_CONTEXT_CHARS) {
-            Messages.showWarningDialog(project, "This context is too large to attach. Select a smaller range.", "AtomCode")
+            Messages.showWarningDialog(project, AtomCodeBundle.message("context.rangeTooLarge"), "AtomCode")
             return
         }
 

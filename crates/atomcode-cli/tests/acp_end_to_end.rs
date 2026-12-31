@@ -22,9 +22,10 @@ use agent_client_protocol::schema::v1::{
     CloseSessionRequest, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
     DeleteSessionRequest, ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
     ElicitationContentValue, ElicitationFormCapabilities, InitializeRequest, ListSessionsRequest,
-    NewSessionRequest, PromptRequest, ResumeSessionRequest, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
-    SessionNotification, SetSessionConfigOptionRequest, TextContent,
+    LoadSessionRequest, NewSessionRequest, PromptRequest, ResumeSessionRequest,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOption, SessionId, SessionNotification, SetSessionConfigOptionRequest,
+    TextContent,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Channel, Client, ConnectionTo};
@@ -60,6 +61,58 @@ fn dummy_engine() -> EngineConfig {
     config.context_window = 200_000;
     config.chat_options.max_tokens = Some(8192);
     EngineConfig::from_coding_config(config)
+}
+
+// Clients use Method not found to fall back to session/set_config_option.
+// Bypass typed requests so the test can send methods absent from the schema.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn unsupported_requests_return_method_not_found_in_both_protocols() {
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+
+    for initialize in [
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+        json!({"protocolVersion":2,"info":{"name":"fallback","version":"1"},"capabilities":{}}),
+    ] {
+        let (input, incoming) = futures::channel::mpsc::unbounded::<String>();
+        let (outgoing, mut output) = futures::channel::mpsc::unbounded::<String>();
+        let transport = agent_client_protocol::Lines::new(
+            outgoing.sink_map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            incoming.map(Ok::<_, std::io::Error>),
+        );
+        let task = tokio::spawn(serve_over(AcpServeOptions::default(), transport));
+        for (id, method, params) in [
+            (1, "initialize", initialize.clone()),
+            (
+                2,
+                "session/set_model",
+                json!({"sessionId":"s","modelId":"m"}),
+            ),
+            (3, "test/unknown", json!({})),
+        ] {
+            input
+                .unbounded_send(
+                    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+                )
+                .unwrap();
+            let line = tokio::time::timeout(Duration::from_secs(5), output.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], id, "{reply}");
+            if method == "initialize" {
+                assert_eq!(
+                    reply["result"]["protocolVersion"], initialize["protocolVersion"],
+                    "{reply}"
+                );
+            } else {
+                assert_eq!(reply["error"]["code"], -32601, "{reply}");
+            }
+        }
+        drop(input);
+        task.await.unwrap().unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -615,11 +668,17 @@ async fn resume_reconnects_to_persisted_session() {
             conn.send_request(CloseSessionRequest::new(sid.clone()))
                 .block_task()
                 .await?;
-            let loaded = conn
-                .send_request(agent_client_protocol::schema::v1::LoadSessionRequest::new(
-                    sid.clone(),
+            let before_load = updates_in_client.lock().unwrap().len();
+            let missing = conn
+                .send_request(LoadSessionRequest::new(
+                    SessionId::new("acp-definitely-missing"),
                     cwd_path.clone(),
                 ))
+                .block_task()
+                .await;
+            assert!(missing.is_err(), "loading an unknown session must fail");
+            let loaded = conn
+                .send_request(LoadSessionRequest::new(sid.clone(), cwd_path.clone()))
                 .block_task()
                 .await?;
             let loaded = serde_json::to_value(&loaded).unwrap();
@@ -637,6 +696,28 @@ async fn resume_reconnects_to_persisted_session() {
                 .block_task()
                 .await?;
             assert!(after_delete.sessions.is_empty());
+            // A restarted editor rebuilds its slash menu from the load notification.
+            // Check after the following round trips: the ad follows the load response.
+            let updates = updates_in_client.lock().unwrap();
+            let restored = &updates[before_load..];
+            let replay = restored
+                .iter()
+                .position(|u| {
+                    u["sessionUpdate"] == "agent_message_chunk" && u["content"]["text"] == "second"
+                })
+                .expect("load replays the last assistant reply");
+            let ads: Vec<_> = restored
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| u["sessionUpdate"] == "available_commands_update")
+                .collect();
+            assert_eq!(ads.len(), 1, "only the successful load advertises commands");
+            assert!(ads[0].0 > replay, "commands must follow history replay");
+            let initial = updates[..before_resume]
+                .iter()
+                .find(|u| u["sessionUpdate"] == "available_commands_update")
+                .expect("session/new advertises commands");
+            assert_eq!(ads[0].1["availableCommands"], initial["availableCommands"]);
             Ok(())
         });
 
@@ -661,6 +742,361 @@ async fn resume_reconnects_to_persisted_session() {
     );
 
     agent_task.abort();
+}
+
+/// Both wires use the live host, including a rebuilt runtime on resume.
+/// Check what actually reaches the next request as well as the local replies.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
+async fn undo_after_resume_and_consecutive_undo_keep_only_the_earlier_exchange() {
+    use atomcode_kernel::session::SessionEvent;
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+
+    for version in [1, 2] {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let script = ["answer-A", "answer-B", "answer-C", "answer-D"].map(|answer| {
+            vec![
+                StreamEvent::TextDelta(answer.into()),
+                StreamEvent::Done { truncated: false },
+            ]
+        });
+        let stub = RecordingProvider::new(script.into()).with_ctx_window(200_000);
+        let calls = stub.calls();
+        let (input, incoming) = futures::channel::mpsc::unbounded::<String>();
+        let (outgoing, mut output) = futures::channel::mpsc::unbounded::<String>();
+        let transport = agent_client_protocol::Lines::new(
+            outgoing.sink_map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            incoming.map(Ok::<_, std::io::Error>),
+        );
+        let task = tokio::spawn(serve_over(
+            AcpServeOptions {
+                engine: Some(dummy_engine()),
+                provider_factory: Some(Arc::new(StubProviderFactory(Arc::new(stub)))),
+                ..Default::default()
+            },
+            transport,
+        ));
+        let mut id = 0;
+        let mut request = async |method: &str, params: Value| {
+            id += 1;
+            input
+                .unbounded_send(
+                    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string(),
+                )
+                .unwrap();
+            let mut text = String::new();
+            let mut result = None;
+            // v2 acknowledges immediately and ends the turn with a separate update.
+            let mut waiting_for_idle = version == 2 && method == "session/prompt";
+            loop {
+                let line = tokio::time::timeout(Duration::from_secs(15), output.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                assert!(msg.get("error").is_none(), "{msg}");
+                let update = &msg["params"]["update"];
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    text.push_str(update["content"]["text"].as_str().unwrap());
+                }
+                if waiting_for_idle && update["state"] == "idle" {
+                    assert_eq!(update["stopReason"], "end_turn");
+                    waiting_for_idle = false;
+                }
+                if msg["id"] == id && msg.get("method").is_none() {
+                    if version == 1 && method == "session/prompt" {
+                        assert_eq!(msg["result"]["stopReason"], "end_turn");
+                    }
+                    result = Some(msg["result"].clone());
+                }
+                if !waiting_for_idle {
+                    if let Some(result) = result.take() {
+                        break (result, text);
+                    }
+                }
+            }
+        };
+        let init = if version == 1 {
+            json!({"protocolVersion":1,"clientCapabilities":{}})
+        } else {
+            json!({"protocolVersion":2,"info":{"name":"undo-test","version":"1"},"capabilities":{}})
+        };
+        assert_eq!(
+            request("initialize", init).await.0["protocolVersion"],
+            version
+        );
+        let new = request("session/new", json!({"cwd":cwd.path(),"mcpServers":[]}))
+            .await
+            .0;
+        let sid = new["sessionId"].as_str().unwrap();
+        let prompt = |text: &str| json!({"sessionId":sid,"prompt":[{"type":"text","text":text}]});
+        for letter in ["A", "B", "C"] {
+            let (_, reply) = request("session/prompt", prompt(&format!("question-{letter}"))).await;
+            assert_eq!(reply, format!("answer-{letter}"));
+        }
+        request("session/close", json!({"sessionId":sid})).await;
+        let manager = atomcode_capabilities::session::SessionManager::for_project(
+            cwd.path(),
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        let native = sid.strip_prefix("acp-").unwrap();
+        let original = manager.load_events(native).unwrap();
+        request(
+            "session/resume",
+            json!({"sessionId":sid,"cwd":cwd.path(),"mcpServers":[]}),
+        )
+        .await;
+        for (command, expected) in [
+            ("/undo", "undo: back to before `question-C`"),
+            ("/undo 1", "undo: back to before `question-B`"),
+            ("/undo 2", "undo: only 1 turn(s) to go back to"),
+            ("question-D", "answer-D"),
+        ] {
+            let (_, reply) = request("session/prompt", prompt(command)).await;
+            assert_eq!(reply, expected, "v{version} {command}");
+        }
+        drop(input);
+        task.await.unwrap().unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 4, "local commands must not call the model");
+        let messages = &calls[3].0;
+        for kept in ["question-A", "answer-A", "question-D"] {
+            assert!(messages.iter().any(|m| m.text == kept), "missing {kept}");
+        }
+        for removed in ["question-B", "answer-B", "question-C", "answer-C"] {
+            assert!(
+                !messages.iter().any(|m| m.text.contains(removed)),
+                "leaked {removed}"
+            );
+        }
+        let events = manager.load_events(native).unwrap();
+        assert!(
+            events.starts_with(&original),
+            "undo must preserve the original log"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.event, SessionEvent::Rewound { .. }))
+                .count(),
+            2
+        );
+    }
+}
+
+/// One editor on the raw wire, either protocol: what it was told is what the
+/// server sent, not what a client library made of it.
+struct Editor {
+    version: u64,
+    input: futures::channel::mpsc::UnboundedSender<String>,
+    output: futures::channel::mpsc::UnboundedReceiver<String>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    id: u64,
+}
+
+impl Editor {
+    async fn open(version: u64, factory: Arc<dyn CodingProviderFactory>) -> Self {
+        use futures::{SinkExt, StreamExt};
+        let (input, incoming) = futures::channel::mpsc::unbounded::<String>();
+        let (outgoing, output) = futures::channel::mpsc::unbounded::<String>();
+        let transport = agent_client_protocol::Lines::new(
+            outgoing.sink_map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            incoming.map(Ok::<_, std::io::Error>),
+        );
+        let task = tokio::spawn(serve_over(
+            AcpServeOptions {
+                engine: Some(dummy_engine()),
+                provider_factory: Some(factory),
+                ..Default::default()
+            },
+            transport,
+        ));
+        let mut editor = Self {
+            version,
+            input,
+            output,
+            task,
+            id: 0,
+        };
+        let init = if version == 1 {
+            serde_json::json!({"protocolVersion":1,"clientCapabilities":{}})
+        } else {
+            serde_json::json!({"protocolVersion":2,"info":{"name":"t","version":"1"},"capabilities":{}})
+        };
+        editor.request("initialize", init).await;
+        editor
+    }
+
+    /// The result, the text said, and the plans shown (as their entries' texts).
+    async fn request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> (serde_json::Value, String, Vec<Vec<String>>) {
+        use futures::StreamExt;
+        self.id += 1;
+        self.input
+            .unbounded_send(
+                serde_json::json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params})
+                    .to_string(),
+            )
+            .unwrap();
+        let (mut said, mut plans, mut result) = (String::new(), Vec::new(), None);
+        // v2 acknowledges at once and ends the turn with a separate update.
+        let mut running = self.version == 2 && method == "session/prompt";
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(15), self.output.next())
+                .await
+                .expect("the server answers")
+                .expect("the server is still there");
+            let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(msg.get("error").is_none(), "{method}: {msg}");
+            let update = &msg["params"]["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("agent_message_chunk") => {
+                    said.push_str(update["content"]["text"].as_str().unwrap())
+                }
+                Some("plan" | "plan_update") => {
+                    let entries = update
+                        .get("entries")
+                        .or_else(|| update["plan"].get("entries"))
+                        .and_then(|entries| entries.as_array())
+                        .unwrap_or_else(|| panic!("a plan has entries: {update}"));
+                    plans.push(
+                        entries
+                            .iter()
+                            .map(|entry| entry["content"].as_str().unwrap().to_string())
+                            .collect(),
+                    );
+                }
+                _ => {}
+            }
+            if running && update["state"] == "idle" {
+                running = false;
+            }
+            if msg["id"] == self.id && msg.get("method").is_none() {
+                result = Some(msg["result"].clone());
+            }
+            if !running {
+                if let Some(result) = result.take() {
+                    return (result, said, plans);
+                }
+            }
+        }
+    }
+
+    async fn prompt(&mut self, sid: &str, text: &str) -> (String, Vec<Vec<String>>) {
+        let (_, said, plans) = self
+            .request(
+                "session/prompt",
+                serde_json::json!({"sessionId":sid,"prompt":[{"type":"text","text":text}]}),
+            )
+            .await;
+        (said, plans)
+    }
+
+    async fn close(self) {
+        drop(self.input);
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+/// An undone plan is gone from everywhere it was: the editor's panel, `/todo`,
+/// and what the model is told is current.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial]
+async fn an_undone_plan_leaves_the_editor_and_the_model() {
+    let say = |text: &str| {
+        vec![
+            StreamEvent::TextDelta(text.into()),
+            StreamEvent::Done { truncated: false },
+        ]
+    };
+    let plan = |id: &str, arguments: &str| {
+        vec![
+            StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
+                id: id.into(),
+                name: "todowrite".into(),
+                arguments: arguments.into(),
+            }),
+            StreamEvent::Done { truncated: false },
+        ]
+    };
+    for version in [1, 2] {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let stub = RecordingProvider::new(vec![
+            plan(
+                "a",
+                r#"{"todos":[{"content":"step-A","status":"completed"}]}"#,
+            ),
+            say("answer-A"),
+            plan(
+                "b",
+                r#"{"todos":[{"content":"step-A","status":"completed"},{"content":"step-B","status":"completed"}]}"#,
+            ),
+            say("answer-B"),
+            say("answer-C"),
+        ])
+        .with_ctx_window(200_000);
+        let calls = stub.calls();
+        let mut editor = Editor::open(version, Arc::new(StubProviderFactory(Arc::new(stub)))).await;
+        let new = editor
+            .request(
+                "session/new",
+                serde_json::json!({"cwd":cwd.path(),"mcpServers":[]}),
+            )
+            .await
+            .0;
+        let sid = new["sessionId"].as_str().unwrap();
+        for (text, said, plans) in [
+            ("question-A", "answer-A", vec![vec!["step-A"]]),
+            ("question-B", "answer-B", vec![vec!["step-A", "step-B"]]),
+            (
+                "/undo",
+                "undo: back to before `question-B`",
+                vec![vec!["step-A"]],
+            ),
+            ("/todo", "[x] step-A", vec![]),
+            ("/undo", "undo: back to before `question-A`", vec![vec![]]),
+            (
+                "/todo",
+                "no plan yet — ask the agent to outline steps with the todo tool.",
+                vec![],
+            ),
+            ("/undo 1", "undo: only 0 turn(s) to go back to", vec![]),
+            ("/undo abc", "undo: N must be a number, 1 or more", vec![]),
+            ("question-C", "answer-C", vec![]),
+        ] {
+            if text == "question-C" {
+                let (said, plans) = editor.prompt(sid, "/undo").await;
+                assert!(
+                    said.starts_with("undo failed: ") && !said.contains("UndoOutOfRange"),
+                    "v{version}: nothing left to undo, in words: {said}"
+                );
+                assert!(plans.is_empty());
+            }
+            let got = editor.prompt(sid, text).await;
+            assert_eq!(got.0, said, "v{version} {text}");
+            assert_eq!(got.1, plans, "v{version} {text}: the plan shown");
+        }
+        editor.close().await;
+
+        let calls = calls.lock().unwrap();
+        let last = &calls.last().unwrap().0;
+        assert!(last.iter().any(|message| message.text == "question-C"));
+        for undone in ["step-A", "step-B"] {
+            assert!(
+                !last.iter().any(|message| message.text.contains(undone)),
+                "v{version}: the model is still told of {undone}"
+            );
+        }
+    }
 }
 
 /// Regression for FIX #1: the kernel emits a trailing `TurnComplete` AFTER an
@@ -801,7 +1237,8 @@ async fn v2_client_negotiates_and_runs_prompt_lifecycle() {
     let cwd = tempfile::tempdir().expect("cwd tempdir");
 
     let stub = RecordingProvider::new(read_then_reply_events(cwd.path(), "hello-v2"))
-        .with_ctx_window(200_000);
+        .with_ctx_window(200_000)
+        .with_vision();
     let calls = stub.calls();
     let mut config = dummy_engine().to_coding_config(cwd.path().to_owned());
     config.supports_vision = true;
@@ -1188,16 +1625,15 @@ async fn session_config_options_mode_and_effort() {
                 "reasoning_effort",
                 "Reasoning effort",
                 "off",
-                [
-                    ("off", "Off (API default)"),
-                    ("high", "High"),
-                    ("max", "Max"),
-                ]
-                .into_iter()
-                .map(|(value, name)| {
-                    SessionConfigSelectOption::new(value.to_string(), name.to_string())
-                })
-                .collect::<Vec<_>>(),
+                atomcode::acp::options::REASONING_EFFORT_TIERS
+                    .into_iter()
+                    .map(|(value, name)| {
+                        SessionConfigSelectOption::new(
+                            value.to_string(),
+                            atomcode_config::i18n::t(name),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
             )
             .category(SessionConfigOptionCategory::ThoughtLevel),
         ],
@@ -1478,7 +1914,17 @@ async fn slash_commands_and_plan_updates() {
             .block_task()
             .await?;
 
-            // Turn 2: the model script is still intact after two slash turns.
+            // The person's own edits change the list, and are no model call either.
+            for edit in ["/todo add step c", "/todo", "/todo clear"] {
+                conn.send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Text(TextContent::new(edit))],
+                ))
+                .block_task()
+                .await?;
+            }
+
+            // Turn 2: the model script is still intact after the slash turns.
             let again = conn
                 .send_request(PromptRequest::new(
                     sid,
@@ -1529,6 +1975,27 @@ async fn slash_commands_and_plan_updates() {
     assert_eq!(entries[0]["status"], "pending");
     assert_eq!(entries[1]["content"], "step b");
     assert_eq!(entries[1]["status"], "in_progress");
+
+    // So did each edit by hand.
+    let plans: Vec<Vec<&str>> = got
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "plan")
+        .map(|u| {
+            let entries = u["entries"].as_array().unwrap();
+            entries
+                .iter()
+                .map(|e| e["content"].as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        plans,
+        [
+            vec!["step a", "step b"],
+            vec!["step a", "step b", "step c"],
+            vec![]
+        ]
+    );
 
     // Slash command replies streamed as agent message chunks.
     let texts: Vec<String> = got
@@ -2516,6 +2983,115 @@ async fn additional_directories_round_trip_and_validation() {
         .expect("additionalDirectories client run failed");
 
     agent_task.abort();
+}
+
+/// The terminal asks whether to trust a project; an editor has no such
+/// question, so a project without a choice keeps its usual approvals there. A
+/// project the person has restricted asks, once per call, even here.
+#[tokio::test]
+#[serial_test::serial]
+async fn only_a_restricted_project_asks_about_each_change_in_an_editor() {
+    use agent_client_protocol::schema::v1::{
+        PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, SelectedPermissionOutcome,
+    };
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+
+    for (choice, offered) in [
+        (None, vec![]),
+        (
+            Some(Decision::Restricted),
+            vec!["allow_once", "reject_once"],
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let root = cwd.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        if let Some(choice) = choice {
+            let dirs = atomcode_coding::config::product_dirs_from_env();
+            directory::set(&dirs, &root, &root, choice).unwrap();
+        }
+        let file = root.join("made.txt");
+        let script = vec![
+            vec![
+                StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
+                    id: "write".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({"file_path": file, "content": "x"}).to_string(),
+                }),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![
+                StreamEvent::TextDelta("written".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+        ];
+        let (agent, client) = Channel::duplex();
+        let agent_task = tokio::spawn(serve_over(
+            AcpServeOptions {
+                engine: Some(dummy_engine()),
+                provider_factory: Some(Arc::new(StubProviderFactory(Arc::new(
+                    MockProvider::new(script).with_ctx_window(200_000),
+                )))),
+                auto_approve: true,
+                ..Default::default()
+            },
+            agent,
+        ));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asking = asked.clone();
+        let client_run = Client
+            .builder()
+            .on_receive_request(
+                move |request: RequestPermissionRequest,
+                      responder: agent_client_protocol::Responder<RequestPermissionResponse>,
+                      _| {
+                    asking.lock().unwrap().extend(
+                        request
+                            .options
+                            .iter()
+                            .map(|option| option.option_id.0.to_string()),
+                    );
+                    async move {
+                        responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                PermissionOptionId::new("allow_once"),
+                            )),
+                        ))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(client, |cx: ConnectionTo<_>| async move {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = cx
+                    .send_request(NewSessionRequest::new(root))
+                    .block_task()
+                    .await?
+                    .session_id;
+                cx.send_request(PromptRequest::new(
+                    session.clone(),
+                    vec![ContentBlock::Text(TextContent::new("write it"))],
+                ))
+                .block_task()
+                .await?;
+                cx.send_request(CloseSessionRequest::new(session))
+                    .block_task()
+                    .await?;
+                Ok(())
+            });
+        tokio::time::timeout(Duration::from_secs(30), client_run)
+            .await
+            .expect("the turn did not end")
+            .unwrap();
+        agent_task.await.unwrap().unwrap();
+        assert_eq!(*asked.lock().unwrap(), offered, "{choice:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    }
 }
 
 #[cfg(unix)]

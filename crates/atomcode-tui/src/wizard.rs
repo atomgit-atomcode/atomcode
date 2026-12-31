@@ -581,6 +581,12 @@ impl Overlay for Wizard {
         // rail, title, blank, body, extra, blank, hint
         Some((3 + body + extra + 2) as u16)
     }
+
+    /// The spinner of a step that waits. It also brings on screen what the work
+    /// waited for puts there ([`Wizard::say`], [`Wizard::show`]).
+    fn tick(&self) -> Option<std::time::Duration> {
+        matches!(self.step()?.kind, StepKind::Wait { .. }).then_some(crate::module::SPINNER_FRAME)
+    }
 }
 
 #[cfg(test)]
@@ -589,6 +595,16 @@ mod tests {
     use crate::frame::Rect;
     use crate::moment::Moment;
     use std::sync::Mutex;
+
+    #[test]
+    fn only_a_step_that_waits_asks_for_frames() {
+        let one = |kind| {
+            let steps = vec![StepDef::new("s", "S", kind)];
+            Wizard::new("w", "W", steps, Box::new(|_| {}), "done").tick()
+        };
+        assert!(one(StepKind::Wait { skippable: false }).is_some());
+        assert!(one(StepKind::Note).is_none());
+    }
 
     #[test]
     fn note_scroll_is_bounded_and_does_not_consume_enter_or_escape() {

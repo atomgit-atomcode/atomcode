@@ -10,6 +10,7 @@ use crate::memory::entry::{MemoryPatch, MemoryStatus};
 use crate::memory::MemoryStore;
 use crate::ProductDirs;
 use async_trait::async_trait;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::json;
@@ -23,7 +24,8 @@ project so future sessions remember it — one concise line per entry. By `actio
 `update` corrects content or metadata by ID, `pin` (pinned:true|false) changes budget priority, \
 and `deprecate` keeps an obsolete entry without injecting it. `ttl_days` on remember/update sets \
 an expiry (`clear_expiry` removes it); expired entries stay stored but are no longer injected. \
-ID mutations affect only the requested scope (project by default). Updating memory does not \
+ID mutations affect only the requested scope (project by default); `forget` without a scope covers \
+project and local memory, never global. Updating memory does not \
 rewrite this session's injected context.";
 
 /// Where each tier lives is the tool's to know, not the store's to look up: the
@@ -57,6 +59,67 @@ struct Args {
     expiring_within_days: Option<u32>,
 }
 
+/// Whether this call changes a memory file. Arguments that do not parse change
+/// nothing: `execute` reads them the same way and refuses them.
+pub fn memory_writes(args: &str) -> bool {
+    serde_json::from_str::<Args>(args).is_ok_and(|a| a.action != "list")
+}
+
+/// What a keyword deletion did. A deletion cannot be undone, so every door onto
+/// it — the tool, `/forget`, the page — says which entries are gone.
+#[derive(Debug, Default)]
+pub struct Forgotten {
+    /// Scope and content of each entry removed.
+    pub removed: Vec<(&'static str, String)>,
+    /// Matching entries in global memory, left alone because it was not named.
+    pub kept_global: usize,
+}
+
+/// A deletion that stopped at a file it could not change.
+#[derive(Debug)]
+pub struct ForgetFailed {
+    pub done: Forgotten,
+    pub path: PathBuf,
+    pub error: std::io::Error,
+}
+
+impl Forgotten {
+    fn list(&self) -> String {
+        self.removed
+            .iter()
+            .map(|(scope, content)| format!("\n- [{scope}] {content}"))
+            .collect()
+    }
+
+    /// The answer to a person's `/forget`, in their language.
+    pub fn describe(&self, keyword: &str) -> String {
+        let mut out = if self.removed.is_empty() {
+            t(Msg::MemoryForgetNoMatch { keyword }).into_owned()
+        } else {
+            let count = self.removed.len();
+            t(Msg::MemoryForgotten { count }).into_owned() + &self.list()
+        };
+        if self.kept_global > 0 {
+            out.push('\n');
+            out.push_str(&t(Msg::MemoryForgetKeptGlobal {
+                count: self.kept_global,
+            }));
+        }
+        out
+    }
+}
+
+impl ForgetFailed {
+    pub fn describe(&self) -> String {
+        let failed = t(Msg::WebMemoryDeletionFailedAfterEntriesRemoved {
+            removed: &self.done.removed.len().to_string(),
+            path: &self.path.display().to_string(),
+            error: &self.error.to_string(),
+        });
+        format!("{failed}{}", self.done.list())
+    }
+}
+
 impl MemoryTool {
     /// The global tier at `<user tree>/memory.md`, the project tiers under
     /// each working directory's project dir.
@@ -81,6 +144,42 @@ impl MemoryTool {
             "local" => MemoryStore::local(&self.dirs.project(cwd)),
             _ => MemoryStore::project(&self.dirs.project(cwd)),
         }
+    }
+
+    /// Delete the entries that mention `keyword`. Without a scope that is this
+    /// project's memory, shared and local; the global tier serves every project,
+    /// so it has to be named.
+    pub fn forget(
+        &self,
+        keyword: &str,
+        scope: Option<&str>,
+        cwd: &Path,
+    ) -> Result<Forgotten, ForgetFailed> {
+        let scopes: &[&'static str] = match scope {
+            Some("global") => &["global"],
+            Some("local") => &["local"],
+            Some(_) => &["project"],
+            None => &["project", "local"],
+        };
+        let mut done = Forgotten::default();
+        for name in scopes {
+            let store = self.store(name, cwd);
+            match store.remove_matching(keyword) {
+                Ok(entries) => done.removed.extend(entries.into_iter().map(|e| (*name, e))),
+                Err(error) => {
+                    return Err(ForgetFailed {
+                        done,
+                        path: store.path().into(),
+                        error,
+                    })
+                }
+            }
+        }
+        if scope.is_none() {
+            let global = self.global().entries().unwrap_or_default();
+            done.kept_global = global.iter().filter(|e| e.mentions(keyword)).count();
+        }
+        Ok(done)
     }
 
     fn approval_required() -> bool {
@@ -125,20 +224,36 @@ impl Tool for MemoryTool {
             "required": ["action"]
         })
     }
-    /// Safe (visible, auto-approved) by default; ATOMCODE_MEMORY_APPROVAL gates the
-    /// mutating actions behind the approval middleware. `list` is always Safe.
+    /// A person is asked before anything reaches global memory, which every
+    /// later project is given — text read from a page or a repository must not
+    /// get there by talking the model into it — and before a deletion, which
+    /// cannot be undone. Other writes stay in this project and are visible;
+    /// ATOMCODE_MEMORY_APPROVAL asks about those too.
     fn risk(&self, args: &str) -> RiskLevel {
-        if !Self::approval_required() {
-            return RiskLevel::Safe;
-        }
-        match serde_json::from_str::<Args>(args) {
-            Ok(a) if a.action == "list" => RiskLevel::Safe,
-            _ => RiskLevel::Risky,
+        let Ok(a) = serde_json::from_str::<Args>(args) else {
+            return RiskLevel::Safe; // Refused by `execute`, which reads it the same way.
+        };
+        let asks = a.action != "list"
+            && (a.action == "forget"
+                || a.scope.as_deref() == Some("global")
+                || Self::approval_required());
+        if asks {
+            RiskLevel::Risky
+        } else {
+            RiskLevel::Safe
         }
     }
-    /// Tool-wide "Always" grant (like write_file): approving once covers all memory writes.
-    fn always_grant_scope(&self, _args: &str) -> String {
-        "memory".to_string()
+    /// One tier at a time, and writing apart from deleting. Shown to the person
+    /// beside "always allow".
+    fn always_grant_scope(&self, args: &str) -> String {
+        let Ok(a) = serde_json::from_str::<Args>(args) else {
+            return args.to_string();
+        };
+        let scope = a.scope.as_deref().unwrap_or("project");
+        match a.action.as_str() {
+            "forget" => format!("forget in {scope} memory"),
+            _ => format!("{scope} memory"),
+        }
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let a: Args = match serde_json::from_str(args) {
@@ -224,6 +339,7 @@ impl Tool for MemoryTool {
                 let patch = MemoryPatch { content: None, ..patch };
                 match self.store(scope, &ctx.working_dir).remember(content, &patch) {
                     Ok((entry, true)) => ok(format!("remembered ({scope}): {}\nID: {}", entry.content, entry.metadata.id)),
+                    Ok((entry, false)) if entry.expired_at(now) => ok(format!("memory entry already exists but is expired ({scope}), not injected: {}\nID: {}\nexpires_at: {}\nThe expiry was not renewed automatically; renew explicitly with action=update, id={}, ttl_days=<days>, or remove the expiry with action=update, id={}, clear_expiry=true.", entry.content, entry.metadata.id, entry.metadata.expires_at.as_deref().unwrap_or("unknown"), entry.metadata.id, entry.metadata.id)),
                     Ok((entry, false)) => ok(format!("already remembered ({scope}), skipped: {}\nID: {}", entry.content, entry.metadata.id)),
                     Err(e) => err(format!("memory: failed to write: {e}")),
                 }
@@ -246,27 +362,50 @@ impl Tool for MemoryTool {
             "forget" => {
                 let Some(keyword) = a.keyword.as_deref().filter(|s| !s.trim().is_empty()) else { return err("memory: action=forget requires a non-empty `keyword`. Use deprecate with an ID for an exact, reversible operation."); };
                 if a.id.is_some() { return err("memory: do not mix keyword deletion and exact ID mutation; use deprecate."); }
-                let stores = if a.scope.is_some() { vec![self.store(scope, &ctx.working_dir)] } else { vec![self.store("project", &ctx.working_dir), self.store("local", &ctx.working_dir), self.global()] };
-                let mut count = 0;
-                for store in stores {
-                    match store.remove_matching(keyword) {
-                        Ok(entries) => count += entries.len(),
-                        Err(e) => return err(format!("memory: deletion failed after {count} entries were removed: {}: {e}", store.path().display())),
+                match self.forget(keyword, a.scope.as_deref(), &ctx.working_dir) {
+                    Ok(done) => {
+                        let mut out = if done.removed.is_empty() {
+                            format!("no memory entries matched '{keyword}'.")
+                        } else {
+                            format!("forgot {} entries:{}", done.removed.len(), done.list())
+                        };
+                        if done.kept_global > 0 {
+                            out.push_str(&format!("\n{} matching entries in global memory were kept; name scope=global to delete there.", done.kept_global));
+                        }
+                        ok(out)
                     }
+                    Err(e) => err(format!("memory: deletion failed after {} entries were removed: {}: {}{}", e.done.removed.len(), e.path.display(), e.error, e.done.list())),
                 }
-                ok(if count == 0 { format!("no memory entries matched '{keyword}'.") } else { format!("forgot {count} entries.") })
             }
             "list" => {
                 let stores = if a.scope.is_some() { vec![(scope, self.store(scope, &ctx.working_dir))] } else { vec![("Global", self.global()), ("Project", self.store("project", &ctx.working_dir)), ("Local", self.store("local", &ctx.working_dir))] };
                 let mut out = String::new();
+                let (mut notes, mut failed) = (String::new(), false);
                 for (name, store) in stores {
-                    let entries = match store.entries() { Ok(entries) => entries, Err(e) => return err(format!("memory: {}: {e}", store.path().display())) };
-                    let entries: Vec<_> = entries.into_iter().filter(|entry| entry.matches(a.topic.as_deref(), a.status) && entry.matches_expiry(now, a.expired, a.expiring_within_days)).collect();
+                    // One tier that cannot be read does not hide the others.
+                    let document = match store.document() {
+                        Ok(document) => document,
+                        Err(e) => {
+                            notes.push_str(&format!("memory: {}: {e}\n", store.path().display()));
+                            failed = true;
+                            continue;
+                        }
+                    };
+                    if !document.damaged.is_empty() {
+                        notes.push_str(&format!("memory: {}: unreadable lines, not used: {:?}\n", store.path().display(), document.damaged));
+                    }
+                    let entries: Vec<_> = document.entries().into_iter().filter(|entry| entry.matches(a.topic.as_deref(), a.status) && entry.matches_expiry(now, a.expired, a.expiring_within_days)).collect();
                     if entries.is_empty() { continue; }
                     out.push_str(&format!("## {}\n\n[{name}]\n", store.path().display()));
                     for entry in entries { out.push_str(&entry.describe()); out.push('\n'); }
                 }
-                ok(if out.is_empty() { "(memory is empty or no entries match)".into() } else { out })
+                if out.is_empty() {
+                    if failed {
+                        return err(notes);
+                    }
+                    out.push_str("(memory is empty or no entries match)\n");
+                }
+                ok(out + &notes)
             }
             other => err(format!("memory: unknown action '{other}'. Use remember | forget | list | update | pin | deprecate.")),
         }
@@ -432,10 +571,10 @@ mod tests {
         assert!(tmp.project().load().is_empty());
     }
 
+    /// Global memory serves every project, so a deletion meant for this one must
+    /// not take from it; what is there is said, since that may be what was meant.
     #[tokio::test]
-    async fn forget_without_scope_reaches_global_store() {
-        // A global entry must be forgettable via a bare `forget` (no scope) — parity
-        // with the `/forget` command, which scans both stores.
+    async fn forget_without_scope_leaves_global_memory_and_says_what_is_gone() {
         let tmp = Fixture::new();
         tmp.tool()
             .execute(
@@ -449,15 +588,92 @@ mod tests {
                 &ctx(tmp.path()),
             )
             .await;
-        let r = tmp
-            .tool()
-            .execute(r#"{"action":"forget","keyword":"q7x"}"#, &ctx(tmp.path()))
-            .await;
+        tmp.local().append("locq7x3 marker").unwrap();
+        let forget = |args: &'static str| {
+            let tool = tmp.tool();
+            let ctx = ctx(tmp.path());
+            async move { tool.execute(args, &ctx).await }
+        };
+        let r = forget(r#"{"action":"forget","keyword":"q7x"}"#).await;
         assert!(!r.is_error);
         assert!(tmp.project().find_matching("q7x").is_empty());
+        assert!(tmp.local().find_matching("q7x").is_empty());
+        assert_eq!(tmp.global().load(), ["globq7x2 marker"]);
+        assert_eq!(
+            r.content,
+            "forgot 2 entries:\n- [project] projq7x1 marker\n- [local] locq7x3 marker\n\
+             1 matching entries in global memory were kept; name scope=global to delete there."
+        );
+        let r = forget(r#"{"action":"forget","keyword":"q7x"}"#).await;
+        assert!(r.content.starts_with("no memory entries matched 'q7x'."));
+        assert!(r.content.contains("1 matching entries in global memory"));
+        let r = forget(r#"{"action":"forget","keyword":"q7x","scope":"global"}"#).await;
+        assert_eq!(r.content, "forgot 1 entries:\n- [global] globq7x2 marker");
+        assert!(tmp.global().load().is_empty());
+    }
+
+    #[test]
+    fn a_person_is_told_what_forget_deleted_in_their_language() {
+        let _locale = atomcode_i18n::test_lock();
+        atomcode_i18n::set_locale(atomcode_i18n::Locale::ZhCn);
+        let tmp = Fixture::new();
+        tmp.project().append("旧的测试命令").unwrap();
+        tmp.global().append("先写测试").unwrap();
+        let forget = |keyword| tmp.tool().forget(keyword, None, tmp.path()).unwrap();
+        let first = forget("测试").describe("测试");
+        let nothing = forget("没有的").describe("没有的");
+        atomcode_i18n::set_locale(atomcode_i18n::Locale::En);
+        assert_eq!(
+            first,
+            "已删除 1 条记忆：\n- [project] 旧的测试命令\n\
+             全局记忆里还有 1 条匹配，没有删除。要删除请用 /forget --global。"
+        );
+        assert_eq!(nothing, "没有匹配“没有的”的记忆。");
+    }
+
+    #[tokio::test]
+    async fn a_deletion_that_stops_halfway_names_what_is_already_gone() {
+        let tmp = Fixture::new();
+        tmp.project().append("GONE marker").unwrap();
+        let local = tmp.local().path().to_path_buf();
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, [0xff, 0xfe]).unwrap();
+        let r = tmp
+            .tool()
+            .execute(
+                r#"{"action":"forget","keyword":"marker"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(r.is_error);
+        assert!(r.content.contains("after 1 entries"), "{}", r.content);
+        assert!(r.content.contains("[project] GONE marker"), "{}", r.content);
+        assert_eq!(std::fs::read(&local).unwrap(), [0xff, 0xfe]);
+    }
+
+    #[tokio::test]
+    async fn a_tier_that_cannot_be_read_does_not_hide_the_others() {
+        let tmp = Fixture::new();
+        tmp.global().append("STILL LISTED").unwrap();
+        std::fs::create_dir_all(tmp.project().path().parent().unwrap()).unwrap();
+        std::fs::write(tmp.project().path(), [0xff]).unwrap();
+        let list = || async {
+            tmp.tool()
+                .execute(r#"{"action":"list"}"#, &ctx(tmp.path()))
+                .await
+        };
+        let r = list().await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("STILL LISTED"));
+        assert!(r
+            .content
+            .contains(&tmp.project().path().display().to_string()));
+        std::fs::write(tmp.project().path(), "- x <!-- atomcode-memory:v1 {} -->\n").unwrap();
+        let r = list().await;
         assert!(
-            tmp.global().find_matching("globq7x2").is_empty(),
-            "global entry must be forgotten"
+            r.content.contains("unreadable lines, not used: [1]"),
+            "{}",
+            r.content
         );
     }
 
@@ -501,7 +717,7 @@ mod tests {
         );
 
         tool.execute(
-            r#"{"action":"forget","keyword":"hostg4k1"}"#,
+            r#"{"action":"forget","keyword":"hostg4k1","scope":"global"}"#,
             &ctx(project.path()),
         )
         .await;
@@ -578,14 +794,60 @@ mod tests {
     }
 
     #[test]
-    fn risk_is_safe_by_default_and_risky_under_approval_env() {
+    fn global_writes_and_deletions_ask_and_the_env_asks_about_the_rest() {
         let tmp = Fixture::new();
-        // 默认 Safe
         std::env::remove_var("ATOMCODE_MEMORY_APPROVAL");
-        assert!(matches!(
-            tmp.tool().risk(r#"{"action":"remember","content":"x"}"#),
-            RiskLevel::Safe
-        ));
+        for (args, asks, grant) in [
+            (
+                r#"{"action":"remember","content":"x"}"#,
+                false,
+                "project memory",
+            ),
+            (
+                r#"{"action":"remember","content":"x","scope":"local"}"#,
+                false,
+                "local memory",
+            ),
+            (r#"{"action":"pin","id":"m-1"}"#, false, "project memory"),
+            (
+                r#"{"action":"list","scope":"global"}"#,
+                false,
+                "global memory",
+            ),
+            (
+                r#"{"action":"remember","content":"x","scope":"global"}"#,
+                true,
+                "global memory",
+            ),
+            (
+                r#"{"action":"update","id":"m-1","content":"x","scope":"global"}"#,
+                true,
+                "global memory",
+            ),
+            (
+                r#"{"action":"deprecate","id":"m-1","scope":"global"}"#,
+                true,
+                "global memory",
+            ),
+            (
+                r#"{"action":"forget","keyword":"x"}"#,
+                true,
+                "forget in project memory",
+            ),
+            (
+                r#"{"action":"forget","keyword":"x","scope":"global"}"#,
+                true,
+                "forget in global memory",
+            ),
+        ] {
+            assert_eq!(tmp.tool().risk(args) == RiskLevel::Risky, asks, "{args}");
+            assert_eq!(tmp.tool().always_grant_scope(args), grant, "{args}");
+            assert_eq!(memory_writes(args), !args.contains("list"), "{args}");
+        }
+        // `execute` refuses it, so there is nothing to ask a person about.
+        let unusable = r#"{"action":"remember","scope":"global","contents":"x"}"#;
+        assert_eq!(tmp.tool().risk(unusable), RiskLevel::Safe);
+        assert!(!memory_writes(unusable));
         // 开审批 → remember Risky, list 仍 Safe
         std::env::set_var("ATOMCODE_MEMORY_APPROVAL", "1");
         assert!(matches!(
@@ -732,5 +994,253 @@ mod tests {
         assert!(!result.is_error, "{}", result.content);
         assert_eq!(tmp.project().load(), ["SHARED_KEY project"]);
         assert!(tmp.global().entries().unwrap().is_empty());
+    }
+
+    fn prompt(tmp: &Fixture) -> String {
+        crate::memory::context::MemoryContext::load(
+            &tmp.global(),
+            &tmp.project(),
+            &tmp.local(),
+            "project",
+            &tmp.path().join("missing-index"),
+        )
+        .prompt
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn expired_same_content_remember_reports_expiry_without_renewing() {
+        let tmp = Fixture::new();
+        let (original, _) = tmp
+            .project()
+            .remember(
+                "KEEP-404",
+                &MemoryPatch {
+                    expires_at: Some(Some("2020-01-01T00:00:00Z".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let before = tmp.project().full_text().unwrap();
+        assert!(!prompt(&tmp).contains("KEEP-404"));
+        let result = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"KEEP-404"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("expired"), "{}", result.content);
+        assert!(
+            result.content.contains("not injected"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains(&original.metadata.id),
+            "{}",
+            result.content
+        );
+        assert!(result.content.contains("ttl_days"), "{}", result.content);
+        assert!(
+            result.content.contains("clear_expiry"),
+            "{}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("already remembered"),
+            "{}",
+            result.content
+        );
+        assert_eq!(tmp.project().full_text().unwrap(), before);
+        let stored = tmp.project().entries().unwrap().remove(0);
+        assert_eq!(stored.metadata.id, original.metadata.id);
+        assert_eq!(stored.metadata.status, MemoryStatus::Active);
+        assert_eq!(stored.metadata.expires_at, original.metadata.expires_at);
+        assert!(!prompt(&tmp).contains("KEEP-404"));
+
+        let renew = serde_json::json!({
+            "action": "update",
+            "id": original.metadata.id,
+            "ttl_days": 30
+        });
+        let updated = tmp
+            .tool()
+            .execute(&renew.to_string(), &ctx(tmp.path()))
+            .await;
+        assert!(!updated.is_error, "{}", updated.content);
+        let stored = tmp.project().entries().unwrap().remove(0);
+        assert_eq!(stored.metadata.id, original.metadata.id);
+        assert_ne!(stored.metadata.expires_at, original.metadata.expires_at);
+        assert!(prompt(&tmp).contains("KEEP-404"));
+        let duplicate = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"KEEP-404"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(
+            duplicate.content.contains("already remembered"),
+            "{}",
+            duplicate.content
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn active_duplicate_deprecated_replacement_and_scope_isolation() {
+        let tmp = Fixture::new();
+        let (active, _) = tmp
+            .project()
+            .remember("LIVE-FACT", &MemoryPatch::default())
+            .unwrap();
+        let duplicate = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"LIVE-FACT"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(!duplicate.is_error, "{}", duplicate.content);
+        assert!(
+            duplicate.content.contains("already remembered"),
+            "{}",
+            duplicate.content
+        );
+        assert!(duplicate.content.contains(&active.metadata.id));
+
+        let (deprecated, _) = tmp
+            .project()
+            .remember(
+                "OLD-FACT",
+                &MemoryPatch {
+                    status: Some(MemoryStatus::Deprecated),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let added = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"OLD-FACT"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(!added.is_error, "{}", added.content);
+        assert!(
+            added.content.contains("remembered (project)"),
+            "{}",
+            added.content
+        );
+        let entries = tmp.project().entries().unwrap();
+        let old = entries
+            .iter()
+            .find(|entry| entry.metadata.id == deprecated.metadata.id)
+            .unwrap();
+        assert_eq!(old.metadata.status, MemoryStatus::Deprecated);
+        let live: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry.content == "OLD-FACT" && entry.metadata.status == MemoryStatus::Active
+            })
+            .collect();
+        assert_eq!(live.len(), 1);
+
+        let (expired_global, _) = tmp
+            .global()
+            .remember(
+                "SCOPE-FACT",
+                &MemoryPatch {
+                    expires_at: Some(Some("2020-01-01T00:00:00Z".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let global_expired = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"global","content":"SCOPE-FACT"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(
+            global_expired.content.contains("expired"),
+            "{}",
+            global_expired.content
+        );
+        let project_added = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"SCOPE-FACT"}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(!project_added.is_error, "{}", project_added.content);
+        assert!(
+            project_added.content.contains("remembered (project)"),
+            "{}",
+            project_added.content
+        );
+        let global_entries = tmp.global().entries().unwrap();
+        assert_eq!(global_entries.len(), 1);
+        assert_eq!(global_entries[0].metadata.id, expired_global.metadata.id);
+        assert_eq!(
+            global_entries[0].metadata.expires_at,
+            expired_global.metadata.expires_at
+        );
+        assert!(tmp
+            .project()
+            .entries()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.content == "SCOPE-FACT"
+                && entry.metadata.status == MemoryStatus::Active));
+        assert!(prompt(&tmp).contains("SCOPE-FACT"));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn expired_hit_keeps_metadata_conflicts_and_explicit_clear_expiry_injects() {
+        let tmp = Fixture::new();
+        let (original, _) = tmp
+            .project()
+            .remember(
+                "CONFLICT-FACT",
+                &MemoryPatch {
+                    expires_at: Some(Some("2020-01-01T00:00:00Z".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let before = tmp.project().full_text().unwrap();
+        let conflict = tmp
+            .tool()
+            .execute(
+                r#"{"action":"remember","scope":"project","content":"CONFLICT-FACT","ttl_days":7}"#,
+                &ctx(tmp.path()),
+            )
+            .await;
+        assert!(conflict.is_error, "{}", conflict.content);
+        assert!(
+            conflict.content.contains("use update"),
+            "{}",
+            conflict.content
+        );
+        assert_eq!(tmp.project().full_text().unwrap(), before);
+        assert!(!prompt(&tmp).contains("CONFLICT-FACT"));
+
+        let clear = serde_json::json!({
+            "action": "update",
+            "id": original.metadata.id,
+            "clear_expiry": true
+        });
+        let cleared = tmp
+            .tool()
+            .execute(&clear.to_string(), &ctx(tmp.path()))
+            .await;
+        assert!(!cleared.is_error, "{}", cleared.content);
+        let stored = tmp.project().entries().unwrap().remove(0);
+        assert_eq!(stored.metadata.id, original.metadata.id);
+        assert!(stored.metadata.expires_at.is_none());
+        assert!(prompt(&tmp).contains("CONFLICT-FACT"));
     }
 }

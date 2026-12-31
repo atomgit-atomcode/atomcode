@@ -27,7 +27,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use atomcode_harness::seams::{UiSvc, UserInterface};
 use atomcode_plexus::{Context, Plugin};
-use atomcode_tui::command::{Command, CommandSet, Outcome};
+use atomcode_tui::command::{Category, Command, CommandSet, Outcome};
 use atomcode_tui::model_setup::{LoginAttempt, ModelSetup};
 use atomcode_tui::plugin::{AgentClientSvc, CommandsSvc, ModelSetupSvc, Repaint, RepaintSvc};
 use serde_json::Value;
@@ -129,7 +129,7 @@ impl CommandSet for LoginCommands {
         "cmd-tui-login"
     }
     fn commands(&self) -> Vec<Command> {
-        vec![Command::said(COMMAND, tr(SMsg::CmdAboutTuiLogin))]
+        vec![Command::said(COMMAND, tr(SMsg::CmdAboutTuiLogin)).with_category(Category::Config)]
     }
     /// Takes the screen's shipped `/login` over rather than colliding with it:
     /// that one only re-read configuration, so a person who had just logged out
@@ -357,7 +357,7 @@ impl World {
                     .await
                 {
                     Err(error) => screen.say(&tr(SMsg::ConfigWrittenReloadFailedCli {
-                        error: &format!("{error:?}"),
+                        error: &crate::tui_tools::said(error),
                     })),
                     Ok(atomcode_host_api::HostReply::DoneWithNote { note }) => screen.say(&note),
                     Ok(_) => {

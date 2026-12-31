@@ -12,6 +12,10 @@ import assert from "node:assert/strict";
 import { createServer } from "node:net";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+// Check local listening support before creating a repository fixture.
+const portServer = createServer();
+await new Promise((r) => portServer.listen(0, "127.0.0.1", r));
+const port = portServer.address().port;
 const temp = await mkdtemp(resolve(tmpdir(), "atomcode-git-panel-"));
 const root = resolve(temp, "project");
 const home = resolve(temp, "home");
@@ -65,9 +69,6 @@ const untrackedPath = "logs/fresh.txt";
 await writeFile(resolve(root, untrackedPath), "untracked content\n");
 await rm(resolve(root, "gone.txt"));
 
-const portServer = createServer();
-await new Promise((r) => portServer.listen(0, "127.0.0.1", r));
-const port = portServer.address().port;
 await new Promise((r) => portServer.close(r));
 const base = "http://127.0.0.1:" + port;
 const token = "git-panel-isolated-test-token-123456789";
@@ -128,6 +129,55 @@ try {
   const created = await api("/sessions", { working_dir: root, title: "Git panel" });
   assert.equal(created.status, 201, await created.clone().text());
   const session = await created.json();
+
+  // SourceControl uses /git/* rather than the Workbench endpoints below.
+  // A second tab replaces the daemon project while the first panel is open.
+  const readPanel = async (id) => {
+    const response = await api('/git/status' + (id ? '?session_id=' + encodeURIComponent(id) : ''));
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  };
+  const panelA = await readPanel();
+  assert.equal(panelA.root, git(['rev-parse', '--show-toplevel']).trim());
+  const other = resolve(temp, 'other');
+  await mkdir(other);
+  git(['-C', other, 'init']);
+  git(['-C', other, 'config', 'user.name', 'Other']);
+  git(['-C', other, 'config', 'user.email', 'other@example.invalid']);
+  await writeFile(resolve(other, 'added.txt'), 'belongs to the other project');
+  git(['-C', other, 'add', '--', 'added.txt']);
+  const second = await api('/sessions', { working_dir: other, title: 'Second project' });
+  assert.equal(second.status, 201, await second.clone().text());
+  const panelB = await readPanel();
+  assert.notEqual(panelB.root, panelA.root);
+  assert.equal((await readPanel(session.id)).root, panelA.root);
+  const stale = { expected_root: panelA.root };
+  for (const [endpoint, body] of [
+    ['commit', { ...stale, message: 'never in the other project' }],
+    ['push', stale],
+    ['pull', stale],
+    ['stage', { ...stale, paths: ['added.txt'] }],
+    ['unstage', { ...stale, paths: ['added.txt'] }],
+    ['commit', { session_id: session.id, expected_root: panelB.root, message: 'wrong session' }],
+  ]) {
+    const rejected = await api('/git/' + endpoint, body);
+    assert.equal(rejected.status, 409, endpoint);
+    assert.equal((await rejected.json()).code, 'git_target_changed');
+  }
+  const target = { ...stale, session_id: session.id };
+  const query = { path: 'tracked.txt', kind: 'worktree', ...stale };
+  assert.equal((await api('/git/diff?' + new URLSearchParams(query))).status, 409);
+  const shown = await api('/git/diff?' + new URLSearchParams({ ...query, ...target }));
+  assert.equal(shown.status, 200, await shown.clone().text());
+  assert.match((await shown.json()).patch, /\+two changed/);
+  for (const endpoint of ['stage', 'unstage']) {
+    const applied = await api('/git/' + endpoint, { ...target, paths: ['tracked.txt'] });
+    assert.equal(applied.status, 200, await applied.clone().text());
+    const change = (await readPanel(session.id)).changes.find(item => item.path === 'tracked.txt');
+    assert.equal(change.staged, endpoint === 'stage');
+  }
+  assert.deepEqual(await readPanel(), panelB, 'the second repository was untouched');
+  assert.equal((await api('/sessions', { working_dir: root, title: 'Return to the first project' })).status, 201);
 
   // Guard rails straight through HTTP: nothing may escape the workspace, no
   // option-shaped branch name, no empty commit.
@@ -192,7 +242,7 @@ try {
   await file.click();
   await panel.locator(".workbench-preview").waitFor();
   assert.equal(await hint.count(), 0);
-  assert.ok((await fileTree.boundingBox()).height < 250);
+  assert.equal(await fileTree.isVisible(), false, 'an open file has the panel to itself');
   await panel.getByRole("button", { name: "Close tracked.txt", exact: true }).click();
   await expectListFirst(".workbench-tree");
 
@@ -214,7 +264,8 @@ try {
   await rowIn(changesSection, "tracked.txt").locator(".git-row-main").click();
   await panel.locator(".workbench-git-diff .workbench-diff").waitFor();
   assert.equal(await hint.count(), 0);
-  assert.ok((await panel.locator(".workbench-git-list").boundingBox()).height < 250);
+  // Stacked, the diff keeps the larger share.
+  assert.ok((await panel.locator(".workbench-git-list").boundingBox()).height < (await panel.locator(".workbench-git-diff").boundingBox()).height);
   await page.setViewportSize({ width: 1440, height: 1000 });
 
   const logsHeader = changesSection.locator("summary.git-group-head").filter({ hasText: "logs/" });

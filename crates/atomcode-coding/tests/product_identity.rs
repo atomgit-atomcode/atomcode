@@ -161,6 +161,7 @@ impl Env {
             prepare: PrepareOptions {
                 session,
                 tools: true,
+                read_only: false,
                 skill_dirs: Some(Vec::new()),
                 plugin_skill_dirs: Vec::new(),
                 mcp: false,
@@ -174,8 +175,10 @@ impl Env {
                 review: false,
                 subagents: SubagentPolicy::Disabled,
                 request_user_input: true,
+                grants: None,
                 rate_limit_source: None,
                 front_end: None,
+                restrict_undecided_projects: false,
                 review_delegate: None,
                 host_plugins,
                 prompt_overrides: Default::default(),

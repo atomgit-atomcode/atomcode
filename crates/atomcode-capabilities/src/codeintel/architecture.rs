@@ -996,7 +996,7 @@ mod tests {
         let root = fixture();
         fs::write(
             root.path().join("crates/runtime/src/session.rs"),
-            "pub fn runtime_session() { loop_step(); }\n",
+            "use kernel::loop_step;\npub fn runtime_session() { loop_step(); }\n",
         )
         .unwrap();
         let index = CodeIndex::new(&crate::product_dirs::test_dirs());

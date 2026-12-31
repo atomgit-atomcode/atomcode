@@ -6,6 +6,7 @@
 //!
 //! [`SessionContextHook`]: crate::session::SessionContextHook
 
+use atomcode_i18n::product::{t, Msg};
 use std::path::{Path, PathBuf};
 
 /// Per-tier size cap (v1 parity): a runaway instructions file can't blow the prompt.
@@ -53,32 +54,17 @@ impl LoadedInstructions {
         &self.text
     }
 
+    /// What a person has to put right. An empty file, or one another file takes
+    /// precedence over, is a normal state and is shown in /status.
     pub fn warnings(&self) -> Vec<String> {
-        let project = self.sources.iter().find(|s| {
-            s.scope == "PROJECT"
-                && s.state != InstructionState::Shadowed
-                && s.state != InstructionState::Missing
-        });
         self.sources
             .iter()
-            .filter_map(|source| {
-                let reason = match source.state {
-                    InstructionState::Empty => {
-                        "selected instruction file is empty; no instructions loaded".to_string()
-                    }
-                    InstructionState::Unreadable => {
-                        "selected instruction file cannot be read as UTF-8; no instructions loaded"
-                            .to_string()
-                    }
-                    InstructionState::Shadowed => {
-                        format!("not loaded: shadowed by {}", project?.path.display())
-                    }
-                    _ => return None,
-                };
-                Some(format!(
-                    "[instructions] {}: {reason}",
-                    source.path.display()
-                ))
+            .filter(|source| source.state == InstructionState::Unreadable)
+            .map(|source| {
+                t(Msg::InstructionsUnreadable {
+                    path: &source.path.display().to_string(),
+                })
+                .into_owned()
             })
             .collect()
     }
@@ -212,22 +198,35 @@ mod tests {
     }
 
     #[test]
-    fn large_sources_keep_only_the_existing_shadow_warning() {
+    fn large_shadowed_sources_are_silent() {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().join("missing");
         fs::write(d.path().join(".atomcode.md"), "x".repeat(32 * 1024)).unwrap();
         fs::write(d.path().join("AGENTS.md"), "y".repeat(32 * 1024)).unwrap();
         let loaded = load_instructions(&home, d.path());
-        assert_eq!(
-            loaded.warnings().len(),
-            1,
-            "only the existing shadow warning"
-        );
-        assert!(!loaded.warnings()[0].contains("Large loaded"));
+        assert!(loaded.warnings().is_empty());
         fs::write(d.path().join(".atomcode.user.md"), "z").unwrap();
         let loaded = load_instructions(&home, d.path());
-        assert_eq!(loaded.warnings().len(), 1);
+        assert!(loaded.warnings().is_empty());
         assert!(!loaded.text().contains("yyyy"));
+    }
+
+    #[test]
+    fn claude_redirect_and_independent_rules_are_status_only_when_agents_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        fs::write(project.join("AGENTS.md"), "active rules").unwrap();
+        for body in ["@AGENTS.md\n", "other rules"] {
+            fs::write(project.join("CLAUDE.md"), body).unwrap();
+            let loaded = load_instructions(&project.join("nohome"), project);
+            assert!(loaded.warnings().is_empty());
+            assert!(loaded.text().contains("active rules"));
+            assert!(!loaded.text().contains(body.trim()));
+            assert!(loaded
+                .sources_on_disk()
+                .iter()
+                .any(|s| s.path.ends_with("CLAUDE.md") && s.state == InstructionState::Shadowed));
+        }
     }
 
     #[test]
@@ -261,9 +260,15 @@ mod tests {
                     .state,
                 InstructionState::Shadowed
             );
-            let warnings = loaded.warnings().join("\n");
-            assert!(warnings.contains(".atomcode.md") && warnings.contains("AGENTS.md"));
-            assert!(!warnings.contains("must not be injected"));
+            let warnings = loaded.warnings();
+            if state == InstructionState::Empty {
+                assert!(warnings.is_empty(), "{warnings:?}");
+                continue;
+            }
+            assert_eq!(warnings.len(), 1);
+            let warning = &warnings[0];
+            assert!(warning.contains(".atomcode.md") && !warning.contains("AGENTS.md"));
+            assert!(!warning.contains("must not be injected"));
         }
     }
 

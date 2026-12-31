@@ -24,7 +24,43 @@ pub struct ScopeSelection {
     pub path: PathBuf,
     pub entries: Vec<EntrySelection>,
     pub limited: bool,
+    /// Why nothing of this file is used.
     pub error: Option<String>,
+    /// One-based numbers of the lines that are not used because they cannot be
+    /// read; the rest of the file is.
+    pub damaged: Vec<usize>,
+}
+impl ScopeSelection {
+    /// What a person has to put right for this file to be used in full.
+    pub fn problem(&self) -> Option<String> {
+        let path = self.path.display().to_string();
+        if let Some(error) = &self.error {
+            return Some(t(Msg::MemoryUnreadable { path: &path, error }).into_owned());
+        }
+        (!self.damaged.is_empty()).then(|| {
+            t(Msg::MemoryLinesUnreadable {
+                path: &path,
+                lines: &self.damaged_lines(),
+            })
+            .into_owned()
+        })
+    }
+
+    fn damaged_lines(&self) -> String {
+        const NAMED: usize = 5;
+        let named: Vec<_> = self
+            .damaged
+            .iter()
+            .take(NAMED)
+            .map(usize::to_string)
+            .collect();
+        let more = if self.damaged.len() > NAMED {
+            " …"
+        } else {
+            ""
+        };
+        format!("{}{more}", named.join(", "))
+    }
 }
 #[derive(Debug)]
 pub struct KnowledgeIndex {
@@ -111,26 +147,43 @@ fn read_source(path: &Path, tail: bool) -> Source {
 }
 
 /// Scan oversized files without retaining their full contents. This prevents
-/// an old pinned fact from disappearing merely because it precedes the tail.
-fn older_pinned(
+/// an old pinned fact from disappearing merely because it precedes the tail,
+/// and numbers the unreadable lines, which the tail alone cannot.
+fn scan_whole(
     path: &Path,
     now: chrono::DateTime<chrono::Utc>,
-) -> std::io::Result<Vec<MemoryEntry>> {
+) -> std::io::Result<(Vec<MemoryEntry>, Vec<usize>)> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut kept = std::collections::VecDeque::new();
+    let mut damaged = Vec::new();
     let mut bytes = 0usize;
-    loop {
-        let mut line = String::new();
-        let read = reader.by_ref().take(FILE_BYTES + 1).read_line(&mut line)?;
+    for number in 1.. {
+        let mut line = Vec::new();
+        let read = reader
+            .by_ref()
+            .take(FILE_BYTES + 1)
+            .read_until(b'\n', &mut line)?;
         if read == 0 {
             break;
         }
         if read as u64 > FILE_BYTES {
-            return Err(super::entry::invalid(
-                "memory line exceeds 64 KiB; split it before enabling metadata selection",
-            ));
+            if !line.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+            }
+            let line = line.trim_ascii_start();
+            if line.starts_with(b"- ") || line.starts_with(b"> - ") {
+                damaged.push(number);
+            }
+            continue;
         }
-        if let Some(entry) = parse_line(&line)? {
+        let Some(entry) = std::str::from_utf8(&line)
+            .ok()
+            .and_then(|line| parse_line(line).ok())
+        else {
+            damaged.push(number);
+            continue;
+        };
+        if let Some(entry) = entry {
             if entry.metadata.pinned && entry.eligible_at(now) {
                 bytes += read;
                 kept.push_back((entry, read));
@@ -142,7 +195,7 @@ fn older_pinned(
             }
         }
     }
-    Ok(kept.into_iter().map(|(entry, _)| entry).collect())
+    Ok((kept.into_iter().map(|(entry, _)| entry).collect(), damaged))
 }
 fn select(
     scopes: &mut [ScopeSelection],
@@ -320,6 +373,15 @@ fn select_index(path: &Path, source: Source, budget: &mut usize) -> KnowledgeInd
     knowledge
 }
 
+/// Files that could not be read, and lines that could not in the others.
+fn read_failures(scopes: &[ScopeSelection], knowledge: &KnowledgeIndex) -> usize {
+    scopes
+        .iter()
+        .map(|s| usize::from(s.error.is_some()) + s.damaged.len())
+        .sum::<usize>()
+        + usize::from(knowledge.error.is_some())
+}
+
 impl MemoryContext {
     /// `index` is an optional file, not a directory to recursively inject.
     /// Links inside it are plain text, read only through existing file tools.
@@ -335,40 +397,39 @@ impl MemoryContext {
             .into_iter()
             .map(|(scope, store)| {
                 let source = read_source(store.path(), true);
-                let parsed =
-                    super::document::Document::parse(&source.text).map(|doc| doc.entries());
-                let parsed = parsed.and_then(|mut entries| {
-                    if source.limited && source.error.is_none() {
-                        let ids: std::collections::HashSet<_> = entries
-                            .iter()
-                            .map(|e: &MemoryEntry| e.metadata.id.clone())
-                            .collect();
-                        let mut older = older_pinned(store.path(), now)?;
-                        older.retain(|e| !ids.contains(&e.metadata.id));
-                        older.append(&mut entries);
-                        entries = older;
+                let document = super::document::Document::parse(&source.text);
+                let mut entries = document.entries();
+                let mut damaged = document.damaged;
+                let mut error = source.error;
+                if source.limited && error.is_none() {
+                    match scan_whole(store.path(), now) {
+                        Ok((mut older, lines)) => {
+                            let ids: std::collections::HashSet<_> =
+                                entries.iter().map(|e| e.metadata.id.clone()).collect();
+                            older.retain(|e| !ids.contains(&e.metadata.id));
+                            older.append(&mut entries);
+                            entries = older;
+                            damaged = lines;
+                        }
+                        Err(e) => {
+                            entries.clear();
+                            error = Some(e.to_string());
+                        }
                     }
-                    Ok(entries)
-                });
-                let (entries, error) = match parsed {
-                    Ok(entries) => (
-                        entries
-                            .into_iter()
-                            .map(|entry| EntrySelection {
-                                entry,
-                                injected: None,
-                            })
-                            .collect(),
-                        source.error,
-                    ),
-                    Err(e) => (Vec::new(), Some(e.to_string())),
-                };
+                }
                 ScopeSelection {
                     scope,
                     path: store.path().into(),
                     limited: source.limited,
                     error,
-                    entries,
+                    damaged,
+                    entries: entries
+                        .into_iter()
+                        .map(|entry| EntrySelection {
+                            entry,
+                            injected: None,
+                        })
+                        .collect(),
                 }
             })
             .collect();
@@ -391,8 +452,7 @@ impl MemoryContext {
                     .is_some_and(|text| text != &e.entry.content)
             })
             .count();
-        let failures = scopes.iter().filter(|s| s.error.is_some()).count()
-            + usize::from(knowledge.error.is_some());
+        let failures = read_failures(&scopes, &knowledge);
         let limited = scopes.iter().any(|s| s.limited) || knowledge.limited;
         let warning = (omitted > 0 || truncated > 0 || failures > 0 || limited).then(|| format!(
             "{WARNING_PREFIX}{omitted} entries omitted to fit the budget; {truncated} entries shortened; {failures} read errors; partial source/index: {limited}. Run /memory to review."
@@ -470,8 +530,7 @@ impl MemoryContext {
                     .iter()
                     .filter(|e| e.injected.as_ref().is_some_and(|v| v != &e.entry.content))
                     .count(),
-                failures: self.scopes.iter().filter(|s| s.error.is_some()).count()
-                    + usize::from(self.knowledge.error.is_some()),
+                failures: read_failures(&self.scopes, &self.knowledge),
                 partial: self.scopes.iter().any(|s| s.limited) || self.knowledge.limited,
             });
             out.push_str(&format!("\n**{warning}**\n"));
@@ -508,6 +567,11 @@ impl MemoryContext {
             }
             if let Some(error) = &scope.error {
                 out.push_str(&t(Msg::MemoryReadFailed { error }));
+            }
+            if !scope.damaged.is_empty() {
+                out.push_str(&t(Msg::MemoryLinesSkipped {
+                    lines: &scope.damaged_lines(),
+                }));
             }
             for (n, entry) in scope.entries.iter().enumerate().filter(|(_, entry)| {
                 entry.entry.matches(topic, status)

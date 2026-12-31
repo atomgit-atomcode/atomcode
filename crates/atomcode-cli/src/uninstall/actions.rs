@@ -139,18 +139,25 @@ pub fn kill_process(pid: u32) -> std::io::Result<()> {
             return Ok(());
         }
     }
-    Err(std::io::Error::other(format!("could not kill pid {pid}")))
+    Err(std::io::Error::other(
+        t(Msg::CliNotKillPid {
+            pid: &pid.to_string(),
+        })
+        .into_owned(),
+    ))
 }
 
 // ── Filesystem mutators ──────────────────────────────────────────────────────
 
+use atomcode_config::i18n::{t, Msg};
 use std::io;
 use std::path::Path;
 
 /// Remove a file or directory. If `needs_privilege` is true on Unix, shells
 /// out to `sudo rm -rf <path>`; otherwise uses Rust stdlib.
 pub fn remove_path(p: &Path, needs_privilege: bool) -> io::Result<()> {
-    if !p.exists() {
+    // The entry itself: a link whose target is gone is still one to remove.
+    if p.symlink_metadata().is_err() {
         return Ok(());
     }
     if needs_privilege {
@@ -176,7 +183,7 @@ pub fn sudo_rm(paths: &[&Path]) -> io::Result<()> {
     } else {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "sudo rm failed",
+            t(Msg::CliSudoRmFailed),
         ))
     }
 }
@@ -185,7 +192,7 @@ pub fn sudo_rm(paths: &[&Path]) -> io::Result<()> {
 pub fn sudo_rm(_paths: &[&Path]) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Other,
-        "sudo not supported on this platform",
+        t(Msg::CliSudoNotSupportedPlatform),
     ))
 }
 
@@ -233,21 +240,51 @@ pub fn apply_windows_path_cleanup(
     install_dir_literal: &str,
     install_dir_expanded: &str,
 ) -> io::Result<bool> {
+    let removed = strip_registry_path("Environment", install_dir_literal, install_dir_expanded)?;
+    if removed {
+        broadcast_setting_change();
+    }
+    Ok(removed)
+}
+
+/// Takes the entry out of the `Path` stored under `key`, leaving the value the type it
+/// has: written back as plain text, Windows stops expanding every `%JAVA_HOME%\bin` in it.
+#[cfg(windows)]
+fn strip_registry_path(key: &str, literal: &str, expanded: &str) -> io::Result<bool> {
     use winreg::enums::*;
+    use winreg::types::FromRegValue;
     use winreg::RegKey;
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let env = hkcu
-        .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("open Environment key: {e}")))?;
-    let cur: String = env.get_value("Path").unwrap_or_default();
-    let new = match strip_path_entry(&cur, install_dir_literal, install_dir_expanded) {
-        Some(s) => s,
-        None => return Ok(false),
+    let env = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(key, KEY_READ | KEY_WRITE)
+        .map_err(|e| {
+            io::Error::other(
+                t(Msg::CliOpenEnvironmentKey {
+                    error: &e.to_string(),
+                })
+                .into_owned(),
+            )
+        })?;
+    let Ok(mut stored) = env.get_raw_value("Path") else {
+        return Ok(false);
     };
-    env.set_value("Path", &new)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("write Path: {e}")))?;
-    broadcast_setting_change();
+    let current = String::from_reg_value(&stored)?;
+    let Some(kept) = strip_path_entry(&current, literal, expanded) else {
+        return Ok(false);
+    };
+    stored.bytes = kept
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    env.set_raw_value("Path", &stored).map_err(|e| {
+        io::Error::other(
+            t(Msg::CliWritePath {
+                error: &e.to_string(),
+            })
+            .into_owned(),
+        )
+    })?;
     Ok(true)
 }
 
@@ -300,34 +337,16 @@ impl SelfDeleteStrategy for PlatformSelfDelete {
 
     #[cfg(windows)]
     fn run(&self, exe: &Path) -> io::Result<()> {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-
         // Rename live exe into a free rolling slot so the install dir can be
         // deleted — not onto one a still-running old image holds, which
         // Windows refuses.
         let rolling = atomcode_updater::free_rolling_slot(exe);
-        if exe.file_name() != rolling.file_name() {
-            let _ = std::fs::rename(exe, &rolling);
-        }
-        let install_dir = exe
-            .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no parent dir"))?;
-        let dir_str = install_dir.to_string_lossy().to_string();
-
-        // Use `timeout` for the delay instead of `ping` — it is semantically
-        // clearer and avoids the "cmd window flashing ping 127.0.0.1" bug
-        // reported in gitcode.com/atomgit_atomcode/atomcode/issues/352.
-        // CREATE_NO_WINDOW prevents the console window from appearing at all
-        // (DETACHED_PROCESS does NOT reliably hide the window on Win10).
-        let cmd_arg = format!("timeout /t 2 /nobreak >nul & rmdir /S /Q \"{}\"", dir_str);
-        Command::new("cmd")
-            .args(["/C", &cmd_arg])
-            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-            .spawn()?;
-        Ok(())
+        let running = if std::fs::rename(exe, &rolling).is_ok() {
+            &rolling
+        } else {
+            exe
+        };
+        delete_after_exit(running)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -336,12 +355,107 @@ impl SelfDeleteStrategy for PlatformSelfDelete {
     }
 }
 
+/// Deletes `program`, which is still running, once it is not — and then its folder, if
+/// that left it empty. Only this file: the folder may be one other programs are in too.
+#[cfg(windows)]
+fn delete_after_exit(program: &Path) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+
+    let folder = program
+        .parent()
+        .ok_or_else(|| io::Error::other(t(Msg::CliNoParentDir)))?;
+    // `ping` is the wait: `timeout` refuses to run without a console to read from. No
+    // window flashes up for either (issue #352); CREATE_NO_WINDOW sees to that, which
+    // DETACHED_PROCESS does not on Windows 10.
+    // The `if` has parentheses of its own, or the wait would be part of it.
+    let line = format!(
+        "for /l %i in (1,1,30) do @(del /f /q \"{program}\" >nul 2>nul \
+         & (if not exist \"{program}\" (rmdir \"{folder}\" >nul 2>nul & exit 0)) \
+         & ping -n 2 127.0.0.1 >nul)",
+        program = program.display(),
+        folder = folder.display(),
+    );
+    // As cmd reads it: std's quoting turns each inner quote into `\"`.
+    std::process::Command::new("cmd")
+        .raw_arg(format!("/D /S /C \"{line}\""))
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()?;
+    Ok(())
+}
+
 /// Test stub strategy used by integration tests to avoid actually self-deleting.
 pub struct NoopSelfDelete;
 
 impl SelfDeleteStrategy for NoopSelfDelete {
     fn run(&self, _exe: &Path) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use winreg::enums::*;
+    use winreg::types::ToRegValue;
+    use winreg::{RegKey, RegValue};
+
+    /// A key of the test's own, gone again however the test ends.
+    struct ScratchKey(String);
+    impl Drop for ScratchKey {
+        fn drop(&mut self) {
+            let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_rest_of_path_keeps_its_type_and_its_variables() {
+        let scratch = ScratchKey(format!("Software\\AtomCodeTest{}", std::process::id()));
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(&scratch.0)
+            .unwrap();
+        let path = r"%JAVA_HOME%\bin;C:\tools\atomcode;C:\x";
+        let mut stored: RegValue = path.to_reg_value();
+        stored.vtype = REG_EXPAND_SZ;
+        key.set_raw_value("Path", &stored).unwrap();
+
+        let strip = || strip_registry_path(&scratch.0, r"C:\tools\atomcode", r"C:\tools\atomcode");
+        assert!(strip().unwrap());
+        let left = key.get_raw_value("Path").unwrap();
+        assert_eq!(left.vtype, REG_EXPAND_SZ);
+        assert_eq!(
+            key.get_value::<String, _>("Path").unwrap(),
+            r"%JAVA_HOME%\bin;C:\x"
+        );
+        assert!(!strip().unwrap(), "nothing left to take out");
+    }
+
+    /// The folder goes with the program only when nothing else is in it.
+    #[test]
+    fn the_program_deletes_itself_and_no_neighbour() {
+        let temp = tempfile::tempdir().unwrap();
+        let program_in = |name: &str| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let program = folder.join(".atomcode.rolling");
+            std::fs::write(&program, "x").unwrap();
+            program
+        };
+        let alone = program_in("alone & only");
+        let shared = program_in("shared");
+        let neighbour = shared.with_file_name("other.exe");
+        std::fs::write(&neighbour, "keep").unwrap();
+        delete_after_exit(&alone).unwrap();
+        delete_after_exit(&shared).unwrap();
+
+        let started = std::time::Instant::now();
+        while alone.parent().unwrap().exists() || shared.exists() {
+            assert!(started.elapsed().as_secs() < 20, "still there");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(neighbour.exists());
     }
 }
 
@@ -629,11 +743,46 @@ mod execute_tests {
     fn purge_removes_everything_under_data() {
         let tmp = TempDir::new().unwrap();
         let (exe, data) = fake_install(&tmp);
+        for file in [
+            "mcp_auth.toml",
+            "sessions/p/a.events",
+            "auth/other",
+            "new-thing",
+        ] {
+            let file = data.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path().join("gone"), data.join("dangling")).unwrap();
+
+        // Conversations are kept unless everything was asked for.
         let plan = scan::scan(&exe, &data).unwrap();
-        execute(&plan, Decisions::PURGE, &NoopSelfDelete, None).unwrap();
-        assert!(!data.join("auth.toml").exists());
-        assert!(!data.join("history").exists());
-        assert!(!data.join("plugins").exists());
+        let outcome = execute(&plan, Decisions::DEFAULTS, &NoopSelfDelete, None).unwrap();
+        assert!(outcome.kept.contains(&data.join("sessions")));
+        assert!(data.join("sessions/p/a.events").exists());
+
+        let plan = scan::scan(&exe, &data).unwrap();
+        let outcome = execute(&plan, Decisions::PURGE, &NoopSelfDelete, None).unwrap();
+        assert!(!data.exists(), "{outcome:?}");
+    }
+
+    /// `ATOMCODE_HOME` may name a folder the person keeps other things in.
+    #[test]
+    fn purge_leaves_what_it_does_not_know_in_a_folder_of_another_name() {
+        let tmp = TempDir::new().unwrap();
+        let (exe, default) = fake_install(&tmp);
+        let data = tmp.path().join("my-data");
+        std::fs::rename(default, &data).unwrap();
+        std::fs::write(data.join("mcp_auth.toml"), "x").unwrap();
+        std::fs::write(data.join("thesis.txt"), "x").unwrap();
+        let plan = scan::scan(&exe, &data).unwrap();
+        let outcome = execute(&plan, Decisions::PURGE, &NoopSelfDelete, None).unwrap();
+        assert!(data.join("thesis.txt").exists());
+        assert_eq!(outcome.kept, [data.join("thesis.txt")]);
+        for gone in ["auth.toml", "mcp_auth.toml", "history", "plugins"] {
+            assert!(!data.join(gone).exists(), "{gone}");
+        }
     }
 
     #[test]

@@ -14,6 +14,9 @@ test('landing composer starts at two text rows and keeps shared auto-growth beha
   assert.match(css, /\.message-input\s*\{[^}]*min-height:\s*3em;/s);
   assert.doesNotMatch(css, /\.landing-inner \.message-input\s*\{[^}]*min-height:/s);
   assert.match(chat, /ta\.style\.height = Math\.min\(ta\.scrollHeight, 160\) \+ 'px';/);
+  const inputPath = chat.slice(chat.indexOf('function commitComposerInput('), chat.indexOf('function handleCompositionStart('));
+  assert.match(inputPath, /function handleInput\([\s\S]*?commitComposerInput\(ta\)/);
+  assert.equal(inputPath.match(/ta\.scrollHeight/g)?.length, 1, 'each input triggers one layout measurement');
 });
 
 test('composer mirrors IME drafts without un-controlling the textarea', () => {
@@ -45,8 +48,8 @@ test('landing review shortcut uses the supported review command', () => {
 
   assert.match(chat, /insert: '\/review '/);
   assert.doesNotMatch(chat, /insert: '\/code-review '/);
-  assert.match(i18n, /'chat\.chipReview': '\/review /);
-  assert.doesNotMatch(i18n, /'chat\.chipReview': '\/code-review /);
+  assert.match(i18n, /'chat\.chipReviewHint': '[^']*\/review\b/);
+  assert.doesNotMatch(i18n, /'chat\.chipReview(?:Hint)?': '[^']*\/code-review/);
 });
 
 test('mobile composer isolates selectors from the send tap target', () => {
@@ -57,24 +60,23 @@ test('mobile composer isolates selectors from the send tap target', () => {
   assert.match(chat, /class="input-footer-actions"/);
   assert.match(chat, /class="input-turn-controls"/);
   assert.match(css, /@media \(max-width: 768px\)[\s\S]*?\.input-footer\s*\{[^}]*flex-direction:\s*column;/);
-  assert.match(css, /\.input-footer-actions\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\) auto;/);
   assert.match(css, /\.input-turn-controls\s*>\s*\.btn-send,[\s\S]*?width:\s*44px;[\s\S]*?height:\s*44px;/);
   // The model pill may shrink, but not to "q…": it keeps a usable minimum.
   assert.match(css, /\.input-footer-actions \.model-controls\s*>\s*\.model-selector:not\(\.effort-selector\)\s*\{[^}]*flex:\s*1 1 140px;[^}]*max-width:\s*none;/);
   assert.match(css, /\.input-footer-actions\s*>\s*\.model-controls\s*\{[^}]*justify-content:\s*flex-end;/);
-  assert.match(css, /\.input-footer-actions \.model-selector-trigger,[\s\S]*?min-height:\s*44px;/);
+  assert.match(css, /\.input-footer \.model-selector-trigger,[\s\S]*?min-height:\s*44px;/);
   assert.match(css, /padding:\s*6px 8px max\(8px, env\(safe-area-inset-bottom\)\);/);
 });
 
-test('mobile composer gives the selectors their own row above the send button', () => {
+test('mobile composer keeps the mode with the switches and gives the model the rest of the send row', () => {
+  const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
   const css = readFileSync(join(root, 'src/styles/app.css'), 'utf8');
 
   // Mode, effort and model do not fit on one row of a phone: the model pill
-  // was squeezed down to "q…". The selectors take row 1, the mode pill and
-  // the send button share row 2.
-  assert.match(css, /\.input-footer-actions\s*>\s*\.model-controls\s*\{[^}]*grid-column:\s*1 \/ -1;[^}]*grid-row:\s*1;/);
-  assert.match(css, /\.input-footer-actions\s*>\s*\.mode-selector\s*\{[^}]*grid-column:\s*1;[^}]*grid-row:\s*2;/);
-  assert.match(css, /\.input-footer-actions\s*>\s*\.input-turn-controls\s*\{[^}]*grid-column:\s*2 \/ -1;[^}]*grid-row:\s*2;/);
+  // was squeezed down to "q…". The mode shares a row with attach and sync.
+  const primary = chat.slice(chat.indexOf('class="input-footer-primary"'), chat.indexOf('class="input-footer-actions"'));
+  assert.match(primary, /<ModeSelector/);
+  assert.match(css, /\.input-footer-actions\s*>\s*\.model-controls\s*\{[^}]*flex:\s*1;/);
 });
 
 test('the app reserves the status bar and the drawer does too', () => {

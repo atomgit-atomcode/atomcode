@@ -13,6 +13,7 @@
 //! 另一个窗口里敲没有区别。上一代前端也是这样。真正的区别是输出会进模型的
 //! 上下文——所以这件事要说出来，不能让人以为自己只是在本地看一眼。
 
+use atomcode_i18n::product::{t, Msg};
 use std::{collections::VecDeque, time::Duration};
 
 const MAX_VISIBLE_BYTES: usize = 256 * 1024;
@@ -57,10 +58,12 @@ impl ShellLines {
     pub(crate) fn snapshot(&self) -> Vec<String> {
         let mut visible = Vec::with_capacity(self.lines.len() + usize::from(self.omitted > 0));
         if self.omitted > 0 {
-            visible.push(format!(
-                "[atomcode: {} earlier shell lines omitted]",
-                self.omitted
-            ));
+            visible.push(
+                t(Msg::TuiAtomcodeEarlierShellLinesOmitted {
+                    omitted: &self.omitted.to_string(),
+                })
+                .into_owned(),
+            );
         }
         visible.extend(self.lines.iter().cloned());
         visible
@@ -228,10 +231,7 @@ mod tests {
         visible.push("中".repeat(MAX_VISIBLE_BYTES / 3 + 1));
         visible.push("latest".into());
         let lines = visible.snapshot();
-        assert!(lines
-            .first()
-            .unwrap()
-            .contains("earlier shell lines omitted"));
+        assert!(lines.first().unwrap().contains("略去前面"));
         assert_eq!(lines.last().unwrap(), "latest");
         assert!(visible.bytes <= MAX_VISIBLE_BYTES);
     }

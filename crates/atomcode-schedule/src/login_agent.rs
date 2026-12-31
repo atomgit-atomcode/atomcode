@@ -11,11 +11,11 @@
 
 #[cfg(any(test, target_os = "macos"))]
 use crate::os::get_uid;
-#[cfg(any(test, not(target_os = "windows")))]
-use crate::os::CommandRunner;
 use crate::os::InstallState;
 #[cfg(any(test, not(target_os = "windows")))]
-use crate::os::{query_registration, run_checked};
+use crate::os::{query_registration, CommandRunner};
+#[cfg(not(target_os = "windows"))]
+use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -86,14 +86,7 @@ impl LaunchAgent {
         for arg in &spec.args {
             args.push_str(&format!("\t\t<string>{}</string>\n", xml_escape(arg)));
         }
-        let mut env = String::new();
-        for (key, value) in &spec.env {
-            env.push_str(&format!(
-                "\t\t<key>{}</key>\n\t\t<string>{}</string>\n",
-                xml_escape(key),
-                xml_escape(value)
-            ));
-        }
+        let env = crate::os::launchd_environment(&spec.env);
         let log = xml_escape(&spec.log.to_string_lossy());
         let cwd = xml_escape(&spec.working_dir.to_string_lossy());
         let label = xml_escape(label);
@@ -181,24 +174,7 @@ impl LoginAgent for LaunchAgent {
         let _ = self
             .runner
             .run("launchctl", &["bootout".to_string(), target]);
-        let bootstrap = [
-            "bootstrap".to_string(),
-            format!("gui/{}", get_uid()),
-            path.to_string_lossy().to_string(),
-        ];
-        // `bootout` returns before the old job is gone; bootstrapping the same
-        // label meanwhile fails with an I/O error, so give it a moment.
-        let mut attempt = 0;
-        loop {
-            match run_checked(self.runner.as_ref(), "launchctl", &bootstrap) {
-                Ok(()) => return Ok(()),
-                Err(_) if attempt < 5 => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        crate::os::launchd_bootstrap(self.runner.as_ref(), &path)
     }
 
     fn uninstall(&self) -> anyhow::Result<()> {
@@ -271,15 +247,7 @@ impl SystemdUserService {
             exec.push(' ');
             exec.push_str(&Self::quoted(arg));
         }
-        let mut env = String::new();
-        for (key, value) in &spec.env {
-            // `Environment=` takes no `$` expansion, only `%` specifiers.
-            let assignment = format!("{key}={value}")
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('%', "%%");
-            env.push_str(&format!("Environment=\"{assignment}\"\n"));
-        }
+        let env = crate::os::systemd_environment(&spec.env);
         let log = spec.log.to_string_lossy().replace('%', "%%");
         // A path, not a command word: taken whole, only specifiers expand.
         let cwd = spec.working_dir.to_string_lossy().replace('%', "%%");
@@ -295,7 +263,7 @@ impl SystemdUserService {
     fn systemctl(&self, args: &[&str]) -> anyhow::Result<()> {
         let mut all = vec!["--user".to_string()];
         all.extend(args.iter().map(|a| a.to_string()));
-        run_checked(self.runner.as_ref(), "systemctl", &all)
+        crate::os::run_checked(self.runner.as_ref(), "systemctl", &all)
     }
 }
 
@@ -554,7 +522,7 @@ pub fn current(name: &str) -> anyhow::Result<Box<dyn LoginAgent + Send + Sync>> 
     #[cfg(target_os = "macos")]
     {
         let root = dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ScheduleCannotDetermineHomeDirectory)))?
             .join("Library/LaunchAgents");
         Ok(Box::new(LaunchAgent {
             root,
@@ -572,7 +540,7 @@ pub fn current(name: &str) -> anyhow::Result<Box<dyn LoginAgent + Send + Sync>> 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let root = dirs::config_dir()
-            .ok_or_else(|| anyhow::anyhow!("cannot determine config directory"))?
+            .ok_or_else(|| anyhow::anyhow!(t(Msg::ScheduleCannotDetermineConfigDirectory)))?
             .join("systemd/user");
         Ok(Box::new(SystemdUserService {
             root,

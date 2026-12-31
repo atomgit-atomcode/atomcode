@@ -21,6 +21,7 @@
 //!   parking the run forever. A turn that needed approval finishes as `error`
 //!   with that reason recorded — the same posture as the CLI's unattended path.
 
+use atomcode_config::i18n::{t, Msg};
 use std::time::Duration;
 
 use atomcode_coding::{CodingRuntimeEvent, RuntimeMode, SessionMode, TurnCompletion, UserInput};
@@ -148,7 +149,7 @@ async fn run_due(state: &AppState, service: &Service, entry: &Entry, due_at: i64
             if let Some(session_id) = outcome.session_id.as_deref() {
                 // Best effort: the run still happened, and a metadata write failure
                 // must not turn a completed turn into an error.
-                let _ = lease.session(session_id);
+                let _ = lease.own_session(session_id);
             }
             if let Err(error) = lease.finish(outcome.status, outcome.diagnostic) {
                 tracing::warn!(%error, task = %task.id, "scheduled run result not recorded");
@@ -178,14 +179,13 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
         atomcode_config::config::Config::load(&atomcode_config::config::Config::default_path())?;
     let provider = config.effective_model_selection().unwrap_or_default();
     if provider.is_empty() {
-        anyhow::bail!("no provider is configured, so the task cannot start a turn");
+        anyhow::bail!(t(Msg::WebNoProviderConfiguredTaskCannotStart));
     }
     let working_dir = std::path::PathBuf::from(&task.cwd);
     if !working_dir.is_dir() {
-        anyhow::bail!(
-            "working directory does not exist: {}",
-            working_dir.display()
-        );
+        anyhow::bail!(t(Msg::WebWorkingDirectoryNotExist {
+            working_dir: &working_dir.display().to_string()
+        }));
     }
 
     let mut cfg = crate::live_api::live_runtime_config(
@@ -204,7 +204,11 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
     let (runtime, _agent) =
         crate::kernel_runtime::start_native_runtime_with_session(cfg, SessionMode::Fresh)
             .await
-            .map_err(|error| anyhow::anyhow!("cannot start the runtime: {error}"))?;
+            .map_err(|error| {
+                anyhow::anyhow!(t(Msg::WebCannotStartRuntime {
+                    error: &error.to_string()
+                }))
+            })?;
     let atomcode_coding::CodingRuntime {
         handle,
         mut events,
@@ -213,17 +217,34 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
         ..
     } = runtime;
     let session_id = session.as_ref().map(|session| session.id.clone());
+    if let Some(id) = &session_id {
+        // The mark a scheduled conversation carries in every list, as the CLI sets it.
+        let marked = crate::NativeSessionManager::for_project(
+            &working_dir,
+            &atomcode_coding::config::product_dirs_from_env(),
+        )
+        .update_meta(id, |meta| {
+            meta.origin = atomcode_capabilities::session::manager::SessionOrigin::Scheduled;
+        });
+        if let Err(error) = marked {
+            tracing::warn!(%error, session = %id, "scheduled run not marked as one");
+        }
+    }
 
     if let Err(error) = handle
         .wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT)
         .await
     {
         tear_down(handle, runtime_task).await;
-        anyhow::bail!("MCP did not become ready: {error}");
+        anyhow::bail!(t(Msg::WebMcpNotBecomeReady {
+            error: &error.to_string()
+        }));
     }
     if let Err(error) = handle.submit(UserInput::from(task.prompt.clone())).await {
         tear_down(handle, runtime_task).await;
-        anyhow::bail!("cannot submit the task prompt: {error}");
+        anyhow::bail!(t(Msg::WebCannotSubmitTaskPrompt {
+            error: &error.to_string()
+        }));
     }
 
     let mut denied = 0usize;
@@ -233,7 +254,7 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
     // never reported an outcome must not be recorded as a success.
     let mut status = "error";
     let mut diagnostic: Option<String> =
-        Some("the turn ended without a terminal event".to_string());
+        Some(t(Msg::WebTurnEndedWithoutTerminalEvent).into_owned());
 
     while let Some(envelope) = events.recv().await {
         match envelope.event {
@@ -270,12 +291,21 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
                     crate::turn_outcome::TurnOutcome::Failed => "error",
                 };
                 diagnostic = snapshot_error
-                    .map(|message| format!("snapshot unavailable: {message}"))
+                    .map(|message| {
+                        t(Msg::WebSnapshotUnavailable {
+                            message: &message.to_string(),
+                        })
+                        .into_owned()
+                    })
                     .or_else(|| {
                         // A failed turn earns a diagnostic even when the snapshot was
                         // fine: "error" with no reason is not a useful ledger entry.
-                        (status != "ok")
-                            .then(|| format!("turn ended: {}", stop_reason_name(reason)))
+                        (status != "ok").then(|| {
+                            t(Msg::WebTurnEnded {
+                                reason: &stop_reason_name(reason).to_string(),
+                            })
+                            .into_owned()
+                        })
                     });
                 break;
             }
@@ -287,9 +317,12 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
 
     if status == "ok" && denied > 0 {
         status = "error";
-        diagnostic = Some(format!(
-            "{denied} approval request(s) denied: no one is present to approve a scheduled run"
-        ));
+        diagnostic = Some(
+            t(Msg::WebApprovalRequestSDeniedOnePresent {
+                denied: &denied.to_string(),
+            })
+            .into_owned(),
+        );
     }
     // Say it in the ledger: a task that asked for `auto` and did not get it is
     // otherwise indistinguishable from one that ran as asked, and the difference

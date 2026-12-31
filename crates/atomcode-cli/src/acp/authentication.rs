@@ -3,11 +3,14 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use agent_client_protocol::{Error, RequestCancellation};
+use atomcode_config::i18n::{t, Msg};
 use tokio::sync::Mutex;
 
 pub(super) const METHOD: &str = "codingplan";
 pub(super) const NAME: &str = "AtomGit CodingPlan";
-pub(super) const DESCRIPTION: &str = "Sign in to CodingPlan in your browser.";
+pub(super) fn description() -> String {
+    t(Msg::AcpSignInAbout).into_owned()
+}
 
 /// The CLI owns the account store. Both protocol versions share the same
 /// operation lock and read the stored account again when opening a session.
@@ -50,11 +53,12 @@ impl Authentication {
         cancellation: RequestCancellation,
     ) -> Result<(), Error> {
         if method != METHOD {
-            return Err(Error::invalid_params().data("Unknown authentication method"));
+            return Err(Error::invalid_params().data(t(Msg::AcpSignInUnknownMethod)));
         }
-        let _operation = self.operation.try_lock().map_err(|_| {
-            Error::invalid_params().data("An authentication operation is already running")
-        })?;
+        let _operation = self
+            .operation
+            .try_lock()
+            .map_err(|_| Error::invalid_params().data(t(Msg::AcpSignInRunning)))?;
         if cancellation.is_cancelled() {
             return Err(Error::request_cancelled());
         }
@@ -69,35 +73,34 @@ impl Authentication {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| internal("Could not start CodingPlan sign-in"))?;
+            .map_err(|_| internal(&t(Msg::AcpSignInStartFailed)))?;
         let status = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
                 let _ = child.kill().await;
                 return Err(Error::request_cancelled());
             }
-            result = child.wait() => result.map_err(|_| internal("Could not wait for CodingPlan sign-in"))?,
+            result = child.wait() => result.map_err(|_| internal(&t(Msg::AcpSignInWaitFailed)))?,
         };
         if status.success() && has_login(&self.user_dir)? {
             Ok(())
         } else {
-            Err(internal(
-                "CodingPlan sign-in did not complete. Check the browser or run atomcode login.",
-            ))
+            Err(internal(&t(Msg::AcpSignInIncomplete)))
         }
     }
 
     pub(super) async fn logout(self: &Arc<Self>) -> Result<(), Error> {
         let authentication = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _operation = authentication.operation.try_lock().map_err(|_| {
-                Error::invalid_params().data("An authentication operation is already running")
-            })?;
+            let _operation = authentication
+                .operation
+                .try_lock()
+                .map_err(|_| Error::invalid_params().data(t(Msg::AcpSignInRunning)))?;
             atomcode_auth::logout(&authentication.user_dir)
-                .map_err(|_| internal("Could not clear the stored login"))
+                .map_err(|_| internal(&t(Msg::AcpSignOutClearFailed)))
         })
         .await
-        .map_err(|_| internal("Could not complete sign-out"))?
+        .map_err(|_| internal(&t(Msg::AcpSignOutFailed)))?
     }
 }
 
@@ -108,7 +111,7 @@ fn has_login(user_dir: &Path) -> Result<bool, Error> {
                 !auth.access_token.trim().is_empty() && !auth.user.id.trim().is_empty()
             })
         })
-        .map_err(|_| internal("Could not read the stored CodingPlan login"))
+        .map_err(|_| internal(&t(Msg::AcpSignInReadFailed)))
 }
 
 fn internal(message: &str) -> Error {

@@ -146,7 +146,7 @@ atomcode 统一枚举 → 各后端旗标。**默认 `ReadOnly`**；`Auto`/`Bypa
 
 | atomcode | Claude Code (`claude -p --permission-mode`) | Codex (`codex exec`) |
 |---|---|---|
-| `ReadOnly`（默认） | `plan`（禁写）+ `--disallowedTools` 写类 | `-a never --sandbox read-only` |
+| `ReadOnly`（默认） | `plan` + `--setting-sources user --strict-mcp-config --tools "Read,Grep,Glob"`（不加载项目的 Hook、权限、MCP 和 CLAUDE.md，见 `claude_code.rs` 的 `READ_ONLY_FLAGS`） | `-a never --sandbox read-only` |
 | `AcceptEdits` | `acceptEdits` | `-a on-request --sandbox workspace-write` |
 | `Auto` | `acceptEdits`（+放开工具集） | `--full-auto`（workspace-write + on-failure 自动） |
 | `Bypass`（危险，需显式） | `bypassPermissions`（`--dangerously-skip-permissions`） | `--dangerously-bypass-approvals-and-sandbox` |

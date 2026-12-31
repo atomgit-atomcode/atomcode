@@ -220,8 +220,8 @@ async fn transient_partial_output_is_discarded_before_one_bounded_retry() {
 async fn repeated_transient_failure_stops_after_two_calls_and_preserves_the_reason() {
     let provider = Probe {
         replies: Mutex::new(VecDeque::from([
-            Err(failure(STREAM_IDLE_TIMEOUT_CODE, true)),
-            Err(failure(STREAM_IDLE_TIMEOUT_CODE, true)),
+            Err(failure(STREAM_TRANSPORT_INTERRUPTED_CODE, true)),
+            Err(failure(STREAM_TRANSPORT_INTERRUPTED_CODE, true)),
         ])),
         ..Default::default()
     };
@@ -230,9 +230,44 @@ async fn repeated_transient_failure_stops_after_two_calls_and_preserves_the_reas
         .unwrap_err();
     assert_eq!(
         error.diagnostic(),
-        atomcode_kernel::message::CompactionDiagnostic::SummaryTimedOut
+        atomcode_kernel::message::CompactionDiagnostic::SummaryRequestFailed
     );
     assert_eq!(provider.sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_service_that_failed_is_not_asked_again_in_other_words() {
+    use atomcode_kernel::message::CompactionDiagnostic as D;
+    let status = |status| ProviderError {
+        http_status: Some(status),
+        retryable: true,
+        ..Default::default()
+    };
+    // A wait that ran out was minutes long: once is enough.
+    for (error, diagnostic, requests) in [
+        (failure(OPEN_TIMEOUT_CODE, true), D::SummaryTimedOut, 1),
+        (
+            failure(STREAM_IDLE_TIMEOUT_CODE, true),
+            D::SummaryTimedOut,
+            1,
+        ),
+        (status(401), D::SummaryAuthenticationFailed, 1),
+        (status(429), D::SummaryRateLimited, 2),
+        (status(503), D::SummaryRequestFailed, 2),
+    ] {
+        let provider = Probe {
+            replies: Mutex::new((0..4).map(|_| Err(error.clone())).collect()),
+            ..Default::default()
+        };
+        let parent = ParentPromptContext {
+            replay: None,
+            tools: Arc::new([]),
+        };
+        let span = vec![Message::user("q")];
+        let result = summarize_span(&provider, &span, Some(&span), None, Some(&parent)).await;
+        assert_eq!(result.unwrap_err().diagnostic(), diagnostic);
+        assert_eq!(provider.sent.lock().unwrap().len(), requests, "{error:?}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -539,10 +574,10 @@ async fn summarize_span_fork_replays_full_prefix_longer_than_span() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn summarize_span_fork_falls_back_on_any_fork_failure() {
+async fn summarize_span_fork_falls_back_when_its_request_is_refused() {
     // The injected tool set adds failure modes the tool-free transcript
-    // path does not have — ANY fork failure (e.g. a non-overflow gateway
-    // rejection) hands the work to the transcript summarizer instead of
+    // path does not have — a failure of the request itself (e.g. a non-overflow
+    // gateway rejection) hands the work to the transcript summarizer instead of
     // degrading /compact to stubs.
     let provider = Probe {
         replies: Mutex::new(VecDeque::from([

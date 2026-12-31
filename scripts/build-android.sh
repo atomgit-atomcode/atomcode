@@ -141,7 +141,7 @@ if [ "${ATOMCODE_ANDROID_CLI:-1}" = "1" ]; then
     echo "error: expected $cli after the build" >&2
     exit 1
   fi
-  cli_dest="android-tools/app/src/main/jniLibs/$ABI"
+  cli_dest="android/providers/tools/app/src/main/jniLibs/$ABI"
   mkdir -p "$cli_dest"
   cp "$cli" "$cli_dest/libatomcode.so"
   # Strip it: the debug build carries ~200 MB of symbols, and the helper APK

@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 /// How long to wait after syncing a document for the server to publish diagnostics.
 const SETTLE_DELAY_MS: u64 = 350;
 const STARTUP_TIMEOUT_SECS: u64 = 30;
+/// A server that crashes on what it is asked would otherwise start on every query.
+const RESTART_LIMIT: u32 = 3;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ClientKey {
@@ -50,6 +52,8 @@ pub struct LspManager {
     /// call must not create a spawn/timeout loop; a runtime rebuild gives the user a
     /// clean retry after fixing PATH/config.
     unavailable: Mutex<HashMap<ClientKey, String>>,
+    /// How often each server was started again after it had been running.
+    restarts: Mutex<HashMap<ClientKey, u32>>,
     registry: LspServerRegistry,
     settle_delay_ms: u64,
 }
@@ -129,6 +133,7 @@ impl LspManager {
             clients: Mutex::new(HashMap::new()),
             startup_locks: Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
+            restarts: Mutex::new(HashMap::new()),
             registry,
             settle_delay_ms,
         }
@@ -181,6 +186,7 @@ impl LspManager {
         let count = clients.len();
         // Detach first: a cancelled shutdown must never republish a stale connection.
         self.unavailable.lock().await.clear();
+        self.restarts.lock().await.clear();
         self.startup_locks.lock().await.clear();
         futures::future::join_all(
             clients
@@ -271,6 +277,11 @@ impl LspManager {
         }
     }
 
+    async fn running(&self, key: &ClientKey) -> Option<Arc<LspClient>> {
+        let clients = self.clients.lock().await;
+        clients.get(key).filter(|c| !c.is_closed()).cloned()
+    }
+
     /// Ensure a server is running for `path`'s language, rooted at `root`. Returns
     /// an explanatory error (gracefully surfaced by the tool) if no server is configured,
     /// installed, or able to initialize within the startup bound.
@@ -314,7 +325,7 @@ impl LspManager {
             "configuration",
             &json!({"source":prepared.source,"root":key.root}),
         );
-        if let Some(client) = self.clients.lock().await.get(&key).cloned() {
+        if let Some(client) = self.running(&key).await {
             return Ok(client);
         }
         if let Some(error) = self.unavailable.lock().await.get(&key).cloned() {
@@ -331,14 +342,29 @@ impl LspManager {
             guard = startup_lock.lock() => guard,
             _ = cancel.cancelled() => return Err("language server startup cancelled".into()),
         };
-        if let Some(client) = self.clients.lock().await.get(&key).cloned() {
+        if let Some(client) = self.running(&key).await {
             return Ok(client);
         }
         if let Some(error) = self.unavailable.lock().await.get(&key).cloned() {
             return Err(error);
         }
+        // It was running and is gone: crashed, killed, or given up on. Dropping the
+        // client ends what is left of the process.
+        if self.clients.lock().await.remove(&key).is_some() {
+            let mut restarts = self.restarts.lock().await;
+            let count = restarts.entry(key.clone()).or_default();
+            *count += 1;
+            if *count > RESTART_LIMIT {
+                let error = format!(
+                    "language server '{}' keeps exiting; it was restarted {RESTART_LIMIT} times",
+                    config.command
+                );
+                self.unavailable.lock().await.insert(key, error.clone());
+                return Err(error);
+            }
+        }
         // Binary not on PATH → graceful degrade (no error, no spawn).
-        if which::which(&config.command).is_err() {
+        if which::which_in(&config.command, std::env::var_os("PATH"), &key.root).is_err() {
             let error = format!(
                 "language server '{}' is not installed or not on PATH",
                 config.command
@@ -399,9 +425,6 @@ impl LspManager {
         if cancel.is_cancelled() {
             return Err("LSP document sync cancelled".into());
         }
-        // Do not drop a write_all future midway through a framed JSON-RPC message: a
-        // partial didOpen/didChange would corrupt the server stream. The tool bounds
-        // document size, then observes cancellation again immediately after the write.
         client.sync_document(path, content, &language_id).await?;
         if cancel.is_cancelled() {
             return Err("LSP document sync cancelled".into());
@@ -586,6 +609,23 @@ impl LspManager {
             .unwrap_or_default()
     }
 
+    /// Wait up to `limit` for a server to report on `path` since it was last synced; false
+    /// when none has. One that is still starting or indexing takes far longer than the
+    /// settle delay, and its silence is not "no problems".
+    pub async fn wait_for_report(&self, path: &Path, limit: Duration) -> bool {
+        let clients: Vec<_> = self.clients.lock().await.values().cloned().collect();
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if clients.iter().any(|client| client.has_reported(path)) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub async fn all_diagnostics(&self) -> Vec<Diagnostic> {
         let clients: Vec<_> = self.clients.lock().await.values().cloned().collect();
         clients
@@ -618,6 +658,59 @@ impl Default for LspManager {
 
 #[cfg(test)]
 mod tests {
+    /// A server that is still indexing says nothing for a while; one that found nothing
+    /// says so.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn silence_about_a_file_is_told_from_a_report_without_problems() {
+        use super::super::jsonrpc;
+        use tokio::io::{AsyncWriteExt, BufReader};
+        let workspace = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(workspace.path()).unwrap();
+        let manager = LspManager::with_registry(LspServerRegistry::empty());
+        let (client_end, server_end) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_end);
+        let (sr, mut sw) = tokio::io::split(server_end);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(sr);
+            while let Ok(body) = jsonrpc::read_message(&mut reader).await {
+                let message: Value = serde_json::from_slice(&body).unwrap();
+                let uri = &message["params"]["textDocument"]["uri"];
+                let answer = match message["method"].as_str() {
+                    Some("initialize") => {
+                        json!({"jsonrpc":"2.0","id":message["id"],"result":{"capabilities":{}}})
+                    }
+                    Some("textDocument/didOpen") if uri.as_str().unwrap().ends_with("slow.rs") => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[]}})
+                    }
+                    _ => continue,
+                };
+                let answer = serde_json::to_vec(&answer).unwrap();
+                sw.write_all(&jsonrpc::encode(&answer)).await.unwrap();
+            }
+        });
+        let uri = url::Url::from_file_path(&root).unwrap().to_string();
+        let client = LspClient::connect(Box::new(cr), Box::new(cw), uri)
+            .await
+            .unwrap();
+        let config = super::super::registry::LspServerConfig {
+            command: "mock-no-spawn".into(),
+            args: vec![],
+            root_markers: vec![],
+            options: Default::default(),
+        };
+        let client = Arc::new(client);
+        let key = LspManager::client_key(root.clone(), &config);
+        manager.clients.lock().await.insert(key, client.clone());
+        for (name, reported) in [("slow.rs", true), ("never.rs", false)] {
+            let file = root.join(name);
+            client.sync_document(&file, "", "rust").await.unwrap();
+            let waited = manager.wait_for_report(&file, Duration::from_secs(5)).await;
+            assert_eq!(waited, reported, "{name}");
+            assert!(manager.diagnostics(&file).await.is_empty(), "{name}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn document_symbols_open_once_and_retry_on_the_same_client() {
         use super::super::jsonrpc;
@@ -724,6 +817,30 @@ mod tests {
             .check_feature(Path::new("main.rs"), "document_symbols")
             .unwrap_err()
             .contains("disabled"));
+    }
+
+    #[test]
+    fn retry_settings_are_accepted_up_to_their_ends_and_no_further() {
+        let mut config = missing_binary_registry().get("rs").unwrap().clone();
+        for (attempts, interval, accepted) in [
+            (1, 0, true),
+            (5, 10_000, true),
+            (0, 0, false),
+            (6, 0, false),
+            (1, 10_001, false),
+        ] {
+            config.options.retry_attempts = Some(attempts);
+            config.options.retry_interval_ms = Some(interval);
+            let mut registry = LspServerRegistry::empty();
+            registry.insert("rs", config.clone());
+            assert_eq!(
+                LspManager::with_registry(registry)
+                    .check_query(Path::new("main.rs"), "hover")
+                    .is_ok(),
+                accepted,
+                "{attempts} attempts, {interval} ms"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -938,6 +1055,60 @@ mod tests {
         assert!(!manager.has_servers().await);
         assert!(manager.unavailable.lock().await.is_empty());
         server.await.unwrap();
+    }
+
+    /// A server that crashed is started again by the next query, though not forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_is_gone_is_started_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(workspace.path()).unwrap();
+        let command = root.join("server");
+        // Answers `initialize`, the first request, and exits.
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#;
+        std::fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\necho started >> '{}'\nprintf 'Content-Length: {}\\r\\n\\r\\n%s' '{answer}'\nsleep 0.2\n",
+                root.join("starts").display(),
+                answer.len()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut registry = LspServerRegistry::empty();
+        registry.insert(
+            "rs",
+            LspServerConfig {
+                command: "./server".into(),
+                args: vec![],
+                root_markers: vec![],
+                options: Default::default(),
+            },
+        );
+        let manager = LspManager::with_registry(registry);
+        let file = root.join("main.rs");
+        let cancel = CancellationToken::new();
+        for _ in 0..=RESTART_LIMIT {
+            let client = manager
+                .get_or_start_server(&root, &file, &cancel)
+                .await
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !client.is_closed() {
+                assert!(std::time::Instant::now() < deadline, "it exited long ago");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let error = manager
+            .get_or_start_server(&root, &file, &cancel)
+            .await
+            .err()
+            .expect("it never stays");
+        assert!(error.contains("keeps exiting"), "{error}");
+        let starts = std::fs::read_to_string(root.join("starts")).unwrap();
+        assert_eq!(starts.lines().count() as u32, RESTART_LIMIT + 1);
     }
 
     #[tokio::test]

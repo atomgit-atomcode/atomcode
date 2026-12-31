@@ -30,7 +30,7 @@ use super::{
 };
 
 /// Default overall wall-clock ceiling for one delegated run.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_TIMEOUT: Duration = super::DEFAULT_AGENT_TIMEOUT;
 
 /// A named Codex instance driven via `codex exec`.
 pub struct CodexBackend {
@@ -210,6 +210,9 @@ fn codex_activity_from_json_line(line: &str) -> Option<String> {
                 .unwrap_or(0);
             Some(format!("edited {n} file(s)"))
         }
+        ("item.completed", "agent_message") if s("phase") == "commentary" => {
+            Some(clip(s("text"), 160))
+        }
         ("item.completed", "reasoning") => Some("thinking…".to_string()),
         _ => None,
     }
@@ -226,7 +229,7 @@ fn codex_final_message_from_json_line(line: &str) -> Option<String> {
         return None;
     }
     let item = v.get("item")?;
-    if item.get("type")?.as_str()? != "agent_message" {
+    if item.get("type")?.as_str()? != "agent_message" || item["phase"] == "commentary" {
         return None;
     }
     item.get("text")
@@ -283,7 +286,15 @@ impl SubagentBackend for CodexBackend {
         let out = TempOutput::new().map_err(|error| {
             SubagentError::ProtocolError(format!("creating Codex result file: {error}"))
         })?;
-        let argv = codex_argv(self.permission, self.model.as_deref(), &req.cwd, &out.path);
+        req.options
+            .validate(self.kind())
+            .map_err(|e| SubagentError::ProtocolError(e.into()))?;
+        let timeout = req.options.timeout(self.timeout)?;
+        let model = req.options.model.as_deref().or(self.model.as_deref());
+        let mut argv = codex_argv(self.permission, model, &req.cwd, &out.path);
+        if let Some(effort) = &req.options.reasoning_effort {
+            argv.extend(["-c".into(), format!("model_reasoning_effort=\"{effort}\"")]);
+        }
         let mut spec = ChildSpec::new(&self.program, &req.cwd).args(argv);
         spec.stdin = super::proc::StdinMode::Piped;
         let mut child = ManagedChild::spawn(spec)?;
@@ -301,7 +312,7 @@ impl SubagentBackend for CodexBackend {
         // JSONL records and keep reading for the final message or failure.
         let (outcome, stderr_tail) = try_drain_and_wait(
             &mut child,
-            self.timeout,
+            timeout,
             &req.cancel,
             LineOverflow::Skip,
             |line| {
@@ -499,6 +510,12 @@ mod tests {
 
     #[test]
     fn final_message_extracts_only_agent_message_completed() {
+        let progress = r#"{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"still running"}}"#;
+        assert_eq!(
+            codex_activity_from_json_line(progress).as_deref(),
+            Some("still running")
+        );
+        assert_eq!(codex_final_message_from_json_line(progress), None);
         assert_eq!(
             codex_final_message_from_json_line(
                 r#"{"type":"item.completed","item":{"type":"agent_message","text":"the answer"}}"#
@@ -767,6 +784,17 @@ exit 0
             res.output.contains("-m") && res.output.contains("gpt-5-codex"),
             "expected -m flag with model in argv, got: {:?}",
             res.output
+        );
+
+        let mut task = SubagentRun::new("x", dir.path());
+        task.options.model = Some("override-model".into());
+        task.options.reasoning_effort = Some("ultra".into());
+        task.options.timeout_secs = Some(9);
+        let answer = backend.run(task).await.unwrap().output;
+        assert!(answer.contains("override-model") && !answer.contains("gpt-5-codex"));
+        assert!(
+            answer.contains("model_reasoning_effort=\"ultra\""),
+            "{answer}"
         );
     }
 }

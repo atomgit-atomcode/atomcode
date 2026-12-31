@@ -50,7 +50,7 @@ mod util;
 /// What a host implements to keep the user-level config or the OAuth tokens itself
 /// ([`McpStorage::with_user_config`], [`McpStorage::with_tokens`]).
 pub use atomcode_config::{DocumentResult, DocumentStore};
-pub use client::{McpClient, McpToolInfo};
+pub use client::{without_server_output, McpClient, McpToolInfo, ToolsChanged};
 pub use config::{
     add_auto_approved_tool_to_text, config_path_for_source, load_mcp_config,
     load_mcp_config_including_disabled, merge_http_mcp_server_into_json_file,
@@ -66,7 +66,10 @@ pub use oauth::{
     McpOAuthStep, McpOAuthToken, McpTokenStore,
 };
 pub use registry::{project_trust_key, ConnectAttempt, McpConnectEvent, McpRegistry};
-pub use tool::{mcp_tool_full_name, sanitize_name_segment, McpToolAdapter};
+pub use tool::{
+    mcp_tool_full_name, mcp_tool_name_prefix, sanitize_name_segment, McpToolAdapter,
+    MAX_MCP_TOOL_NAME_LEN,
+};
 pub use types::*;
 
 /// Default bound used by callers that explicitly require initial MCP readiness.

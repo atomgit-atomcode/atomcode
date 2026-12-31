@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { completedToolPatch, settlePendingToolParts, toolIntent, toolResultStatus, updateToolProgress, upsertToolPart, type MsgPart, type ToolRow } from './toolRows.ts';
+import { appendToolOutput, completedToolPatch, historyToolPatch, historyToolRow, settlePendingToolParts, toolIntent, toolResultStatus, updateToolProgress, upsertToolPart, type MsgPart, type ToolRow } from './toolRows.ts';
+import { backgroundPresentation } from './backgroundTools.ts';
 
 const tool = (id: string, over: Partial<ToolRow> = {}): ToolRow => ({
   id,
@@ -72,6 +73,78 @@ test('search progress updates only its pending card and cannot revive a finished
   assert.equal(parts[0].kind === 'tool' && parts[0].tool.status, 'done');
 });
 
+test('unchanged, unknown and late progress preserve the existing array and rows', () => {
+  const parts: MsgPart[] = [
+    { kind: 'tool', tool: tool('a', { progress: 'ping' }) },
+    { kind: 'tool', tool: tool('b', { status: 'done' }) },
+  ];
+  assert.strictEqual(updateToolProgress(parts, 'a', 'ping'), parts);
+  for (const id of ['b', 'unknown', '']) assert.strictEqual(updateToolProgress(parts, id, 'late'), parts);
+  const changed = updateToolProgress(parts, 'a', 'pong');
+  assert.notStrictEqual(changed, parts);
+  assert.strictEqual(changed[1], parts[1]);
+});
+
+test('unkeyed chunks append in order to the only open call and never overwrite a result', () => {
+  const parts: MsgPart[] = [
+    { kind: 'tool', tool: tool('a') },
+    { kind: 'tool', tool: tool('b', { status: 'done', output: 'complete' }) },
+  ];
+  const next = appendToolOutput(appendToolOutput(parts, 'first\n'), 'second');
+  assert.equal(next[0].kind === 'tool' && next[0].tool.output, 'first\nsecond');
+  assert.strictEqual(next[1], parts[1]);
+  assert.strictEqual(appendToolOutput(next, ''), next);
+  const settled = settlePendingToolParts(next);
+  assert.strictEqual(appendToolOutput(settled, 'late'), settled);
+});
+
+test('ambiguous output is skipped while keyed progress and results remain immediate', () => {
+  for (const status of ['pending', 'waiting_approval'] as const) {
+    const parts: MsgPart[] = [{ kind: 'tool', tool: tool('a') }, { kind: 'tool', tool: tool('b', { status }) }];
+    assert.strictEqual(appendToolOutput(parts, 'ambiguous'), parts);
+    const progress = updateToolProgress(parts, 'a', 'heartbeat');
+    assert.equal(progress[0].kind === 'tool' && progress[0].tool.progress, 'heartbeat');
+    const result = upsertToolPart(progress, tool('a', completedToolPatch(true, 'final')));
+    assert.equal(result[0].kind === 'tool' && result[0].tool.output, 'final');
+    assert.strictEqual(result[1], parts[1]);
+  }
+});
+
+test('an unmatched history call stays incomplete until its full result arrives', () => {
+  const call = historyToolRow({ id: 'a', name: 'bash', arguments: '{"command":"verify"}', display: '' });
+  assert.equal(call.status, 'incomplete');
+  assert.equal(call.output, undefined);
+  const content = 'validation failed\n  at main.ts:5\n  at run.ts:17\n';
+  const images = [{ media_type: 'image/png', data: 'FIRST' }];
+  const patch = historyToolPatch({ call_id: 'a', summary: 'validation failed', success: false, line_count: 3, images }, content);
+  assert.equal(patch.status, 'error');
+  assert.equal(patch.output, content);
+  assert.deepEqual(patch.images, images);
+  assert.equal(patch.outputIsSummary, undefined);
+});
+
+test('a restored background poll reads the final status even if the preview looks successful', () => {
+  const call = historyToolRow({ id: 'a', name: 'bash_poll', arguments: '{"job_id":"j"}', display: '' });
+  const result = { call_id: 'a', summary: 'build started', success: true, line_count: 3 };
+  const content = 'build started\nerror: missing source\nstatus: exited (code 17)\n';
+  const restored = { ...call, ...historyToolPatch(result, content) };
+  assert.equal(restored.status, 'done');
+  assert.equal(backgroundPresentation(restored)?.cls, 'error');
+  assert.deepEqual(backgroundPresentation(restored)?.params, { code: '17' });
+});
+
+test('a missing display payload is explicitly marked as a summary; whitespace is preserved', () => {
+  const result = { call_id: 'a', summary: 'first line…', success: false, line_count: 3 };
+  for (const missing of [undefined, '']) {
+    const patch = historyToolPatch(result, missing);
+    assert.equal(patch.outputIsSummary, true);
+    assert.equal(patch.output, result.summary);
+    assert.equal(patch.status, 'error');
+  }
+  assert.equal(historyToolPatch(result, '\n  ').output, '\n  ');
+  assert.equal(historyToolPatch(result, '\n  ').outputIsSummary, undefined);
+});
+
 
 test('turn termination settles only open tools and discards their activity', () => {
   const parts: MsgPart[] = [
@@ -132,4 +205,20 @@ test('no reason keeps the plain name+detail row', () => {
   assert.equal(toolIntent('{"intent":{"why":"because"}}'), undefined);
   assert.equal(toolIntent(''), undefined);
   assert.equal(toolIntent('not json'), undefined);
+});
+
+test('a historical result with neither content nor summary still restores safely', () => {
+  const malformed = historyToolPatch(
+    { call_id: 'c', success: false, summary: undefined as unknown as string, line_count: 0 },
+    undefined,
+  );
+  assert.equal(malformed.output, '');
+  assert.equal(malformed.status, 'error');
+  assert.equal(malformed.outputIsSummary, undefined);
+  const summaryOnly = historyToolPatch(
+    { call_id: 'c', success: true, summary: 'first line', line_count: 1 },
+    undefined,
+  );
+  assert.equal(summaryOnly.output, 'first line');
+  assert.equal(summaryOnly.outputIsSummary, true);
 });

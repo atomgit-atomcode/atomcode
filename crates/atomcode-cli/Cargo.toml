@@ -65,11 +65,15 @@ atomcode-runtime-host = { path = "../atomcode-runtime-host" }
 atomcode-harness = { path = "../atomcode-harness" }
 # Grape tools are temporarily excluded from the product's model-facing catalog.
 atomcode-coding = { path = "../atomcode-coding", features = ["atomgit"] }
-atomcode-capabilities = { path = "../atomcode-capabilities", features = ["notify", "setup", "plugin", "mcp", "atomgit", "cc-hooks", "skills", "migration"] }
+# `pdf`: this executable is `read_file`'s PDF worker (see `main` and
+# atomcode_capabilities::tools::pdf), so the parser is linked here and nowhere else.
+atomcode-capabilities = { path = "../atomcode-capabilities", features = ["notify", "setup", "plugin", "mcp", "atomgit", "cc-hooks", "skills", "migration", "pdf"] }
 atomcode-auth = { path = "../atomcode-auth" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
+# What clap itself prints through: colour codes only where they are wanted.
+anstream = "1"
 crossterm = "0.29"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
@@ -83,6 +87,8 @@ which = "7"
 # Run confirmed installers outside project-local package-manager configuration.
 tempfile = "3"
 fs2 = "0.4"
+# Tells whether the log being written is still the one at its path (`file_log`).
+same-file = "1"
 # 手输配对用的那串「口令」是配对链接的 base64——App 认的是这个形状。
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
@@ -114,7 +120,7 @@ libc = "0.2"
 # cost enough to make typing feel smooth again on Windows Terminal / ConHost.
 [target.'cfg(target_os = "windows")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Globalization", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 # Registry User PATH cleanup during uninstall.
 winreg = "0.55"
 
@@ -142,4 +148,5 @@ predicates = "3"
 serial_test = "3"
 
 [build-dependencies]
+sha2 = "0.10"
 winresource = "0.1"

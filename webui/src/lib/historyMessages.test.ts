@@ -75,8 +75,13 @@ test('assistant turn boundaries ignore intermediate rounds and system notices', 
       'user',
       'assistant',
       'system',
-    ]),
+    ].map(role => ({ role }))),
     [false, false, true, false, false, true, false],
+  );
+  assert.deepEqual(
+    assistantTurnEndFlags([{ role: 'user' }, { role: 'assistant', ts: 1 }, { role: 'assistant' }]),
+    [false, true, true],
+    'a turn that started by itself',
   );
 });
 

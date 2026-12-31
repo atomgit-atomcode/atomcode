@@ -24,7 +24,7 @@ TARGET=aarch64-linux-android
 BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CC="$BIN/${TARGET}${API}-clang"
 SRC="${TOOLS_SRC:-/tmp/atomcode-tools}"
-DEST="$REPO/android-tools/app/src/main/jniLibs/arm64-v8a"
+DEST="$REPO/android/providers/tools/app/src/main/jniLibs/arm64-v8a"
 
 MAKE_TGZ="${MAKE_TGZ:-$REPO/make.tgz}"
 TCC_TGZ="${TCC_TGZ:-$REPO/tcc.src}"
@@ -84,4 +84,4 @@ echo "→ staged into $DEST"
 for f in libmake.so libtcc.so; do
   printf '  %-14s %s\n' "$f" "$(du -h "$DEST/$f" | cut -f1)"
 done
-echo "→ build the helper APK: ( cd android-tools && gradle assembleDebug )"
+echo "→ build the helper APK: ( cd android/providers/tools && gradle assembleDebug )"

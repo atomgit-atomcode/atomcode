@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
+import katex from 'katex';
 import { marked } from 'marked';
 import {
   createMathExtensions,
@@ -130,9 +131,15 @@ test('fenced code blocks are never math', () => {
 
 function render(md: string): string {
   marked.setOptions({ gfm: true });
-  marked.use({ extensions: createMathExtensions() });
+  marked.use({ extensions: createMathExtensions(() => katex) });
   return marked.parse(md) as string;
 }
+
+test('a formula shows as escaped source until the renderer has loaded', () => {
+  const extension = createMathExtensions(() => null).find(item => item.name === 'mathInline')!;
+  const token = { type: 'mathInline', raw: '$a<b$', math: 'a<b', display: false };
+  assert.equal((extension.renderer as (value: typeof token) => string)(token), '<code class="math-pending">$a&lt;b$</code>');
+});
 
 test('inline and display math render through marked', () => {
   const html = render('质能方程 $E=mc^2$ 成立。\n\n$$\n\\frac{a}{b}\n$$\n');

@@ -1,5 +1,6 @@
 //! ACP session event delivery and prompt completion shared by v1 and v2.
 
+use atomcode_config::i18n::{t, Msg};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -172,6 +173,8 @@ pub(crate) struct SessionTurns {
     start: Mutex<Option<EventStreams>>,
     serial: Mutex<()>,
     closed: watch::Sender<PumpState>,
+    /// The session's last published state, for an answer given beside the pump.
+    running: AtomicBool,
 }
 
 struct EventStreams {
@@ -200,6 +203,7 @@ impl SessionTurns {
             })),
             serial: Mutex::new(()),
             closed: watch::channel(PumpState::Open).0,
+            running: AtomicBool::new(false),
         }
     }
 
@@ -211,6 +215,12 @@ impl SessionTurns {
                 "cannot read runtime mode: {error}"
             ))
         })
+    }
+
+    pub(super) async fn snapshot(
+        &self,
+    ) -> Result<Arc<atomcode_kernel::message::SessionSnapshot>, atomcode_coding::RuntimeError> {
+        self.runtime.snapshot().await
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -286,7 +296,17 @@ struct WaitingPrompt {
     /// Track an opening after this invocation, independently of the terminal.
     invoked_turn: Option<u64>,
     invoking: bool,
+    /// What the command changes in the plan, once it has succeeded.
+    todo_edit: Option<String>,
     queued: bool,
+}
+
+/// `args` of a `todowrite` call that succeeded, laid over the plan.
+fn follow_todo(todos: &mut Vec<TodoItem>, args: &str) {
+    match parse_todos(args) {
+        Ok(replacement) => *todos = replacement,
+        Err(_) => apply_todo_action(todos, args),
+    }
 }
 
 impl WaitingPrompt {
@@ -387,6 +407,8 @@ async fn pump_events<W: TurnWire + Send + 'static>(
     let mut waiting: Option<WaitingPrompt> = None;
     let mut submission = None;
     let mut requests = tokio::task::JoinSet::new();
+    // Those the end of the turn withdraws; a plugin's session-wide approval stays open.
+    let mut turn_requests: Vec<tokio::task::AbortHandle> = Vec::new();
     let mut last_error = None;
     let mut persistence_failure = None;
     let mut goal_ended = None;
@@ -413,6 +435,7 @@ async fn pump_events<W: TurnWire + Send + 'static>(
     }
 
     loop {
+        turns.running.store(running, Ordering::Release);
         let outcome = tokio::select! {
             biased;
             _ = async { let _ = closed.wait_for(|state| *state != PumpState::Open).await; } => break,
@@ -513,7 +536,9 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                 Some(AgentEvent::TurnComplete { turn, reason, .. }) => {
                     // The runtime withdraws its old requests on the terminal.
                     if active_turn == turn {
-                        requests.abort_all();
+                        for request in turn_requests.drain(..) {
+                            request.abort();
+                        }
                         wire.clear_requests();
                         todo_started.clear();
                         tool_progress.clear();
@@ -539,22 +564,36 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                         _ => None,
                     }
                 }
-                Some(AgentEvent::Error { message, .. }) => {
-                    last_error = Some(message);
+                Some(AgentEvent::Error { message, retryable, .. }) => {
+                    // Only a model request says whether trying again can help.
+                    last_error = Some(if retryable.is_some() {
+                        atomcode_i18n::provider_error::advice_with_original(&message)
+                    } else {
+                        message
+                    });
                     None
                 }
                 Some(AgentEvent::Rejected { command, error }) if waiting.as_ref().is_some_and(|prompt| prompt.id == command) => {
                     Some(match error {
                         CommandError::NotRunning => Outcome::stopped(StopReason::Cancelled),
-                        error => Outcome::failed(format!("acp: runtime rejected prompt: {error:?}")),
+                        error => Outcome::failed(atomcode_tui::commands::refusal_words(&error)),
                     })
                 }
                 Some(event @ AgentEvent::Invoked { .. }) => {
-                    let AgentEvent::Invoked { id, queued, .. } = &event else { unreachable!() };
+                    let AgentEvent::Invoked { id, queued, failed, .. } = &event else { unreachable!() };
                     if let Some(update) = wire.translate(&event, &msg_id) {
                         wire.notify(update)?;
                     }
                     if let Some(prompt) = waiting.as_mut().filter(|prompt| prompt.invoking && prompt.id == *id) {
+                        // The person's own edit of the plan is no tool call to follow.
+                        if let Some(args) = prompt.todo_edit.take().filter(|_| *failed == Some(false)) {
+                            if let Some(sessions) = sessions.upgrade() {
+                                if let Some(state) = sessions.lock().await.get_mut(sid) {
+                                    follow_todo(&mut state.todos, &args);
+                                    wire.notify(wire.plan_update(&state.todos, &state.native_id))?;
+                                }
+                            }
+                        }
                         if *queued {
                             prompt.queued = true;
                             prompt.invoked_turn.and_then(|turn| prompt.claim(turn))
@@ -583,14 +622,19 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                         let mut request_wire = wire.request_wire();
                         let commands = commands.clone();
                         let form_supported = elicitation_form.load(Ordering::Relaxed);
-                        requests.spawn(async move {
+                        let outlives = atomcode_coding::runtime::request_outlives_turn(&kind, &payload);
+                        let request = requests.spawn(async move {
                             if kind == "approval" {
+                                let auto_approve = auto_approve && payload["requires_explicit_approval"] != true;
                                 request_wire.handle_approval_request(&commands, id, payload, auto_approve).await
                             } else {
                                 request_wire.handle_user_input_request(&commands, id, payload, form_supported).await;
                                 Ok(())
                             }
                         });
+                        if !outlives {
+                            turn_requests.push(request);
+                        }
                     } else {
                         let _ = commands.send(AgentCommand::Respond {
                             id,
@@ -650,11 +694,7 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                                 if !result.is_error {
                                     if let Some(sessions) = sessions.upgrade() {
                                         if let Some(state) = sessions.lock().await.get_mut(sid) {
-                                            if let Ok(replacement) = parse_todos(&args) {
-                                                state.todos = replacement;
-                                            } else {
-                                                apply_todo_action(&mut state.todos, &args);
-                                            }
+                                            follow_todo(&mut state.todos, &args);
                                             wire.notify(wire.plan_update(&state.todos, &state.native_id))?;
                                         }
                                     }
@@ -706,6 +746,12 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                     running = true;
                 }
                 let invoking = matches!(input, PromptInput::Invoke(_));
+                let todo_edit = match &input {
+                    PromptInput::Invoke(AgentCommand::Invoke { name, args, .. }) if name == "todo" => {
+                        crate::acp::commands::todo_edit(args)
+                    }
+                    _ => None,
+                };
                 waiting = Some(WaitingPrompt {
                     id: id.clone(),
                     cancellation: Some(cancellation),
@@ -715,6 +761,7 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                     early_terminals: HashMap::new(),
                     invoked_turn: None,
                     invoking,
+                    todo_edit,
                     queued: false,
                 });
                 match input {
@@ -777,16 +824,24 @@ fn runtime_notice(event: &AgentEvent) -> Option<String> {
             max_attempts,
             backoff_secs,
             ..
-        } => Some(format!(
-            "Retrying the provider in {backoff_secs}s (attempt {attempt} of {max_attempts})."
-        )),
+        } => Some(
+            t(Msg::AcpRetrying {
+                seconds: &backoff_secs.to_string(),
+                attempt: &attempt.to_string(),
+                of: &max_attempts.to_string(),
+            })
+            .into_owned(),
+        ),
         AgentEvent::RateLimited {
             auto_resuming: true,
             secs_until_reset,
             ..
         } => Some(match secs_until_reset {
-            Some(seconds) => format!("Rate limited. Retrying in {seconds}s."),
-            None => "Rate limited. Waiting to retry.".into(),
+            Some(seconds) => t(Msg::AcpRateLimitedFor {
+                seconds: &seconds.to_string(),
+            })
+            .into_owned(),
+            None => t(Msg::AcpRateLimited).into_owned(),
         }),
         _ => None,
     }
@@ -824,6 +879,12 @@ pub(crate) async fn run_turn<W: TurnWire>(
         return wire.kernel_dead(&msg_id);
     }
     if !cancellation.is_cancelled() && wire.try_slash(&text, has_attachments, &msg_id).await? {
+        // The local answer ended with `idle`, which is not so while a turn runs.
+        if turns.running.load(Ordering::Acquire) {
+            if let Some(update) = wire.running_update() {
+                wire.notify(update)?;
+            }
+        }
         return Ok(());
     }
     let _serial = turns.serial.lock().await;
@@ -978,22 +1039,22 @@ mod tests {
         for (event, text, facts) in [
             (
                 started,
-                "Compacting conversation context (requested).",
+                "正在压缩对话上下文（手动请求）。",
                 json!({"phase": "started", "trigger": "manual"}),
             ),
             (
                 committed,
-                "Conversation context compacted: 7 messages removed, 4096 → 1024 bytes.",
+                "对话上下文已压缩：移除 7 条消息，4096 → 1024 字节。",
                 json!({"phase": "finished", "trigger": "auto", "committed": true, "removed": 7, "bytesBefore": 4096, "bytesAfter": 1024}),
             ),
             (
                 refused,
-                "Compaction ended without changing the conversation.",
+                "压缩结束，对话没有变化。",
                 json!({"phase": "finished", "trigger": "overflow", "committed": false, "removed": 0, "bytesBefore": 4096, "bytesAfter": 4096}),
             ),
             (
                 failed,
-                "Conversation compaction failed.",
+                "压缩对话失败。",
                 json!({"phase": "failed", "trigger": "manual", "committed": false}),
             ),
         ] {
@@ -1031,7 +1092,7 @@ mod tests {
         };
         assert_eq!(
             super::runtime_notice(&event).as_deref(),
-            Some("Retrying the provider in 8s (attempt 2 of 3).")
+            Some("8 秒后重试模型服务（第 2 次，共 3 次）。")
         );
     }
 

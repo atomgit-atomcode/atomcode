@@ -2,14 +2,13 @@
 //! a side effect of reading history or rebuilding an already live runtime.
 use std::collections::{BTreeMap, HashSet};
 
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::{
     event::StopReason,
     session::{InjectionOrigin, LoggedEvent, NoticeKind, SessionEvent},
 };
 
 use super::{manager::SessionResult, SessionLease, SessionManager};
-
-const RECOVERED: &str = "上一轮未正常结束，已恢复已保存的输出和执行记录。未收到结果的工具状态未知；继续前请核对现场，避免重复执行。";
 
 fn summary_label(value: &str) -> String {
     value
@@ -18,6 +17,9 @@ fn summary_label(value: &str) -> String {
         .take(80)
         .collect()
 }
+
+/// What the model is told; the person reads [`Msg::SessionRecovered`].
+const FOR_THE_MODEL: &str = "The last turn did not end normally; its saved output and execution records were restored. Tools with no recorded result are in an unknown state: check the actual state before going on, and do not run them again blindly.";
 
 fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
     let Some(turn) = events.iter().rev().find_map(|logged| match logged.event {
@@ -38,8 +40,6 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
     let mut answered = HashSet::new();
     let mut calls = Vec::new();
     let mut names = BTreeMap::new();
-    let mut last_confirmed = None;
-    let mut results = 0;
     for logged in atomcode_kernel::session::retained_events(events)
         .filter(|logged| logged.event.turn() == turn)
     {
@@ -75,19 +75,8 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
             SessionEvent::ToolStarted { round, call, .. } => {
                 names.insert((*round, call.id.clone()), call.name.clone());
             }
-            SessionEvent::ToolResultLogged {
-                round,
-                call_id,
-                is_error,
-                ..
-            } => {
-                let key = (*round, call_id.clone());
-                if answered.insert(key.clone()) {
-                    results += 1;
-                }
-                if !is_error {
-                    last_confirmed = names.get(&key).cloned();
-                }
+            SessionEvent::ToolResultLogged { round, call_id, .. } => {
+                answered.insert((*round, call_id.clone()));
             }
             _ => {}
         }
@@ -103,26 +92,18 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
         .find(|(round, (text, reasoning))| {
             !completed.contains(round) && (!text.is_empty() || !reasoning.is_empty())
         });
-    let mut detail = format!(
-        "{RECOVERED}\n恢复摘要：已保存回复 {} 段，工具结果 {} 条，结果未知 {} 项。",
-        completed.len() + usize::from(recovered_reply.is_some()),
-        results,
-        unknown.len()
-    );
-    if let Some(name) = last_confirmed {
-        detail.push_str(&format!("\n最近已确认的工具：{}。", summary_label(&name)));
-    }
+    let mut detail = t(Msg::SessionRecovered).into_owned();
     if !unknown.is_empty() {
-        detail.push_str(&format!(
-            "\n结果未知的调用：{}{}。",
-            unknown
-                .iter()
-                .take(4)
-                .map(|name| summary_label(name))
-                .collect::<Vec<_>>()
-                .join("、"),
-            if unknown.len() > 4 { "等" } else { "" }
-        ));
+        let shown: Vec<_> = unknown
+            .iter()
+            .take(4)
+            .map(|name| summary_label(name))
+            .collect();
+        detail.push('\n');
+        detail.push_str(&t(Msg::SessionRecoveredUnknown {
+            names: &shown.join(&t(Msg::ListSeparator)),
+            more: unknown.len() > 4,
+        }));
     }
     let mut facts = Vec::new();
     for (round, call_id) in calls {
@@ -144,7 +125,7 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
     }
     facts.push(SessionEvent::Injected {
         turn,
-        text: RECOVERED.into(),
+        text: FOR_THE_MODEL.into(),
         origin: InjectionOrigin::Reminder,
     });
     facts.push(SessionEvent::Notice {
@@ -156,10 +137,7 @@ fn recovery_facts(events: &[LoggedEvent]) -> Vec<SessionEvent> {
     facts.push(SessionEvent::TurnEnd {
         turn,
         stop: StopReason::InternalError,
-        error: Some(
-            "Runtime exited before this turn finished; execution was not automatically resumed."
-                .into(),
-        ),
+        error: Some(t(Msg::SessionStoppedUnfinished).into_owned()),
     });
     facts
 }
@@ -170,6 +148,25 @@ impl SessionManager {
     /// Returns the same informational summary recorded in the recovery notice.
     pub fn recover_interrupted_turn(&self, lease: &SessionLease) -> SessionResult<Option<String>> {
         let events = self.load_events(lease.id())?;
+        self.recover_interrupted_turn_in(lease, &events)
+    }
+
+    /// [`Self::recover_interrupted_turn`] for a caller that has just opened the
+    /// session, so that a long log is not read again to find nothing to recover.
+    /// After `Some`, what was opened no longer says all the log does.
+    pub fn recover_opened(
+        &self,
+        lease: &SessionLease,
+        opened: &super::events::OpenedLog,
+    ) -> SessionResult<Option<String>> {
+        self.recover_interrupted_turn_in(lease, opened.events())
+    }
+
+    fn recover_interrupted_turn_in(
+        &self,
+        lease: &SessionLease,
+        events: &[LoggedEvent],
+    ) -> SessionResult<Option<String>> {
         let inherited = self.read_event_header(lease.id())?.inherited;
         // An unfinished turn inherited from a fork belongs to its parent, not
         // this agent. Only this session's own work can be recovered here.
@@ -286,7 +283,7 @@ mod tests {
         );
         let lease = manager.acquire_lease("recovery").unwrap();
         let summary = manager.recover_interrupted_turn(&lease).unwrap().unwrap();
-        assert!(summary.contains("已保存回复 1 段"), "{summary}");
+        assert_eq!(summary, t(Msg::SessionRecovered));
         let stored = manager.load_events("recovery").unwrap();
         assert!(stored.iter().any(
             |e| matches!(&e.event, SessionEvent::PartialReply { text, .. } if text == "已查到根因")
@@ -299,7 +296,9 @@ mod tests {
                 .count(),
             1
         );
-        assert!(messages.iter().any(|m| m.text.contains("上一轮未正常结束")));
+        assert!(messages
+            .iter()
+            .any(|m| m.text.contains("last turn did not end normally")));
         assert_eq!(
             super::super::events::turn_records("recovery", &stored).len(),
             1
@@ -365,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_distinguishes_recorded_results_success_and_unknown_calls() {
+    fn the_summary_names_only_the_calls_whose_result_is_unknown() {
         let mut events = start();
         events.push(SessionEvent::AssistantMessage {
             turn: 1,
@@ -402,9 +401,11 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(detail.contains("工具结果 2 条，结果未知 1 项"), "{detail}");
-        assert!(detail.contains("最近已确认的工具：read_file"), "{detail}");
-        assert!(detail.contains("结果未知的调用：write_file"), "{detail}");
+        let unknown = t(Msg::SessionRecoveredUnknown {
+            names: "write_file",
+            more: false,
+        });
+        assert_eq!(*detail, format!("{}\n{unknown}", t(Msg::SessionRecovered)));
         assert!(!detail.contains("private-"));
         assert_eq!(
             summary_label(&format!("\x1b\n{}", "字".repeat(100)))
@@ -448,7 +449,7 @@ mod tests {
         let facts = recovery_facts(&log(events));
         assert_eq!(facts.iter().filter(|e| matches!(e, SessionEvent::ToolResultLogged { round: 2, call_id, .. } if call_id == "reused")).count(), 1);
         assert!(facts.iter().any(
-            |e| matches!(e, SessionEvent::Notice { detail, .. } if detail.contains("结果未知 1 项"))
+            |e| matches!(e, SessionEvent::Notice { detail, .. } if detail.matches("bash").count() == 1)
         ));
     }
 

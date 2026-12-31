@@ -30,6 +30,7 @@ pub mod index;
 pub mod lang;
 pub mod list_symbols;
 pub mod read_symbol;
+mod resolve;
 pub mod symbols;
 pub mod trace_callees;
 pub mod trace_callers;
@@ -203,6 +204,21 @@ pub(crate) fn resolve_path(raw: &str, working_dir: &Path) -> PathBuf {
     }
 }
 
+/// The text of a source file. One that is not UTF-8 is read the way `read_file` reads
+/// it: Chinese editors on Windows still write GBK.
+pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(std::fs::read(path)?).or_else(|error| {
+        #[cfg(feature = "tools")]
+        if let Some(text) = crate::tools::encoding::decode_non_utf8_text(path, error.as_bytes()) {
+            return Ok(text);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.utf8_error(),
+        ))
+    })
+}
+
 /// Canonicalize a path (resolve symlinks / `.`/`..`), falling back to the original on
 /// error. The graph build AND the tool lookups both canonicalize, so a file referenced
 /// via a different alias (e.g. macOS `/var` vs `/private/var`) still matches the graph's
@@ -231,7 +247,8 @@ pub(crate) fn display_path(p: &Path, root: &Path) -> String {
     }
 }
 
-/// Keep only the symbols whose path ends with `file`. A blank/absent filter keeps all.
+/// Keep only the symbols whose path ends with `file`, name by name: `lib.rs` is not
+/// `mylib.rs`. A blank/absent filter keeps all.
 ///
 /// Shared by `trace_chain` / `trace_callers` / `trace_callees`: all three resolve a
 /// symbol by NAME, so a common name (`main`, `add`, `new`) matches every project in
@@ -240,13 +257,128 @@ pub(crate) fn narrow_by_file<'a>(
     nodes: Vec<&'a graph::SymbolNode>,
     file: Option<&str>,
 ) -> Vec<&'a graph::SymbolNode> {
-    let Some(suffix) = file.map(str::trim).filter(|f| !f.is_empty()) else {
-        return nodes;
+    // A model writes `src/lib.rs` on Windows too, and `./src/lib.rs` anywhere.
+    fn names(path: &str) -> Vec<&str> {
+        path.split(|c| c == '/' || (cfg!(windows) && c == '\\'))
+            .filter(|name| !matches!(*name, "" | "."))
+            .collect()
+    }
+    let same = |a: &&str, b: &&str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
     };
+    let wanted = names(file.unwrap_or_default().trim());
     nodes
         .into_iter()
-        .filter(|n| n.file.to_string_lossy().ends_with(suffix))
+        .filter(|node| {
+            let path = node.file.to_string_lossy();
+            let path = names(&path);
+            wanted.len() <= path.len()
+                && path[path.len() - wanted.len()..]
+                    .iter()
+                    .zip(&wanted)
+                    .all(|(a, b)| same(a, b))
+        })
         .collect()
+}
+
+/// What `answer` makes of the call graph of `root`, which it is given with the canonical
+/// root. The end says what is not in the graph for the name of its directory: "no callers
+/// found" is no more than the truth about the rest.
+pub(crate) fn from_graph(
+    tool: &str,
+    index: &CodeIndex,
+    root: &Path,
+    answer: impl FnOnce(&CodeGraph, &Path) -> ToolResult,
+) -> ToolResult {
+    let (graph, passed_over) = match index.get_noting(root) {
+        Ok(found) => found,
+        Err(e) => return err(format!("{tool}: {e}")),
+    };
+    let root = canonical(root);
+    let mut result = answer(&graph, &root);
+    if let Some(dirs) = passed_over.named(&[root]) {
+        result.content.truncate(result.content.trim_end().len());
+        result.content.push_str(&format!(
+            "\n[Not indexed, as their names are usual for build output, dependencies or logs: \
+             {dirs}. For code in one of them, use find_references with it as `path`.]\n"
+        ));
+    }
+    result
+}
+
+/// What the graph does not know, for an answer that would otherwise read as everybody.
+pub(crate) const CALLS_NOTE: &str =
+    "[Calls are found from the text, without types: one on a value whose type its file does not \
+     name is not listed. find_references shows every use of a name.]";
+
+/// The symbols called `name`, in the files `file` lets through. A name may say where it
+/// belongs, `Client::new` or `store.load`: then only those in a type, file or directory of
+/// that name are meant.
+pub(crate) fn find_symbols<'a>(
+    g: &'a CodeGraph,
+    name: &str,
+    file: Option<&str>,
+) -> Vec<&'a graph::SymbolNode> {
+    let name = name.trim().trim_end_matches("()");
+    let mut parts = name
+        .split([':', '.', '#', '>'])
+        .map(|part| part.trim_end_matches('-'))
+        .filter(|part| !part.is_empty())
+        .rev();
+    let found = match (g.find_by_name(name), parts.next(), parts.next()) {
+        (found, Some(last), Some(owner)) if found.is_empty() => g
+            .find_by_name(last)
+            .into_iter()
+            .filter(|node| belongs_to(g, node, owner))
+            .collect(),
+        (found, ..) => found,
+    };
+    narrow_by_file(found, file)
+}
+
+fn belongs_to(g: &CodeGraph, node: &graph::SymbolNode, owner: &str) -> bool {
+    let known = g.owners.get(&node.id);
+    // In a namespace, which nothing here says.
+    let elsewhere =
+        || known.is_none() && matches!(Lang::detect(&node.file), Some(Lang::C | Lang::Cpp));
+    let in_path = || {
+        node.file.components().any(|part| {
+            let part = Path::new(part.as_os_str());
+            part.file_stem().is_some_and(|stem| stem == owner)
+        })
+    };
+    let in_type = || {
+        let ids = g.symbols_in_file(&node.file).into_iter().flatten();
+        ids.filter_map(|id| g.node(*id)).any(|outer| {
+            resolve::bare(&outer.name) == owner
+                && outer.id != node.id
+                && outer.start_line <= node.start_line
+                && node.end_line <= outer.end_line
+        })
+    };
+    known.is_some_and(|known| known == owner) || in_type() || in_path() || elsewhere()
+}
+
+/// Whether `file` is what tells them apart. Several of one file are all shown instead:
+/// nothing the caller could pass would pick one.
+pub(crate) fn in_several_files(hits: &[&graph::SymbolNode]) -> bool {
+    hits.iter().any(|hit| hit.file != hits[0].file)
+}
+
+/// Why the graph has nothing about a file, for the tools that take one.
+pub(crate) fn no_symbols_in(file: &Path, display: &str) -> String {
+    let why = if file.is_dir() {
+        "it is a directory; name one file"
+    } else if !file.exists() {
+        "there is no such file"
+    } else {
+        "no function or type of it is indexed. find_references finds where a name is used"
+    };
+    format!("File '{display}' not found in the code graph: {why}.")
 }
 
 /// The refusal a codeintel tool returns when several symbols share a name: listing the
@@ -262,11 +394,15 @@ pub(crate) fn ambiguous_symbols(
     );
     for n in hits.iter().take(5) {
         out.push_str(&format!(
-            "  {} ({:?}) — {}\n",
+            "  {} ({:?}) — {}:{}\n",
             n.name,
             n.kind,
-            display_path(&n.file, root)
+            display_path(&n.file, root),
+            n.start_line
         ));
+    }
+    if hits.len() > 5 {
+        out.push_str(&format!("  … and {} more\n", hits.len() - 5));
     }
     out
 }
@@ -321,5 +457,73 @@ mod ide_registration_tests {
             .unwrap()
             .description()
             .contains("configured IDE"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They only look: refused where only reads are allowed, they leave the model to grep.
+    #[test]
+    fn every_code_intelligence_tool_is_read_only() {
+        let mut reg = ToolRegistry::new();
+        register_codeintel_tools(&mut reg, &crate::product_dirs::test_dirs());
+        let mounted = reg.mount(codeintel_tool_names());
+        for name in codeintel_tool_names() {
+            let tool = mounted.get(name).expect(name);
+            assert!(tool.read_only_hint(), "{name}");
+        }
+    }
+
+    /// "No callers found" is not the truth when the caller is in a `log` that was not
+    /// looked at: every tool that answers from the graph says so, and what helps does.
+    #[tokio::test]
+    async fn answers_from_the_graph_name_the_directories_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let file = d.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write("src/a.rs", "pub fn target() {}\npub fn other() {}\n");
+        let mut reg = ToolRegistry::new();
+        register_codeintel_tools(&mut reg, &crate::product_dirs::test_dirs());
+        let mounted = reg.mount(codeintel_tool_names());
+        let ctx = atomcode_kernel::tool::ToolContext {
+            working_dir: d.path().to_path_buf(),
+            cancel: Default::default(),
+            progress: atomcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        };
+        let ask = |name: &'static str, args: &'static str| {
+            let (tool, ctx) = (mounted.get(name).unwrap(), &ctx);
+            async move { tool.execute(args, ctx).await.content }
+        };
+        let calls = [
+            ("trace_callers", r#"{"symbol":"target"}"#),
+            ("trace_callers", r#"{"symbol":"write_line"}"#),
+            ("trace_callees", r#"{"symbol":"target"}"#),
+            ("trace_chain", r#"{"from":"target","to":"other"}"#),
+            ("blast_radius", r#"{"file":"src/a.rs"}"#),
+            ("file_dependencies", r#"{"file":"src/a.rs"}"#),
+        ];
+        for (name, args) in calls {
+            let said = ask(name, args).await;
+            assert!(!said.contains("Not indexed"), "{name}: {said}");
+        }
+        // It appears once the graph is there, and none of what is in that changes.
+        write("src/log/b.rs", "pub fn write_line() { target(); }\n");
+        write("node_modules/x/c.js", "function c() {}\n");
+        for (name, args) in calls {
+            let said = ask(name, args).await;
+            assert!(
+                said.contains(" or logs: src/log. For code"),
+                "{name}: {said}"
+            );
+        }
+        let there = ask("find_references", r#"{"symbol":"target","path":"src/log"}"#);
+        let there = there.await;
+        assert!(there.contains("b.rs:1:"), "{there}");
     }
 }

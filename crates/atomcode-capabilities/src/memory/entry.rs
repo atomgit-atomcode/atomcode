@@ -121,6 +121,13 @@ impl MemoryEntry {
                 .is_some_and(|value| value.eq_ignore_ascii_case(t))
         }) && status.is_none_or(|s| self.metadata.status == s)
     }
+    /// Whether a keyword deletion means this entry: by its content only, since a
+    /// topic, source or ID must never match by accident and erase a fact.
+    pub fn mentions(&self, keyword: &str) -> bool {
+        self.content
+            .to_lowercase()
+            .contains(&keyword.to_lowercase())
+    }
     pub fn describe(&self) -> String {
         format!("- {}\n  ID: {} · status={} · pinned={} · topic={} · source={} · created_at={} · updated_at={} · expires_at={}\n",
             self.content, self.metadata.id, self.metadata.status.as_str(), self.metadata.pinned,

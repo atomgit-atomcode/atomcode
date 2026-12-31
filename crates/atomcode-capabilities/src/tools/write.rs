@@ -185,6 +185,8 @@ impl Tool for WriteFileTool {
             Err(e) => return err(format!("write_file: failed to write {disp}: {e}")),
         }
 
+        super::git_index::note_write(&path, a.content.as_bytes());
+
         let mut msg = match old_lines {
             Some(old) => {
                 let diff = new_lines as i64 - old as i64;

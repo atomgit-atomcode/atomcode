@@ -110,7 +110,7 @@ test('/help notice lists command names', async () => {
   assert.match(calls[0], /\/model/);
 });
 
-import { buildSlashMenuItems } from './slashCommands.ts';
+import { buildSlashMenuItems, COMMON_COMMANDS } from './slashCommands.ts';
 
 test('menu lists matching commands before skills', () => {
   const skills = [{ name: 'summarize', description: 'sum' }, { name: 'plan-trip', description: 'trip' }];
@@ -145,16 +145,20 @@ test('Chinese code review keyword completes to /review', () => {
   assert.equal(items[0]?.name, 'review');
 });
 
-test('empty query returns all commands then all skills', () => {
+test('a bare slash offers the common commands, and no skills', () => {
   const skills = [{ name: 's1' }];
   const items = buildSlashMenuItems(FRONTEND_COMMANDS, skills, '', (k) => k);
-  assert.equal(items.filter((i) => i.kind === 'command').length, FRONTEND_COMMANDS.length);
-  assert.equal(items[items.length - 1].kind, 'skill');
+  assert.deepEqual(items.map((i) => i.name), COMMON_COMMANDS);
+  assert.ok(items.every((i) => i.kind === 'command' && i.title));
+  // Everything else is a letter away, by name or by title.
+  assert.ok(buildSlashMenuItems(FRONTEND_COMMANDS, skills, 's', (k) => k).some((i) => i.name === 's1'));
+  assert.ok(buildSlashMenuItems(FRONTEND_COMMANDS, skills, 'whoami', (k) => k).some((i) => i.name === 'whoami'));
+  assert.equal(buildSlashMenuItems(FRONTEND_COMMANDS, [], '压缩', key => messages.zh[key as keyof typeof messages.zh])[0].name, 'compact');
 });
 
 test('skills are sorted alphabetically by name (commands keep FRONTEND_COMMANDS order)', () => {
   const skills = [{ name: 'zebra', description: 'z' }, { name: 'apple', description: 'a' }];
-  const items = buildSlashMenuItems(FRONTEND_COMMANDS, skills, '', (k) => k);
+  const items = buildSlashMenuItems(FRONTEND_COMMANDS, skills, 'e', (k) => k);
   const skillItems = items.filter((i) => i.kind === 'skill');
   assert.equal(skillItems[0].name, 'apple');
   assert.equal(skillItems[1].name, 'zebra');

@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use atomcode_capabilities::tools::{
-    is_command_shell_tool, ApprovalRequest, PermissionDecision, PermissionStore, APPROVAL_KIND,
+    is_command_shell_tool, memory_writes, ApprovalRequest, PermissionDecision, PermissionStore,
+    APPROVAL_KIND,
 };
 use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
 use atomcode_kernel::message::Message;
@@ -61,6 +62,11 @@ pub enum PlanVerdict {
     Blocked(String),
 }
 
+/// Plan mode grants an MCP tool as a whole, whatever its arguments.
+fn plan_grant_key(name: &str, tool: &dyn Tool) -> String {
+    atomcode_kernel::tool::grant_key(name, "", tool)
+}
+
 /// Plan mode's verdict on `call`.
 ///
 /// Policy while active (mirrors codex `readOnlyHint` + Claude Code's prompt):
@@ -84,7 +90,7 @@ pub fn plan_verdict(
         if tool.read_only_hint() {
             return PlanVerdict::Proceed;
         }
-        if mcp_grants.is_granted(&call.name) {
+        if mcp_grants.is_granted(&plan_grant_key(&call.name, tool.as_ref())) {
             return PlanVerdict::Granted;
         }
         return PlanVerdict::AskMcp;
@@ -113,6 +119,14 @@ pub fn plan_verdict(
              before making changes.",
             call.name
         ));
+    }
+    // Most memory writes run without asking, so risk does not show them.
+    if call.name == "memory" && memory_writes(&call.arguments) {
+        return PlanVerdict::Blocked(
+            "plan mode is active — `memory` may only `list`. Changing memory waits until the \
+             user switches to build mode."
+                .into(),
+        );
     }
     PlanVerdict::Proceed
 }
@@ -164,7 +178,8 @@ impl ToolMiddleware for PlanModeGate {
                     reason: Some("approved once (plan mode)".into()),
                 },
                 PermissionDecision::AllowAlways | PermissionDecision::AllowAlwaysAll => {
-                    self.mcp_grants.grant(&call.name);
+                    self.mcp_grants
+                        .grant(&plan_grant_key(&call.name, tool.as_ref()));
                     BeforeOutcome::Allow {
                         reason: Some("approved always (plan mode)".into()),
                     }
@@ -302,6 +317,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn memory_can_be_listed_but_not_changed_in_plan_mode() {
+        let dirs = atomcode_capabilities::ProductDirs::new("unused", ".ours");
+        let tool: Arc<dyn Tool> = Arc::new(atomcode_capabilities::tools::MemoryTool::new(dirs));
+        for (arguments, changes) in [
+            (r#"{"action":"list"}"#, false),
+            (r#"{"action":"remember","content":"x"}"#, true),
+            (r#"{"action":"pin","id":"m-1"}"#, true),
+            (r#"{"action":"forget","keyword":"x"}"#, true),
+            (
+                r#"{"action":"remember","scope":"global","content":"x"}"#,
+                true,
+            ),
+        ] {
+            let call = ToolCall {
+                id: "plan-memory".into(),
+                name: "memory".into(),
+                arguments: arguments.into(),
+            };
+            let verdict = |active| plan_verdict(active, &call, &tool, grants().as_ref());
+            assert_eq!(verdict(false), PlanVerdict::Proceed, "{arguments}");
+            assert_eq!(
+                matches!(verdict(true), PlanVerdict::Blocked(_)),
+                changes,
+                "{arguments}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn blocks_risky_only_when_active() {
         let flag = Arc::new(AtomicBool::new(false));
@@ -378,7 +422,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(true));
         let store = grants();
         // First gate records an "always" grant (as the AllowAlways arm would).
-        store.grant("mcp__docs__delete");
+        store.grant(&plan_grant_key("mcp__docs__delete", &EchoTool));
         // A freshly-built gate (post-respawn) sharing the SAME store honors it — and
         // short-circuits BEFORE rt.request, so the no-timeout rt() can't hang.
         let gate = PlanModeGate::new(flag, store);

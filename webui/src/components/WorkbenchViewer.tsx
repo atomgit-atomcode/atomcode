@@ -1,7 +1,9 @@
+import { ImageViewer } from './ImageViewer';
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiCallError, workbenchPreview, workbenchRequest, type Change } from "../api";
 import { useSettings, useT } from "../settings";
+import { CodeLines, DiffLines } from "./CodeLines";
 import { Markdown } from "./Markdown";
 
 /** One `git status --porcelain` row, as the daemon reports it. Defined once in
@@ -40,12 +42,15 @@ export function FileContent({
   draftText,
   position = 0,
   onPosition,
+  onText,
 }: {
   session: string;
   path: string;
   draftText?: string;
   position?: number;
   onPosition?: (value: number) => void;
+  /** The text on show, or null for a picture or while there is none. */
+  onText?: (text: string | null) => void;
 }) {
   const t = useT();
   const { lang } = useSettings();
@@ -53,9 +58,11 @@ export function FileContent({
   const view = useRef<HTMLDivElement>(null);
   const [loaded, setLoaded] = useState<Loaded>();
   const [error, setError] = useState("");
+  const [enlarged, setEnlarged] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     setLoaded(undefined);
+    setEnlarged(false);
     setError("");
     if (draftText !== undefined) {
       setLoaded({ url: "", image: false, text: draftText });
@@ -82,6 +89,7 @@ export function FileContent({
   useEffect(() => {
     if (loaded && view.current) view.current.scrollTop = position;
   }, [loaded]);
+  useEffect(() => { onText?.(loaded && !loaded.image && !error ? loaded.text : null); }, [loaded, error]);
   const filename = path.split(/[\\/]/).pop() || "download";
   return (
     <div
@@ -109,14 +117,21 @@ export function FileContent({
       ) : !loaded ? (
         <p role="status" class="workbench-status">{t("filePreview.loading")}</p>
       ) : loaded.image ? (
-        <img src={loaded.url} alt={filename}
-          onError={() => setError(t("filePreview.invalidImage"))} />
+        <>
+          <button type="button" class="workbench-image" onClick={() => setEnlarged(true)}
+            aria-label={t("chat.previewImage", { n: 1 })}>
+            <img src={loaded.url} alt={filename}
+              onError={() => setError(t("filePreview.invalidImage"))} />
+          </button>
+          {enlarged && <ImageViewer images={[{ src: loaded.url!, alt: filename, filename }]} index={0}
+            onIndex={() => {}} onClose={() => setEnlarged(false)} />}
+        </>
       ) : /\.(md|markdown)$/i.test(path) ? (
         <div class="workbench-markdown">
           <Markdown content={loaded.text} sessionId={session} documentPath={path} />
         </div>
       ) : (
-        <pre tabIndex={0}>{loaded.text}</pre>
+        <CodeLines text={loaded.text} path={path} />
       )}
     </div>
   );
@@ -195,31 +210,9 @@ export function GitDiff({
           </button>
         </div>
       ) : (
-        <pre class="workbench-diff" aria-label={zh ? "当前 Git 差异" : "Current Git diff"}
-          aria-busy={diff === undefined} tabIndex={0}>
-          {diff === undefined
-            ? zh ? "正在读取差异…" : "Loading diff…"
-            : diff
-              ? diff.split("\n").map((line, index) => (
-                  <span
-                    key={index}
-                    class={
-                      line.startsWith("+")
-                        ? "diff-added"
-                        : line.startsWith("-")
-                          ? "diff-removed"
-                          : line.startsWith("@@")
-                            ? "diff-hunk"
-                            : ""
-                    }
-                  >
-                    {line || " "}
-                  </span>
-                ))
-              : zh
-                ? "此视图没有差异"
-                : "No diff in this view"}
-        </pre>
+        <DiffLines label={zh ? "当前 Git 差异" : "Current Git diff"} busy={diff === undefined}
+          text={diff === undefined ? (zh ? "正在读取差异…" : "Loading diff…")
+            : diff || (zh ? "此视图没有差异" : "No diff in this view")} />
       )}
     </>
   );

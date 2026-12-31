@@ -132,19 +132,20 @@ impl MemoryStore {
     pub fn load(&self) -> Vec<String> {
         let content = super::context::read_tail(&self.path).unwrap_or_default();
         Document::parse(&content)
-            .map(|doc| {
-                doc.entries()
-                    .into_iter()
-                    .filter(|entry| entry.eligible_at(chrono::Utc::now()))
-                    .map(|entry| entry.content)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.eligible_at(chrono::Utc::now()))
+            .map(|entry| entry.content)
+            .collect()
+    }
+
+    pub(crate) fn document(&self) -> io::Result<Document> {
+        Ok(Document::parse(&self.full_text()?))
     }
 
     /// Full typed records. Reading legacy Markdown never writes metadata.
     pub fn entries(&self) -> io::Result<Vec<MemoryEntry>> {
-        Ok(Document::parse(&self.full_text()?)?.entries())
+        Ok(self.document()?.entries())
     }
 
     fn transaction<R>(&self, change: impl FnOnce(&mut Document) -> io::Result<R>) -> io::Result<R> {
@@ -162,6 +163,9 @@ impl MemoryStore {
         self.transaction(|document| document.push(entry))
     }
 
+    /// Exact-content dedup returns an existing active entry unchanged, including
+    /// an already-expired one: callers decide how to report it and expiry is only
+    /// renewed by an explicit update.
     pub fn remember(&self, text: &str, patch: &MemoryPatch) -> io::Result<(MemoryEntry, bool)> {
         let entry = MemoryEntry::new(text, patch)?;
         self.transaction(|document| {
@@ -206,7 +210,7 @@ impl MemoryStore {
             let index = match matches.as_slice() {
                 [index] => *index,
                 [] => return Err(io::Error::new(io::ErrorKind::NotFound, format!("memory ID not found in this scope: {id}"))),
-                _ => return Err(super::entry::invalid("ambiguous legacy ID: identical unannotated entries must be disambiguated before exact updates")),
+                _ => return Err(super::entry::invalid("ambiguous ID: more than one entry in this scope has it; remove one with forget, or edit the file")),
             };
             let mut entry = document.lines[index].entry.clone().unwrap();
             entry.apply(patch)?;
@@ -220,8 +224,7 @@ impl MemoryStore {
         })
     }
 
-    /// Explicit keyword deletion retains the old surface, matching content
-    /// only: a topic/source/ID must never accidentally match and erase a fact.
+    /// Explicit keyword deletion ([`MemoryEntry::mentions`]).
     pub fn remove_matching(&self, keyword: &str) -> io::Result<Vec<String>> {
         if keyword.trim().is_empty() {
             return Err(super::entry::invalid("empty forget keyword"));
@@ -230,11 +233,7 @@ impl MemoryStore {
             let mut removed = Vec::new();
             document.lines.retain(|line| {
                 if let Some(entry) = &line.entry {
-                    if entry
-                        .content
-                        .to_lowercase()
-                        .contains(&keyword.to_lowercase())
-                    {
+                    if entry.mentions(keyword) {
                         removed.push(entry.content.clone());
                         return false;
                     }

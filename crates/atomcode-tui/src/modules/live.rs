@@ -328,10 +328,9 @@ impl View for Live {
 
     /// The spinner needs frames, and so does the clock: a timer that only moves
     /// when a fact arrives freezes in exactly the case this line exists for — a
-    /// model that has gone quiet. The same cadence as the status line, whose
-    /// period the host is already taking the minimum of.
-    fn tick() -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_millis(110))
+    /// model that has gone quiet. Only while the line is up.
+    fn tick(state: &State, moment: &Moment) -> Option<std::time::Duration> {
+        showing(state, moment).map(|_| crate::module::SPINNER_FRAME)
     }
 }
 
@@ -494,8 +493,12 @@ fn doing(state: &State, moment: &Moment) -> Option<String> {
         Activity::Stopping => Some(t(Msg::LiveStopping).into_owned()),
         Activity::Working => {
             let verb = match state.phase {
-                // Retries stay unsaid (`docs/plans/2026-11-16-response-header-timeout.md`);
-                // only the way out is added once nothing has come for a while.
+                // A brief retry stays unsaid
+                // (`docs/plans/2026-11-16-response-header-timeout.md`); one that
+                // goes on is, or an outage reads as a slow model.
+                Phase::Waiting if retrying_for(moment) >= RETRY_HINT_AFTER_MS => {
+                    t(Msg::ProviderRetryProlonged)
+                }
                 Phase::Waiting if quiet_for(moment) >= WAIT_HINT_AFTER_MS => {
                     t(Msg::LiveWaitingLong)
                 }
@@ -517,6 +520,16 @@ fn doing(state: &State, moment: &Moment) -> Option<String> {
 
 /// How long nothing has arrived before the waiting line says Esc stops it.
 const WAIT_HINT_AFTER_MS: u64 = 8_000;
+
+/// How long retries have gone on before the waiting line says so.
+const RETRY_HINT_AFTER_MS: u64 = 10_000;
+
+/// Time since the first retry of the ones in progress; 0 when there is none.
+fn retrying_for(moment: &Moment) -> u64 {
+    moment.provider_retry_started.map_or(0, |since| {
+        moment.now.as_millis().saturating_sub(since.as_millis())
+    })
+}
 
 /// Time since the turn in flight last showed a sign of life; 0 when unknown.
 fn quiet_for(moment: &Moment) -> u64 {
@@ -1046,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_keeps_normal_waiting_status_until_output_arrives() {
+    fn a_retry_is_named_only_once_it_goes_on() {
         use atomcode_harness::session::{NoticeKind, RetryAttempt};
         let mut state = fold(&a_turn()[..4]);
         let notice = |attempt, backoff_secs| SessionEvent::Notice {
@@ -1062,7 +1075,7 @@ mod tests {
         Live::absorb(&mut state, &notice(1, 3));
         let mut moment = Moment::default().working().at_tick(0);
         moment.provider_retry_started = Some(Timestamp::millis(10_000));
-        // The retry itself is never said; a long silence only adds the way out.
+        // A brief retry is not said; a long silence only adds the way out.
         // The silence runs from the last real fact, not from the retry (the
         // host leaves `quiet_since` alone on one: `a_retry_does_not_restart_the_silence`).
         moment.quiet_since = Some(Timestamp::millis(4_000));
@@ -1070,13 +1083,18 @@ mod tests {
             (10_500, Msg::LiveWaiting),
             (11_999, Msg::LiveWaiting),
             (12_000, Msg::LiveWaitingLong),
-            (300_000, Msg::LiveWaitingLong),
+            (19_999, Msg::LiveWaitingLong),
+            (20_000, Msg::ProviderRetryProlonged),
+            (300_000, Msg::ProviderRetryProlonged),
         ] {
             moment.now = Timestamp::millis(ms);
             assert_eq!(doing(&state, &moment).unwrap(), t(expected), "at {ms}ms");
         }
         Live::absorb(&mut state, &notice(2, 6));
-        assert_eq!(doing(&state, &moment).unwrap(), t(Msg::LiveWaitingLong));
+        assert_eq!(
+            doing(&state, &moment).unwrap(),
+            t(Msg::ProviderRetryProlonged)
+        );
         Live::absorb(&mut state, &a_turn()[3]);
         assert_eq!(
             doing(&state, &moment).unwrap(),
@@ -1091,6 +1109,40 @@ mod tests {
             },
         );
         assert!(doing(&state, &moment).is_none());
+    }
+
+    #[test]
+    fn a_long_wait_keeps_the_clock_and_progress_while_the_footer_stays_quiet() {
+        use crate::modules::status::Status;
+
+        let _locale = crate::i18n::test_lock();
+        let facts = a_turn();
+        let state = fold(&facts);
+        let mut status = crate::modules::status::State::default();
+        for fact in &facts {
+            Status::absorb(&mut status, fact);
+        }
+        let mut moment = Moment {
+            turn_open: true,
+            now: Timestamp::millis(12_000),
+            quiet_since: Some(Timestamp::millis(0)),
+            turn_started: Some(Timestamp::millis(0)),
+            ..Moment::default().working()
+        };
+        moment.caps.unicode = true;
+        let live = line_at(&state, &moment, 120);
+        let waiting = t(Msg::LiveWaitingLong);
+        let elapsed = t(Msg::LiveElapsed { took: "12s" });
+        assert!(
+            live.contains(waiting.as_ref()) && live.contains(elapsed.as_ref()),
+            "{live}"
+        );
+        assert!(live.contains("↑ 1.2K") && live.contains("↓ 80"), "{live}");
+        let footer =
+            |m: &Moment| Status::render(&status, &Viewport::new(Rect::sized(120, 1), m)).remove(0);
+        let line = footer(&moment);
+        assert!(!line.plain().contains(waiting.as_ref()));
+        assert!(!line.plain().contains(elapsed.as_ref()));
     }
 
     #[test]

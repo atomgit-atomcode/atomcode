@@ -55,7 +55,7 @@ const WRITE_TOOLS: &[&str] = &[
     "parallel_edit_files",
 ];
 
-fn is_write_tool(name: &str) -> bool {
+pub fn is_write_tool(name: &str) -> bool {
     WRITE_TOOLS.contains(&name)
 }
 
@@ -105,6 +105,44 @@ fn write_targets(tool: &str, args: &str) -> Vec<String> {
     }
 }
 
+/// Why a call to one of our tools cannot name what it writes: the arguments lack the path,
+/// or are not what the tool takes. The tool would refuse them too, so there is nothing to
+/// ask a person about — a prompt without a target only asks them to approve a mistake.
+/// `apply_patch` is left out: its paths are in the patch text, which only the tool reads.
+fn unusable_arguments(tool: &str, args: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct File {
+        file_path: String,
+    }
+    #[derive(Deserialize)]
+    struct Search {
+        #[serde(default, rename = "path")]
+        _path: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Edit {
+        #[serde(rename = "path")]
+        _path: String,
+    }
+    #[derive(Deserialize)]
+    struct Edits {
+        #[serde(rename = "files")]
+        _files: Vec<Edit>,
+    }
+    let error = match tool {
+        "edit_file" | "write_file" => match serde_json::from_str::<File>(args) {
+            Ok(file) if file.file_path.trim().is_empty() => "`file_path` is empty".to_string(),
+            parsed => parsed.err()?.to_string(),
+        },
+        "search_replace" => serde_json::from_str::<Search>(args).err()?.to_string(),
+        "parallel_edit_files" => serde_json::from_str::<Edits>(args).err()?.to_string(),
+        _ => return None,
+    };
+    Some(format!(
+        "{tool}: invalid arguments: {error}. Nothing was written; call it again with the path to write."
+    ))
+}
+
 /// The canonical system temp roots (`$TMPDIR` / `/var/folders/...` on macOS, and `/tmp`).
 /// Process-stable (a mid-run `$TMPDIR` change is intentionally not observed — matches the
 /// codex writable-roots model). Empty if neither canonicalizes (→ nothing is temp → prompt).
@@ -140,23 +178,15 @@ static TEMP_ROOTS: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
 // Threading a world through these would duplicate the world's own check in a
 // second place, which is how two containment rules start disagreeing.
 
-/// True if `raw` (resolved against `cwd`) lands inside ANY of `roots`. Walks the target's
-/// ancestors, canonicalizing the deepest one that EXISTS (so a not-yet-created leaf is
-/// classified by its parent) — canonicalization resolves `..` traversal and symlinks, so a
-/// path that escapes every root via `..` or a symlink is correctly NOT matched.
+/// True if `raw` (resolved against `cwd`) lands inside ANY of `roots`: judged by its real
+/// path, a file still to be made by where it would be made, so a path that escapes every
+/// root via `..` or a symlink is correctly NOT matched.
 fn path_under_any(raw: &str, cwd: &Path, roots: &[PathBuf]) -> bool {
     if roots.is_empty() {
         return false;
     }
-    let target = resolve_path(raw, cwd);
-    let mut cur: Option<&Path> = Some(target.as_path());
-    while let Some(p) = cur {
-        if let Ok(canon) = std::fs::canonicalize(p) {
-            return roots.iter().any(|r| canon.starts_with(r));
-        }
-        cur = p.parent();
-    }
-    false
+    crate::pathutil::landing_path(&resolve_path(raw, cwd))
+        .is_ok_and(|real| roots.iter().any(|root| real.starts_with(root)))
 }
 
 /// True iff `raw` (resolved against `cwd`) lands INSIDE the workspace. Handles a not-yet-created
@@ -355,6 +385,8 @@ pub enum WriteVerdict {
     NotOurs,
     /// Authorized without asking, and why.
     Allow(&'static str),
+    /// Refuse without asking: the call names no target, and this says why.
+    Invalid(String),
     /// Ask a person.
     Ask {
         /// Whether "allow always" may be offered.
@@ -385,6 +417,9 @@ pub async fn write_verdict(
 ) -> WriteVerdict {
     if !is_write_tool(tool_name) {
         return WriteVerdict::NotOurs;
+    }
+    if let Some(why) = unusable_arguments(tool_name, arguments) {
+        return WriteVerdict::Invalid(why);
     }
     // Cheap raw-args sensitivity check (no cwd needed) — catches absolute / `~`-prefixed
     // sensitive paths via substring. Done first so even a poisoned cwd lock still prompts them.
@@ -477,6 +512,7 @@ impl ToolMiddleware for WriteApprovalGate {
         .await
         {
             WriteVerdict::NotOurs => BeforeOutcome::Proceed,
+            WriteVerdict::Invalid(why) => BeforeOutcome::deny(why),
             WriteVerdict::Allow(reason) => BeforeOutcome::Allow {
                 reason: Some(reason.into()),
             },
@@ -955,5 +991,60 @@ mod tests {
         );
         assert!(write_targets("edit_file", "not json").is_empty());
         assert!(write_targets("bash", r#"{"command":"ls"}"#).is_empty());
+    }
+
+    /// A call that names no file has nothing to approve: it is refused with the reason, in
+    /// any edit mode, and every call the tools do take is still judged by its path.
+    #[tokio::test]
+    async fn a_call_without_a_path_is_refused_and_not_asked_about() {
+        let ws = tempfile::tempdir().unwrap();
+        let guard = crate::tools::sensitive_path::test_guard();
+        for (tool, args, why) in [
+            (
+                "write_file",
+                r#"{"content":"x"}"#,
+                "missing field `file_path`",
+            ),
+            (
+                "write_file",
+                r#"{"file_path":" ","content":"x"}"#,
+                "`file_path` is empty",
+            ),
+            ("edit_file", r#"{"file_path":null}"#, "expected a string"),
+            ("edit_file", "not json", "invalid arguments"),
+            (
+                "parallel_edit_files",
+                r#"{"files":[{"instruction":"i"}]}"#,
+                "missing field `path`",
+            ),
+            ("search_replace", r#"{"path":3}"#, "expected a string"),
+        ] {
+            for accept_edits in [false, true] {
+                match write_verdict(&guard, tool, args, Some(ws.path()), accept_edits).await {
+                    WriteVerdict::Invalid(text) => {
+                        assert!(
+                            text.contains(why) && text.starts_with(tool),
+                            "{tool}: {text}"
+                        )
+                    }
+                    other => panic!("{tool} {args}: {other:?}"),
+                }
+            }
+        }
+        for (tool, args) in [
+            ("write_file", r#"{"file_path":"/srv/a"}"#),
+            (
+                "search_replace",
+                r#"{"path":"/srv","search":"a","replace":"b"}"#,
+            ),
+            ("parallel_edit_files", r#"{"files":[{"path":"/srv/a"}]}"#),
+            ("apply_patch", r#"{"patch":"?"}"#),
+        ] {
+            let verdict = write_verdict(&guard, tool, args, Some(ws.path()), false).await;
+            assert!(
+                matches!(verdict, WriteVerdict::Ask { .. }),
+                "{tool}: {verdict:?}"
+            );
+        }
     }
 }

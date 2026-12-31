@@ -1,9 +1,10 @@
 //! One management surface for CLI, TUI, daemon and injected model tools.
 use crate::{
     os::{InstallState, OsScheduler},
-    timing, Definition, RunEvent, Store,
+    timing, Conflict, Definition, RunEvent, Store,
 };
 use anyhow::Result;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_config::schedule::ScheduleTask;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -46,7 +47,9 @@ pub fn due_occurrence(entry: &Entry, now: i64) -> Option<i64> {
     if !task.enabled || entry.running {
         return None;
     }
-    let occurrence = crate::timing::previous(task, now)?;
+    // Not one from before the task was there to run: made at ten, "every day at nine"
+    // is first due tomorrow.
+    let occurrence = crate::timing::previous(task, now).filter(|at| *at > task.created_at)?;
     let covered = entry.last_run.as_ref().and_then(last_run_at);
     match covered {
         Some(last) if last >= occurrence => None,
@@ -98,7 +101,7 @@ impl Service {
     /// Read durable launch admission without starting or retrying a worker.
     pub fn launch_receipt(&self, request_id: &str) -> Result<Option<LaunchReceipt>> {
         if !crate::valid_id(request_id) || request_id.len() > 128 {
-            anyhow::bail!("invalid run request id");
+            anyhow::bail!(t(Msg::ScheduleInvalidRunRequestId));
         }
         match std::fs::read(
             self.store
@@ -164,7 +167,9 @@ impl Service {
         let previous = expected.map(|_| self.store.get(&task.id)).transpose()?;
         if let (Some(previous), Some(expected)) = (&previous, expected) {
             if previous.revision != expected {
-                anyhow::bail!("task changed; reload before editing");
+                anyhow::bail!(Conflict::new(t(
+                    Msg::ScheduleTaskChangedReloadBeforeEditing
+                )));
             }
         }
         let mut normalized = task.clone();
@@ -184,11 +189,9 @@ impl Service {
                 // Preserve an equivalent legacy clock spelling and its revision.
                 normalized.schedule = previous.task.schedule.clone();
             }
-            if matches!(
-                normalized.schedule,
-                atomcode_config::schedule::Schedule::Interval { .. }
-            ) && (!same_rule || (!previous.task.enabled && normalized.enabled))
-            {
+            // The time it counts from: a new rule, and a task switched on again, owe
+            // nothing for what passed before (see `due_occurrence`).
+            if !same_rule || (!previous.task.enabled && normalized.enabled) {
                 normalized.created_at = crate::now();
             }
         } else {
@@ -208,7 +211,7 @@ impl Service {
             }
             .err()
             .map(|e| format!("{e:#}")),
-            None => Some("OS scheduler unavailable".into()),
+            None => Some(t(Msg::ScheduleOsSchedulerUnavailable).into()),
         };
         self.store.record_registration(&task.id, &error)?;
         self.entry(definition, error)
@@ -225,7 +228,12 @@ impl Service {
             .os
             .as_ref()
             .and_then(|os| os.uninstall(id).err())
-            .map(|e| format!("Task definition deleted; OS registration cleanup failed: {e:#}")))
+            .map(|e| {
+                t(Msg::ScheduleTaskDefinitionDeletedOsRegistrationCleanup {
+                    error: &format!("{:#}", e),
+                })
+                .into_owned()
+            }))
     }
     pub fn reconcile(&self, id: &str) -> Result<Entry> {
         let _operation = self.store.operation_lock()?;
@@ -239,7 +247,7 @@ impl Service {
             }
             .err()
             .map(|e| format!("{e:#}")),
-            None => Some("OS scheduler unavailable".into()),
+            None => Some(t(Msg::ScheduleOsSchedulerUnavailable).into()),
         };
         self.store.record_registration(id, &error)?;
         self.entry(definition, error)
@@ -384,6 +392,24 @@ mod tests {
     }
 
     #[test]
+    fn a_task_owes_nothing_for_a_time_before_it_was_made() {
+        let now = 1_800_000_000;
+        let mut daily = entry(true, false, 0, None);
+        daily.definition.task.schedule = atomcode_config::schedule::Schedule::Daily {
+            time: "09:00".into(),
+        };
+        let last = crate::timing::previous(&daily.definition.task, now).expect("a day ago at most");
+        daily.definition.task.created_at = last + 60;
+        assert_eq!(due_occurrence(&daily, now), None);
+        assert_eq!(
+            due_occurrence(&daily, last + 24 * 60 * 60 + 60 * 60),
+            Some(last + 24 * 60 * 60)
+        );
+        daily.definition.task.created_at = last - 60;
+        assert_eq!(due_occurrence(&daily, now), Some(last));
+    }
+
+    #[test]
     fn a_task_runs_only_when_enabled_idle_and_its_occurrence_is_uncovered() {
         // 每分钟一次，锚点是创建时刻：到期时刻 = created + n*60。
         let created = 1_800_000_000;
@@ -456,11 +482,11 @@ impl Service {
     ) -> Result<MutationResult> {
         use std::io::Write;
         if !crate::valid_id(request_id) || request_id.len() > 128 {
-            anyhow::bail!("invalid operation id");
+            anyhow::bail!(t(Msg::ScheduleInvalidOperationId));
         }
         let _operation = self.store.operation_lock()?;
         if cancelled() {
-            anyhow::bail!("cancelled before automation mutation");
+            anyhow::bail!(t(Msg::ScheduleCancelledBeforeAutomationMutation));
         }
         let dir = self.store.root.join("receipts");
         std::fs::create_dir_all(&dir)?;
@@ -470,7 +496,9 @@ impl Service {
             Ok(bytes) => {
                 let receipt: Receipt = serde_json::from_slice(&bytes)?;
                 if receipt.fingerprint != fingerprint {
-                    anyhow::bail!("operation id was already used for a different request");
+                    anyhow::bail!(Conflict::new(t(
+                        Msg::ScheduleOperationIdAlreadyUsedDifferentRequest
+                    )));
                 }
                 return Ok(receipt.result);
             }
@@ -559,7 +587,7 @@ impl Service {
         use std::io::Write;
         use std::process::{Command, Stdio};
         if !crate::valid_id(request_id) || request_id.len() > 128 {
-            anyhow::bail!("invalid run request id");
+            anyhow::bail!(t(Msg::ScheduleInvalidRunRequestId));
         }
         let _operation = self.store.operation_lock()?;
         let dir = self.store.root.join("launches");
@@ -569,7 +597,9 @@ impl Service {
             Ok(bytes) => {
                 let receipt: LaunchReceipt = serde_json::from_slice(&bytes)?;
                 if receipt.task_id != id || receipt.revision != expected {
-                    anyhow::bail!("run request id already belongs to another task");
+                    anyhow::bail!(Conflict::new(t(
+                        Msg::ScheduleRunRequestIdAlreadyBelongsAnother
+                    )));
                 }
                 return Ok(receipt);
             }
@@ -578,14 +608,16 @@ impl Service {
         }
         let definition = self.store.get(id)?;
         if definition.revision != expected {
-            anyhow::bail!("task changed; reload before running");
+            anyhow::bail!(Conflict::new(t(
+                Msg::ScheduleTaskChangedReloadBeforeRunning
+            )));
         }
         let task = definition.task;
         if !task.enabled {
-            anyhow::bail!("task is disabled");
+            anyhow::bail!(t(Msg::ScheduleTaskDisabled));
         }
         if self.store.running(id)? {
-            anyhow::bail!("task is already running");
+            anyhow::bail!(Conflict::new(t(Msg::ScheduleTaskAlreadyRunning)));
         }
         let binary = crate::os::execution_binary()?;
         let mut receipt = LaunchReceipt {
@@ -593,9 +625,7 @@ impl Service {
             task_id: id.into(),
             revision: expected.into(),
             state: "uncertain".into(),
-            error: Some(
-                "launch was admitted; inspect task history before requesting another run".into(),
-            ),
+            error: Some(t(Msg::ScheduleLaunchAdmittedInspectTaskHistoryBefore).into()),
         };
         let save = |receipt: &LaunchReceipt| -> Result<()> {
             let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -605,7 +635,20 @@ impl Service {
             Ok(())
         };
         save(&receipt)?;
-        match Command::new(binary)
+        let mut worker = Command::new(binary);
+        // The run goes on when the terminal it was started from is closed, or stopped
+        // with Ctrl+C.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut worker, 0);
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut worker,
+                0x0800_0000 | 0x0000_0200,
+            );
+        }
+        match worker
             .args([
                 "schedule",
                 "run",
@@ -614,7 +657,7 @@ impl Service {
                 self.store
                     .root
                     .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("schedule path must be valid Unicode"))?,
+                    .ok_or_else(|| anyhow::anyhow!(t(Msg::ScheduleSchedulePathValidUnicode)))?,
                 "--request-id",
                 request_id,
                 "--expected-revision",
@@ -638,7 +681,10 @@ impl Service {
                         let _ = store.record_rejected(
                             &task_id,
                             &request_id,
-                            format!("worker exited before run initialization: {result:?}"),
+                            t(Msg::ScheduleWorkerExitedBeforeRunInitialization {
+                                result: &format!("{:?}", result),
+                            })
+                            .into_owned(),
                         );
                     }
                 });

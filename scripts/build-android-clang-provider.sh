@@ -31,7 +31,7 @@ REPO=$PWD
 
 MIRROR=${MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main}
 CACHE=${CACHE:-$REPO/.termux-cache}
-PROVIDER=$REPO/android-clang
+PROVIDER=$REPO/android/providers/clang
 JNI=$PROVIDER/app/src/main/jniLibs/arm64-v8a
 DIST=$REPO/dist
 

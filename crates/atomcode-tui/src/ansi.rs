@@ -52,8 +52,10 @@ pub const ERASE_LINE: &str = "\x1b[K";
 /// next prompt. With it the terminal wraps the text in markers and it arrives
 /// as one event, which is what `Input::Paste` was always written for.
 ///
-/// DECSCUSR selects a blinking bar for the composer. The terminal handles
-/// blinking between frames, and leaving the UI resets the cursor style.
+/// DECSCUSR selects a blinking bar for the composer in this template. On
+/// HarmonyOS HiShell, which draws `5 q` with an invisible cursor, the runtime
+/// helpers [`enter`] and [`transcript_back`] request the terminal default (`0 q`).
+/// Leaving the UI resets the cursor style.
 ///
 /// The keyboard protocol is not in here: it is [`KEYS_ON`], asked for only
 /// where the input reader can read what it turns on
@@ -111,19 +113,36 @@ pub const ALT_SCROLL_OFF: &str = "\x1b[?1007l";
 /// [`ENTER`] as this launch writes it: without the modes `ATOMCODE_TERM_SKIP`
 /// names (see [`without_modes`]).
 pub fn enter() -> String {
-    with_alternate_scroll(
-        without_modes(ENTER, skipped_modes()),
-        alternate_scroll_enabled(),
+    composer_cursor_for(
+        with_alternate_scroll(
+            without_modes(ENTER, skipped_modes()),
+            alternate_scroll_enabled(),
+        ),
+        cfg!(target_env = "ohos"),
     )
 }
 
 /// [`TRANSCRIPT_BACK`] as this launch writes it — the same modes left out, or
 /// coming back from `/raw` would put back what the launch left off.
 pub fn transcript_back() -> String {
-    with_alternate_scroll(
-        without_modes(TRANSCRIPT_BACK, skipped_modes()),
-        alternate_scroll_enabled(),
+    composer_cursor_for(
+        with_alternate_scroll(
+            without_modes(TRANSCRIPT_BACK, skipped_modes()),
+            alternate_scroll_enabled(),
+        ),
+        cfg!(target_env = "ohos"),
     )
+}
+
+/// HiShell 6.1.0.130 renders both the default (`0 q`) and the requested
+/// steady block (`2 q`) as a blinking block. Bars and underlines are invisible.
+/// Use the terminal default on OHOS, as on exit and when entering `/raw`.
+fn composer_cursor_for(seq: String, ohos: bool) -> String {
+    if ohos {
+        seq.replace("\x1b[5 q", "\x1b[0 q")
+    } else {
+        seq
+    }
 }
 
 /// Leave the retained screen for `/raw`. Turn alternate-scroll off first or a
@@ -395,7 +414,7 @@ pub fn set_clipboard(text: &str) -> String {
 
 /// Just enough base64 for OSC 52 — a dependency for sixty characters of table
 /// lookup would be a dependency to audit, update and explain.
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -1472,6 +1491,32 @@ mod tests {
             text.contains("hello") && text.ends_with("\x1b[0m\r\n"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn harmonyos_composer_uses_the_terminal_default_cursor() {
+        for template in [ENTER, TRANSCRIPT_BACK] {
+            assert_eq!(composer_cursor_for(template.to_owned(), false), template);
+            let (before, after) = template.split_once("\x1b[5 q").unwrap();
+            assert_eq!(
+                composer_cursor_for(template.to_owned(), true),
+                format!("{before}\x1b[0 q{after}")
+            );
+        }
+
+        // Check the actual entry points after mode filtering and scroll setup.
+        let expected = if cfg!(target_env = "ohos") {
+            "\x1b[0 q"
+        } else {
+            "\x1b[5 q"
+        };
+        for seq in [enter(), transcript_back()] {
+            assert!(seq.contains(expected), "{seq:?}");
+            assert_eq!(seq.matches(" q").count(), 1, "{seq:?}");
+        }
+        for seq in [leave(), transcript_out()] {
+            assert!(seq.contains("\x1b[0 q"), "{seq:?}");
+        }
     }
 
     #[test]

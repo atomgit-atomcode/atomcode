@@ -26,6 +26,7 @@
 use crate::parts::McpAction;
 use crate::runtime::RuntimeMode;
 use crate::CodingAgentConfig;
+use atomcode_config::i18n::{t, Msg};
 
 fn reminder(body: &str) -> String {
     format!("<system-reminder>{body}</system-reminder>")
@@ -130,23 +131,16 @@ pub(crate) fn context_window_warning(
     }
     let used = used_tokens?;
     let window = u64::from(to.context_window);
-    let mut trigger = (to.compaction_window() as f32 * to.compact_threshold) as u64;
-    if let Some(limit) = to.compact_token_limit {
-        trigger = trigger.min(u64::from(limit));
-    }
-    if used == 0 || (used < window && used < trigger) {
+    // Past the compaction trigger the history is summarized as it always is.
+    // What a person may want to know is that the new model cannot take it whole.
+    if used < window {
         return None;
     }
 
     // Use the same rounding as the status line. The old model's input count
     // is only an estimate in the new model's tokenizer.
     let percent = (used as f64 / window as f64 * 100.0).round() as u64;
-    let reason = if used >= window {
-        format!("上下文约占新模型窗口的 {percent}%")
-    } else {
-        format!("已达到压缩阈值（约占新模型窗口的 {percent}%）")
-    };
-    Some(format!("{reason}，下次请求前会尝试自动压缩。"))
+    Some(t(Msg::ModelWindowExceeded { percent }).into_owned())
 }
 
 fn mode_name(mode: RuntimeMode) -> &'static str {
@@ -218,6 +212,10 @@ pub(crate) fn mcp_acted(server: &str, action: McpAction) -> String {
         ),
         McpAction::Disable => format!(
             "The person disabled the MCP server `{server}`; its tools are no longer available."
+        ),
+        McpAction::Retire => format!(
+            "The person changed or removed the MCP server `{server}`; its tools are no longer \
+             available."
         ),
     })
 }
@@ -320,9 +318,11 @@ mod tests {
             C::Compact { .. }
             | C::Submit { .. }
             // A queued message is the person's words too, logged as a fact when
-            // it runs; one removed from the queue never reaches the model.
+            // it runs; one removed from the queue, or kept as a
+            // draft, never reaches the model.
             | C::Enqueue { .. }
             | C::QueuedAction { .. }
+            | C::KeepQueue { .. }
             | C::Respond { .. }
             // "Always allow" one MCP tool: part of the answer to an approval, which
             // the `Respond` that follows carries; the model's tools do not change.
@@ -333,6 +333,7 @@ mod tests {
             | C::RestoreSnapshot { .. }
             | C::StartGoal { .. }
             | C::AdjustGoalRounds { .. }
+            | C::FirstRoundRefused { .. }
             | C::StopGoal { .. }
             | C::PauseGoal { .. }
             | C::StartLoop { .. }
@@ -360,8 +361,9 @@ mod tests {
             | C::McpDetail { .. }
             | C::PluginCommands { .. }
             | C::ToolCatalog { .. }
-            // The model a recap is written on: a read, and the recap is the
-            // screen's alone — the model never reads it back.
+            // Both read the conversation for the screen. Neither the recap
+            // nor a side question and its answer go back to the main model.
+            | C::SideQuestion { .. }
             | C::SideCallProvider { .. }
             | C::PendingPolicyIntervention { .. }
             | C::RewindCatalog { .. }
@@ -388,6 +390,7 @@ mod tests {
         let (done, _) = tokio::sync::oneshot::channel();
         assert!(matches!(
             heard(&CodingRuntimeControl::SetMode {
+                user_selected: false,
                 generation: 0,
                 mode: RuntimeMode::Plan,
                 done,
@@ -397,6 +400,7 @@ mod tests {
         let (done, _) = tokio::sync::oneshot::channel();
         assert!(matches!(
             heard(&CodingRuntimeControl::Mode {
+                for_new_session: false,
                 generation: 0,
                 done
             }),
@@ -586,18 +590,16 @@ mod tests {
         );
         new.context_window = 128_000;
 
-        let warning = context_window_warning(&old, &new, Some(92_000))
-            .expect("usage exceeds the configured compaction trigger");
-        assert!(warning.contains("72%"), "{warning}");
-        assert!(warning.contains("下次请求前会尝试自动压缩"), "{warning}");
+        assert_eq!(
+            context_window_warning(&old, &new, Some(92_000)),
+            None,
+            "it fits: it is compacted as usual"
+        );
 
         old.context_window = 1_000_000;
         new.context_window = 512_000;
         let warning = context_window_warning(&old, &new, Some(634_853)).unwrap();
-        assert_eq!(
-            warning,
-            "上下文约占新模型窗口的 124%，下次请求前会尝试自动压缩。"
-        );
+        assert_eq!(warning, t(Msg::ModelWindowExceeded { percent: 124 }));
     }
 
     /// A model with a compaction budget compacts at the budget's trigger, so
@@ -616,9 +618,6 @@ mod tests {
         new.context_window = 1_000_000;
         assert_eq!(context_window_warning(&old, &new, Some(200_000)), None);
         new.effective_window = Some(256_000);
-        assert!(context_window_warning(&old, &new, Some(200_000))
-            .unwrap()
-            .contains("20%"));
         let said = reconfigured(&old, &new, Some(200_000)).unwrap();
         assert!(said.contains("compaction trigger (179"), "{said}");
     }
@@ -645,33 +644,6 @@ mod tests {
         assert_eq!(context_window_warning(&old, &new, None), None);
         new.context_window = 0;
         assert_eq!(context_window_warning(&old, &new, Some(200_000)), None);
-    }
-
-    #[test]
-    fn a_lower_token_limit_warns_without_claiming_the_window_is_near_full() {
-        let mut old = CodingAgentConfig::new(
-            "key",
-            "https://example.test/v1",
-            "big",
-            ".",
-            crate::config::product_dirs_from_env(),
-        );
-        old.context_window = 200_000;
-        let mut new = CodingAgentConfig::new(
-            "key",
-            "https://example.test/v1",
-            "small",
-            ".",
-            crate::config::product_dirs_from_env(),
-        );
-        new.context_window = 128_000;
-        new.compact_token_limit = Some(20_000);
-
-        let warning = context_window_warning(&old, &new, Some(25_000))
-            .expect("usage exceeds the configured token cap");
-        assert!(warning.contains("20%"), "{warning}");
-        assert!(warning.contains("压缩阈值"), "{warning}");
-        assert!(!warning.contains("已接近新模型"), "{warning}");
     }
 
     #[test]

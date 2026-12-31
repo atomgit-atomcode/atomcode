@@ -16,8 +16,9 @@
 //! several blocks `Live` at once, and the third may settle after the fifth;
 //! their positions never move. See `docs/adr/0004`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::frame::{Line, Style};
 
@@ -210,6 +211,12 @@ pub trait Content: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// When a person said this (ms since the epoch), `0` when it is unknown or
+    /// not something a person said.
+    fn said_at(&self) -> u64 {
+        0
+    }
+
     /// The text this block is growing, when it can only ever grow.
     ///
     /// A streaming answer is one block whose text is appended to and never
@@ -349,13 +356,9 @@ pub(crate) static LIVE_RESUMES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 struct CachedRender {
-    /// What these rows were rendered for: the width, and the capabilities that
-    /// decide shape.
-    ///
-    /// Both, because both are "a different question" rather than "a stale
-    /// answer". **No palette** — colour is not decided here (see [`ShapeCaps`]),
-    /// so a theme change does not walk into this branch.
-    key: (u16, ShapeCaps),
+    /// Width, shape and locale invalidate the entire cursor together.
+    /// Palette roles are resolved later (see [`ShapeCaps`]).
+    key: MeasuredUnder,
     /// The raw text from the last render. A valid extension appends its suffix.
     /// An edit rebuilds the cache.
     raw: String,
@@ -374,10 +377,14 @@ struct CachedRender {
     /// nothing can change. See [`crate::markdown::render_settled`].
     settled: usize,
     settled_lines: usize,
+    /// The code block `settled` is inside of.
+    open: Option<crate::markdown::OpenFence>,
+    table: crate::markdown::TableCache,
+    plain: crate::markdown::PlainWrap,
 }
 
 impl CachedRender {
-    fn new(text: &str, key: (u16, ShapeCaps)) -> Self {
+    fn new(text: &str, key: MeasuredUnder) -> Self {
         let mut render = Self {
             key,
             raw: String::with_capacity(text.len()),
@@ -385,6 +392,9 @@ impl CachedRender {
             lines: Arc::new(Vec::new()),
             settled: 0,
             settled_lines: 0,
+            open: None,
+            table: Default::default(),
+            plain: Default::default(),
         };
         render.extend(text);
         render
@@ -406,12 +416,34 @@ impl CachedRender {
         let tail = shown
             .get(self.settled..)
             .expect("settled boundary remains in the growing display text");
-        let rendered = crate::markdown::render_settled(tail, self.key.0, Style::new());
+        if self.open.is_none() {
+            if let Some((rows, resume)) = self.plain.extend(tail, self.key.0) {
+                let lines = Arc::make_mut(&mut self.lines);
+                lines.truncate(if resume {
+                    lines.len().saturating_sub(1)
+                } else {
+                    self.settled_lines
+                });
+                lines.extend(rows);
+                return;
+            }
+            // A failed plain cursor is already reset; clear any handled state
+            // explicitly so the Markdown path never shares its offsets.
+            self.plain = Default::default();
+        }
+        let rendered = crate::markdown::render_cached(
+            tail,
+            self.key.0,
+            Style::new(),
+            self.open.take(),
+            &mut self.table,
+        );
         let lines = Arc::make_mut(&mut self.lines);
-        lines.truncate(self.settled_lines);
+        lines.truncate(self.settled_lines + rendered.reused_lines);
         lines.extend(rendered.lines);
         self.settled += rendered.settled;
         self.settled_lines += rendered.settled_lines;
+        self.open = rendered.open;
     }
 }
 
@@ -499,35 +531,276 @@ impl GrowingTrim {
     }
 }
 
-/// A settled block, and how many rows it was last measured to draw.
-///
-/// The count is kept here rather than in the painter because it is a fact about
-/// the block: settling *is* the promise that content cannot change, so the
-/// answer holds until the width does. A table in the host would need somebody
-/// to remember to evict it; this dies with the block it describes.
+/// Counts live with the immutable block. Actual rows share a finite budget
+/// across the stream, including prepended history. A block may outlive its
+/// rendered rows by hours without retaining a copy of the expanded answer.
 #[derive(Debug)]
 pub struct Settled {
     block: Arc<Block>,
-    /// `(width, caps, rows)`. All three travel with the number, so a resize *and*
-    /// a different terminal are each a different question rather than a stale
-    /// answer.
-    rows: RwLock<Option<(u16, ShapeCaps, usize)>>,
+    rows: RwLock<Option<(MeasuredUnder, usize)>>,
+    pending: Arc<Mutex<RowPool>>,
+}
+
+type MeasuredUnder = (u16, ShapeCaps, crate::i18n::Locale);
+
+impl RenderCtx {
+    fn measured_under(&self) -> MeasuredUnder {
+        (self.width, self.caps, crate::i18n::current_locale())
+    }
 }
 
 impl Settled {
-    fn new(block: Arc<Block>) -> Self {
+    fn new(block: Arc<Block>, pending: &Arc<Mutex<RowPool>>) -> Self {
         Self {
             block,
             rows: RwLock::new(None),
+            pending: Arc::clone(pending),
         }
     }
 
     pub fn block(&self) -> &Block {
         &self.block
     }
+
+    fn measure(&self, key: MeasuredUnder, lines: Arc<Vec<Line>>) {
+        *self.rows.write().expect("rows poisoned") = Some((key, lines.len()));
+        let entry = StoredRows::new(self, key, View::Full, lines);
+        self.pending
+            .lock()
+            .expect("pending rows poisoned")
+            .keep(entry);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Full,
+    Folded,
+    Group { count: usize, failed: usize },
+}
+
+struct StoredRows {
+    // Immutable block identity is the version. A weak handle prevents address
+    // reuse without keeping discarded content (including tool output) alive.
+    block: Weak<Block>,
+    key: MeasuredUnder,
+    view: View,
+    lines: Arc<Vec<Line>>,
+    bytes: usize,
+}
+
+impl StoredRows {
+    fn new(s: &Settled, key: MeasuredUnder, view: View, lines: Arc<Vec<Line>>) -> Self {
+        // Charge capacities, including long OSC 8 targets and images. Shared
+        // buffers may be counted more than once. Do this only on insertion.
+        let mut bytes = lines.capacity() * size_of::<Line>();
+        'budget: for line in lines.iter() {
+            if bytes > RowPool::MAX_BYTES {
+                break;
+            }
+            bytes += line.spans.capacity() * size_of::<crate::frame::Span>();
+            if let Some(image) = &line.image {
+                bytes = bytes.saturating_add(image.png.bytes().len());
+            }
+            for span in &line.spans {
+                bytes = bytes
+                    .saturating_add(span.text.capacity())
+                    .saturating_add(span.link.as_ref().map_or(0, |url| url.len()));
+                if bytes > RowPool::MAX_BYTES {
+                    break 'budget;
+                }
+            }
+        }
+        Self {
+            block: Arc::downgrade(&s.block),
+            key,
+            view,
+            lines,
+            bytes,
+        }
+    }
+
+    fn matches(&self, s: &Settled, key: MeasuredUnder, view: View) -> bool {
+        self.block.as_ptr() == Arc::as_ptr(&s.block) && self.key == key && self.view == view
+    }
+}
+
+/// One bounded queue for measurement → paint and static tool summaries,
+/// and one per visible frame (current and previous). Never store animations.
+#[derive(Default)]
+struct RowPool {
+    entries: VecDeque<StoredRows>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for RowPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowPool")
+            .field("blocks", &self.entries.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl RowPool {
+    const MAX_BLOCKS: usize = 128;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    fn keep(&mut self, rows: StoredRows) {
+        if rows.bytes > Self::MAX_BYTES {
+            return;
+        }
+        while self.entries.len() >= Self::MAX_BLOCKS || self.bytes + rows.bytes > Self::MAX_BYTES {
+            self.bytes -= self.entries.pop_front().expect("nonempty row pool").bytes;
+        }
+        self.bytes += rows.bytes;
+        self.entries.push_back(rows);
+    }
+
+    fn take(&mut self, s: &Settled, key: MeasuredUnder, view: View) -> Option<StoredRows> {
+        let i = self
+            .entries
+            .iter()
+            .position(|entry| entry.matches(s, key, view))?;
+        let entry = self.entries.remove(i)?;
+        self.bytes -= entry.bytes;
+        Some(entry)
+    }
+}
+
+/// The last frame hands visible rows to the next. A first draw can instead
+/// pick up the rows produced by the index or by the last live render.
+#[derive(Default)]
+pub(crate) struct DrawnRows {
+    last: RowPool,
+    now: RowPool,
+}
+
+impl DrawnRows {
+    pub(crate) fn begin_frame(&mut self) {
+        std::mem::swap(&mut self.last, &mut self.now);
+        self.now.entries.clear();
+        self.now.bytes = 0;
+    }
+
+    pub(crate) fn rows_of(&mut self, slot: &Slot, ctx: &RenderCtx) -> Arc<Vec<Line>> {
+        let Slot::Settled(s) = slot else {
+            return slot.rows_at(ctx).1.expect("live slots return their rows");
+        };
+        let key = ctx.measured_under();
+        let kept = self.last.take(s, key, View::Full).or_else(|| {
+            s.pending
+                .lock()
+                .expect("pending rows poisoned")
+                .take(s, key, View::Full)
+        });
+        let entry = kept.unwrap_or_else(|| {
+            let lines = Arc::new(s.block.content.lines(ctx));
+            *s.rows.write().expect("rows poisoned") = Some((key, lines.len()));
+            StoredRows::new(s, key, View::Full, lines)
+        });
+        let lines = Arc::clone(&entry.lines);
+        self.now.keep(entry);
+        lines
+    }
 }
 
 impl Slot {
+    fn freeze(&mut self, producer: &'static str, pending: &Arc<Mutex<RowPool>>) -> bool {
+        let Slot::Live(b, cache) = self else {
+            return false;
+        };
+        if b.producer != producer {
+            return false;
+        }
+        let settled = Settled::new(
+            Arc::new(Block {
+                id: b.id,
+                at: b.at,
+                producer: b.producer,
+                content: Arc::clone(&b.content),
+            }),
+            pending,
+        );
+        // A final event can correct a streamed reply, or append a chunk that
+        // never reached the screen. Check the actual source once at freeze.
+        if let Some(render) = cache
+            .0
+            .get_mut()
+            .expect("live cache poisoned")
+            .render
+            .take()
+        {
+            if b.content.growing_raw() == Some(render.raw.as_str()) {
+                settled.measure(render.key, render.lines);
+            }
+        }
+        *self = Slot::Settled(settled);
+        true
+    }
+
+    pub(crate) fn summary_rows(&self, ctx: &RenderCtx) -> Arc<Vec<Line>> {
+        self.tool_rows(ctx, View::Folded, || {
+            self.block().content.summary_lines(ctx)
+        })
+    }
+
+    /// The lid belongs to the last call, but its failure count describes
+    /// the entire run. While live it shows the latest activity instead.
+    pub(crate) fn group_rows(
+        &self,
+        ctx: &RenderCtx,
+        count: usize,
+        failed: usize,
+        live: bool,
+    ) -> Arc<Vec<Line>> {
+        let Some(call) = self.block().content.as_tool_call() else {
+            return Arc::default();
+        };
+        let render =
+            || crate::content::ToolCallBlock::group_lines(call, count, failed, live, ctx.width);
+        if live {
+            return Arc::new(render());
+        }
+        self.tool_rows(ctx, View::Group { count, failed }, render)
+    }
+
+    fn tool_rows(
+        &self,
+        ctx: &RenderCtx,
+        view: View,
+        render: impl FnOnce() -> Vec<Line>,
+    ) -> Arc<Vec<Line>> {
+        // A running note includes live progress. Only cache frozen tools.
+        // Dimmed undo rows and the pulse are applied later, to the frame.
+        let Slot::Settled(s) = self else {
+            return Arc::new(render());
+        };
+        if s.block
+            .content
+            .as_tool_call()
+            .is_none_or(|call| call.is_running())
+        {
+            return Arc::new(render());
+        }
+        let key = ctx.measured_under();
+        if let Some(rows) = s
+            .pending
+            .lock()
+            .expect("pending rows poisoned")
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.matches(s, key, view))
+        {
+            return Arc::clone(&rows.lines);
+        }
+        let lines = Arc::new(render());
+        let entry = StoredRows::new(s, key, view, Arc::clone(&lines));
+        s.pending.lock().expect("pending rows poisoned").keep(entry);
+        lines
+    }
+
     pub fn block(&self) -> &Block {
         match self {
             Slot::Live(b, _) => b,
@@ -563,7 +836,7 @@ impl Slot {
                     let lines = b.content.lines(ctx);
                     return (lines.len(), Some(Arc::new(lines)));
                 };
-                let key = (ctx.width, ctx.caps);
+                let key = ctx.measured_under();
                 let mut cached = cache.0.write().expect("live cache poisoned");
                 let amended = cached.amended;
                 let rendered = cached
@@ -585,22 +858,28 @@ impl Slot {
                     })
                     .unwrap_or_else(|| CachedRender::new(text, key));
                 let lines = Arc::clone(&rendered.lines);
-                cached.render = Some(rendered);
+                // Keep at most one bounded incremental render per live answer.
+                // Oversized answers still draw in full and settle normally.
+                cached.render = (rendered.raw.len() <= 4 * 1024 * 1024
+                    && rendered.lines.len() <= 16_384)
+                    .then_some(rendered);
                 cached.amended = false;
                 let n = lines.len();
                 (n, Some(lines))
             }
             Slot::Settled(s) => {
-                let mut measured = s.rows.write().expect("rows poisoned");
-                if let Some((w, caps, n)) = *measured {
-                    if w == ctx.width && caps == ctx.caps {
-                        return (n, None);
-                    }
+                let key = ctx.measured_under();
+                if let Some((_, n)) = s
+                    .rows
+                    .read()
+                    .expect("rows poisoned")
+                    .filter(|(before, _)| *before == key)
+                {
+                    return (n, None);
                 }
-                let lines = s.block.content.lines(ctx);
-                let rows = lines.len();
-                *measured = Some((ctx.width, ctx.caps, rows));
-                (rows, Some(Arc::new(lines)))
+                let lines = Arc::new(s.block.content.lines(ctx));
+                s.measure(key, Arc::clone(&lines));
+                (lines.len(), Some(lines))
             }
         }
     }
@@ -614,6 +893,11 @@ impl Slot {
 #[derive(Debug, Default)]
 pub struct Stream {
     slots: Vec<Slot>,
+    pending: Arc<Mutex<RowPool>>,
+    /// Earliest slot touched since the host took its last layout. Starts at
+    /// zero for a fresh stream. The host has one RowIndex, shared by all
+    /// readers, so a burst of writes needs only this one bounded marker.
+    layout_from: AtomicUsize,
     next_id: AtomicU64,
     positions: Option<std::collections::HashMap<BlockId, usize>>,
     opening: Option<BlockId>,
@@ -629,6 +913,8 @@ impl Stream {
     pub(crate) fn history_buffer(&self) -> Self {
         Self {
             slots: Vec::new(),
+            pending: Arc::clone(&self.pending),
+            layout_from: AtomicUsize::new(0),
             next_id: AtomicU64::new(self.next_id.load(Ordering::SeqCst)),
             positions: Some(Default::default()),
             opening: None,
@@ -655,12 +941,16 @@ impl Stream {
             return false;
         };
         let previous = self.slots[index].block();
-        self.slots[index] = Slot::Settled(Settled::new(Arc::new(Block {
-            id: previous.id,
-            at: previous.at,
-            producer: previous.producer,
-            content,
-        })));
+        self.layout_from.fetch_min(index, Ordering::Relaxed);
+        self.slots[index] = Slot::Settled(Settled::new(
+            Arc::new(Block {
+                id: previous.id,
+                at: previous.at,
+                producer: previous.producer,
+                content,
+            }),
+            &self.pending,
+        ));
         true
     }
 
@@ -674,6 +964,7 @@ impl Stream {
             .and_then(|id| self.position_of(id))
             .map_or(0, |i| i + 1);
         let mut tail = self.slots.split_off(prefix);
+        self.layout_from.fetch_min(prefix, Ordering::Relaxed);
         self.slots.append(&mut older.slots);
         self.slots.append(&mut tail);
         self.positions = Some(
@@ -698,6 +989,7 @@ impl Stream {
             self.opening = None;
         }
         self.slots.truncate(count);
+        self.layout_from.fetch_min(count, Ordering::Relaxed);
         self.positions = Some(
             self.slots
                 .iter()
@@ -710,6 +1002,12 @@ impl Stream {
     /// Everything, in display order (including any historical prefix).
     pub fn slots(&self) -> &[Slot] {
         &self.slots
+    }
+
+    /// Called only while holding both the stream read lock and the host's
+    /// row-index lock. The locks order reads and writes, not this marker.
+    pub(crate) fn take_layout_change(&self) -> usize {
+        self.layout_from.swap(usize::MAX, Ordering::Relaxed)
     }
 
     pub fn len(&self) -> usize {
@@ -737,7 +1035,7 @@ impl Stream {
     /// a stream that ever gained a hole, a reused id or a second source of
     /// slots would answer `None` here rather than read the wrong block, and the
     /// position is what the counter and the vec have to agree about.
-    fn position_of(&self, id: BlockId) -> Option<usize> {
+    pub(crate) fn position_of(&self, id: BlockId) -> Option<usize> {
         let at = match &self.positions {
             Some(positions) => *positions.get(&id)?,
             None => usize::try_from(id.0.checked_sub(1)?).ok()?,
@@ -755,7 +1053,11 @@ impl Stream {
     fn live_at(&mut self, id: BlockId, producer: &'static str) -> Option<&mut Slot> {
         let at = self.position_of(id)?;
         match &self.slots[at] {
-            Slot::Live(block, _) if block.producer == producer => Some(&mut self.slots[at]),
+            Slot::Live(block, _) if block.producer == producer => {
+                // Both append and amend go through this mutable access.
+                self.layout_from.fetch_min(at, Ordering::Relaxed);
+                Some(&mut self.slots[at])
+            }
             _ => None,
         }
     }
@@ -821,6 +1123,9 @@ impl StreamWriter<'_> {
         if let Some(positions) = &mut self.stream.positions {
             positions.insert(id, self.stream.slots.len());
         }
+        self.stream
+            .layout_from
+            .fetch_min(self.stream.slots.len(), Ordering::Relaxed);
         self.stream.slots.push(Slot::Live(
             Block {
                 id,
@@ -873,43 +1178,18 @@ impl StreamWriter<'_> {
         let Some(at) = self.stream.position_of(id) else {
             return false;
         };
-        let producer = self.producer;
-        let slot = &mut self.stream.slots[at];
-        match slot {
-            Slot::Live(b, _) if b.producer == producer => {
-                // `Live` is owned, so this moves rather than clones.
-                let placeholder = Slot::Settled(Settled::new(Arc::new(Block {
-                    id,
-                    at: b.at,
-                    producer: b.producer,
-                    content: b.content.clone(),
-                })));
-                *slot = placeholder;
-                true
-            }
-            _ => false,
+        let frozen = self.stream.slots[at].freeze(self.producer, &self.stream.pending);
+        if frozen {
+            self.stream.layout_from.fetch_min(at, Ordering::Relaxed);
         }
+        frozen
     }
 
     /// Settle everything this producer still has open. For the end of a turn.
     pub fn settle_all(&mut self) {
-        // One pass over the stream, converting in place. Settling them one at a
-        // time through [`StreamWriter::settle`] would look each up again and
-        // scan the conversation once per open block — quadratic in the number
-        // of calls left running, which is what a turn that ends with a batch of
-        // them pays.
-        let producer = self.producer;
-        for slot in self.stream.slots.iter_mut() {
-            if let Slot::Live(b, _) = slot {
-                if b.producer == producer {
-                    let settled = Slot::Settled(Settled::new(Arc::new(Block {
-                        id: b.id,
-                        at: b.at,
-                        producer: b.producer,
-                        content: b.content.clone(),
-                    })));
-                    *slot = settled;
-                }
+        for (at, slot) in self.stream.slots.iter_mut().enumerate() {
+            if slot.freeze(self.producer, &self.stream.pending) {
+                self.stream.layout_from.fetch_min(at, Ordering::Relaxed);
             }
         }
     }
@@ -1061,6 +1341,244 @@ mod tests {
             slot.rows_at(&RenderCtx { width: 41, ..ctx }).1.is_some(),
             "a resize is a different question and must render again"
         );
+    }
+
+    /// A frame draws what the one before it drew without rendering it again, and what
+    /// left the screen is let go.
+    #[test]
+    fn a_frame_keeps_the_rows_of_what_is_still_on_screen() {
+        #[derive(Debug)]
+        struct Counted(Arc<std::sync::atomic::AtomicUsize>);
+        impl Content for Counted {
+            fn kind(&self) -> &'static str {
+                "counted"
+            }
+            fn content_hash(&self) -> ContentHash {
+                TwoRowsWhenUnicode.content_hash()
+            }
+            fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                TwoRowsWhenUnicode.lines(ctx)
+            }
+        }
+        let renders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = Stream::new();
+        let mut w = s.writer("test");
+        let id = w.emit(Coord::default(), Arc::new(Counted(renders.clone())));
+        w.settle_all();
+        let slot = s.get(id).expect("the block");
+        let ctx = RenderCtx {
+            width: 40,
+            caps: shape(true),
+        };
+        // The host index asks for just the height before the first draw.
+        assert_eq!(slot.rows_at(&ctx).0, 2);
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+        let mut drawn = DrawnRows::default();
+        let mut frame = |ctx: Option<RenderCtx>| {
+            drawn.begin_frame();
+            if let Some(ctx) = ctx {
+                assert_eq!(drawn.rows_of(slot, &ctx).len(), slot.rows_at(&ctx).0);
+            }
+            renders.load(Ordering::SeqCst)
+        };
+        assert_eq!(frame(Some(ctx)), 1);
+        assert_eq!(frame(Some(ctx)), 1);
+        assert_eq!(frame(Some(ctx)), 1, "still the same rows");
+        assert_eq!(frame(Some(RenderCtx { width: 41, ..ctx })), 2, "resized");
+        assert_eq!(frame(None), 2);
+        assert!(frame(Some(ctx)) > 2, "scrolled away and back");
+    }
+
+    #[test]
+    fn both_freeze_paths_hand_the_last_live_render_to_the_painter() {
+        // Rows are kept per language, and other tests change it.
+        let _locale = crate::i18n::test_lock();
+        let ctx = RenderCtx::bare(45);
+        let text = "  \n# Heading\n\n```rust\nlet n = 1;\n```\n\n".to_owned()
+            + &"中文 [link](https://example.org)\n".repeat(400);
+        for all in [false, true] {
+            let mut stream = Stream::new();
+            let id = stream.writer("model").open(Coord::default(), grew(&text));
+            let live = stream.get(id).unwrap().rows_at(&ctx).1.unwrap();
+            if all {
+                stream.writer("model").settle_all();
+            } else {
+                assert!(stream.writer("model").settle(id));
+            }
+            let slot = stream.get(id).unwrap();
+            assert_eq!(slot.rows_at(&ctx), (live.len(), None));
+            let mut drawn = DrawnRows::default();
+            let painted = drawn.rows_of(slot, &ctx);
+            assert!(Arc::ptr_eq(&painted, &live));
+            assert_eq!(*painted, slot.block().content.lines(&ctx));
+        }
+    }
+
+    #[test]
+    fn live_wrap_and_table_cursors_reset_on_edit_shape_or_locale_change() {
+        use crate::i18n::{set_locale, test_lock, Locale};
+        let _locale = test_lock();
+        set_locale(Locale::En);
+        let mut stream = Stream::new();
+        let ctx = RenderCtx::bare(35);
+        let id = stream
+            .writer("model")
+            .open(Coord::default(), grew("intro\n"));
+        let render = |stream: &Stream, ctx: &RenderCtx| {
+            let slot = stream.get(id).unwrap();
+            let rows = slot.rows_at(ctx).1.unwrap();
+            assert_eq!(*rows, slot.block().content.lines(ctx));
+            rows
+        };
+        let _ = render(&stream, &ctx);
+        let prose = "长文".repeat(120);
+        for delta in [
+            prose.as_str(),
+            "abc",
+            " **bold**",
+            "\n\n| head | col |\n|---|---|\n| x |",
+            " y |\n| 123 | 456 |",
+            "\n| xx | yy |",
+        ] {
+            assert!(stream.writer("model").append(id, delta));
+            render(&stream, &ctx);
+        }
+        let before = render(&stream, &ctx);
+        let other = RenderCtx {
+            caps: shape(false),
+            ..ctx
+        };
+        let changed = render(&stream, &other);
+        assert!(!Arc::ptr_eq(&before, &changed));
+        set_locale(Locale::ZhCn);
+        let translated = render(&stream, &other);
+        assert!(!Arc::ptr_eq(&changed, &translated));
+        let edited = grew("| head | col |\n|---|---|\n| z | y |\n| 123 | 456 |");
+        assert!(stream.writer("model").amend(id, edited));
+        render(&stream, &other);
+        assert!(stream.writer("model").settle(id));
+        let slot = stream.get(id).unwrap();
+        let narrow = RenderCtx::bare(10);
+        assert_eq!(
+            *DrawnRows::default().rows_of(slot, &narrow),
+            slot.block().content.lines(&narrow)
+        );
+    }
+
+    #[test]
+    fn unpainted_edits_or_appends_cannot_freeze_old_rows() {
+        let ctx = RenderCtx::bare(48);
+        for replace in [false, true] {
+            let mut stream = Stream::new();
+            let id = stream.writer("model").open(Coord::default(), grew("first"));
+            let live = stream.get(id).unwrap().rows_at(&ctx).1.unwrap();
+            let mut writer = stream.writer("model");
+            if replace {
+                assert!(writer.amend(id, grew("other")));
+            } else {
+                assert!(writer.append(id, "\nsecond"));
+            }
+            assert!(writer.settle(id));
+            let slot = stream.get(id).unwrap();
+            let measured = slot.rows_at(&ctx).1.unwrap();
+            let painted = DrawnRows::default().rows_of(slot, &ctx);
+            assert!(!Arc::ptr_eq(&live, &painted));
+            assert!(Arc::ptr_eq(&measured, &painted));
+            assert_eq!(*painted, slot.block().content.lines(&ctx));
+        }
+    }
+
+    #[test]
+    fn folded_tool_rows_follow_progress_outcome_shape_language_and_run() {
+        use crate::content::{Outcome, ToolCallBlock};
+        use crate::i18n::{set_locale, test_lock, Locale};
+        let _locale = test_lock();
+        set_locale(Locale::ZhCn);
+        let mut stream = Stream::new();
+        let ctx = RenderCtx::bare(80);
+        let mut call =
+            ToolCallBlock::pending("c", "bash", r#"{"command":"cargo fmt","intent":"check"}"#);
+        let id = stream
+            .writer("tools")
+            .open(Coord::default(), Arc::new(call.clone()));
+        for progress in ["working on a", "working on b"] {
+            call.progress = Some(progress.into());
+            assert!(stream.writer("tools").amend(id, Arc::new(call.clone())));
+            let slot = stream.get(id).unwrap();
+            let rows = slot.summary_rows(&ctx);
+            assert_eq!(*rows, call.summary_lines(&ctx));
+            assert!(rows.iter().any(|r| r.plain().contains(progress)));
+            assert!(!Arc::ptr_eq(&rows, &slot.summary_rows(&ctx)));
+        }
+        let done = call.with(Outcome::Failed("bad command".into()));
+        let mut writer = stream.writer("tools");
+        assert!(writer.amend(id, Arc::new(done.clone())));
+        assert!(writer.settle(id));
+        let slot = stream.get(id).unwrap();
+        let zh = slot.summary_rows(&ctx);
+        assert_eq!(*zh, done.summary_lines(&ctx));
+        assert!(Arc::ptr_eq(&zh, &slot.summary_rows(&ctx)));
+        for changed in [
+            RenderCtx::bare(16),
+            RenderCtx {
+                caps: shape(false),
+                ..ctx
+            },
+        ] {
+            let rows = slot.summary_rows(&changed);
+            assert!(!Arc::ptr_eq(&zh, &rows));
+            assert_eq!(*rows, done.summary_lines(&changed));
+        }
+        set_locale(Locale::En);
+        let en = slot.summary_rows(&ctx);
+        assert_ne!(zh, en);
+        assert_eq!(*en, done.summary_lines(&ctx));
+        assert_eq!(*DrawnRows::default().rows_of(slot, &ctx), done.lines(&ctx));
+        for (count, failed, live) in [(2, 1, false), (3, 1, false), (3, 2, false), (3, 2, true)] {
+            let lid = slot.group_rows(&ctx, count, failed, live);
+            assert_eq!(
+                *lid,
+                ToolCallBlock::group_lines(&done, count, failed, live, ctx.width)
+            );
+            assert_eq!(
+                Arc::ptr_eq(&lid, &slot.group_rows(&ctx, count, failed, live)),
+                !live
+            );
+        }
+    }
+
+    #[test]
+    fn pending_rows_are_bounded_even_across_history_pages_and_large_links() {
+        // Rows are kept per language, and other tests change it.
+        let _locale = crate::i18n::test_lock();
+        let mut stream = Stream::new();
+        let ctx = RenderCtx::bare(40);
+        let first = stream.writer("p").emit(Coord::default(), text("first"));
+        let rows = stream.get(first).unwrap().rows_at(&ctx).1.unwrap();
+        let weak = Arc::downgrade(&rows);
+        drop(rows);
+        let mut older = stream.history_buffer();
+        for _ in 0..RowPool::MAX_BLOCKS {
+            let id = older.writer("p").emit(Coord::default(), text("older"));
+            older.get(id).unwrap().rows_at(&ctx);
+        }
+        stream.prepend_history(older);
+        assert!(weak.upgrade().is_none());
+        let slot = stream.get(first).unwrap();
+        assert_eq!(slot.rows_at(&ctx), (1, None), "the count survives eviction");
+        assert_eq!(
+            *DrawnRows::default().rows_of(slot, &ctx),
+            vec![Line::raw("first")]
+        );
+        let Slot::Settled(s) = slot else {
+            unreachable!()
+        };
+        let link = crate::frame::Span::linked("x", Style::new(), "x".repeat(RowPool::MAX_BYTES));
+        let large = Arc::new(vec![Line::from_spans(vec![link])]);
+        let mut pool = RowPool::default();
+        pool.keep(StoredRows::new(s, ctx.measured_under(), View::Full, large));
+        assert!(pool.entries.is_empty());
     }
 
     #[test]

@@ -478,7 +478,7 @@ async fn a_refused_budget_raise_falls_back_to_the_original_budget() {
         events.iter().any(|fact| matches!(
             &fact.event,
             atomcode_harness::session::SessionEvent::Notice { detail, retry: None, .. }
-                if detail.contains(&refused.to_string()) && detail.contains("退回原预算")
+                if detail.contains(&refused.to_string()) && detail.contains("sent again with the previous one")
         )),
         "the refused raise is reported: {events:?}"
     );
@@ -571,7 +571,7 @@ async fn consecutive_reasoning_only_truncations_stop_without_an_unbounded_retry(
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
     let events = app.context().only_session().unwrap().events();
     assert!(events.iter().any(|fact| matches!(&fact.event,
-        atomcode_harness::session::SessionEvent::Notice { detail, .. } if detail.contains("尚未生成正文"))));
+        atomcode_harness::session::SessionEvent::Notice { detail, .. } if detail.contains("before any answer"))));
     app.stop();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -610,7 +610,7 @@ async fn reasoning_only_stops_end_without_an_output_limit_checkpoint() {
     let events = app.context().only_session().unwrap().events();
     assert!(events.iter().any(|fact| matches!(&fact.event,
         atomcode_harness::session::SessionEvent::Notice { detail, .. }
-            if detail.contains("只输出了思考") && detail.contains("本轮已结束"))));
+            if detail.contains("only reasoned") && detail.contains("the turn has ended"))));
     app.stop();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -774,7 +774,7 @@ async fn repeated_reasoning_only_stops_end_the_turn_without_a_provider_error() {
     assert!(outcome.error.is_none(), "{outcome:?}");
     let events = app.context().only_session().unwrap().events();
     assert!(events.iter().any(|fact| matches!(&fact.event,
-        atomcode_harness::session::SessionEvent::Notice { detail, .. } if detail.contains("只输出了思考"))));
+        atomcode_harness::session::SessionEvent::Notice { detail, .. } if detail.contains("only reasoned"))));
     app.stop();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -936,9 +936,15 @@ async fn repeated_text_is_only_a_redump_within_a_consecutive_truncation_streak()
         assert_eq!(outcome.text, if break_streak { "finished" } else { &text });
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), if break_streak { 4 } else { 2 });
-        assert!(requests[1]
-            .iter()
-            .any(|m| m.text.contains("resume where you left off")));
+        // After the answer it is about: before it, the model reads it as said about
+        // something older and sees nobody asking for the rest.
+        let place = |what: &str| requests[1].iter().rposition(|m| m.text.contains(what));
+        assert!(
+            place("resume where you left off") > place(&text),
+            "{:?}",
+            requests[1]
+        );
+        assert!(place(&text).is_some());
         drop(requests);
         app.stop();
         std::fs::remove_dir_all(root).unwrap();

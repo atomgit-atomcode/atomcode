@@ -16,6 +16,7 @@
 //! A `/mcp reload` rebuilds parts (`prepare` again — reconnect is the point) and
 //! respawns; a model swap reuses the SAME parts with a new provider.
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -100,6 +101,11 @@ pub struct PrepareOptions {
     /// normal coding runtime/provider lifecycle but publishes an empty tool
     /// catalog. Headless eval drivers use this to measure model-only behavior.
     pub tools: bool,
+    /// Offer only [`READ_ONLY_TOOLS`](crate::read_only::READ_ONLY_TOOLS). Like
+    /// `tools = false` it is the last word on the catalog, on every rebuild. Set it
+    /// with [`into_read_only`](Self::into_read_only), which also keeps from starting
+    /// what such a run could not offer.
+    pub read_only: bool,
     /// Skill dirs in LOW→HIGH priority order; `None` = the standard home+project
     /// precedence ([`standard_skill_dirs`]).
     pub skill_dirs: Option<Vec<PathBuf>>,
@@ -157,12 +163,20 @@ pub struct PrepareOptions {
     /// request/response protocol must set this false instead of advertising a tool
     /// they can only fail with `Null`.
     pub request_user_input: bool,
+    /// "Always allow" answers to start with, for a host that starts a runtime for every
+    /// message of a session. Only for one session: what is answered here is added to
+    /// them. `None` starts without any.
+    pub grants: Option<SessionGrants>,
     /// Provider-specific quota source supplied by the host. `None` keeps 429 handling generic.
     pub rate_limit_source: Option<Arc<dyn RateLimitWindowSource>>,
     /// A front end outside the App, fed from every App the runtime builds
     /// (`crate::front_end`). `None` when the driver reads the runtime's own
     /// events instead.
     pub front_end: Option<Arc<crate::front_end::FrontEnd>>,
+    /// Ask about every command and file change in a project nobody has chosen
+    /// to trust or restrict yet. Only for a driver that offers that choice (the
+    /// terminal): anywhere else there would be no way to answer it once.
+    pub restrict_undecided_projects: bool,
     /// Where `code_review` may run out of view, when the host keeps sessions
     /// running there (the terminal's background sessions). `None` reviews
     /// inline, in the turn that asked.
@@ -185,6 +199,28 @@ pub struct PrepareOptions {
     /// reprepare — so an identity on it would last until the first driver that
     /// built that config from scratch.
     pub identity: crate::persona::ProductIdentity,
+}
+
+/// What a person answered with "always allow" in one session. A clone is the same set.
+#[derive(Clone)]
+pub struct SessionGrants {
+    approval: Arc<ApprovalMiddleware>,
+    plan_mcp: Arc<dyn atomcode_capabilities::tools::PermissionStore>,
+}
+
+impl std::fmt::Debug for SessionGrants {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionGrants").finish_non_exhaustive()
+    }
+}
+
+impl Default for SessionGrants {
+    fn default() -> Self {
+        Self {
+            approval: Arc::new(ApprovalMiddleware::in_memory()),
+            plan_mcp: Arc::new(atomcode_capabilities::tools::InMemoryPermissionStore::new()),
+        }
+    }
 }
 
 /// A host's own rows, for [`crate::CodingRuntime`] to mount alongside the
@@ -266,6 +302,7 @@ impl Default for PrepareOptions {
         Self {
             session: SessionMode::Fresh,
             tools: true,
+            read_only: false,
             skill_dirs: None,
             plugin_skill_dirs: Vec::new(),
             mcp: true,
@@ -279,13 +316,33 @@ impl Default for PrepareOptions {
             review: true,
             subagents: SubagentPolicy::Disabled,
             request_user_input: true,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: HostPlugins::default(),
             prompt_overrides: Default::default(),
             identity: crate::persona::ProductIdentity::default(),
         }
+    }
+}
+
+impl PrepareOptions {
+    /// A run that can read the project and nothing else: no edits, no commands, no
+    /// network. MCP servers are not started and skills are not loaded, since none of
+    /// their tools would be offered.
+    pub fn into_read_only(mut self) -> Self {
+        self.read_only = true;
+        self.skill_dirs = Some(Vec::new());
+        self.plugin_skill_dirs = Vec::new();
+        self.mcp = false;
+        self.external_subagents = Vec::new();
+        self.web = false;
+        self.review = false;
+        self.subagents = SubagentPolicy::Disabled;
+        self.request_user_input = false;
+        self
     }
 }
 
@@ -316,18 +373,47 @@ pub fn external_subagent_profiles(
             continue;
         }
         let Some(kind) = SubagentKind::from_config_str(&c.kind) else {
-            warnings.push(format!(
-                "subagent: skipping external agent `{}` — unknown kind `{}`",
-                c.name, c.kind
-            ));
+            warnings.push(
+                pt(PMsg::RunSubagentSkippingExternalAgentUnknownKind {
+                    name: &c.name.to_string(),
+                    kind: &c.kind.to_string(),
+                })
+                .into_owned(),
+            );
             continue;
         };
+        if c.timeout_secs == Some(0) {
+            warnings.push(
+                pt(PMsg::RunSubagentSkippingTimeoutSecsPositive {
+                    name: &c.name.to_string(),
+                })
+                .into_owned(),
+            );
+            continue;
+        }
+        let options = atomcode_capabilities::subagent::RunOptions {
+            reasoning_effort: c.reasoning_effort.clone(),
+            ..Default::default()
+        };
+        if let Err(reason) = options.validate(kind) {
+            warnings.push(
+                pt(PMsg::RunSubagentSkipping {
+                    name: &c.name.to_string(),
+                    reason: &reason.to_string(),
+                })
+                .into_owned(),
+            );
+            continue;
+        }
         let mut permission = match &c.permission {
             Some(p) => PermissionMode::from_config_str(p).unwrap_or_else(|| {
-                warnings.push(format!(
-                    "subagent: `{}` has unknown permission `{p}`; using read-only",
-                    c.name
-                ));
+                warnings.push(
+                    pt(PMsg::RunSubagentUnknownPermissionUsingRead {
+                        name: &c.name.to_string(),
+                        p: &p.to_string(),
+                    })
+                    .into_owned(),
+                );
                 PermissionMode::ReadOnly
             }),
             None => PermissionMode::ReadOnly,
@@ -336,17 +422,19 @@ pub fn external_subagent_profiles(
         // context permits. Otherwise downgrade to the fail-closed default.
         let allow_dangerous = c.allow_dangerous && allow_dangerous_context;
         if permission.is_dangerous() && !allow_dangerous {
-            warnings.push(format!(
-                "subagent: `{}` requested bypass without allowance in this context; \
-                 downgrading to read-only",
-                c.name
-            ));
+            warnings.push(
+                pt(PMsg::RunSubagentRequestedBypassWithoutAllowanceContext {
+                    name: &c.name.to_string(),
+                })
+                .into_owned(),
+            );
             permission = PermissionMode::ReadOnly;
         }
         out.push(ExternalSubagentProfile {
             name: c.name.clone(),
             kind,
             model: c.model.clone(),
+            reasoning_effort: c.reasoning_effort.clone(),
             permission,
             allow_dangerous,
             timeout: c.timeout_secs.map(std::time::Duration::from_secs),
@@ -415,6 +503,7 @@ fn builtin_external_profile(
         name: name.to_string(),
         kind,
         model: None,
+        reasoning_effort: None,
         permission,
         allow_dangerous: false,
         timeout: None,
@@ -458,14 +547,17 @@ pub struct SessionBinding {
     /// Active-runtime ownership. Clones share the same OS lock and release it
     /// only when the last runtime generation drops.
     pub(crate) lease: SessionLease,
-    /// Canonical snapshot on resume/external binding; `None` on fresh.
-    pub resume: Option<SessionSnapshot>,
+    /// Whether the session existed before this binding. Its conversation is not
+    /// kept here: the agent has it, replayed from the log.
+    pub resumed: bool,
     /// Accepted user input recovered from an interrupted turn. It is replayed
     /// through the normal runtime submit path after an agent becomes available.
     pub(crate) pending_resume_prompt: Option<Message>,
     /// A fresh session prepared in memory but not yet catalog-visible. CodingRuntime
     /// publishes it only after the complete candidate graph has assembled.
     staged_fresh: Option<(SessionMeta, SessionHeader)>,
+    /// What opening the session read, for the first agent built on it.
+    pub(crate) opened_log: crate::session_store::OpenedLogSlot,
 }
 
 #[cfg(test)]
@@ -482,9 +574,10 @@ impl SessionBinding {
             id: id.to_string(),
             manager,
             lease,
-            resume: None,
+            resumed: false,
             pending_resume_prompt,
             staged_fresh: None,
+            opened_log: Default::default(),
         }
     }
 }
@@ -598,16 +691,12 @@ pub fn resolve_skill_dirs_from(
     for value in extra_dirs {
         let path = if value == "~" || value.starts_with("~/") || value.starts_with("~\\") {
             let Some(home) = home else {
-                warnings.push(
-                    "[skills] cannot expand ~ in extra_dirs: user home is unavailable".into(),
-                );
+                warnings.push(pt(PMsg::RunSkillsExpandExtraDirsUserHome).into());
                 continue;
             };
             home.join(value.get(2..).unwrap_or(""))
         } else if value.is_empty() || value.starts_with('~') {
-            warnings.push(
-                "[skills] extra_dirs entries must be nonempty paths; ~user is not supported".into(),
-            );
+            warnings.push(pt(PMsg::RunSkillsExtraDirsEntriesNonemptyPaths).into());
             continue;
         } else {
             let path = PathBuf::from(value);
@@ -736,6 +825,7 @@ pub struct CodingParts {
     /// Runtime auto-approve (bypass) flag. `SetMode(Auto)` sets it; the runtime
     /// approval seam auto-allows while set. Mirrors `plan_mode`.
     pub bypass_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) auto_project: crate::policy_rows::AutoProject,
     /// Auto-accept-edits flag. `SetMode(AcceptEdits)` sets it; the
     /// [`WriteApprovalGate`](crate::tools) reads it to auto-approve NON-sensitive
     /// file edits without a prompt (bash + sensitive paths still prompt). Unlike
@@ -790,24 +880,56 @@ pub struct CodingParts {
 
 /// What a project brought that will not run until the person authorizes it.
 /// Said rather than left out: a guard hook that silently stopped guarding
-/// looks exactly like one that passed.
-fn project_code_warning(hooks: usize, skills_with_shell: usize) -> Option<String> {
-    let mut what = Vec::new();
-    if hooks > 0 {
-        what.push(format!("{hooks} hook(s) in .hooks.json"));
-    }
-    if skills_with_shell > 0 {
-        what.push(format!(
-            "the shell snippets of {skills_with_shell} project skill(s) or command(s)"
-        ));
-    }
-    (!what.is_empty()).then(|| {
-        format!(
-            "[trust] Not authorized, so not active: {}. Review and authorize them with \
-             `atomcode trust` in this directory, then start a new session.",
-            what.join("; ")
-        )
+/// looks exactly like one that passed. Once per project, until it changes.
+fn project_code_warning(
+    cfg: &CodingAgentConfig,
+    hooks: usize,
+    skills_with_shell: usize,
+    allow_rules: usize,
+) -> Option<String> {
+    use atomcode_config::i18n::{t, Msg};
+    let withheld = hooks > 0 || skills_with_shell > 0 || allow_rules > 0;
+    let state = format!("{hooks}/{skills_with_shell}/{allow_rules}");
+    crate::told_once::is_news(
+        cfg.dirs.user(),
+        &format!("project-permissions:{}", cfg.working_dir.display()),
+        withheld.then_some(state.as_str()),
+    )
+    .then(|| {
+        t(Msg::ProjectCodeWarning {
+            hooks,
+            skills: skills_with_shell,
+            rules: allow_rules,
+        })
+        .into_owned()
     })
+}
+
+/// Memory files that are not used in full until the person puts them right. The
+/// `/memory` listing always shows it; this says it once, until it changes.
+fn memory_warnings(cfg: &CodingAgentConfig) -> Vec<String> {
+    use atomcode_capabilities::memory::{context::MemoryContext, MemoryStore};
+    let project = cfg.dirs.project(&cfg.working_dir);
+    MemoryContext::load(
+        &MemoryStore::global(cfg.dirs.user()),
+        &MemoryStore::project(&project),
+        &MemoryStore::local(&project),
+        "",
+        &project.join("knowledge/INDEX.md"),
+    )
+    .scopes
+    .iter()
+    .filter_map(|scope| {
+        let problem = scope.problem();
+        crate::told_once::is_news(
+            cfg.dirs.user(),
+            &format!("memory:{}", scope.path.display()),
+            problem.as_deref(),
+        )
+        .then_some(problem)
+        .flatten()
+    })
+    .collect()
 }
 
 /// Phase 1 — gather + connect everything the agent needs (async: MCP connect,
@@ -948,6 +1070,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             atomcode_capabilities::subagent::tool::register_external_subagent_tools(
                 &mut registry,
                 &opts.external_subagents,
+                &cfg.dirs.user().join("external-agent-locks"),
             );
         startup_warnings.extend(skipped);
         let any = !mounted.is_empty();
@@ -969,15 +1092,28 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     #[cfg(feature = "atomgit")]
     if atomgit_enabled {
         let before = names.len();
-        register_atomgit_capabilities(&mut registry, &mut names, &cfg.dirs)
-            .map_err(|error| io::Error::other(format!("AtomGit tool setup failed: {error}")))?;
+        register_atomgit_capabilities(&mut registry, &mut names, &cfg.dirs).map_err(|error| {
+            io::Error::other(
+                pt(PMsg::RunAtomgitToolSetupFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
+        })?;
         host_only_tools.extend(names[before..].iter().cloned());
     }
 
     #[cfg(feature = "grape")]
     if opts.tools && !atomcode_config::config::offline::is_offline_active() {
         atomcode_capabilities::tools::grape::register_grape_tools(&mut registry, cfg.dirs.user())
-            .map_err(|error| io::Error::other(format!("Grape tool setup failed: {error}")))?;
+            .map_err(|error| {
+            io::Error::other(
+                pt(PMsg::RunGrapeToolSetupFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            )
+        })?;
         let grape_names = atomcode_capabilities::tools::grape::GRAPE_TOOLS
             .iter()
             .map(|name| (*name).to_string());
@@ -1086,6 +1222,9 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     let (skill_dirs, explicit_skill_dirs, directory_warnings) = resolve_skill_dirs(cfg, &opts);
     startup_warnings.extend(directory_warnings);
     startup_warnings.extend(session_context_hook.instructions().warnings());
+    if opts.tools && opts.memory {
+        startup_warnings.extend(memory_warnings(cfg));
+    }
     // Plugin-contributed skills: each (dir, namespace) pair registered as
     // `<namespace>:<skill-name>`, matching the slash-menu's core registry
     // convention. Empty when the driver saw no installed plugins (the L1
@@ -1124,12 +1263,20 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // Without tool grants, a skill's tool calls follow the usual approval flow.
     // Reserve startup warnings for hooks and snippets that actually stop running.
     startup_warnings.extend(project_code_warning(
+        cfg,
         cc_hooks.withheld_project_hooks(),
         skills
             .withheld()
             .iter()
             .filter(|skill| !skill.shell_snippets().is_empty())
             .count(),
+        // Unreadable settings are reported by the mount, which refuses them.
+        crate::permission_settings::project_allow_rules(&cfg.dirs, &cfg.working_dir)
+            .unwrap_or_default()
+            .iter()
+            .filter(|found| !found.trusted)
+            .map(|found| found.rules.len())
+            .sum(),
     ));
     let skill_catalog = skills.render_catalog_prioritizing(&instruction_text);
     let skill_registry = opts.tools.then(|| crate::host_rows::LoadedSkills {
@@ -1245,9 +1392,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                 id,
                 manager,
                 lease,
-                resume: None,
+                resumed: false,
                 pending_resume_prompt: None,
                 staged_fresh: stage_fresh.then_some((meta, header)),
+                opened_log: Default::default(),
             })
         }
         SessionMode::Resume(id) => {
@@ -1260,39 +1408,45 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             // Only a cold acquisition can establish that the previous runtime
             // exited. Reload/model switches reuse ownership and must not close
             // an active turn or recover its preview as a second assistant reply.
+            // A lease a driver took and handed over is a cold one: every resume a
+            // person asks for arrives that way.
+            let rebuilds_live_session = reuse_lease.as_ref().is_some_and(|source| {
+                matches!(source, SessionLeaseSource::Existing { lease, .. } if lease.id() == id)
+            });
+            let mut notes = Vec::new();
+            let mut opened = manager
+                .open_for_resume_with_log(&lease, &mut notes)
+                .map_err(io::Error::from)?;
             let mut recovery_summary = None;
-            if !reuse_lease
-                .as_ref()
-                .is_some_and(|source| source.lease().id() == id)
-                && manager.is_event_session(id)
-            {
-                recovery_summary = manager
-                    .recover_interrupted_turn(&lease)
+            if !rebuilds_live_session {
+                if let (.., Some(log)) = &opened {
+                    recovery_summary = manager
+                        .recover_opened(&lease, log)
+                        .map_err(io::Error::from)?;
+                }
+            }
+            if recovery_summary.is_some() {
+                // Recovery closed the turn the first opening found unfinished.
+                notes.clear();
+                opened = manager
+                    .open_for_resume_with_log(&lease, &mut notes)
                     .map_err(io::Error::from)?;
             }
-            let (loaded, pending_resume_prompt) = manager
-                .open_for_resume_noting(&lease, &mut startup_warnings)
-                .map_err(io::Error::from)?;
+            startup_warnings.append(&mut notes);
+            let (loaded, pending_resume_prompt, opened_log) = opened;
             // A version-mismatched snapshot must FAIL here, not fall through to the
             // kernel's empty-start seam — that would silently fresh-start under the
             // SAME session id and corrupt on-disk state.
             check_snapshot_version(&loaded.snapshot)?;
-            if let Some(mut summary) = recovery_summary {
-                if let Some(tasks) =
-                    crate::todo::recovery_task_summary(&loaded.snapshot.messages, &manager, id)
-                {
-                    summary.push('\n');
-                    summary.push_str(&tasks);
-                }
-                startup_warnings.push(summary);
-            }
+            startup_warnings.extend(recovery_summary);
             Some(SessionBinding {
                 id: id.clone(),
                 manager,
                 lease,
-                resume: Some(loaded.snapshot),
+                resumed: true,
                 pending_resume_prompt,
                 staged_fresh: None,
+                opened_log: Arc::new(std::sync::Mutex::new(opened_log)),
             })
         }
         SessionMode::ExternalSnapshot { id, snapshot } => {
@@ -1309,18 +1463,20 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             ) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "external snapshot for session {id:?} does not match the canonical native snapshot"
-                    ),
+                    pt(PMsg::RunExternalSnapshotSessionMatchCanonicalNative {
+                        id: &format!("{:?}", id),
+                    })
+                    .into_owned(),
                 ));
             }
             Some(SessionBinding {
                 id: id.clone(),
                 manager,
                 lease,
-                resume: Some(loaded.snapshot),
+                resumed: true,
                 pending_resume_prompt: None,
                 staged_fresh: None,
+                opened_log: Default::default(),
             })
         }
     };
@@ -1409,11 +1565,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     if cfg.todo.eager == atomcode_config::config::TodoEagerness::Always
         && cfg.provider_type.eq_ignore_ascii_case("ollama")
     {
-        startup_warnings.push(
-            "[todo] eager=always is unsupported by provider type ollama; using preferred".into(),
-        );
+        startup_warnings.push(pt(PMsg::RunTodoEagerAlwaysUnsupportedProviderType).into());
     }
 
+    let grants = opts.grants.unwrap_or_default();
     Ok(CodingParts {
         startup_warnings,
         session_context_hook,
@@ -1423,12 +1578,11 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         shared_cwd: std::sync::Arc::new(std::sync::RwLock::new(cfg.working_dir.clone())),
         plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         bypass_mode,
+        auto_project: Default::default(),
         accept_edits: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         turn_execution_policy,
         background_waits: Default::default(),
-        mcp_plan_grants: std::sync::Arc::new(
-            atomcode_capabilities::tools::InMemoryPermissionStore::new(),
-        ),
+        mcp_plan_grants: grants.plan_mcp,
         write_approval_grants: std::sync::Arc::new(
             atomcode_capabilities::tools::InMemoryPermissionStore::new(),
         ),
@@ -1455,7 +1609,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         mcp_prompts: Arc::new(std::sync::RwLock::new(None)),
         mcp_catalog_ready: tokio::sync::watch::channel(mcp_registry.is_none()).0,
         _mcp_work_guard: mcp_work_guard,
-        approval: Arc::new(ApprovalMiddleware::in_memory()),
+        approval: grants.approval,
         snapshot_hook: snapshot_hook_handle,
         extra_tools: Vec::new(),
         host_only_tools,
@@ -1475,12 +1629,21 @@ async fn prepare_with_plugin_hooks_reusing_lease(
 }
 
 /// A provider that is whatever a slot holds when it is called.
-struct SlotProvider {
+pub(crate) struct SlotProvider {
     slot: SharedReviewProvider,
     model: String,
 }
 
 impl SlotProvider {
+    pub(crate) fn of(slot: SharedReviewProvider) -> Arc<dyn LlmProvider> {
+        let model = slot
+            .read()
+            .ok()
+            .and_then(|provider| provider.as_ref().map(|p| p.model_name().to_string()))
+            .unwrap_or_default();
+        Arc::new(Self { slot, model })
+    }
+
     fn current(&self) -> Option<Arc<dyn LlmProvider>> {
         self.slot.read().ok().and_then(|provider| provider.clone())
     }
@@ -1493,6 +1656,9 @@ impl LlmProvider for SlotProvider {
     }
     fn context_window(&self) -> u32 {
         self.current().map(|p| p.context_window()).unwrap_or(0)
+    }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.current().and_then(|p| p.default_max_output_tokens())
     }
     fn compaction_window(&self) -> u32 {
         self.current().map(|p| p.compaction_window()).unwrap_or(0)
@@ -1521,7 +1687,7 @@ impl LlmProvider for SlotProvider {
             Some(provider) => provider.chat_stream(messages, tools, options).await,
             None => Err(atomcode_kernel::stream::ProviderError {
                 retryable: false,
-                message: "no model is signed in for delegated work".into(),
+                message: pt(PMsg::RunNoModelSignedDelegatedWork).into(),
                 http_status: None,
                 code: None,
                 retry_after_secs: None,
@@ -1549,7 +1715,7 @@ pub(crate) async fn prepare_with_plugin_hook_source_reusing_lease(
     stage_fresh: bool,
 ) -> io::Result<CodingParts> {
     let started = std::time::Instant::now();
-    let loaded = source.load();
+    let loaded = source.load(&cfg.working_dir);
     crate::runtime::record_startup_phase("plugin_hooks", started.elapsed(), Some(loaded.is_ok()));
     let hooks = loaded.map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
     prepare_with_plugin_hooks_reusing_lease(cfg, opts, hooks, reuse_lease, stage_fresh).await
@@ -1632,13 +1798,7 @@ impl CodingParts {
     /// through, never copied — a logout empties the slot, and a copy taken at
     /// mount would keep the signed-in provider alive in the tree.
     pub(crate) fn delegated_provider(&self) -> Option<Arc<dyn LlmProvider>> {
-        let slot = self.subagent_provider.clone()?;
-        let model = slot
-            .read()
-            .ok()
-            .and_then(|provider| provider.as_ref().map(|p| p.model_name().to_string()))
-            .unwrap_or_default();
-        Some(Arc::new(SlotProvider { slot, model }))
+        self.subagent_provider.clone().map(SlotProvider::of)
     }
 
     pub(crate) fn todo_enabled(&self) -> bool {
@@ -1748,6 +1908,7 @@ impl CodingParts {
         self.quality.inherit(&previous.quality);
         self.plan_mode = Arc::clone(&previous.plan_mode);
         self.bypass_mode = Arc::clone(&previous.bypass_mode);
+        self.auto_project = previous.auto_project.clone();
         self.accept_edits = Arc::clone(&previous.accept_edits);
         self.approval = Arc::clone(&previous.approval);
         self.mcp_plan_grants = Arc::clone(&previous.mcp_plan_grants);
@@ -1863,12 +2024,16 @@ impl CodingParts {
                 .load(std::sync::atomic::Ordering::Acquire)
                 != 0
         {
-            return Err(
-                "MCP tool discovery is still running; try reconnect after it finishes".into(),
-            );
+            return Err(pt(PMsg::RunMcpToolDiscoveryStillRunningTry).into());
         }
-        let registry = self.mcp_registry.clone().ok_or("MCP is not enabled")?;
-        Ok(crate::host_rows::McpPublication {
+        self.mcp_republication()
+            .ok_or_else(|| pt(PMsg::RunMcpNotEnabled).into())
+    }
+
+    /// Where this session's MCP tools are published, whatever stage they are at.
+    fn mcp_republication(&self) -> Option<crate::host_rows::McpPublication> {
+        let registry = self.mcp_registry.clone()?;
+        Some(crate::host_rows::McpPublication {
             registry,
             connect_rx: None,
             tool_names: self.mcp_tool_names.clone(),
@@ -1879,6 +2044,32 @@ impl CodingParts {
             toolbox_slot: self.mcp_toolbox.clone(),
             prompts_slot: self.mcp_prompts.clone(),
         })
+    }
+
+    /// Take one server away for good (`McpAction::Retire`): its tools, its
+    /// connection, and every "always allow" given to them in this session, so the
+    /// next program under that name is asked about. `true` when it was connected or
+    /// had tools here.
+    pub(crate) async fn retire_mcp_server(&self, server: &str) -> bool {
+        let prefix = atomcode_capabilities::mcp::mcp_tool_name_prefix(server);
+        self.approval.store().revoke(&prefix);
+        self.mcp_plan_grants.revoke(&prefix);
+        match self.mcp_republication() {
+            Some(publication) => crate::host_rows::retire_mcp_server(&publication, server).await,
+            None => false,
+        }
+    }
+
+    /// A server is being turned off in place: from here on it is neither retried
+    /// nor are its tools updated, until it is turned back on.
+    pub(crate) async fn hold_mcp_server(&self, server: &str) {
+        let Some(registry) = &self.mcp_registry else {
+            return;
+        };
+        registry.hold_tool_changes(server, true);
+        registry.stop_retrying(server).await;
+        // An update already being published finishes first, so the caller sees it.
+        drop(self.mcp_publish_lock.lock().await);
     }
 
     pub(crate) async fn mcp_statuses(
@@ -2086,6 +2277,10 @@ pub enum McpAction {
     Enable,
     /// Write `disabled: true` into that file.
     Disable,
+    /// The file no longer defines this server the way this session connected it:
+    /// it was edited or removed there. Take its tools and its connection away and
+    /// forget what was allowed to it, without writing anything.
+    Retire,
 }
 
 impl McpAction {
@@ -2101,7 +2296,7 @@ impl McpAction {
     pub fn rebuilds(self) -> bool {
         !matches!(
             self,
-            Self::Disable | Self::Reconnect | Self::CancelReconnect
+            Self::Disable | Self::Retire | Self::Reconnect | Self::CancelReconnect
         )
     }
 }
@@ -2170,12 +2365,17 @@ pub async fn mcp_set_enabled_in(
     let configs = storage
         .load_including_disabled()
         .map_err(|e| e.to_string())?;
-    let config = configs
-        .iter()
-        .find(|c| c.name == server)
-        .ok_or_else(|| format!("MCP server '{server}' is not configured"))?;
+    let config = configs.iter().find(|c| c.name == server).ok_or_else(|| {
+        pt(PMsg::RunMcpServerNotConfigured {
+            server: &server.to_string(),
+        })
+        .into_owned()
+    })?;
     if config.source == McpConfigSource::Driver {
-        return Err(format!("MCP server '{server}' has no config file to edit"));
+        return Err(pt(PMsg::RunMcpServerNoConfigFileEdit {
+            server: &server.to_string(),
+        })
+        .into_owned());
     }
 
     storage
@@ -2424,12 +2624,11 @@ fn check_snapshot_version(snap: &SessionSnapshot) -> io::Result<()> {
     if snap.version != atomcode_kernel::message::SNAPSHOT_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "session snapshot version {} unsupported (this kernel supports {}); \
-                 refusing to rebind the session id to an empty conversation",
-                snap.version,
-                atomcode_kernel::message::SNAPSHOT_VERSION
-            ),
+            pt(PMsg::RunSessionSnapshotVersionUnsupportedKernelSupports {
+                version: &snap.version.to_string(),
+                snapshot_version: &atomcode_kernel::message::SNAPSHOT_VERSION.to_string(),
+            })
+            .into_owned(),
         ));
     }
     Ok(())
@@ -2550,12 +2749,22 @@ mod tests {
                 name: name.into(),
                 kind: kind.into(),
                 model: None,
+                reasoning_effort: None,
                 permission: perm.map(Into::into),
                 allow_dangerous: allow,
                 timeout_secs: None,
                 enabled,
             }
         };
+        let mut invalid = cfg("wrong-effort", "claude-code", None, false, true);
+        invalid.reasoning_effort = Some("ultra".into());
+        let mut zero = cfg("zero", "codex", None, false, true);
+        zero.timeout_secs = Some(0);
+        let (profiles, warnings) = external_subagent_profiles(&[invalid, zero], true);
+        assert!(profiles.is_empty());
+        assert!(warnings[0].contains("reasoning_effort"));
+        assert!(warnings[1].contains("timeout_secs"));
+
         let configs = vec![
             cfg("codex-ro", "codex", None, false, true), // default read-only
             cfg("cc-edit", "claude-code", Some("accept-edits"), false, true),
@@ -2587,7 +2796,7 @@ mod tests {
         assert!(
             said_off
                 .iter()
-                .any(|w| w.contains("codex-bypass") && w.contains("read-only")),
+                .any(|w| w.contains("codex-bypass") && w.contains("can only read")),
             "the downgrade is said: {said_off:?}"
         );
         assert!(!ctx_off[2].allow_dangerous);
@@ -2617,6 +2826,7 @@ mod tests {
             name: "codex".into(),
             kind: "codex".into(),
             model: Some("gpt-5-codex".into()),
+            reasoning_effort: None,
             permission: Some("accept-edits".into()),
             allow_dangerous: false,
             timeout_secs: None,
@@ -2646,6 +2856,7 @@ mod tests {
             name: "codex".into(),
             kind: "codex".into(),
             model: None,
+            reasoning_effort: None,
             permission: Some("auto".into()),
             allow_dangerous: false,
             timeout_secs: None,
@@ -2846,6 +3057,7 @@ mod tests {
         let opts = PrepareOptions {
             session: SessionMode::Disabled,
             tools: true,
+            read_only: false,
             skill_dirs: Some(vec![]),
             plugin_skill_dirs: Vec::new(),
             mcp: true,
@@ -2859,8 +3071,10 @@ mod tests {
             review: false,
             subagents: SubagentPolicy::Disabled,
             request_user_input: true,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             prompt_overrides: Default::default(),
@@ -3196,6 +3410,7 @@ mod tests {
         PrepareOptions {
             session: SessionMode::Disabled,
             tools: true,
+            read_only: false,
             skill_dirs: Some(vec![]),
             plugin_skill_dirs: Vec::new(),
             mcp: false,
@@ -3209,8 +3424,10 @@ mod tests {
             review: false,
             subagents: SubagentPolicy::Disabled,
             request_user_input: true,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             prompt_overrides: Default::default(),
@@ -3665,13 +3882,10 @@ mod tests {
             snapshot: canonical.clone(),
         };
         let parts = prepare(&cfg, opts).await.unwrap();
+        assert!(parts.session.unwrap().resumed);
         assert_eq!(
-            parts
-                .session
-                .unwrap()
-                .resume
-                .map(|resumed| resumed.messages),
-            Some(canonical.messages)
+            manager.load_snapshot(id).unwrap().messages,
+            canonical.messages
         );
     }
 
@@ -3936,7 +4150,7 @@ mod tests {
         write_skill("grants", "allowed-tools: Read\n", "Read the file.");
         let mut parts = prepare_skills().await.unwrap();
         let warnings = parts.take_startup_warnings().join("\n");
-        assert!(!warnings.contains("[trust]"), "{warnings}");
+        assert!(!warnings.contains("atomcode trust"), "{warnings}");
         let withheld = parts.skill_registry().unwrap().registry.withheld();
         assert_eq!(withheld.len(), 1);
         assert_eq!(withheld[0].name, "grants");
@@ -3944,10 +4158,15 @@ mod tests {
         write_skill("dynamic", "", "Output: !`echo actual`");
         let mut parts = prepare_skills().await.unwrap();
         let warnings = parts.take_startup_warnings().join("\n");
-        assert!(
-            warnings.contains("shell snippets of 1 project skill"),
-            "{warnings}"
-        );
+        let expected = atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProjectCodeWarning {
+            hooks: 0,
+            skills: 1,
+            rules: 0,
+        });
+        assert!(warnings.contains(&*expected), "{warnings}");
+        let mut parts = prepare_skills().await.unwrap();
+        let warnings = parts.take_startup_warnings().join("\n");
+        assert!(!warnings.contains(&*expected), "said once: {warnings}");
     }
 
     /// A canned provider that reports usage then ends — enough for a telemetry

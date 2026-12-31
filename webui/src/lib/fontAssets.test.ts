@@ -18,14 +18,3 @@ test('single-format and unrelated CSS are preserved and quoted URLs are supporte
   const css = 'src:url(a.ttf) format("truetype");.x{color:red}';
   assert.equal(woff2FontSources(css), css);
 });
-
-test('Source Serif keeps unicode ranges, weights and WOFF2 faces', () => {
-  for (const weight of [400, 500]) {
-    const css = readFileSync(new URL(`../../node_modules/@fontsource/source-serif-4/${weight}.css`, import.meta.url), 'utf8');
-    const optimized = woff2FontSources(css);
-    assert(!/\.woff["')]/.test(optimized));
-    for (const marker of ['unicode-range:', 'font-weight:', 'font-family:', '.woff2']) {
-      assert.equal(optimized.split(marker).length, css.split(marker).length);
-    }
-  }
-});

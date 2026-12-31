@@ -64,13 +64,19 @@ pub trait View: Send + Sync + 'static {
         Height::Fill
     }
 
-    /// Ask to be redrawn on a timer even when no fact arrives. `None` (the
-    /// default) means this module only changes when the conversation does —
-    /// which is what stops an idle screen from burning bandwidth.
-    fn tick() -> Option<Duration> {
+    /// Ask to be redrawn on a timer, for as long as something here moves by
+    /// itself: a spinner, a running clock. `None` (the default) means this module
+    /// only changes when the conversation does.
+    ///
+    /// Asked again after every frame, so answer for what is on screen now. The
+    /// host still looks once a second whatever is said here.
+    fn tick(_state: &Self::State, _moment: &Moment) -> Option<Duration> {
         None
     }
 }
+
+/// The beat of a spinner, for a view that has one turning.
+pub const SPINNER_FRAME: Duration = Duration::from_millis(110);
 
 /// The object-safe face the host stores.
 pub trait ViewObject: Send + Sync {
@@ -78,7 +84,7 @@ pub trait ViewObject: Send + Sync {
     fn absorb(&self, fact: &SessionEvent);
     fn render(&self, viewport: &Viewport<'_>) -> Vec<Line>;
     fn height(&self, moment: &Moment, width: u16) -> Height;
-    fn tick(&self) -> Option<Duration>;
+    fn tick(&self, moment: &Moment) -> Option<Duration>;
     /// Forget everything folded: the screen moved to another session, and a
     /// view that kept the last one's state would draw it over the new one.
     fn reset(&self);
@@ -120,8 +126,8 @@ impl<V: View> ViewObject for Mounted<V> {
             width,
         )
     }
-    fn tick(&self) -> Option<Duration> {
-        V::tick()
+    fn tick(&self, moment: &Moment) -> Option<Duration> {
+        V::tick(&self.state.read().expect("view state poisoned"), moment)
     }
     fn reset(&self) {
         *self.state.write().expect("view state poisoned") = V::State::default();
@@ -307,14 +313,14 @@ impl Modules {
         self.view(id).is_some()
     }
 
-    /// The shortest interval any mounted module asked for. `None` when nothing
-    /// animates, and then the host redraws only on facts and input.
-    pub fn tick(&self) -> Option<Duration> {
+    /// The shortest interval any mounted module asks for at this moment. `None`
+    /// when nothing on screen moves by itself.
+    pub fn tick(&self, moment: &Moment) -> Option<Duration> {
         self.views
             .read()
             .expect("modules poisoned")
             .iter()
-            .filter_map(|v| v.tick())
+            .filter_map(|v| v.tick(moment))
             .min()
     }
 }
@@ -383,6 +389,10 @@ mod tests {
     fn nothing_animating_means_no_timer_at_all() {
         let mods = Modules::new();
         mods.add_view(Arc::new(Mounted::<Counter>::new())).unwrap();
-        assert_eq!(mods.tick(), None, "an idle screen must not burn bandwidth");
+        assert_eq!(
+            mods.tick(&Moment::default()),
+            None,
+            "an idle screen must not burn bandwidth"
+        );
     }
 }

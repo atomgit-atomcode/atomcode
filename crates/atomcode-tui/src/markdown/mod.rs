@@ -15,7 +15,10 @@ use crate::frame::{Color, Line, Span, Style};
 use crate::theme::Role;
 use crate::width;
 
+mod plain;
 mod table;
+
+pub(crate) use plain::PlainWrap;
 
 /// Markdown's horizontal decoration: the rule under a heading or table header.
 ///
@@ -71,9 +74,51 @@ pub struct Rendered {
     pub settled: usize,
     /// How many of `lines` that prefix covers.
     pub settled_lines: usize,
+    /// The code block `settled` is inside of, for rendering on from there.
+    pub open: Option<OpenFence>,
 }
 
-#[derive(Clone, Copy)]
+/// At most one unfinished table per live render. ShapeCaps changes replace
+/// the owning CachedRender. Match the exact complete source prefix as well,
+/// so even a same-length edit cannot reuse a row from a different table.
+#[derive(Debug, Default)]
+pub(crate) struct TableCache(Option<Box<SavedTable>>);
+
+#[derive(Debug)]
+struct SavedTable {
+    key: (u16, Style, crate::i18n::Locale),
+    source: String,
+    table: table::Table,
+}
+
+/// In a live render, the unchanged rows of a growing table can stay in the
+/// caller's buffer. They count towards `settled_lines` once the table ends.
+pub(crate) struct CachedTail {
+    pub lines: Vec<Line>,
+    pub reused_lines: usize,
+    pub settled: usize,
+    pub settled_lines: usize,
+    pub open: Option<OpenFence>,
+}
+
+pub(crate) fn render_cached(
+    text: &str,
+    w: u16,
+    base: Style,
+    open: Option<OpenFence>,
+    cache: &mut TableCache,
+) -> CachedTail {
+    render_inner(text, w, base, open, Some(cache))
+}
+
+/// A code block whose end has not arrived.
+#[derive(Clone, Debug)]
+pub struct OpenFence {
+    opener: CodeFence,
+    lang: String,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct CodeFence {
     marker: u8,
     length: usize,
@@ -106,95 +151,124 @@ impl CodeFence {
 /// The streaming answer is one block whose text only grows, and re-rendering
 /// all of it every frame is what makes a frame cost the length of the answer.
 /// Everything up to `settled` is fixed: it ends on a line boundary, outside any
-/// fence and outside any table block. A caller may keep `lines[..settled_lines]`
-/// and render only the rest next time, because appending source lines can change
-/// nothing before the last boundary that was outside both.
+/// table block. A caller may keep `lines[..settled_lines]` and render only the rest
+/// next time with [`render_on`], because appending source lines can change nothing
+/// before it.
 ///
-/// Two things are *not* settled, wherever they start:
+/// A **code block** settles line by line: each is drawn as itself, under a label
+/// that is there from the first line on. A long file written into one was rendered
+/// from its first line for every few characters that arrived.
 ///
-/// * an **open fence** — its body is emitted only when the fence closes, and the
-///   rule above it then gains the language label, both retroactively;
-/// * a **buffered table block** — a row is only known to be a table row once a
-///   delimiter row shows up, and every row's arrival can change every column's
-///   width, so the whole block is re-laid-out at once.
-///
-/// So `settled` stays before the opener, and before the first buffered row,
-/// until each is resolved.
+/// A **buffered table block** does not: a row is only known to be a table row once a
+/// delimiter row shows up, and every row's arrival can change every column's width,
+/// so `settled` stays before its first row until it ends. A live caller can
+/// still keep the complete rows while their layout holds, via `render_cached`.
 pub fn render_settled(text: &str, w: u16, base: Style) -> Rendered {
+    render_on(text, w, base, None)
+}
+
+/// [`render_settled`], from a point inside `open`.
+pub fn render_on(text: &str, w: u16, base: Style, open: Option<OpenFence>) -> Rendered {
+    let tail = render_inner(text, w, base, open, None);
+    Rendered {
+        lines: tail.lines,
+        settled: tail.settled,
+        settled_lines: tail.settled_lines,
+        open: tail.open,
+    }
+}
+
+fn render_inner(
+    text: &str,
+    w: u16,
+    base: Style,
+    open: Option<OpenFence>,
+    mut cache: Option<&mut TableCache>,
+) -> CachedTail {
+    let saved = cache.as_deref_mut().and_then(|cache| cache.0.take());
     if w == 0 {
-        return Rendered {
+        return CachedTail {
             lines: Vec::new(),
+            reused_lines: 0,
             settled: 0,
             settled_lines: 0,
+            open,
         };
     }
     let mut out = Vec::new();
-    let mut in_code: Option<(CodeFence, String)> = None;
-    let mut code_lines: Vec<String> = Vec::new();
-    // Rows of a table block that has not ended yet. See `settled` above.
-    let mut table_rows: Vec<String> = Vec::new();
-    // The offset of the last line boundary seen outside a fence, and how many
-    // lines had been produced by then.
+    let mut reused_lines = 0;
+    let key = (w, base, crate::i18n::current_locale());
+    let (mut source, mut table) = saved
+        .filter(|s| open.is_none() && s.key == key && text.starts_with(&s.source))
+        .map(|s| (s.source, s.table))
+        .unwrap_or_default();
+    let mut in_code = open.clone();
+    let mut settled_in = open;
     let mut settled = 0usize;
     let mut settled_lines = 0usize;
-    let mut off = 0usize;
+    let mut off = source.len();
 
-    for raw in text.split('\n') {
+    for raw in text.get(off..).expect("matched table prefix").split('\n') {
         let line_end = off + raw.len();
-        // A segment not followed by a newline is the still-arriving last line,
-        // which more text can extend — so it is never a settled boundary.
         let complete = line_end < text.len();
         let trimmed = raw.trim_end();
         let body = trimmed.trim_start();
         let indent = trimmed.len() - body.len();
         // Fences first: inside a block, nothing else is markdown.
-        if let Some((opener, lang)) = in_code.as_ref() {
+        if let Some(OpenFence { opener, lang }) = in_code.as_ref() {
             if opener.closes(body) {
-                out.extend(code_block(&code_lines, lang, w, base));
-                code_lines.clear();
                 in_code = None;
             } else {
-                code_lines.push(trimmed.to_string());
+                out.extend(code_line(trimmed, lang, w, base));
             }
         } else if let Some((opener, rest)) = CodeFence::parse(body)
             .filter(|(fence, rest)| fence.marker != b'`' || !rest.contains('`'))
         {
-            flush_table(&mut table_rows, &mut out, w, base);
-            in_code = Some((
-                opener,
-                rest.split_whitespace().next().unwrap_or("").to_string(),
-            ));
-        } else {
-            match table_row(body) {
-                Some(row) => table_rows.push(row),
-                None => {
-                    flush_table(&mut table_rows, &mut out, w, base);
-                    out.extend(ordinary_line(body, indent, w, base));
-                }
+            reused_lines += table.flush(None, &mut out, w, base);
+            let lang = rest.split_whitespace().next().unwrap_or("").to_string();
+            if complete {
+                out.extend(code_label(&lang, w));
             }
-        }
-        off = if complete { line_end + 1 } else { line_end };
-        if complete && in_code.is_none() && table_rows.is_empty() {
-            settled = off;
-            settled_lines = out.len();
-        }
-    }
-    // An unterminated fence is common in a stream that is still arriving; show
-    // what there is rather than swallowing it. A table block that never got its
-    // closing blank line is the same case.
-    if let Some((_, lang)) = in_code.filter(|_| !code_lines.is_empty()) {
-        let visible_lang = if is_plaintext(&lang) {
-            lang.as_str()
+            in_code = Some(OpenFence { opener, lang });
+        } else if let Some(row) = table_row(body) {
+            if complete {
+                table.push(row, base);
+                off = line_end + 1;
+                continue;
+            }
+            reused_lines += table.flush(Some(row), &mut out, w, base);
         } else {
-            ""
-        };
-        out.extend(code_block(&code_lines, visible_lang, w, base));
+            reused_lines += table.flush(None, &mut out, w, base);
+            out.extend(ordinary_line(body, indent, w, base));
+        }
+        if complete {
+            // A non-table line only closes a table irrevocably at its newline.
+            // A pipeless row can still acquire a pipe in the next delta.
+            if !table.is_empty() {
+                source.clear();
+                table = table::Table::default();
+            }
+            off = line_end + 1;
+            settled = off;
+            settled_lines = reused_lines + out.len();
+            settled_in = in_code.clone();
+        }
     }
-    flush_table(&mut table_rows, &mut out, w, base);
-    Rendered {
+    if let Some(cache) = cache {
+        if !table.is_empty() && table.cacheable(text.len() - settled) {
+            source.push_str(
+                text.get(settled + source.len()..off)
+                    .expect("complete rows"),
+            );
+            cache.0 = Some(Box::new(SavedTable { key, source, table }));
+        }
+    }
+    CachedTail {
         lines: out,
+        reused_lines,
         settled,
         settled_lines,
+        open: settled_in,
     }
 }
 
@@ -219,26 +293,6 @@ fn table_row(t: &str) -> Option<String> {
         return None;
     }
     table::row(t)
-}
-
-/// Emit a buffered table block — or hand it back as ordinary lines.
-///
-/// A block of pipe-splitting lines is only a table when a delimiter row
-/// (`---|---`) is among them; a paragraph that happens to contain a `|` is
-/// prose, and drawing a box around it would invent structure that is not there.
-fn flush_table(rows: &mut Vec<String>, out: &mut Vec<Line>, w: u16, base: Style) {
-    let buffered = std::mem::take(rows);
-    if buffered.is_empty() {
-        return;
-    }
-    match table::render(&buffered, w, base) {
-        Some(lines) => out.extend(lines),
-        None => {
-            for row in &buffered {
-                out.extend(ordinary_line(row.trim_start(), 0, w, base));
-            }
-        }
-    }
 }
 
 /// One line that is not part of a table: a blank, a heading, a rule, a quote, a
@@ -566,7 +620,7 @@ fn next_url(s: &str) -> Option<(usize, usize)> {
 /// letters a URL does carry unencoded — the iteration mark `々` and `〇` in
 /// `…/wiki/佐々木` or `…/二〇二六年`, the half-width katakana in `…/wiki/ｶﾀｶﾅ` —
 /// and a block-wide stop cut those links short.
-fn ends_a_url(c: char) -> bool {
+pub(crate) fn ends_a_url(c: char) -> bool {
     matches!(
         c,
         // 、。〃 — then 〈〉《》「」『』【】 — then 〔〕〖〗〘〙〚〛〜〝〞〟
@@ -808,9 +862,15 @@ pub(crate) fn wrap_spans(spans: &[Span], w: u16, prefix: &str, prefix_style: Sty
                 ));
                 used = 0;
             }
-            for word in segment.split_inclusive(' ') {
+            // What has been placed on this row and not pushed yet: one span for a run
+            // of words, not one for each.
+            let mut run = String::new();
+            for word in width::words(segment) {
                 let ww = width::str_width(word);
                 if used > 0 && used + ww > body {
+                    if !run.is_empty() {
+                        current.push(span.recut(std::mem::take(&mut run)));
+                    }
                     out.push(std::mem::replace(
                         &mut current,
                         Line::from_spans(vec![Span::styled(" ".repeat(indent), prefix_style)]),
@@ -818,6 +878,9 @@ pub(crate) fn wrap_spans(spans: &[Span], w: u16, prefix: &str, prefix_style: Sty
                     used = 0;
                 }
                 if ww > body {
+                    if !run.is_empty() {
+                        current.push(span.recut(std::mem::take(&mut run)));
+                    }
                     // A token longer than the line: hard-break it, never loop.
                     let mut rest = word;
                     while !rest.is_empty() {
@@ -848,9 +911,12 @@ pub(crate) fn wrap_spans(spans: &[Span], w: u16, prefix: &str, prefix_style: Sty
                         current.push(span.recut(piece));
                     }
                 } else {
-                    current.push(span.recut(word.to_string()));
+                    run.push_str(word);
                     used += ww;
                 }
+            }
+            if !run.is_empty() {
+                current.push(span.recut(run));
             }
         }
     }
@@ -864,32 +930,25 @@ fn is_plaintext(lang: &str) -> bool {
         .any(|alias| lang.eq_ignore_ascii_case(alias))
 }
 
-/// Plaintext fences retain literal layout without code chrome; code fences
-/// keep a language label and highlighted source without copyable decoration.
-fn code_block(lines: &[String], lang: &str, w: u16, base: Style) -> Vec<Line> {
+/// The row above a code block that names its language, when it has one to name.
+fn code_label(lang: &str, w: u16) -> Option<Line> {
+    (!lang.is_empty() && !is_plaintext(lang)).then(|| {
+        Line::from_spans(vec![Span::styled(lang.to_string(), heading())])
+            .truncate(w as usize)
+            .with_background(Color::role(Role::PanelBg))
+    })
+}
+
+/// One line of a code block. Plaintext fences retain literal layout without code
+/// chrome; code fences are highlighted, without copyable decoration.
+fn code_line(line: &str, lang: &str, w: u16, base: Style) -> Vec<Line> {
     if is_plaintext(lang) {
-        return lines
-            .iter()
-            .flat_map(|line| wrap_spans(&[Span::styled(line.clone(), base)], w, "", base))
-            .collect();
+        return wrap_spans(&[Span::styled(line.to_string(), base)], w, "", base);
     }
-    let background = Color::role(Role::PanelBg);
-    let mut out = Vec::new();
-    if !lang.is_empty() {
-        out.push(
-            Line::from_spans(vec![Span::styled(lang.to_string(), heading())])
-                .truncate(w as usize)
-                .with_background(background),
-        );
-    }
-    for line in lines {
-        out.extend(
-            wrap_spans(&highlight(line, lang), w, "", fence())
-                .into_iter()
-                .map(|row| row.with_background(background)),
-        );
-    }
-    out
+    wrap_spans(&highlight(line, lang), w, "", fence())
+        .into_iter()
+        .map(|row| row.with_background(Color::role(Role::PanelBg)))
+        .collect()
 }
 
 const KEYWORDS: &[&str] = &[
@@ -1077,8 +1136,9 @@ mod tests {
         "> quoted\n> more\n",
         "before\n```rust\nfn main() {}\n```\nafter\n",
         "before\n```bash\npsql \"$DATABASE_URL\" -c \"SELECT asin, data->>'sameFamilySummary' AS family FROM listings;\"\n```\nafter\n",
-        // An open fence: the rule above it gains `rust` only when it closes.
+        // An open fence, cut at a line and inside one.
         "before\n```rust\nfn main() {\n",
+        "before\n```rust\nfn main() {\n    let x",
         // Streaming in: nothing is complete yet.
         "half a li",
         "中文段落也要能换行\n第二行\n",
@@ -1138,10 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_fence_is_never_settled_past_its_opening() {
-        // The block is emitted only when the fence closes, and the rule above it
-        // then gains the language label — so everything from the opener on is
-        // still in flux, and the settled prefix must stop before it.
+    fn a_code_block_settles_line_by_line_and_looks_the_same_before_it_ends() {
         let text = "intro\n\n```rust\nfn main() {\n    let x = 1;\n";
         let r = render_settled(text, 40, Style::new());
         #[allow(
@@ -1149,10 +1206,20 @@ mod tests {
             reason = "`r.settled` is an offset this renderer produced at a line boundary (the byte after a `\\n`), so it is a char boundary"
         )]
         let prefix = &text[..r.settled];
-        assert_eq!(
-            prefix, "intro\n\n",
-            "settled stops at the last boundary outside the fence"
+        assert_eq!(prefix, text, "every whole line of it");
+        // Drawn on from inside the block, one piece at a time, it is what it is drawn
+        // in one go, label and colours too.
+        let whole = render(
+            "```rust\nfn main() {\n    let x = 1;\n}\n```\ndone",
+            40,
+            Style::new(),
         );
+        let first = render_on("```rust\nfn main() {\n", 40, Style::new(), None);
+        let second = render_on("    let x = 1;\n}\n```\ndone", 40, Style::new(), first.open);
+        let mut pieces = first.lines[..first.settled_lines].to_vec();
+        assert_eq!(pieces[0].plain(), "rust");
+        pieces.extend(second.lines);
+        assert_eq!(pieces, whole);
         // Closing the fence settles the whole block — everything but the empty
         // line after the final newline, which more text could still extend.
         let closed = format!("{text}```\n");
@@ -1180,7 +1247,7 @@ mod tests {
                 )]
                 let tail = &doc[r.settled..];
                 assert_eq!(
-                    render(tail, w, Style::new()),
+                    render_on(tail, w, Style::new(), r.open).lines,
                     r.lines[r.settled_lines..].to_vec(),
                     "tail {tail:?} of {doc:?} at width {w}"
                 );
@@ -1209,6 +1276,127 @@ mod tests {
         let r = render_settled(&closed, 40, Style::new());
         assert_eq!(r.settled, closed.len());
         assert_eq!(r.settled_lines + 1, r.lines.len());
+    }
+
+    #[test]
+    fn growing_a_long_table_only_parses_and_draws_the_tail() {
+        let _locale = crate::i18n::test_lock();
+        let base = Style::new();
+        let mut cache = TableCache::default();
+        let mut text = String::from("| index | 名称 |\n|---|---|\n");
+        for i in 0..500 {
+            text.push_str(&format!("| {i} | 示例 |\n"));
+        }
+        text.push_str("| 500 | 甲");
+        let mut lines = render_cached(&text, 50, base, None, &mut cache).lines;
+        // 502 content rows, a rule between each two, the top and bottom borders.
+        assert_eq!(lines.len(), 502 + 501 + 2);
+        for (delta, parsed, reused) in [
+            ("乙 |", 1, 1002),
+            ("\n| 501 | 丙", 2, 1002),
+            ("丁 |", 1, 1004),
+            ("\n| a wider cell | 戊 |", 2, 0),
+        ] {
+            text.push_str(delta);
+            table::PARSED_ROWS.set(0);
+            let tail = render_cached(&text, 50, base, None, &mut cache);
+            assert_eq!(table::PARSED_ROWS.get(), parsed);
+            assert_eq!(tail.reused_lines, reused);
+            lines.truncate(tail.reused_lines);
+            lines.extend(tail.lines);
+            assert_eq!(lines, render(&text, 50, base));
+        }
+    }
+
+    #[test]
+    fn every_partial_table_matches_a_cold_render_across_layout_and_block_changes() {
+        let doc = "intro\n| | |\n|---|---|\n| 中文 | 🙂 |\n| a | a fairly long row with **bold** words |\n\n\
+                   heading | value\n---|---\nname | [example](https://example.org/)\n\
+                   other | `a | b` and 中文\n```rust\n| literal |\n```\n\
+                   ┌───┬───┐\n│ a │ b │\n└───┴───┘\nend";
+        for width in [1, 12, 30, 80] {
+            let mut cache = TableCache::default();
+            let (mut settled, mut settled_lines, mut open) = (0, 0, None);
+            let mut lines = Vec::new();
+            for (at, c) in doc.char_indices() {
+                let text = doc.get(..at + c.len_utf8()).unwrap();
+                let tail = render_cached(
+                    text.get(settled..).unwrap(),
+                    width,
+                    Style::new(),
+                    open,
+                    &mut cache,
+                );
+                lines.truncate(settled_lines + tail.reused_lines);
+                lines.extend(tail.lines);
+                settled += tail.settled;
+                settled_lines += tail.settled_lines;
+                open = tail.open;
+                let cold = render_settled(text, width, Style::new());
+                assert_eq!((settled, settled_lines), (cold.settled, cold.settled_lines));
+                assert_eq!(lines, cold.lines, "width {width}, text {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_reuse_checks_the_exact_prefix_width_style_and_language() {
+        use crate::i18n::{set_locale, test_lock, Locale};
+        let _locale = test_lock();
+        let mut cache = TableCache::default();
+        let base = Style::new();
+        let text = "| key | value |\n|---|---|\n| one | 甲 |\n| two | 乙 |";
+        let edit = text.replace("one", "six");
+        set_locale(Locale::En);
+        render_cached(text, 50, base, None, &mut cache);
+        assert!(render_cached(text, 50, base, None, &mut cache).reused_lines > 0);
+        for (w, style, locale) in [
+            (50, base, Locale::En),
+            (49, base, Locale::En),
+            (49, base.bold(), Locale::En),
+            (49, base.bold(), Locale::ZhCn),
+        ] {
+            set_locale(locale);
+            let tail = render_cached(&edit, w, style, None, &mut cache);
+            assert_eq!(tail.reused_lines, 0);
+            assert_eq!(tail.lines, render(&edit, w, style));
+        }
+        render_cached(&edit, 0, base, None, &mut cache);
+        assert!(cache.0.is_none());
+    }
+
+    #[test]
+    fn a_changing_share_of_cramped_rows_reselects_the_layout() {
+        let mut cache = TableCache::default();
+        let mut text = String::from("| k | v |\n|---|---|\n");
+        let long = format!("| a | {} |\n", "word ".repeat(48));
+        let mut lines = Vec::new();
+        for (row, grid) in [
+            (long.as_str(), false),
+            ("| b | x |\n", true),
+            (&long, false),
+        ] {
+            text.push_str(row);
+            let tail = render_cached(&text, 30, Style::new(), None, &mut cache);
+            lines.truncate(tail.reused_lines);
+            lines.extend(tail.lines);
+            assert_eq!(lines, render(&text, 30, Style::new()));
+            assert_eq!(lines[0].plain().starts_with('┌'), grid);
+        }
+    }
+
+    #[test]
+    fn an_oversize_table_is_drawn_but_not_kept() {
+        let mut cache = TableCache::default();
+        for text in [
+            format!("| x | y |\n{}| a | b |", "|---|---|\n".repeat(8192)),
+            format!("| x | y |\n|---|---|\n{}\n| a | b |", "|".repeat(32769)),
+            format!("| x | y |\n|---|---|{}\n| a | b |", " ".repeat(256 * 1024)),
+        ] {
+            let tail = render_cached(&text, 80, Style::new(), None, &mut cache);
+            assert_eq!(tail.lines, render(&text, 80, Style::new()));
+            assert!(cache.0.is_none());
+        }
     }
 
     #[test]
@@ -1705,16 +1893,46 @@ mod tests {
         );
     }
 
+    /// Chinese has no spaces, and a line may end between any two of its characters. As
+    /// one long word it went to a new row whole after a bold run, and left the rest of
+    /// the first one empty.
     #[test]
-    fn nested_fence_streaming_keeps_the_open_block_unsettled() {
+    fn chinese_after_a_bold_run_goes_on_in_the_same_row() {
+        let out = plain("**重点**：这是一段没有空格的中文，应该接着写下去。", 20);
+        assert_eq!(out[0], "重点：这是一段没有空");
+        assert_eq!(
+            out.concat(),
+            "重点：这是一段没有空格的中文，应该接着写下去。"
+        );
+        // No row starts with what ends a phrase, or ends with what opens one.
+        for w in 8..40 {
+            let out = plain("他说：“好的，（可以）。”然后用 Rust 写了《指南》！", w);
+            for row in &out {
+                let first = row.trim_start().chars().next();
+                let last = row.trim_end().chars().last();
+                assert!(
+                    !first.is_some_and(|c| "，。）》！：”".contains(c)),
+                    "{w}: {out:?}"
+                );
+                assert!(!last.is_some_and(|c| "“（《".contains(c)), "{w}: {out:?}");
+            }
+            assert!(out.iter().all(|row| width::str_width(row) <= w as usize));
+        }
+        // A word of another script is still kept whole.
+        assert_eq!(
+            plain("使用 atomcode 编写", 10),
+            ["使用 ", "atomcode ", "编写"]
+        );
+    }
+
+    #[test]
+    fn a_fence_inside_a_longer_one_does_not_end_it() {
         let text = "before\n````markdown\n# literal\n```bash\necho hello\n```\n~~~~\n";
         for width in [20, 80] {
             let r = render_settled(text, width, Style::new());
-            assert_eq!(r.settled, "before\n".len());
-            assert_eq!(
-                render(&text[r.settled..], width, Style::new()),
-                r.lines[r.settled_lines..]
-            );
+            assert_eq!(r.settled, text.len());
+            let after = render_on("# still literal\n", width, Style::new(), r.open);
+            assert_eq!(after.lines[0].plain(), "# still literal");
             let closed = format!("{text}````\n");
             let r = render_settled(&closed, width, Style::new());
             assert_eq!(r.settled, closed.len());
@@ -1803,7 +2021,8 @@ mod tests {
             prose[0]
                 .spans
                 .iter()
-                .any(|s| s.text == "homework2" && s.style.fg == Some(Color::role(Role::Accent))),
+                .any(|s| s.text.contains("homework2")
+                    && s.style.fg == Some(Color::role(Role::Accent))),
             "inline code stays accent: {prose:?}"
         );
     }

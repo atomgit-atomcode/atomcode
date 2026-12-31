@@ -1,6 +1,7 @@
 //! User-controlled original task specifications; no model tool can change pins.
 use crate::{agent::Agent, seams::LlmSvc};
 use async_trait::async_trait;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::session::{retained_events, retention, SessionEvent};
 use atomcode_plexus::{Context, Plugin};
 use serde_json::{json, Value};
@@ -31,7 +32,7 @@ impl crate::commands::CatalogCommand for SpecCommand {
         atomcode_kernel::agent::CommandDescription {
             name: "spec".into(),
             usage: Some("[list [before]|show <seq>|pin <seq>|unpin <seq>]".into()),
-            summary: "Review and retain original task specifications".into(),
+            summary: t(Msg::CmdCatalogSpec).into_owned(),
             target: atomcode_kernel::agent::CommandTarget::Session,
             ..Default::default()
         }
@@ -50,9 +51,9 @@ pub fn execute(agent: &Agent, args: &str) -> Result<Value, String> {
         .next()
         .map(str::parse::<u64>)
         .transpose()
-        .map_err(|_| "Invalid message sequence")?;
+        .map_err(|_| t(Msg::SpecUsage).into_owned())?;
     if words.next().is_some() {
-        return Err("Usage: /spec [list [before]|show <seq>|pin <seq>|unpin <seq>]".into());
+        return Err(t(Msg::SpecUsage).into_owned());
     }
     let log = agent.session();
     let events = log.events();
@@ -78,7 +79,7 @@ pub fn execute(agent: &Agent, args: &str) -> Result<Value, String> {
                 let existing=retained_events(&events).find_map(|e|match &e.event {
                     SessionEvent::UserMessage{text,turn,..} if e.seq==*source=>Some(json!({"seq":source,"turn":turn,"at":e.at,"bytes":bytes,"preview":text.chars().take(180).collect::<String>(),"pinned":true})),_=>None,
                 });
-                pinned.push(existing.unwrap_or_else(||json!({"seq":source,"turn":0,"at":0,"bytes":bytes,"preview":"Missing source — unpin to recover","pinned":true})));
+                pinned.push(existing.unwrap_or_else(||json!({"seq":source,"turn":0,"at":0,"bytes":bytes,"preview":t(Msg::SpecSourceMissing),"pinned":true})));
             }
             let ordinary: Vec<_> = sources
                 .into_iter()
@@ -101,15 +102,19 @@ pub fn execute(agent: &Agent, args: &str) -> Result<Value, String> {
             )
         }
         "show" | "pin" | "unpin" => {
-            let seq = seq.ok_or("Select a message first")?;
+            let seq = seq.ok_or_else(|| t(Msg::SpecSelectFirst).into_owned())?;
             let text = retained_events(&events).find_map(|e| match &e.event {
                 SessionEvent::UserMessage { text, .. } if e.seq == seq => Some(text.clone()),
                 _ => None,
             });
             if verb == "show" {
-                let text=match text { Some(text)=>text,None if active.contains_key(&seq)=>"[Original message is missing or withdrawn. Unpin this specification to recover.]".into(),None=>return Err("Original message is missing or withdrawn".into()) };
+                let text = match text {
+                    Some(text) => text,
+                    None if active.contains_key(&seq) => t(Msg::SpecSourceMissing).into_owned(),
+                    None => return Err(t(Msg::SpecMessageMissing).into_owned()),
+                };
                 if text.len() > 1_048_576 {
-                    return Err("Message exceeds review limit; it cannot be pinned".into());
+                    return Err(t(Msg::SpecMessageTooLong).into_owned());
                 }
                 return Ok(
                     json!({"seq":seq,"text":text,"pinned":active.contains_key(&seq),"bytes":text.len(),"budget_bytes":budget,"pinned_bytes":used}),
@@ -117,29 +122,67 @@ pub fn execute(agent: &Agent, args: &str) -> Result<Value, String> {
             }
             let enabled = verb == "pin";
             let mut failure = None;
-            agent.commit_between_turns(|log| {
-                let events=log.events();
-                let active=retention::active_sources(&events);
-                let text=retained_events(&events).find_map(|e|match &e.event{SessionEvent::UserMessage{text,..} if e.seq==seq=>Some(text.clone()),_=>None});
-                if enabled {
-                    if let Err(error)=retention::validate(&events) {failure=Some(error);return vec![];}
-                    let Some(text)=text.as_ref() else {failure=Some("Original message is missing or withdrawn".into());return vec![];};
-                    let total=active.iter().filter(|(key,_)|**key!=seq).fold(text.len(),|sum,(_,value)|sum.saturating_add(value.0));
-                    if text.trim().is_empty()||budget==0||total>budget||(!active.contains_key(&seq)&&active.len()>=8) {
-                        failure=Some(format!("Task specification budget exceeded ({} / {} UTF-8 bytes; at most 8 messages). Unpin another message or shorten this specification.",total,budget));return vec![];
+            agent
+                .commit_between_turns(|log| {
+                    let events = log.events();
+                    let active = retention::active_sources(&events);
+                    let text = retained_events(&events).find_map(|e| match &e.event {
+                        SessionEvent::UserMessage { text, .. } if e.seq == seq => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    });
+                    if enabled {
+                        if let Err(error) = retention::validate(&events) {
+                            failure = Some(error);
+                            return vec![];
+                        }
+                        let Some(text) = text.as_ref() else {
+                            failure = Some(t(Msg::SpecMessageMissing).into_owned());
+                            return vec![];
+                        };
+                        let total = active
+                            .iter()
+                            .filter(|(key, _)| **key != seq)
+                            .fold(text.len(), |sum, (_, value)| sum.saturating_add(value.0));
+                        if text.trim().is_empty()
+                            || budget == 0
+                            || total > budget
+                            || (!active.contains_key(&seq) && active.len() >= 8)
+                        {
+                            failure = Some(
+                                t(Msg::SpecBudgetExceeded {
+                                    used: total,
+                                    budget,
+                                })
+                                .into_owned(),
+                            );
+                            return vec![];
+                        }
+                    } else if !active.contains_key(&seq) {
+                        return vec![];
                     }
-                } else if !active.contains_key(&seq) {return vec![];}
-                let text=text.unwrap_or_default();
-                vec![SessionEvent::ContextRetention{turn:log.current_turn(),source:seq,active:enabled,bytes:text.len(),sha256:retention::digest(&text)}]
-            }).map_err(|error| match error {
-                crate::agent::BetweenTurns::TurnOpen => "Stop the running turn before changing task specifications",
-                crate::agent::BetweenTurns::Publishing => "Wait for the current session edit to finish before changing task specifications",
-            }.to_string())?;
+                    let text = text.unwrap_or_default();
+                    vec![SessionEvent::ContextRetention {
+                        turn: log.current_turn(),
+                        source: seq,
+                        active: enabled,
+                        bytes: text.len(),
+                        sha256: retention::digest(&text),
+                    }]
+                })
+                .map_err(|error| {
+                    t(match error {
+                        crate::agent::BetweenTurns::TurnOpen => Msg::SpecTurnRunning,
+                        crate::agent::BetweenTurns::Publishing => Msg::SpecSavePending,
+                    })
+                    .into_owned()
+                })?;
             if let Some(error) = failure {
                 return Err(error);
             }
             Ok(json!({"seq":seq,"pinned":enabled}))
         }
-        _ => Err("Usage: /spec [list [before]|show <seq>|pin <seq>|unpin <seq>]".into()),
+        _ => Err(t(Msg::SpecUsage).into_owned()),
     }
 }

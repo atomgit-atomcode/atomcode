@@ -5,6 +5,12 @@ Reads `ATOMCODE_WIRE_DUMP=1` request dumps (`~/.atomcode/wire-dump/*.req.json`)
 and breaks one down into system-prompt sections, tool schemas and injected
 messages, or compares two dumps section by section.
 
+Captures can contain source, prompts and tool output. Credential fields and
+opaque tool arguments are masked, so these estimates can differ from the wire.
+The first capture in a process prunes new-format files at least seven days old
+in that directory. Remove private captures yourself when finished, including
+older dumps which are never pruned automatically.
+
     python3 measure.py <req.json>
     python3 measure.py <before.req.json> <after.req.json>
 

@@ -6,6 +6,7 @@ import { SlashPicker } from './SlashPicker';
 import { ModelSelector } from './ModelSelector';
 import { ModeSelector } from './ModeSelector';
 import { mountChatInputFocus, restoreChatInput } from '../utils/chatInputFocus';
+import { pasteTextOnlyKeys, runEditCommand } from '../utils/composerClipboard';
 import { postMessage } from '../vscode';
 import {
   fileObjectPath,
@@ -33,6 +34,12 @@ interface WorkspacePath {
   fileName: string;
   relativePath: string;
   isDir: boolean;
+}
+
+interface ClipboardPayload {
+  files: File[];
+  uriList: string;
+  plainText: string;
 }
 
 const MAX_IMAGES = 6;
@@ -87,6 +94,8 @@ export function InputArea() {
   const [atIndex, setAtIndex] = useState(0);
   const [pendingImages, setPendingImages] = useState<ImageData[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const contextSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const inputBoxRef = useRef<HTMLDivElement>(null);
   const attachMenuRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -213,6 +222,28 @@ export function InputArea() {
   }, [showAtPicker, showAttachMenu, showFilePicker, showSlash]);
 
   useEffect(() => {
+    if (!contextMenu) return undefined;
+    function close() {
+      setContextMenu(null);
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') close();
+    }
+    function handleMouseDown(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest?.('.input-context-menu')) close();
+    }
+    window.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [contextMenu]);
+
+  useEffect(() => {
     if (!showAtPicker) return;
     requestAnimationFrame(() => {
       const container = atListRef.current;
@@ -279,6 +310,38 @@ export function InputArea() {
     });
   }, []);
 
+  const restoreContextSelection = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    const selection = contextSelectionRef.current;
+    if (selection) el.setSelectionRange(selection.start, selection.end);
+    contextSelectionRef.current = null;
+  }, []);
+
+  const requestPasteTextOnly = useCallback(() => {
+    setContextMenu(null);
+    postMessage({ type: 'readClipboardText' });
+  }, []);
+
+  const pasteTextOnlyFromMenu = useCallback(() => {
+    restoreContextSelection();
+    requestPasteTextOnly();
+  }, [requestPasteTextOnly, restoreContextSelection]);
+
+  const handleContextMenu = useCallback((e: React.MouseEvent<HTMLTextAreaElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const el = textareaRef.current;
+    contextSelectionRef.current = el
+      ? { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 }
+      : null;
+    setContextMenu({
+      x: Math.min(e.clientX, window.innerWidth - 190),
+      y: Math.min(e.clientY, window.innerHeight - 190),
+    });
+  }, []);
+
   const addImageFiles = useCallback(async (files: File[] | FileList) => {
     const images = Array.from(files).filter((file) => file.type.startsWith('image/'));
     if (images.length === 0) return;
@@ -293,7 +356,8 @@ export function InputArea() {
   }, [t]);
 
   const handleSend = useCallback(() => {
-    if (state.approvalModePending) return;
+    // `send` refuses then; what was typed and attached stays here.
+    if (state.approvalModePending || state.recoveryLocked) return;
     const value = textRef.current;
     const trimmed = value.trim();
     if (!trimmed && pendingImages.length === 0) return;
@@ -308,7 +372,7 @@ export function InputArea() {
       inputHistoryRef.current = [...history, trimmed].slice(-MAX_INPUT_HISTORY);
     }
     historyIndexRef.current = -1;
-  }, [pendingImages, send, state.approvalModePending]);
+  }, [pendingImages, send, state.approvalModePending, state.recoveryLocked]);
 
   const selectAtItem = useCallback((item: WorkspacePath) => {
     const el = textareaRef.current;
@@ -337,6 +401,11 @@ export function InputArea() {
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        requestPasteTextOnly();
+        return;
+      }
       if (showSlash) return;
       if (showAtPicker) {
         if (e.key === 'ArrowDown') {
@@ -417,7 +486,7 @@ export function InputArea() {
       }
     },
     // history refs intentionally excluded from deps — refs don't trigger re-renders
-    [atIndex, atItems, handleSend, selectAtItem, showAtPicker, showSlash],
+    [atIndex, atItems, handleSend, requestPasteTextOnly, selectAtItem, showAtPicker, showSlash],
   );
 
   const handleSlashSelect = useCallback((command: string) => {
@@ -534,15 +603,10 @@ export function InputArea() {
     });
   }, [t]);
 
-  const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
+  const applyClipboardPaste = useCallback((payload: ClipboardPayload): boolean => {
     const imageFiles: File[] = [];
     const otherFiles: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind !== 'file') continue;
-      const file = item.getAsFile();
-      if (!file) continue;
+    for (const file of payload.files) {
       if (file.type.startsWith('image/')) {
         imageFiles.push(file);
       } else {
@@ -552,10 +616,8 @@ export function InputArea() {
     // Files copied in the OS file manager may surface as file:// URIs or as
     // plain-text paths — both carry the absolute location, which is what makes
     // pasting a file from another drive work.
-    const uriPaths = uriListPaths(e.clipboardData?.getData('text/uri-list') || '');
-    const plainPaths = otherFiles.length > 0
-      ? plainTextFilePaths(e.clipboardData?.getData('text/plain') || '')
-      : [];
+    const uriPaths = uriListPaths(payload.uriList);
+    const plainPaths = otherFiles.length > 0 ? plainTextFilePaths(payload.plainText) : [];
     const imageNames = new Set(imageFiles.map((file) => file.name));
     const candidates = [...uriPaths, ...plainPaths]
       .filter((candidate) => !imageNames.has(pathBasename(candidate)));
@@ -570,12 +632,82 @@ export function InputArea() {
     const { files: matched, unmatchedCandidates } = matchPastedFilePaths(needPath, candidates);
     paired.push(...matched);
 
-    if (imageFiles.length === 0 && otherFiles.length === 0 && candidates.length === 0) return;
-    e.preventDefault();
+    const hasAttachment = imageFiles.length > 0 || otherFiles.length > 0 || candidates.length > 0;
+    if (!hasAttachment) return false;
     if (imageFiles.length > 0) void addImageFiles(imageFiles);
     for (const { file, path } of paired) void attachPastedFile(file, path);
     for (const path of unmatchedCandidates) postMessage({ type: 'attachFile', path });
+    return true;
   }, [addImageFiles, attachPastedFile]);
+
+  const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const clipboard = e.clipboardData;
+    const items = clipboard?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    const payload: ClipboardPayload = {
+      files,
+      uriList: clipboard?.getData('text/uri-list') || '',
+      plainText: clipboard?.getData('text/plain') || '',
+    };
+    if (applyClipboardPaste(payload)) e.preventDefault();
+  }, [applyClipboardPaste]);
+
+  const pasteFromMenu = useCallback(async () => {
+    const selection = contextSelectionRef.current;
+    contextSelectionRef.current = null;
+    setContextMenu(null);
+    if (runEditCommand(document, textareaRef.current, selection, 'paste')) return;
+    try {
+      const items = await navigator.clipboard.read();
+      const files: File[] = [];
+      let uriList = '';
+      let plainText = '';
+      for (const item of items) {
+        for (const type of item.types) {
+          const blob = await item.getType(type);
+          if (type.startsWith('image/')) {
+            const ext = type.split('/')[1]?.split('+')[0] || 'png';
+            files.push(new File([blob], `pasted-image.${ext}`, { type }));
+          } else if (type === 'text/uri-list') {
+            uriList += `${uriList ? '\n' : ''}${await blob.text()}`;
+          } else if (type === 'text/plain') {
+            plainText = await blob.text();
+          }
+        }
+      }
+      if (applyClipboardPaste({ files, uriList, plainText })) return;
+      if (plainText) {
+        insertAtCursor(plainText);
+        return;
+      }
+    } catch {
+      // Fall back to the extension host, which reads plain text reliably.
+    }
+    postMessage({ type: 'readClipboardText' });
+  }, [applyClipboardPaste, insertAtCursor]);
+
+  const editSelection = useCallback((command: 'cut' | 'copy') => {
+    const selection = contextSelectionRef.current;
+    contextSelectionRef.current = null;
+    setContextMenu(null);
+    if (!selection || selection.start === selection.end) return;
+    runEditCommand(document, textareaRef.current, selection, command);
+  }, []);
+
+  const selectAllText = useCallback(() => {
+    setContextMenu(null);
+    contextSelectionRef.current = null;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(0, el.value.length);
+  }, []);
 
   const hasText = Boolean(text.trim() || pendingImages.length > 0);
 
@@ -728,9 +860,36 @@ export function InputArea() {
           onChange={handleChange}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
+          onContextMenu={handleContextMenu}
           placeholder={t('input.placeholder')}
           rows={1}
         />
+        {contextMenu && (
+          <div
+            className="input-context-menu"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <button type="button" className="input-context-item" onClick={() => editSelection('cut')}>
+              {t('input.cut')}
+            </button>
+            <button type="button" className="input-context-item" onClick={() => editSelection('copy')}>
+              {t('input.copy')}
+            </button>
+            <button type="button" className="input-context-item" onClick={() => void pasteFromMenu()}>
+              {t('input.paste')}
+            </button>
+            <button type="button" className="input-context-item" onClick={pasteTextOnlyFromMenu}>
+              <span>{t('input.pasteTextOnly')}</span>
+              <span className="input-context-shortcut">{pasteTextOnlyKeys(navigator.userAgent)}</span>
+            </button>
+            <button type="button" className="input-context-item" onClick={selectAllText}>
+              {t('input.selectAll')}
+            </button>
+          </div>
+        )}
         <input
           ref={imageInputRef}
           className="hidden-file-input"

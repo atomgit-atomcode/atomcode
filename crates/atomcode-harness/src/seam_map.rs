@@ -93,6 +93,7 @@ seam_catalog!(
     SubagentsSvc,
     AgentLoopSvc,
     ApprovalSvc,
+    crate::seams::CallReviewSvc,
     UiSvc,
     AgentNoticeSinkSvc,
     ControlSvc,
@@ -123,7 +124,10 @@ seam_catalog!(
 /// `grants`: "always allow" is a statement about the session, and a host that
 /// rebuilds the tree mid-session (an undo, a restore) must not forget it. Only
 /// the host outlives the tree.
-pub const HOST_PROVIDED: &[&str] = &["control", "models", "modes", "grants"];
+///
+/// `call-review`: the embedding product supplies any additional per-call
+/// approval policy, such as a restriction on the current project.
+pub const HOST_PROVIDED: &[&str] = &["control", "models", "modes", "grants", "call-review"];
 
 /// Slots no row fills because they belong to an agent, not to the tree: the
 /// agent registry provides each agent's own log into its realm when the agent

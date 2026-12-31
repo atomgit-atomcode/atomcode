@@ -160,34 +160,31 @@ try {
   await toggle.click();
   const panel = page.locator(".workbench");
   await panel.waitFor();
+  // The list and each open file are tabs of their own.
+  const pick = async (name) => {
+    await panel.locator("header nav").getByRole("button", { name: "Files", exact: true }).click();
+    await panel.locator(".workbench-tree").getByRole("button", { name, exact: false }).click();
+    assert.equal(await panel.locator(".workbench-tree").isVisible(), false);
+  };
   await panel.locator("nav").getByRole("button", {name:"Files", exact:true}).click();
   await panel
     .getByRole("button", { name: "README.md", exact: false })
     .first()
     .click();
   await panel.getByRole("heading", { name: "Workbench fixture" }).waitFor();
-  await panel
-    .locator(".workbench-tree")
-    .getByRole("button", { name: "hello.ts", exact: false })
-    .click();
+  await pick("hello.ts");
   await until(async () =>
     (await panel.locator(".workbench-preview").textContent()).includes(
       "answer = 42",
     ),
   );
-  await panel
-    .locator(".workbench-tree")
-    .getByRole("button", { name: "data.json", exact: false })
-    .click();
+  await pick("data.json");
   await until(async () =>
     (await panel.locator(".workbench-preview").textContent()).includes(
       '"answer":42',
     ),
   );
-  await panel
-    .locator(".workbench-tree")
-    .getByRole("button", { name: "pixel.png", exact: false })
-    .click();
+  await pick("pixel.png");
   await panel.locator(".workbench-preview img").waitFor();
   await until(() =>
     panel
@@ -195,12 +192,19 @@ try {
       .evaluate((img) => img.naturalWidth > 0),
   );
   await writeFile(resolve(root, "refresh-added.txt"), "new file");
+  await panel.locator("header nav").getByRole("button", { name: "Files", exact: true }).click();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await panel.locator(".workbench-tree").getByRole("button", { name: "refresh-added.txt", exact: false }).waitFor();
-  await panel.locator(".workbench-tree").getByRole("button", {name:"hello.ts", exact:false}).click();
+  // Searched by the daemon, whose index is not the listing above.
+  await panel.getByLabel("Search files by name").fill("HELLO");
+  await panel.locator(".workbench-results").getByRole("button", { name: "hello.ts" }).click();
+  await until(async () => (await panel.locator(".workbench-preview").textContent()).includes("answer = 42"));
+  await panel.locator("header nav").getByRole("button", { name: "Files", exact: true }).click();
+  await panel.getByLabel("Clear search").click();
+  await pick("hello.ts");
   await until(async () => (await panel.locator(".workbench-preview").textContent()).includes("answer = 42"));
   await page.screenshot({ path: resolve(temp, "files.png"), fullPage: true });
-  await panel.locator("nav").getByRole("button", {name:"Start", exact:true}).click();
+  await panel.getByRole("button", {name:"Open a new tab", exact:true}).click();
   await panel.locator(".workbench-home-options").getByRole("button", {name:"New terminal", exact:false}).click();
   await panel.locator(".xterm-helper-textarea").waitFor();
   await panel.locator(".xterm-helper-textarea").focus();
@@ -315,7 +319,8 @@ try {
       }
     });
   }
-  await panel.locator(".workbench-terminal-actions button").click();
+  // Closing the last terminal leads back to the page that opens one.
+  await panel.locator(".workbench-home-options").getByRole("button", {name:"New terminal", exact:false}).click();
   await page.locator(".xterm-helper-textarea").waitFor();
   await page.locator(".xterm-helper-textarea").focus();
   await page.keyboard.type("exit 7");
@@ -343,10 +348,7 @@ try {
   await page.goto(base + "/?session=" + a.id + "&token=" + token);
   await page.locator(".workbench-toggle").click();
   await panel.locator("nav").getByRole("button", {name:"Files", exact:true}).click();
-  await panel
-    .locator(".workbench-tree")
-    .getByRole("button", { name: "hello.ts", exact: false })
-    .click();
+  await pick("hello.ts");
   await panel.locator(".workbench-file-mode").getByRole("button", {name:"Edit", exact:true}).click();
   const editor = panel.getByRole("textbox", { name: "File editor" });
   await editor.waitFor();
@@ -358,10 +360,7 @@ try {
       .then((t) => t.includes("●")),
     true,
   );
-  await panel
-    .locator(".workbench-tree")
-    .getByRole("button", { name: "README.md", exact: false })
-    .click();
+  await pick("README.md");
   await panel.locator('.workbench-tabs button[title="hello.ts"]').click();
   assert.equal(await editor.inputValue(), "export const answer = 43;\n");
   await panel.locator(".workbench-save").click();
@@ -411,10 +410,10 @@ try {
     "external writer\n",
   );
   assert.equal(await editor.inputValue(), "unsaved conflict draft\n");
-  page.once("dialog", (dialog) => dialog.dismiss());
   await panel
     .getByRole("button", { name: "Close hello.ts", exact: true })
     .click();
+  await page.getByRole("button", { name: /^(Keep editing|继续编辑)$/ }).last().click();
   assert.equal(await editor.isVisible(), true);
   let releaseReload;
   const reloadGate = new Promise(resolve => { releaseReload = resolve; });
@@ -423,11 +422,11 @@ try {
     await reloadGate;
     await route.fulfill({ response });
   });
-  page.once("dialog", (dialog) => dialog.accept());
   await panel
     .locator(".workbench-editor-actions")
     .getByRole("button", { name: "Reload", exact: true })
     .click();
+  await page.getByRole("button", { name: /^(Discard and reload|丢弃并重新载入)$/ }).click();
   await until(() => editor.evaluate(el => el.readOnly));
   await editor.focus();
   await page.keyboard.type("must not overwrite reload");
@@ -437,8 +436,8 @@ try {
   await page.unroute("**/workbench/text?*");
   await until(() => editor.evaluate(el => !el.readOnly));
   await editor.fill("session A retained draft\n");
-  page.once("dialog", (dialog) => dialog.accept());
   await panel.getByRole("button", {name:"Close workspace panel", exact:true}).click();
+  await page.getByRole("button", { name: /^(Keep drafts and close|保留草稿并关闭)$/ }).click();
   await page.locator(".workbench-toggle").click();
   assert.equal(await editor.inputValue(), "session A retained draft\n");
   await panel.getByRole("separator").focus();
@@ -481,10 +480,7 @@ try {
   await until(async () => await panel.locator(".workbench-save").isDisabled());
   await page.screenshot({ path: resolve(temp, "editor.png"), fullPage: true });
   // Textarea normalization must not silently rewrite CRLF files to LF.
-  await panel
-    .locator(".workbench-tree")
-    .getByRole("button", { name: "windows.txt", exact: false })
-    .click();
+  await pick("windows.txt");
   await panel.locator(".workbench-file-mode").getByRole("button", {name:"Edit", exact:true}).click();
   await editor.waitFor();
   await editor.fill("first\nsecond\nthird\n");
@@ -496,10 +492,7 @@ try {
   );
   await until(async () => await panel.locator(".workbench-save").isDisabled());
   // Keep caret and scroll position when switching file tabs.
-  await panel
-    .locator(".workbench-tree")
-    .getByRole("button", { name: "long.txt", exact: false })
-    .click();
+  await pick("long.txt");
   await panel.locator(".workbench-file-mode").getByRole("button", {name:"Edit", exact:true}).click();
   await editor.waitFor();
   await editor.evaluate((el) => {

@@ -125,7 +125,7 @@ impl HostServices for CliServices {
             )
             .map_err(|error| format!("{error:#}"))?;
         Ok(prepared.map(|prepared| PreparedResume {
-            session_id: prepared.view.meta.id.clone(),
+            session_id: prepared.meta.id.clone(),
             forked_from: prepared.forked_from,
             lease: prepared.lease,
         }))

@@ -1,19 +1,23 @@
 //! Account HTTP headers. Values are credentials: serialization is for storage,
 //! while Debug exposes names only. Header names are canonicalized at the boundary.
+use crate::i18n::{t, Msg};
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct ProviderHeaders(BTreeMap<String, String>);
 
-fn name(raw: &str) -> Result<String, &'static str> {
+fn name(raw: &str) -> Result<String, Cow<'static, str>> {
     if raw.is_empty()
         || !raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
     {
-        return Err("Invalid HTTP header name");
+        return Err(t(Msg::ConfigInvalidHttpHeaderName));
     }
     let name = raw.to_ascii_lowercase();
     if matches!(
@@ -27,13 +31,13 @@ fn name(raw: &str) -> Result<String, &'static str> {
             | "proxy-authorization"
             | "proxy-authenticate"
     ) {
-        return Err("Transport and proxy headers cannot be overridden");
+        return Err(t(Msg::ConfigTransportProxyHeadersCannotOverridden));
     }
     Ok(name)
 }
-fn value(raw: &str) -> Result<(), &'static str> {
+fn value(raw: &str) -> Result<(), Cow<'static, str>> {
     if raw.bytes().any(|b| b < 32 && b != b'\t' || b == 127) {
-        return Err("Invalid HTTP header value");
+        return Err(t(Msg::ConfigInvalidHttpHeaderValue));
     }
     Ok(())
 }
@@ -90,15 +94,33 @@ impl std::fmt::Debug for ProviderHeaders {
             .finish()
     }
 }
+/// Every pair as sent. Collecting into a map would keep the last of two equal
+/// names, and the duplicate check below would never see the first.
+struct Pairs<V>(PhantomData<V>);
+impl<'de, V: Deserialize<'de>> Visitor<'de> for Pairs<V> {
+    type Value = Vec<(String, V)>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map of HTTP headers")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(pair) = map.next_entry()? {
+            out.push(pair);
+        }
+        Ok(out)
+    }
+}
 impl<'de> Deserialize<'de> for ProviderHeaders {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = BTreeMap::<String, String>::deserialize(d)?;
+        let raw = d.deserialize_map(Pairs::<String>(PhantomData))?;
         let mut out = BTreeMap::new();
         for (k, v) in raw {
             let k = name(&k).map_err(serde::de::Error::custom)?;
             value(&v).map_err(serde::de::Error::custom)?;
             if out.insert(k, v).is_some() {
-                return Err(serde::de::Error::custom("Duplicate HTTP header name"));
+                return Err(serde::de::Error::custom(t(
+                    Msg::ConfigDuplicateHttpHeaderName,
+                )));
             }
         }
         Ok(Self(out))
@@ -111,11 +133,11 @@ impl<'de> Deserialize<'de> for ProviderHeaders {
 #[serde(transparent)]
 pub struct HeaderChanges(pub BTreeMap<String, Option<String>>);
 impl HeaderChanges {
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), Cow<'static, str>> {
         let mut names = std::collections::BTreeSet::new();
         for (k, v) in &self.0 {
             if !names.insert(name(k)?) {
-                return Err("Duplicate HTTP header name");
+                return Err(t(Msg::ConfigDuplicateHttpHeaderName));
             }
             if let Some(v) = v {
                 value(v)?;
@@ -133,7 +155,7 @@ impl std::fmt::Debug for HeaderChanges {
 }
 impl<'de> Deserialize<'de> for HeaderChanges {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = BTreeMap::<String, Option<String>>::deserialize(d)?;
+        let raw = d.deserialize_map(Pairs::<Option<String>>(PhantomData))?;
         let mut out = BTreeMap::new();
         for (k, v) in raw {
             let k = name(&k).map_err(serde::de::Error::custom)?;
@@ -141,7 +163,9 @@ impl<'de> Deserialize<'de> for HeaderChanges {
                 value(v).map_err(serde::de::Error::custom)?;
             }
             if out.insert(k, v).is_some() {
-                return Err(serde::de::Error::custom("Duplicate HTTP header name"));
+                return Err(serde::de::Error::custom(t(
+                    Msg::ConfigDuplicateHttpHeaderName,
+                )));
             }
         }
         Ok(Self(out))
@@ -151,6 +175,20 @@ impl<'de> Deserialize<'de> for HeaderChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_name_sent_twice_is_refused_however_it_is_cased() {
+        for raw in [
+            r#"{"x-token":"one","x-token":"two"}"#,
+            r#"{"x-token":"one","X-Token":"two"}"#,
+        ] {
+            for error in [
+                serde_json::from_str::<ProviderHeaders>(raw).unwrap_err(),
+                serde_json::from_str::<HeaderChanges>(raw).unwrap_err(),
+            ] {
+                assert!(error.to_string().contains("Duplicate HTTP header name"));
+            }
+        }
+    }
     #[test]
     fn disk_validation_errors_never_echo_the_secret_source_line() {
         let raw = r#"[provider_accounts.gateway]

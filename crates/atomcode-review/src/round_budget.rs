@@ -17,6 +17,7 @@
 //! reaching its deadline long before its round threshold. Unbounded runs remain unchanged.
 
 use async_trait::async_trait;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
 use atomcode_kernel::message::Message;
 
@@ -122,12 +123,24 @@ impl LifecycleHooks for RoundBudgetHook {
         // Only when the caller owns the terminal (`tracing_to_stderr`).
         if round >= max {
             if self.trace {
-                eprintln!("[budget] round {round}/{max}: injected FINAL landing reminder");
+                eprintln!(
+                    "{}",
+                    t(Msg::ReviewBudgetRoundInjectedFinalLandingReminder {
+                        round: &round.to_string(),
+                        max: &max.to_string()
+                    })
+                );
             }
             messages.push(Message::synthetic_user(final_reminder(round, max)));
         } else if round as f32 >= max as f32 * self.threshold {
             if self.trace {
-                eprintln!("[budget] round {round}/{max}: injected soft landing reminder");
+                eprintln!(
+                    "{}",
+                    t(Msg::ReviewBudgetRoundInjectedSoftLandingReminder {
+                        round: &round.to_string(),
+                        max: &max.to_string()
+                    })
+                );
             }
             messages.push(Message::synthetic_user(soft_reminder(round, max)));
         }

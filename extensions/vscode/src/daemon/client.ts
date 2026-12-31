@@ -55,8 +55,9 @@ const REST_TIMEOUT = 30000;
 // to reach the editor, but keep a backstop for an unresponsive daemon.
 const CUE_TRANSPORT_TIMEOUT = 125000;
 
-const REQUEST_BODY_TOO_LARGE_MESSAGE =
-  '消息内容过大，发送失败。请压缩图片、减少附件数量，或缩短消息后重试。';
+/** Said in English here; the chat provider shows it in the editor's language. */
+export const REQUEST_BODY_TOO_LARGE_MESSAGE =
+  'The message is too large to send. Compress the images, attach fewer files or shorten the message, then try again.';
 
 export function formatDaemonHttpError(statusCode: number | undefined, raw: string): string {
   let message = raw;
@@ -84,7 +85,9 @@ export function formatDaemonHttpError(statusCode: number | undefined, raw: strin
  * from here at the same time. Returns null for every other message.
  */
 export function sessionInUseId(message: string): string | null {
-  const match = /session\s+"?([0-9A-Za-z_-]+)"?\s+is already in use by another runtime/.exec(message);
+  // The daemon words this in its own language; an older one in older words.
+  const match = /session\s+"?([0-9A-Za-z_-]+)"?\s+is already in use (?:by another runtime|in another window or editor)/.exec(message)
+    ?? /会话\s+"?([0-9A-Za-z_-]+)"?\s+(?:已被另一个运行环境使用|已在另一个窗口或编辑器中打开)/.exec(message);
   return match ? match[1] : null;
 }
 
@@ -322,8 +325,10 @@ export class DaemonClient {
     });
   }
 
+  /** The configured mode. Without `independent` it would be the one last chosen in
+   * any window or terminal this daemon serves, Auto included. */
   getApprovalMode(): Promise<ApprovalModeResponse> {
-    return this.get<ApprovalModeResponse>('/approval_mode');
+    return this.get<ApprovalModeResponse>('/approval_mode?independent=true');
   }
 
   /** `runningSessions`: this window's turns in flight, which switch as well. */
@@ -458,7 +463,7 @@ export class DaemonClient {
   }
 
   getSession(projectHash: string, id: string): Promise<SessionDetail> {
-    return this.get<SessionDetail>(`/projects/${projectHash}/sessions/${id}`);
+    return this.get<SessionDetail>(`/projects/${projectHash}/sessions/${id}?include_reasoning=true`);
   }
 
   createSession(name?: string, workingDir?: string): Promise<CreateSessionResponse> {
@@ -685,6 +690,7 @@ export class DaemonClient {
           callId: event.call_id,
           ...(event.approval_id ? { approvalId: event.approval_id } : {}),
           args: event.arguments,
+          ...(event.once ? { once: true } : {}),
         });
         break;
       case 'user_input_request': {
@@ -725,10 +731,11 @@ export class DaemonClient {
         break;
       case 'rate_limited':
         callbacks.onRateLimited({
-          message: event.message,
-          retryAfterSeconds: event.retry_after_seconds,
-          attempt: event.attempt,
-          maxAttempts: event.max_attempts,
+          resetAtDisplay: event.reset_at_display,
+          resetLabel: event.reset_label,
+          secsUntilReset: event.secs_until_reset ?? undefined,
+          autoResuming: event.auto_resuming,
+          serverMessage: event.server_message ?? undefined,
         });
         break;
       case 'done':

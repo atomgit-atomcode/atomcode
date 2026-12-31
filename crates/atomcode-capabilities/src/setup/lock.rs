@@ -12,6 +12,7 @@
 //! Drop releases both rails (unlock fs2, rm sentinel) but keeps the `.setup.lock`
 //! file so future opens reuse the inode.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -24,15 +25,13 @@ const SENTINEL_FILE: &str = ".setup.lock.sentinel";
 
 #[derive(Debug, Error)]
 pub enum LockError {
-    #[error(
-        "Setup is already running (PID {pid} @ {host}, started {start_time}). Use --force to override."
-    )]
+    #[error("{}", pt(PMsg::CapSetupAlreadyRunning { pid: &.pid.to_string(), host: &.host, start_time: &.start_time }))]
     Held {
         pid: u32,
         start_time: String,
         host: String,
     },
-    #[error("Lock acquisition io error: {0}")]
+    #[error("{}", pt(PMsg::CapSetupLockAcquireIo { error: &.0.to_string() }))]
     Io(#[from] std::io::Error),
 }
 

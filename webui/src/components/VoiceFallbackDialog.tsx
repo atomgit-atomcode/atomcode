@@ -40,7 +40,6 @@ export function VoiceFallbackDialog({
     <ModalOverlay>
       <div class="modal-card modal-card-sm" role="dialog" aria-modal="true">
         <div class="modal-header">
-          <span>🎙</span>
           <h3>{t('chat.voiceFallbackTitle')}</h3>
           <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('common.cancel')}>
             ×

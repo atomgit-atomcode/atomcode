@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="目录" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.2</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>搜索文档…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">官网</a>
@@ -58,12 +58,14 @@
 <a class="sl" href="./subagents.html"><i>Sa</i><span>子代理</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>权限审批</span></a>
 <a class="sl" href="./skills.html"><i>Sk</i><span>Skills 扩展</span></a>
+<a class="sl" href="./hooks.html"><i>Hk</i><span>Hooks 钩子</span></a>
 <a class="sl" href="./mcp.html"><i>Mc</i><span>MCP 集成</span></a>
 <a class="sl on" href="./plugins.html" aria-current="page"><i>Pl</i><span>Plugin 系统</span></a>
 <a class="sl" href="./memory.html"><i>Me</i><span>永久记忆</span></a>
 <a class="sl" href="./project-instructions.html"><i>Pi</i><span>项目指令文件</span></a>
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI 界面</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>远程访问指南</span></a>
+<a class="sl" href="./acp.html"><i>Ed</i><span>编辑器接入（ACP）</span></a>
 </div>
 <div class="sg" style="--sc:var(--ph)"><div class="sg-t">问题</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>常见问题</span></a>
@@ -76,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>Plugin 系统</b><em>19 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>Plugin 系统</b><em>20 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="plugin-系统">Plugin 系统</h1>
       <p class="lede">Plugin 是一组 skill / 命令 / hook 的集合,通过 git 仓库分发。一行 <code>/plugin install</code> 就能把别人写好的工作流装到 AtomCode 里,装完即用。AtomCode 的 plugin 协议与 Claude Code 兼容,CC 生态的 plugin 仓库可以直接安装运行。</p>
@@ -204,7 +206,7 @@ atomcode plugin marketplace remove|update|list</code></pre>
           <tr><td><code>SessionEnd</code></td><td>session 结束</td><td>清理、归档</td></tr>
           <tr><td><code>Stop</code></td><td>回合结束——正常停止、安全熔断、用户取消或限流暂停</td><td>通知插件回合已结束;触发后续动作</td></tr>
           <tr><td><code>StopFailure</code></td><td>回合因 API/provider 错误(流失败/超时)而结束</td><td>通知插件回合失败;告警 / 记录</td></tr>
-          <tr><td><code>Notification</code></td><td>系统通知</td><td>转发外部告警通道</td></tr>
+          <tr><td><code>PermissionRequest</code></td><td>工具调用等待审批时;自动模式、放行规则或「始终允许」直接放行的调用不触发</td><td>提醒用户来确认(仅通知,hook 输出的允许/拒绝会被忽略)</td></tr>
         </tbody>
       </table></div>
       <p>每个回合结束时都会触发 <strong>且仅触发一个</strong> <code>Stop</code>/<code>StopFailure</code>——不会两个都触发,也不会都不触发。<code>StopFailure</code> 只保留给<em>因为</em> API/provider 失败而结束的回合;回合中途的工具报错<strong>不会</strong>触发它(回合会继续,以真实的终态结束)。stdin payload 携带 <code>hook_event_name</code>、<code>session_id</code>、<code>cwd</code>、会话的 <code>transcript_path</code>(append-only JSONL 会话记录,非持久化运行为 <code>null</code>)、CC 风格的 <code>stop_hook_active</code> 标志(当<em>另有</em>一个终态 hook 配置并会同场触发时为 true——用它可以避免 Stop hook 递归地重新触发自己),以及 kernel 的 <code>stop_reason</code>(如 <code>Stopped</code>、<code>ProviderError</code>、<code>Timeout</code>、<code>Cancelled</code>),hook 无需再解析其他内容即可区分具体结果。
@@ -245,8 +247,14 @@ atomcode plugin marketplace remove|update|list</code></pre>
         <li><strong>stdout 输出 JSON</strong> <code>{"decision": "block", "reason": "..."}</code> —— 阻断,显式给原因。</li>
         <li><strong>stdout 输出 JSON</strong> <code>{"hookSpecificOutput": {"additionalContext": "..."}}</code> —— 把 <code>additionalContext</code> 追加到用户消息后,作为 LLM 的额外上下文。</li>
         <li><strong>stdout 输出纯文本</strong> —— 整段作为 <code>additionalContext</code> 注入。</li>
-        <li><strong>空 stdout / 不可解析 JSON</strong> —— 放行,prompt 原样进入 LLM。</li>
+        <li><strong>空 stdout,或不含上述字段的 JSON</strong> —— 放行,prompt 原样进入 LLM。不可解析的 JSON 按纯文本处理。</li>
       </ul>
+      <p>所有会触发的事件都支持以下两个字段,可与其他字段同时输出:</p>
+      <ul>
+        <li><code>{"systemMessage": "..."}</code> —— 只显示给用户,不发给 LLM,也不写入会话。显示为 <code>[hook 事件名] ...</code>,最多 1000 字符。</li>
+        <li><code>{"suppressOutput": true}</code> —— 兼容 Claude Code。hook 的 stdout 本来就不展示给用户;同时输出的阻断等决定仍然生效。</li>
+      </ul>
+      <p><code>SessionStart</code> 输出 JSON 对象时,只有 <code>additionalContext</code> 会给 LLM;输出纯文本时整段作为上下文。调试日志请写到 stderr。各事件的完整 stdout 格式见仓库中的 <code>docs/hooks.md</code>。</p>
       <p>AtomCode 解析 stdout 时,优先用<strong>最后一个非空行</strong>试 JSON;失败再回退到整段文本注入 —— 让 hook 脚本可以前置打印 debug 输出而不影响最终决策。</p>
 
       <h3 id="路径变量">路径变量</h3>

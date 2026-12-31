@@ -12,7 +12,7 @@ test('source control separates conflicts and mixed staged/worktree changes', () 
 });
 
 test('source control loads inline diffs and represents binary and truncation', () => {
-  assert.match(source, /gitDiff\(path, kind\)/);
+  assert.match(source, /gitDiff\(path, kind, repo\)/);
   assert.match(source, /result\.binary/);
   assert.match(source, /result\.truncated/);
   assert.match(source, /result\.patch/);

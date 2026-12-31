@@ -15,6 +15,7 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_client_protocol::{Client, ConnectionTo, Error as AcpError};
 use atomcode_coding::RuntimeMode;
+use atomcode_config::i18n::{t, Msg};
 
 use crate::acp::sessions::{SessionState, Sessions};
 use atomcode_host_api::HostCommand;
@@ -118,14 +119,13 @@ async fn switch_runtime_mode(
     session_id: &SessionId,
     mode_id: &str,
 ) -> Result<(RuntimeMode, bool), AcpError> {
-    let mode = runtime_mode_from_id(mode_id).ok_or_else(|| {
-        AcpError::invalid_params().data(format!("unknown session mode `{mode_id}`"))
-    })?;
+    let mode = runtime_mode_from_id(mode_id)
+        .ok_or_else(|| AcpError::invalid_params().data(t(Msg::AcpUnknownMode { mode: mode_id })))?;
     let (control, session) = {
         let map = sessions.lock().await;
         match map.get(session_id.0.as_ref()) {
             Some(state) => (state.control.clone(), state.native_id.clone()),
-            None => return Err(AcpError::invalid_params().data("unknown session")),
+            None => return Err(AcpError::invalid_params().data(t(Msg::AcpUnknownSession))),
         }
     };
 
@@ -142,7 +142,11 @@ async fn switch_runtime_mode(
             },
         })
         .await
-        .map_err(|e| AcpError::internal_error().data(format!("set mode failed: {e:?}")))?;
+        .map_err(|e| {
+            AcpError::internal_error().data(t(Msg::AcpSetModeFailed {
+                error: &crate::tui_rewind::said(e),
+            }))
+        })?;
 
     let mut map = sessions.lock().await;
     let needs_notification = map
@@ -217,16 +221,23 @@ pub const MODEL_CONFIG_ID: &str = "model";
 pub const MODE_CONFIG_ID: &str = "mode";
 
 /// The config option id that sets the session's reasoning effort (a `select`
-/// over `off` / `high` / `max`, mirroring the TUI `/effort` command). Handled
+/// over [`REASONING_EFFORT_TIERS`], mirroring the TUI `/effort` command). Handled
 /// by re-resolving the kernel config and reloading the provider.
 pub const REASONING_EFFORT_CONFIG_ID: &str = "reasoning_effort";
 
-/// Reasoning effort tiers accepted for [`REASONING_EFFORT_CONFIG_ID`]. Values
-/// follow the TUI `/effort` ladder: `off` (no opinion, API default), `high`,
-/// `max`. Like qwen-code, only the value's legality is checked here — whether
+/// Reasoning effort tiers accepted for [`REASONING_EFFORT_CONFIG_ID`], with the name
+/// each is shown by: `off` (no opinion, API default), then every level the
+/// configuration file may already name. Like qwen-code, only the value's legality is checked here — whether
 /// the active provider/model honours it is the adapter's call (it may clamp or
 /// ignore; the kernel `ReasoningEffort` doc says an adapter MAY ignore it).
-pub const REASONING_EFFORT_TIERS: [&str; 3] = ["off", "high", "max"];
+pub const REASONING_EFFORT_TIERS: [(&str, Msg<'static>); 6] = [
+    ("off", Msg::AcpEffortOff),
+    ("low", Msg::AcpEffortLow),
+    ("medium", Msg::AcpEffortMedium),
+    ("high", Msg::AcpEffortHigh),
+    ("xhigh", Msg::AcpEffortXhigh),
+    ("max", Msg::AcpEffortMax),
+];
 
 /// Apply a `session/set_config_option` request to the session's catalog and
 /// kernel state, without touching the wire (the caller sends the
@@ -248,7 +259,7 @@ pub(super) async fn apply_session_config_option(
                 state.turns.clone(),
                 state.config_options.clone(),
             ),
-            None => return Err(AcpError::invalid_params().data("unknown session")),
+            None => return Err(AcpError::invalid_params().data(t(Msg::AcpUnknownSession))),
         }
     };
     if !apply_config_option(&mut catalog, req.config_id.0.as_ref(), &req.value) {
@@ -276,23 +287,19 @@ pub(super) async fn apply_session_config_option(
                     .data("`reasoning_effort` option requires a value id"));
             };
             let effort = value_id.0.as_ref();
-            if !REASONING_EFFORT_TIERS.contains(&effort) {
-                return Err(AcpError::invalid_params().data(format!(
-                    "unknown reasoning effort `{effort}`; choose one of: {}",
-                    REASONING_EFFORT_TIERS.join(", ")
-                )));
-            }
-            // The contract has a knob for exactly this, so the resolver that
-            // used to rebuild a whole configuration for it is not needed: the
-            // three tiers this channel offers are the contract's `None`, `High`
-            // and `Max`.
+            use atomcode_kernel::provider::ReasoningEffort;
             let level = match effort {
                 "off" => None,
-                "high" => Some(atomcode_kernel::provider::ReasoningEffort::High),
-                "max" => Some(atomcode_kernel::provider::ReasoningEffort::Max),
+                "low" => Some(ReasoningEffort::Low),
+                "medium" => Some(ReasoningEffort::Medium),
+                "high" => Some(ReasoningEffort::High),
+                "xhigh" => Some(ReasoningEffort::XHigh),
+                "max" => Some(ReasoningEffort::Max),
                 other => {
-                    return Err(AcpError::invalid_params()
-                        .data(format!("unknown reasoning effort `{other}`")))
+                    return Err(AcpError::invalid_params().data(t(Msg::AcpUnknownEffort {
+                        effort: other,
+                        choices: &REASONING_EFFORT_TIERS.map(|(tier, _)| tier).join(", "),
+                    })))
                 }
             };
             control
@@ -302,8 +309,9 @@ pub(super) async fn apply_session_config_option(
                 })
                 .await
                 .map_err(|e| {
-                    AcpError::internal_error()
-                        .data(format!("reasoning effort reload failed: {e:?}"))
+                    AcpError::internal_error().data(t(Msg::AcpEffortFailed {
+                        error: &crate::tui_rewind::said(e),
+                    }))
                 })?;
             None
         }
@@ -321,7 +329,9 @@ pub(super) async fn apply_session_config_option(
                     })
                     .await
                     .map_err(|e| {
-                        AcpError::internal_error().data(format!("model reload failed: {e:?}"))
+                        AcpError::internal_error().data(t(Msg::AcpModelFailed {
+                            error: &crate::tui_rewind::said(e),
+                        }))
                     })?;
             } else {
                 return Err(AcpError::invalid_params().data("model option requires a value id"));
@@ -344,7 +354,7 @@ pub(super) async fn apply_session_config_option(
     let mut map = sessions.lock().await;
     let state = map
         .get_mut(req.session_id.0.as_ref())
-        .ok_or_else(|| AcpError::invalid_params().data("unknown session"))?;
+        .ok_or_else(|| AcpError::invalid_params().data(t(Msg::AcpUnknownSession)))?;
     if mode_result.is_none() {
         apply_config_option(
             &mut state.config_options,
@@ -483,7 +493,7 @@ mod tests {
             commands,
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-            _front_end: atomcode_coding::front_end::FrontEnd::new(),
+            front_end: atomcode_coding::front_end::FrontEnd::new(),
             turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
@@ -579,7 +589,7 @@ mod tests {
             commands,
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-            _front_end: atomcode_coding::front_end::FrontEnd::new(),
+            front_end: atomcode_coding::front_end::FrontEnd::new(),
             turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
@@ -679,14 +689,12 @@ mod tests {
                 "Reasoning effort",
                 "off",
                 [
-                    ("off", "Off (API default)"),
-                    ("high", "High"),
-                    ("max", "Max"),
+                    ("off", Msg::AcpEffortOff),
+                    ("high", Msg::AcpEffortHigh),
+                    ("max", Msg::AcpEffortMax),
                 ]
                 .into_iter()
-                .map(|(value, name)| {
-                    SessionConfigSelectOption::new(value.to_string(), name.to_string())
-                })
+                .map(|(value, name)| SessionConfigSelectOption::new(value.to_string(), t(name)))
                 .collect::<Vec<_>>(),
             )
             .category(SessionConfigOptionCategory::ThoughtLevel),
@@ -707,7 +715,7 @@ mod tests {
                         commands,
                         control: std::sync::Arc::new(crate::acp::sessions::SilentHost),
                         events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-                        _front_end: atomcode_coding::front_end::FrontEnd::new(),
+                        front_end: atomcode_coding::front_end::FrontEnd::new(),
                         turns: None,
                         native_id: id.strip_prefix("acp-").unwrap_or(id).to_string(),
                         cwd: std::path::PathBuf::from(cwd),
@@ -805,7 +813,7 @@ mod tests {
             commands,
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-            _front_end: atomcode_coding::front_end::FrontEnd::new(),
+            front_end: atomcode_coding::front_end::FrontEnd::new(),
             turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
@@ -911,7 +919,7 @@ mod tests {
             commands,
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
-            _front_end: atomcode_coding::front_end::FrontEnd::new(),
+            front_end: atomcode_coding::front_end::FrontEnd::new(),
             turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
@@ -989,7 +997,7 @@ mod tests {
         })
         .await;
         assert!(
-            err_data(&bad_mode).contains("unknown session mode"),
+            err_data(&bad_mode).contains("不认识的会话模式"),
             "{bad_mode:?}"
         );
 
@@ -1002,9 +1010,19 @@ mod tests {
         })
         .await;
         assert!(
-            err_data(&bad_effort).contains("unknown reasoning effort"),
+            err_data(&bad_effort).contains("不认识的思考强度"),
             "{bad_effort:?}"
         );
+    }
+
+    /// What the configuration file may say is what a client can be shown as chosen.
+    #[test]
+    fn every_level_the_configuration_names_can_be_chosen() {
+        for level in atomcode_config::config::REASONING_EFFORT_LEVELS {
+            assert!(REASONING_EFFORT_TIERS
+                .iter()
+                .any(|(tier, _)| *tier == level));
+        }
     }
 
     fn err_data(err: &agent_client_protocol::schema::v1::Error) -> String {
@@ -1019,7 +1037,7 @@ mod tests {
         err.data
             .as_ref()
             .and_then(|data| data.as_str())
-            .map(|text| text.contains("unknown"))
+            .map(|text| text.contains("unknown") || text.contains("没有这个会话"))
             .unwrap_or(false)
     }
 }

@@ -263,6 +263,7 @@ fn harness_overflow_compresses_raw_output_with_stub_like_headers() {
         "bash",
         &format!("[runner ok: 1 lines, first: {}]", "x".repeat(1_000)),
     );
+    writer.answer("both read");
     let overflow = ask(CompactTrigger::Overflow { attempt: 0 }, 1_000, 0);
     let rewrites = stub_on_overflow(&writer.log, &overflow).unwrap().rewrites;
     assert_eq!(
@@ -272,6 +273,22 @@ fn harness_overflow_compresses_raw_output_with_stub_like_headers() {
             .collect::<Vec<_>>(),
         vec![raw_preview, raw_first_line]
     );
+}
+
+/// What the model has not answered yet folds only when nothing else is left.
+#[test]
+fn harness_overflow_folds_unanswered_output_last() {
+    let mut writer = Writer::new();
+    writer.ask("inspect output");
+    let seen = writer.call("bash", &"a".repeat(3_000));
+    let unseen = writer.call("bash", &"b".repeat(3_000));
+    let overflow = ask(CompactTrigger::Overflow { attempt: 0 }, 1_000, 0);
+    for expected in [seen, unseen] {
+        let decision = stub_on_overflow(&writer.log, &overflow).unwrap();
+        let seqs: Vec<SeqNo> = decision.rewrites.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, [expected]);
+        writer.apply(decision);
+    }
 }
 
 /// An already-stubbed result is not raw output worth stubbing: the builder
@@ -537,7 +554,12 @@ async fn an_overflow_climbs_stub_truncate_and_a_summary_that_splits_the_turn() {
         .await
         .expect("long output to stub");
     let seqs: Vec<SeqNo> = stubbed.rewrites.iter().map(|r| r.seq).collect();
-    assert_eq!(seqs, outputs, "every long output, the running turn's too");
+    let (newest, answered) = outputs.split_last().unwrap();
+    assert_eq!(
+        seqs, answered,
+        "every long output, the running turn's too, but the one not answered yet"
+    );
+    assert!(!seqs.contains(newest));
     w.apply(stubbed);
 
     assert!(
@@ -881,7 +903,6 @@ async fn a_summary_that_would_not_shrink_is_reported_without_a_retry_to_make() {
     w.answer(&bulk("three", 20_000));
     w.ask("the fourth request");
     let before = w.log.events();
-    let bytes: usize = w.seen().iter().map(Message::compaction_size).sum();
 
     let verbose = strategy(Some(Summarizer::answering("x".repeat(60_000))));
     let manual = ask(CompactTrigger::Manual { focus: None }, 16_000, 13_000);
@@ -894,11 +915,8 @@ async fn a_summary_that_would_not_shrink_is_reported_without_a_retry_to_make() {
 
     let shown = atomcode_config::i18n::format_compaction_diagnostic(
         CompactionDiagnostic::NotSmaller.code(),
-        bytes,
-        bytes,
         false,
     );
-    assert!(!shown.contains(&bytes.to_string()), "{shown}");
     assert!(!shown.contains("/compact"), "{shown}");
 }
 

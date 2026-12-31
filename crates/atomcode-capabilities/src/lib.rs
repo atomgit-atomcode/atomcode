@@ -60,8 +60,9 @@ pub mod jsonc;
 /// Provider- and UI-neutral contracts shared by Team Agent orchestration and drivers.
 pub mod team;
 
-/// Which files of a project may run commands here: `.hooks.json` and the shell
-/// snippets of project skills, each authorized by content.
+/// Which files of a project may run commands here, or waive the question before
+/// one: `.hooks.json`, the shell snippets of project skills, and the allow rules
+/// of project settings, each authorized by content.
 #[cfg(any(feature = "skills", feature = "cc-hooks"))]
 pub mod project_trust;
 
@@ -144,6 +145,9 @@ pub mod example_mcp;
 #[cfg(any(feature = "plugin", feature = "mcp"))]
 pub mod fs;
 
+#[cfg(any(feature = "setup", feature = "tools", feature = "memory"))]
+mod create_once;
+
 /// The shared "drop a wildcard `.gitignore` into a machine-local dir" helper.
 /// Its callers sit behind `setup`, `tools` and `memory` respectively, so it is
 /// compiled whenever any of those is on. Uses `tempfile`, which all three of
@@ -210,8 +214,9 @@ pub mod tools;
 
 /// Downscale + re-encode oversized user images (read_file attachments + clipboard
 /// paste) before they enter the conversation, so a huge screenshot can't blow the
-/// per-request body and get re-sent every turn.
-#[cfg(feature = "tools")]
+/// per-request body and get re-sent every turn. `mcp` uses its encoders for a
+/// tool's oversized screenshot, which keeps its size in pixels.
+#[cfg(any(feature = "tools", feature = "mcp", feature = "clipboard-image"))]
 pub mod image_normalize;
 
 /// `@`-mention infrastructure: token detection + a gitignore-aware project file

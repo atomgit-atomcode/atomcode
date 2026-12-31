@@ -48,7 +48,6 @@ pub use retry::RetryPolicy;
 pub use sign::{RequestSigner, RequestSigningError, SignedAuth};
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Fallback User-Agent when a provider config carries no explicit `user_agent`.
 /// Bare (no version) on purpose: this crate is versioned independently of the
@@ -69,59 +68,17 @@ pub(crate) const DEFAULT_USER_AGENT: &str = "atomcode";
 pub(crate) const MAX_RESPONSE_TOOL_ARG_BYTES: usize = 16 * 1024 * 1024;
 
 /// What the user sees when a response exceeds [`MAX_RESPONSE_TOOL_ARG_BYTES`].
-pub(crate) const TOOL_ARGS_TOO_LARGE_MESSAGE: &str =
-    "工具调用参数超过保护上限，已中止响应，未执行不完整的工具调用。";
-
-/// Process-local sequence so dumps sort in call order even when two land in the same
-/// nanosecond (the timestamp alone isn't a tiebreaker under concurrency).
-static WIRE_DUMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Record size-only diagnostics of the final outgoing body for every adapter.
-/// Full request dumps remain opt-in through `ATOMCODE_WIRE_DUMP=1`.
-/// Writes the EXACT JSON body an adapter built (post-projection, pre-send) to
-/// `<dir>/<seq>-<ts>-<model>.req.json`, `dir` being the config's `wire_dump_dir` (the host
-/// passes `<user tree>/wire-dump`). Best-effort: any failure (env unset, no dir, unwritable
-/// dir) is silently ignored so diagnostics never break a real request.
-///
-/// This is the ADAPTER-level, provider-SPECIFIC counterpart to the neutral
-/// [`WireLogHooks`](crate::hooks::WireLogHooks) (which logs the kernel `Message` view, not
-/// these bytes). The kernel has NO byte seam by design — byte framing is intrinsically the
-/// adapter's concern (each backend's JSON differs), so every adapter routes its built body
-/// through here. Ported from core's v1 `ATOMCODE_WIRE_DUMP` (same env + `wire-dump/` dir).
-pub(crate) fn record_request_diagnostics(dir: Option<&std::path::Path>, model: &str, body: &Value) {
-    input_profile::log(model, body);
-    if std::env::var("ATOMCODE_WIRE_DUMP").ok().as_deref() != Some("1") {
-        return;
-    }
-    if let Some(dir) = dir {
-        wire_dump_to(dir, model, body);
-    }
+pub(crate) fn tool_args_too_large_message() -> String {
+    atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderToolArgsTooLarge).into_owned()
 }
 
-/// The pure writer behind [`record_request_diagnostics`] — testable without mutating the
-/// process-global `$ATOMCODE_WIRE_DUMP`. Best-effort.
-fn wire_dump_to(dir: &std::path::Path, model: &str, body: &Value) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
-        .unwrap_or_default();
-    let seq = WIRE_DUMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let safe_model: String = model
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let path = dir.join(format!("{seq:06}-{ts}-{safe_model}.req.json"));
-    if let Ok(s) = serde_json::to_string_pretty(body) {
-        let _ = std::fs::write(&path, s);
+mod wire_dump;
+
+/// Keep aggregate diagnostics independent of the opt-in, best-effort request dump.
+pub(crate) fn record_request_diagnostics(dir: Option<&std::path::Path>, model: &str, body: &Value) {
+    input_profile::log(model, body);
+    if let Some(dir) = dir.filter(|_| std::env::var("ATOMCODE_WIRE_DUMP").as_deref() == Ok("1")) {
+        let _ = wire_dump::write_dump(dir, model, body);
     }
 }
 
@@ -187,21 +144,22 @@ pub(crate) fn friendly_http_error(code: u16, detail: &str) -> String {
             .to_ascii_lowercase()
             .contains("user has no codingplan")
     {
-        return "CodingPlan 未领取或已失效（HTTP 403）。请运行 /login 重新登录并领取 CodingPlan。"
-            .to_string();
+        return atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderCodingPlanMissing)
+            .into_owned();
     }
     let headline = match code {
-        401 => "API key 未授权或已失效",
-        402 => "账户余额不足",
+        401 => atomcode_config::i18n::Msg::ProviderApiKeyRejected,
+        402 => atomcode_config::i18n::Msg::ProviderBalanceEmpty,
         _ => return format!("HTTP {code}: {detail}"),
     };
     // An empty body is exactly the case this headline was invented for, so append
     // nothing rather than leave a dangling separator.
-    let detail = detail.trim();
-    if code == 401 && !detail.is_empty() {
-        return format!("{headline}（HTTP {code}）：{detail}");
-    }
-    format!("{headline}（HTTP {code}）")
+    atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderHttpHeadline {
+        headline: &atomcode_config::i18n::t(headline),
+        code,
+        detail: if code == 401 { detail.trim() } else { "" },
+    })
+    .into_owned()
 }
 
 /// The provider's content moderation refused this, said in words a person can
@@ -237,13 +195,17 @@ pub(crate) fn content_blocked(detail: &str) -> Option<String> {
     } else {
         None
     };
-    Some(
-        atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderContentBlocked {
-            output,
-            detail: detail.trim(),
-        })
-        .into_owned(),
-    )
+    Some(blocked_text(output, detail))
+}
+
+/// What a person is told when the provider's own check refused a request or a reply.
+/// `output` says which side was flagged, when the provider said.
+pub(crate) fn blocked_text(output: Option<bool>, detail: &str) -> String {
+    atomcode_config::i18n::t(atomcode_config::i18n::Msg::ProviderContentBlocked {
+        output,
+        detail: detail.trim(),
+    })
+    .into_owned()
 }
 
 #[cfg(test)]
@@ -325,57 +287,6 @@ mod coalesce_tests {
         push_system_coalesced(&mut out, "");
         push_system_coalesced(&mut out, "real");
         assert_eq!(out, vec![json!({"role":"system","content":"real"})]);
-    }
-}
-
-#[cfg(test)]
-mod wire_dump_tests {
-    use super::wire_dump_to;
-    use serde_json::json;
-
-    #[test]
-    fn writes_body_as_req_json_into_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let body = json!({"model": "deepseek-v4", "messages": [{"role": "user", "content": "hi"}]});
-        wire_dump_to(dir.path(), "deepseek-v4", &body);
-
-        let files: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(files.len(), 1, "one dump file written: {files:?}");
-        let name = &files[0];
-        assert!(name.ends_with(".req.json"), "req.json suffix: {name}");
-        assert!(name.contains("deepseek-v4"), "model in filename: {name}");
-
-        // The dumped bytes round-trip to the exact body (byte-level content preserved).
-        let written = std::fs::read_to_string(dir.path().join(name)).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
-        assert_eq!(parsed, body, "dumped JSON equals the outbound body");
-    }
-
-    #[test]
-    fn model_name_is_filename_sanitized() {
-        let dir = tempfile::tempdir().unwrap();
-        // A slash / colon in a model id must not escape the dir or break the path.
-        wire_dump_to(dir.path(), "org/model:v1", &json!({}));
-        let name = std::fs::read_dir(dir.path())
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
-        assert!(
-            !name.contains('/') && !name.contains(':'),
-            "unsafe chars stripped: {name}"
-        );
-        assert!(
-            name.contains("org_model_v1"),
-            "sanitized model retained: {name}"
-        );
     }
 }
 

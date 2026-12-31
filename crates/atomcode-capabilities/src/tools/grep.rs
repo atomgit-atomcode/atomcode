@@ -1,13 +1,13 @@
 //! `grep` — regex content search under a directory, gitignore-aware. Read-only ⇒
 //! always `Safe`. Smart-case (case-insensitive unless the pattern has an uppercase
-//! letter); an invalid regex falls back to a literal search. Build/VCS/cache dirs and
+//! letter); an invalid regex falls back to a literal search, and says so. Build/VCS/cache dirs and
 //! `.log` files are skipped. Neutral core — the production graph/semantic annotations
 //! are dropped.
 
 use super::read::lenient_usize;
 use super::sensitive_path::is_credential_path;
 use super::{err, not_found_hint, ok, resolve_path};
-use crate::world::{FileSystem, LocalFs, SearchLine, SearchQuery};
+use crate::world::{FileSystem, LocalFs, SearchLine, SearchQuery, SHOWN_LINE_CHARS};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use grep::regex::RegexMatcherBuilder;
@@ -18,7 +18,6 @@ use std::sync::Arc;
 const DEFAULT_MAX_RESULTS: usize = 50;
 const DEFAULT_CONTEXT: usize = 3;
 const MAX_CONTEXT: usize = 10;
-const MAX_DISPLAY_LINE: usize = 1000;
 /// Hard upper cap on `max_results` — bounds the in-memory result buffer even if a
 /// caller sends an enormous value.
 const MAX_RESULTS_CAP: usize = 10_000;
@@ -68,10 +67,16 @@ struct Args {
     pattern: String,
     #[serde(default)]
     path: Option<String>,
+    #[serde(default, alias = "include")]
+    glob: Option<String>,
     #[serde(default, deserialize_with = "lenient_usize")]
     max_results: Option<usize>,
     #[serde(default, deserialize_with = "lenient_usize")]
     context: Option<usize>,
+    /// What this tool has no parameter for: said, or the model takes the result for
+    /// what it asked.
+    #[serde(flatten)]
+    unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 #[async_trait]
@@ -85,8 +90,9 @@ impl Tool for GrepTool {
          Use it to LOCATE code, then read the exact window with `read_file` (offset/limit/\
          ranges) rather than dumping whole files or slicing them with a shell/`python` \
          script. Smart-case: case-insensitive unless the pattern contains an uppercase \
-         letter. Escape regex metachars, e.g. `console\\.log\\(`. Relative paths resolve \
-         against the working directory."
+         letter. Escape regex metachars, e.g. `console\\.log\\(`. A pattern matches within \
+         one line unless it contains `\\n` or `[\\s\\S]`. `glob` limits the search to some \
+         files, e.g. `*.ts`. Relative paths resolve against the working directory."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -97,6 +103,7 @@ impl Tool for GrepTool {
                 "follow_symlinks": { "type": "boolean", "description": "Follow directory links within filesystem permissions; loops are not traversed" },
                 "pattern": { "type": "string", "description": "Regex to search for" },
                 "path": { "type": "string", "description": "Directory or file to search (default: the working directory)" },
+                "glob": { "type": "string", "description": "Only search files matching this glob, e.g. \"*.{ts,tsx}\" or \"src/**/*.rs\"; start it with ! to leave them out instead. Separate several with commas" },
                 "max_results": { "type": "integer", "description": "Max matching lines to return (default 50)" },
                 "context": { "type": "integer", "description": "Lines of context around each match (default 3, max 10)" }
             },
@@ -151,24 +158,41 @@ impl Tool for GrepTool {
             // Smart-case + literal fallback. The decision is made here and the world
             // gets a final pattern: what counts as a regex is the caller's, not a
             // property of where the files live.
-            let has_upper = a.pattern.chars().any(|c| c.is_uppercase());
-            let case_insensitive = !has_upper;
-            let pattern = if RegexMatcherBuilder::new()
-                .case_insensitive(case_insensitive)
-                .build(&a.pattern)
-                .is_ok()
-            {
-                a.pattern.clone()
-            } else {
-                let literal = regex::escape(&a.pattern);
-                if let Err(e) = RegexMatcherBuilder::new()
+            let mut notes = Vec::new();
+            let mut case_insensitive = !has_uppercase_literal(&a.pattern);
+            let compile = |pattern: &str, case_insensitive| {
+                RegexMatcherBuilder::new()
                     .case_insensitive(case_insensitive)
-                    .build(&literal)
-                {
-                    return err(format!("grep: invalid pattern '{}': {e}", a.pattern));
-                }
-                literal
+                    .build(pattern)
             };
+            let pattern = match compile(&a.pattern, case_insensitive) {
+                Ok(_) => a.pattern.clone(),
+                Err(invalid) => {
+                    let literal = regex::escape(&a.pattern);
+                    case_insensitive = !a.pattern.chars().any(char::is_uppercase);
+                    if let Err(e) = compile(&literal, case_insensitive) {
+                        return err(format!("grep: invalid pattern '{}': {e}", a.pattern));
+                    }
+                    // The last line of the error says what is wrong, the ones before
+                    // it draw where.
+                    let invalid = invalid.to_string();
+                    let why = invalid.lines().last().unwrap_or_default();
+                    notes.push(format!(
+                        "[The pattern is not a valid regular expression ({}), so it was \
+                         searched for as literal text.]",
+                        why.trim_start_matches("error: ")
+                    ));
+                    literal
+                }
+            };
+            if !a.unknown.is_empty() {
+                let names: Vec<_> = a.unknown.keys().map(String::as_str).collect();
+                notes.push(format!(
+                    "[Not supported by grep and ignored: {}.]",
+                    names.join(", ")
+                ));
+            }
+            let notes: String = notes.iter().map(|note| format!("{note}\n")).collect();
 
             // A credential store in the user tree (`config.toml` with its api keys,
             // `auth.toml`, …) is searched only when the call names it — and then the
@@ -188,8 +212,21 @@ impl Tool for GrepTool {
             if let Ok(real) = self.world.canonicalize(&root).await {
                 named_roots.push(real);
             }
+            let wanted = match a.glob.as_deref().filter(|_| walks_a_dir) {
+                Some(globs) => {
+                    let mut bases = named_roots.clone();
+                    bases.push(ctx.working_dir.clone());
+                    bases.extend(self.world.canonicalize(&ctx.working_dir).await.ok());
+                    match super::glob::FileFilter::new(globs, bases) {
+                        Ok(filter) => Some(filter),
+                        Err(e) => return err(format!("grep: invalid glob '{globs}': {e}")),
+                    }
+                }
+                None => None,
+            };
             let credential_homes = std::sync::OnceLock::new();
             let user_dir = self.dirs.user().to_path_buf();
+            let passed_over = crate::pathutil::PassedOver::default();
             let respect_ignored_logs = options.respect_gitignore && walks_a_dir;
             let query = SearchQuery {
                 pattern,
@@ -198,16 +235,19 @@ impl Tool for GrepTool {
                 max_matches: max,
                 cancel: scan_cancel.clone(),
                 walk: options.clone(),
-                skip_dir: crate::pathutil::search_skip_dir_for(
+                skip_dir: passed_over.noting(crate::pathutil::search_skip_dir_for(
                     &self.dirs,
                     options.respect_gitignore,
-                ),
+                )),
                 skip_file: Arc::new(move |path: &std::path::Path| {
-                    (respect_ignored_logs
-                        && path
-                            .extension()
-                            .map(|x| x.eq_ignore_ascii_case("log"))
-                            .unwrap_or(false))
+                    wanted
+                        .as_ref()
+                        .is_some_and(|wanted| !wanted.lets_through(path))
+                        || (respect_ignored_logs
+                            && path
+                                .extension()
+                                .map(|x| x.eq_ignore_ascii_case("log"))
+                                .unwrap_or(false))
                         || (walks_a_dir
                             && sensitive.references_path(path)
                             && !(explicitly_sensitive
@@ -219,6 +259,8 @@ impl Tool for GrepTool {
                                 .any(|home| is_credential_path(path, home)))
                 }),
             };
+            let mut shown_from = vec![ctx.working_dir.clone()];
+            shown_from.extend(self.world.canonicalize(&ctx.working_dir).await.ok());
             let base = ctx.working_dir.clone();
             let display_path = raw.clone();
             let shown_pattern = a.pattern.clone();
@@ -230,9 +272,13 @@ impl Tool for GrepTool {
             if ctx.cancel.is_cancelled() {
                 return err("grep: cancelled before completion.".to_string());
             }
+            let passed_over = match &searched {
+                Ok(result) if !result.scan.stopped_early() => passed_over.note(&shown_from),
+                _ => String::new(),
+            };
             match searched {
                 Ok(result) if result.lines.is_empty() => ok(format!(
-                    "{} for '{shown_pattern}' in {display_path} ({} files searched)\n{}\n{}",
+                    "{} for '{shown_pattern}' in {display_path} ({} files searched)\n{notes}{}{passed_over}\n{}",
                     if result.scan.incomplete() {
                         "No matches collected in the scanned portion"
                     } else {
@@ -253,9 +299,11 @@ impl Tool for GrepTool {
                     let capped = result.matches >= max;
                     let mut out = lines.join("\n");
                     if capped {
-                        out.push_str(&format!("\n\n[Results capped at {max} matches]"));
+                        out.push_str(&format!(
+                            "\n\n[Results capped at {max} matches; there may be more]"
+                        ));
                     }
-                    out.push_str(&format!("\n{}", result.scan.summary()));
+                    out.push_str(&format!("\n{notes}{}{passed_over}", result.scan.summary()));
                     ok(out)
                 }
                 Err(e) => err(format!("grep: {e}")),
@@ -273,6 +321,31 @@ impl Tool for GrepTool {
             }
         }).await
     }
+}
+
+/// Whether the pattern asks for an uppercase letter. The letter of an escape (`\S`,
+/// `\B`, `\p{Lu}`) and the name of a group are not asked for.
+fn has_uppercase_literal(pattern: &str) -> bool {
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        let named = match c {
+            '\\' => {
+                let class = rest.starts_with(['p', 'P', 'x', 'u', 'U']);
+                rest = rest
+                    .get(rest.chars().next().map_or(0, char::len_utf8)..)
+                    .unwrap_or("");
+                (class && rest.starts_with('{')).then_some('}')
+            }
+            '(' if rest.starts_with("?P<") || rest.starts_with("?<") => Some('>'),
+            c if c.is_uppercase() => return true,
+            _ => None,
+        };
+        if let Some(end) = named.and_then(|end| rest.find(end)) {
+            rest = &rest[end..];
+        }
+    }
+    false
 }
 
 /// The user tree as a walk may spell it: as handed in, and canonical when
@@ -307,8 +380,8 @@ fn render_line(bytes: &[u8]) -> String {
     let cow = String::from_utf8_lossy(bytes);
     let line = cow.strip_suffix('\n').unwrap_or(&cow);
     let line = line.strip_suffix('\r').unwrap_or(line);
-    if line.chars().count() > MAX_DISPLAY_LINE {
-        line.chars().take(MAX_DISPLAY_LINE).collect::<String>() + "…"
+    if line.chars().count() > SHOWN_LINE_CHARS {
+        line.chars().take(SHOWN_LINE_CHARS).collect::<String>() + "…"
     } else {
         line.to_string()
     }
@@ -627,6 +700,63 @@ mod tests {
         );
     }
 
+    /// Some projects keep sources in a `log` or a `build`. What the answer leaves out for
+    /// its name it says; what is ignored, or nobody expects in it, it does not mention.
+    #[tokio::test]
+    async fn a_directory_passed_over_for_its_name_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        for dir in [".git", "src/log", "node_modules/x", "dist"] {
+            std::fs::create_dir_all(d.path().join(dir)).unwrap();
+            std::fs::write(d.path().join(dir).join("a.rs"), "NEEDLE\n").unwrap();
+        }
+        std::fs::write(d.path().join(".gitignore"), "dist\n").unwrap();
+        std::fs::write(d.path().join("keep.rs"), "NEEDLE\nother\n").unwrap();
+        let grep = |args: &'static str| async {
+            let context = ctx(d.path());
+            GrepTool::default().execute(args, &context).await.content
+        };
+        let found = grep(r#"{"pattern":"NEEDLE"}"#).await;
+        assert!(found.contains("keep.rs:1:"), "{found}");
+        assert!(found.contains(": src/log. To search one"), "{found}");
+        let none = grep(r#"{"pattern":"absent"}"#).await;
+        assert!(none.contains(": src/log. To search one"), "{none}");
+        for args in [
+            // Named, it is searched.
+            r#"{"pattern":"NEEDLE","path":"src/log"}"#,
+            r#"{"pattern":"NEEDLE","respect_gitignore":false}"#,
+            // Stopped before it had been everywhere, it says that instead.
+            r#"{"pattern":"NEEDLE","max_results":1}"#,
+        ] {
+            let found = grep(args).await;
+            assert!(!found.contains("Not searched"), "{found}");
+        }
+    }
+
+    /// A match far along a line, as in a bundle or a line of JSON, is what was asked for.
+    #[tokio::test]
+    async fn a_long_line_is_shown_around_its_match() {
+        let d = tempfile::tempdir().unwrap();
+        let line = format!("{}中文NEEDLE{}", "左".repeat(50_000), "右".repeat(50_000));
+        std::fs::write(d.path().join("a.json"), line).unwrap();
+        // One that fits is shown whole.
+        std::fs::write(d.path().join("b.json"), "x".repeat(990) + "NEEDLE").unwrap();
+        for pattern in ["NEEDLE", "needle", r"NEEDLE[\\s\\S]"] {
+            let args = format!(r#"{{"pattern":"{pattern}","context":0}}"#);
+            let r = GrepTool::default().execute(&args, &ctx(d.path())).await;
+            let row = |file: &str| r.content.lines().find_map(|l| l.strip_prefix(file));
+            let shown = row("a.json:1:").unwrap();
+            assert!(shown.contains("左中文NEEDLE右"), "{pattern}: {shown}");
+            assert!(
+                shown.starts_with("…左") && shown.ends_with("右…"),
+                "{shown}"
+            );
+            assert_eq!(shown.chars().count(), SHOWN_LINE_CHARS + 1);
+            if pattern == "NEEDLE" {
+                assert_eq!(row("b.json:1:").unwrap().len(), 996);
+            }
+        }
+    }
+
     /// Walking the user tree must not read its credential stores on the way past.
     /// The sensitive-path gate asks before `read_file ~/.atomcode/config.toml`, and it
     /// asks before a grep that names that file — but a grep rooted at the home names
@@ -707,5 +837,172 @@ mod tests {
             "a committed template must stay searchable: {}",
             r.content
         );
+    }
+
+    async fn grep(dir: &std::path::Path, args: serde_json::Value) -> String {
+        let r = GrepTool::default()
+            .execute(&args.to_string(), &ctx(dir))
+            .await;
+        assert!(!r.is_error, "{args}: {}", r.content);
+        r.content
+    }
+
+    /// Files written on Windows end their lines with two characters.
+    #[tokio::test]
+    async fn an_end_of_line_anchor_works_with_either_line_ending() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("win.txt"), "let value;\r\n}\r\n").unwrap();
+        std::fs::write(d.path().join("unix.txt"), "let value;\n}\n").unwrap();
+        for pattern in ["value;$", "^}$", r"value;\n}"] {
+            let out = grep(d.path(), json!({"pattern": pattern, "context": 0})).await;
+            assert!(out.contains("win.txt:"), "{pattern}: {out}");
+            assert!(out.contains("unix.txt:"), "{pattern}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pattern_that_names_a_line_end_matches_across_lines() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("a.rs"),
+            "#[test]\nfn one() {\n}\nfn two() {\n}\n",
+        )
+        .unwrap();
+        for pattern in [r"#\[test\]\nfn \w+", r"#\[test\][\s\S]{1,2}fn"] {
+            let out = grep(d.path(), json!({"pattern": pattern, "context": 0})).await;
+            assert!(
+                out.contains("a.rs:1:#[test]\na.rs:2:fn one"),
+                "{pattern}: {out}"
+            );
+            assert!(!out.contains("fn two"), "{pattern}: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_end_in_a_class_matches_across_lines() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("lf.ts", "foo(\n  bar)\n"),
+            ("crlf.ts", "foo(\r\n  bar)\r\n"),
+        ] {
+            std::fs::write(d.path().join(name), text).unwrap();
+        }
+        for pattern in [
+            r"foo\([\r\n]+\s*bar",
+            r"foo\([\s\n]*bar",
+            "foo\\([ \r\n]*bar",
+            r"foo(.|[\r\n])*bar",
+        ] {
+            let out = grep(d.path(), json!({"pattern": pattern})).await;
+            for row in ["lf.ts:2:  bar)", "crlf.ts:2:  bar)"] {
+                assert!(out.contains(row), "{pattern}: {out}");
+            }
+        }
+        // One that leaves line ends out stays in its line.
+        let out = grep(d.path(), json!({"pattern": r"foo[^\n]*"})).await;
+        assert!(!out.contains(":2:"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_pattern_searched_literally_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.txt"), "call(foo(\n").unwrap();
+        let out = grep(d.path(), json!({"pattern": "foo("})).await;
+        assert!(out.contains("a.txt:1:"), "{out}");
+        assert!(out.contains("not a valid regular expression"), "{out}");
+        let out = grep(d.path(), json!({"pattern": "(?=foo)"})).await;
+        assert!(
+            out.starts_with("No matches") && out.contains("literal text"),
+            "{out}"
+        );
+        let out = grep(d.path(), json!({"pattern": "foo"})).await;
+        assert!(!out.contains("literal text"), "{out}");
+    }
+
+    #[test]
+    fn only_letters_that_are_looked_for_make_a_pattern_case_sensitive() {
+        for sensitive in ["Foo", r"\bFoo", "[A-Z]", r"\\N", r"\p{Lu}X", "(?P<name>X)"] {
+            assert!(has_uppercase_literal(sensitive), "{sensitive}");
+        }
+        for not in [
+            "foo",
+            r"foo\S+",
+            r"\Bbar\W",
+            r"\p{Lu}",
+            r"\P{Han}",
+            "(?P<Name>x)",
+            r"\x{4E2D}",
+        ] {
+            assert!(!has_uppercase_literal(not), "{not}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_glob_limits_the_files_and_an_unknown_parameter_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src/deep")).unwrap();
+        for name in ["a.rs", "b.md", "src/c.rs", "src/deep/d.ts"] {
+            std::fs::write(d.path().join(name), "needle\n").unwrap();
+        }
+        let files = |out: String| -> Vec<String> {
+            let mut files: Vec<_> = out
+                .lines()
+                .filter_map(|line| Some(line.split_once(":1:needle")?.0.to_string()))
+                .collect();
+            files.sort();
+            files
+        };
+        let src = crate::pathnorm::to_display(&d.path().join("src"));
+        for (args, want) in [
+            (json!({"glob": "*.rs"}), vec!["a.rs", "src/c.rs"]),
+            (
+                json!({"include": "*.{rs,ts}"}),
+                vec!["a.rs", "src/c.rs", "src/deep/d.ts"],
+            ),
+            (json!({"glob": "!*.rs"}), vec!["b.md", "src/deep/d.ts"]),
+            (json!({"glob": "src/**/*.ts"}), vec!["src/deep/d.ts"]),
+            (json!({"glob": format!("{src}/*.rs")}), vec!["src/c.rs"]),
+            (json!({"glob": format!("!{src}/**")}), vec!["a.rs", "b.md"]),
+            (
+                json!({"glob": d.path().join("src").join("*.rs")}),
+                vec!["src/c.rs"],
+            ),
+            (
+                json!({"glob": "src/**", "path": "src"}),
+                vec!["src/c.rs", "src/deep/d.ts"],
+            ),
+        ] {
+            let mut args = args;
+            args["pattern"] = json!("needle");
+            assert_eq!(files(grep(d.path(), args.clone()).await), want, "{args}");
+        }
+        let out = grep(d.path(), json!({"pattern": "needle", "type": "rust"})).await;
+        assert!(
+            out.contains("[Not supported by grep and ignored: type.]"),
+            "{out}"
+        );
+    }
+
+    /// Sources of older Chinese projects: the match is found, and its text is readable.
+    #[tokio::test]
+    async fn gbk_files_are_found_and_shown() {
+        let d = tempfile::tempdir().unwrap();
+        let (gbk, _, _) = encoding_rs::GBK.encode("int n; // 初始化计数\nint m;\n");
+        std::fs::write(d.path().join("old.c"), &gbk).unwrap();
+        std::fs::write(d.path().join("new.c"), "int n; // 初始化计数\n").unwrap();
+        for pattern in ["初始化", "int n"] {
+            let out = grep(d.path(), json!({"pattern": pattern, "context": 0})).await;
+            for file in ["old.c", "new.c"] {
+                let row = format!("{file}:1:int n; // 初始化计数");
+                assert!(out.contains(&row), "{pattern}: {out}");
+            }
+        }
+        // `.` stands for characters, which the bytes of the file are not.
+        let (gbk, _, _) = encoding_rs::GBK.encode("printf(\"错误: %s\", msg);\n");
+        std::fs::write(d.path().join("say.c"), &gbk).unwrap();
+        for pattern in ["printf.*msg", r"\w\w: %s"] {
+            let out = grep(d.path(), json!({ "pattern": pattern })).await;
+            assert!(out.contains("say.c:1:printf(\"错误"), "{pattern}: {out}");
+        }
     }
 }

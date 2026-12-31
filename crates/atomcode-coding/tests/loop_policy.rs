@@ -772,11 +772,14 @@ impl atomcode_kernel::tool::Tool for PendingPollTool {
     async fn execute(
         &self,
         _: &str,
-        _: &atomcode_kernel::tool::ToolContext,
+        ctx: &atomcode_kernel::tool::ToolContext,
     ) -> atomcode_kernel::tool::ToolResult {
+        atomcode_capabilities::tools::bash::BashPollTool::report_pending(
+            ctx.progress.source_id().unwrap(),
+        );
         atomcode_kernel::tool::ToolResult {
             call_id: String::new(),
-            content: "status: running".into(),
+            content: "still waiting (localized)".into(),
             is_error: false,
             images: Vec::new(),
         }
@@ -812,7 +815,7 @@ async fn bounded_background_waits_are_not_tool_loops_but_busy_polls_still_are() 
         (", wait_ms = 0", StopReason::ToolLoopDetected),
         (", wait_ms = 1", StopReason::ToolLoopDetected),
     ] {
-        for guard in ["tool-loop-guard", "repeat-fuse"] {
+        for guard in ["tool-loop-guard", "repeat-fuse", "both"] {
             let dir = scratch("pending-poll");
             let script = always_calls("bash_poll", &format!("{{ job_id = \"bg-1\"{wait} }}"));
             let other = if guard == "tool-loop-guard" {
@@ -820,10 +823,15 @@ async fn bounded_background_waits_are_not_tool_loops_but_busy_polls_still_are() 
             } else {
                 "tool-loop-guard"
             };
+            let remove = if guard == "both" {
+                String::new()
+            } else {
+                format!("[[remove]]\nid = \"{other}\"\n")
+            };
             let rows = format!(
                 "[[patch]]\nid = \"tool-bash-world\"\nname = \"test-pending-poll\"\n\n\
                  [[patch]]\nid = \"round-cap\"\nconfig = {{ max_rounds = 8 }}\n\n\
-                 [[remove]]\nid = \"{other}\"\n"
+                 {remove}"
             );
             let mut registry = atomcode_coding::on_harness::catalog();
             registry.register(Arc::new(PendingPollRow));
@@ -2000,8 +2008,8 @@ async fn a_resumed_session_is_told_once_its_context_came_back_heavy() {
         )
     });
     assert!(
-        notice.contains("resumed with"),
-        "the notice names what came back: {notice}"
+        notice.contains("already uses") && notice.contains("/compact"),
+        "the notice says how full it is and what to do: {notice}"
     );
     // Non-persisted: the hint is NOT in the session log — that is the whole point
     // (a display fact must not couple to the session format version).

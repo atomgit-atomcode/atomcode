@@ -112,16 +112,46 @@ impl Plan {
     /// in it, and its #2 is not the #2 this update meant.
     pub(crate) fn title_as_of(&self, call_id: &str, id: u64) -> Option<String> {
         let index = usize::try_from(id).ok()?.checked_sub(1)?;
+        self.as_of(call_id)?
+            .1
+            .get(index)
+            .map(|item| item.content.clone())
+            .filter(|content| !content.trim().is_empty())
+    }
+
+    /// How far the call `call_id` leaves the list; `None` when that is empty, and for a
+    /// call that changed nothing, as there is no such task.
+    pub(crate) fn progress_as_of(&self, call_id: &str) -> Option<crate::content::About> {
+        let (call, list) = self.as_of(call_id)?;
+        let args: serde_json::Value = serde_json::from_str(&call.args).ok()?;
+        let updated = if args.get("action").and_then(|a| a.as_str()) == Some("update") {
+            let id = usize::try_from(args.get("id")?.as_u64()?).ok()?;
+            Some(list.get(id.checked_sub(1)?)?)
+        } else {
+            None
+        };
+        let (done, _, total) = todo_counts(&list);
+        let name = |item: &TodoItem| item.content.clone();
+        let doing = list.iter().find(|t| t.status == TodoStatus::InProgress);
+        let did = updated.filter(|t| t.status == TodoStatus::Completed);
+        (total > 0).then(|| crate::content::About::Todo {
+            done,
+            total,
+            doing: doing.map(name),
+            did: did.map(name),
+        })
+    }
+
+    /// The call, and the list as it leaves it.
+    fn as_of(&self, call_id: &str) -> Option<(&Call, Vec<TodoItem>)> {
         let upto = self.calls.iter().position(|c| c.id == call_id)?;
-        reduce_todos(
+        let list = reduce_todos(
             self.calls[..=upto]
                 .iter()
                 .filter(|c| !c.failed)
                 .map(|c| (c.name.as_str(), c.args.as_str())),
-        )
-        .get(index)
-        .map(|item| item.content.clone())
-        .filter(|content| !content.trim().is_empty())
+        );
+        Some((&self.calls[upto], list))
     }
 
     /// Forget the calls of `turn` and every turn after it — what an undo that
@@ -191,7 +221,7 @@ fn refold(state: &mut State) {
 pub(crate) fn plan_text(events: &[atomcode_kernel::session::LoggedEvent]) -> String {
     let items = plan_items(events);
     if items.is_empty() {
-        return t(Msg::TodoNoPlan).into_owned();
+        return crate::i18n::product::t(crate::i18n::product::Msg::TodoNoPlan).into_owned();
     }
     let mut out = t(Msg::TodoListed).into_owned();
     for item in &items {
@@ -267,11 +297,7 @@ impl View for Todo {
             return Vec::new();
         }
 
-        let margin = if vp.rect.h >= ROWS {
-            MARGIN as usize
-        } else {
-            0
-        };
+        let margin = usize::from(top_margin(vp.rect.h));
         // The window is told what is left once the margin has been taken off the
         // rect — it counts the header itself, so handing it the full height
         // would push one item below the fold to make room for a blank row.
@@ -301,7 +327,7 @@ impl View for Todo {
         let done = theme::fg(Role::Muted);
         let plain = theme::fg(Role::Secondary);
 
-        // The margin, only when the rect can seat it as well as the header —
+        // The margin, only when the rect can seat the header and a task —
         // the same bargain `live` strikes, and for the same reason: the host
         // clips to `height`, so emitting a blank row it would keep in place of
         // the header is the one way this could draw a plan panel that says
@@ -455,7 +481,16 @@ const MARGIN: u16 = 1;
 
 /// What the panel asks for when it is up: the margin, the header, and at least
 /// one item. The threshold `render` uses to decide whether the margin fits.
-const ROWS: u16 = 1 + MARGIN;
+const ROWS: u16 = 2 + MARGIN;
+
+/// Leave room for one item before spending a row on the margin.
+pub(crate) fn top_margin(height: u16) -> u16 {
+    if height >= ROWS {
+        MARGIN
+    } else {
+        0
+    }
+}
 
 /// One line of the body, after the fold and before the styles.
 enum Row {
@@ -625,6 +660,25 @@ mod tests {
             },
             80,
         )
+    }
+
+    #[test]
+    fn two_rows_keep_the_current_task_and_one_row_keeps_the_header() {
+        let state = fold(&[plan(
+            r#"{"todos":[{"content":"next","status":"pending"},{"content":"working","status":"in_progress"}]}"#,
+        )]);
+        let moment = Moment::default();
+        let draw =
+            |state: &State, h| Todo::render(state, &Viewport::new(Rect::sized(48, h), &moment));
+        assert!(draw(&state, 0).is_empty());
+        assert!(draw(&State::default(), 2).is_empty());
+        let one = draw(&state, 1);
+        assert_eq!(one.len(), 1);
+        let title = crate::i18n::product::t(crate::i18n::product::Msg::TodoPanelTitle);
+        assert!(one[0].plain().starts_with(title.as_ref()));
+        let two = draw(&state, 2);
+        assert_eq!(two.len(), 2);
+        assert!(two[1].plain().contains("working"), "{two:?}");
     }
 
     #[test]
@@ -826,7 +880,10 @@ mod tests {
             },
         ];
         assert_eq!(plan_text(&logged(&cancelled)), text);
-        assert_eq!(plan_text(&[]), t(Msg::TodoNoPlan));
+        assert_eq!(
+            plan_text(&[]),
+            crate::i18n::product::t(crate::i18n::product::Msg::TodoNoPlan)
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ async function main() {
     'auth-status.test.ts',
     'daemon-process-env.test.ts',
     'daemon-identity.test.ts',
+    'daemon-binary.test.ts',
     'daemon-connection.test.ts',
     'provider-queue-regression.test.ts',
     'mode-state.test.ts',
@@ -32,6 +33,7 @@ async function main() {
     'search.test.ts',
     'todo-regression.test.ts',
     'turn-grouping.test.ts',
+    'stream-buffer.test.ts',
     'tab-title-truncation.test.ts',
     'daemon-client-token.test.ts',
     'daemon-client-token-retry.test.ts',
@@ -39,6 +41,7 @@ async function main() {
     'cue-context.test.ts',
     'cue-transport.test.ts',
     'clipboard-files.test.ts',
+    'composer-clipboard.test.ts',
   ];
 
   // Keep going after the first failure: stopping there hides the real state of every file

@@ -65,7 +65,11 @@ fn lexical_normalize(p: &Path) -> PathBuf {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                // Only a normal component can cancel a parent. At a root we
+                // stay put, and on relative paths we retain unresolved parents.
+                if out.file_name().is_some() {
+                    out.pop();
+                } else if !out.has_root() {
                     out.push("..");
                 }
             }
@@ -76,8 +80,8 @@ fn lexical_normalize(p: &Path) -> PathBuf {
 }
 
 /// Whether an edit/write target resolves INSIDE the workspace root, decided purely lexically.
-/// Relative targets resolve against `workspace` (the tools' cwd) so they are in-workspace by
-/// construction; a leading `~` expands via `$HOME`; absolute targets are `..`/`.`-folded and
+/// Relative targets resolve against `workspace` (the tools' cwd) before folding parents.
+/// A leading `~` expands via `$HOME`; absolute targets are `..`/`.`-folded and
 /// prefix-checked. Deliberately does NOT `canonicalize` (that would block on a stale network
 /// mount — the WriteApprovalGate already owns the authoritative canonical decision at write
 /// time), so a symlinked/differently-cased in-workspace path may read as outside; that only ever
@@ -272,12 +276,7 @@ pub(crate) fn background_exit_code(output: &str) -> Option<i32> {
         .ok()
 }
 
-pub(crate) fn started_job(output: &str) -> Option<&str> {
-    let (id, _) = output
-        .strip_prefix("Started background job ")?
-        .split_once(". Collect output with bash_poll ")?;
-    (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(id)
-}
+pub(crate) use atomcode_capabilities::tools::bash::started_job;
 
 fn poll_job(arguments: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(arguments)
@@ -363,13 +362,11 @@ pub fn unverified_edit(messages: &[Message], workspace: &Path) -> Option<NudgedE
                         last_edit_id = Some(id.to_string());
                         bash_after_edit = false;
                     }
-                    Some("bash")
-                        if bash_cmds.get(id).is_some_and(|c| bash_verifies(c))
-                            && invoked_after.get(id) == Some(&last_edit_id) =>
+                    // A `bash` that outlived its timeout answers like `bash_start`:
+                    // still running, so nothing is verified yet.
+                    Some("bash" | "bash_start")
+                        if !msg.is_error && started_job(&msg.text).is_some() =>
                     {
-                        bash_after_edit = !msg.is_error;
-                    }
-                    Some("bash_start") if !msg.is_error => {
                         if let (Some(job), Some(command), Some(edit)) = (
                             started_job(&msg.text),
                             bash_cmds.get(id),
@@ -381,6 +378,12 @@ pub fn unverified_edit(messages: &[Message], workspace: &Path) -> Option<NudgedE
                                 bash_after_edit = false;
                             }
                         }
+                    }
+                    Some("bash")
+                        if bash_cmds.get(id).is_some_and(|c| bash_verifies(c))
+                            && invoked_after.get(id) == Some(&last_edit_id) =>
+                    {
+                        bash_after_edit = !msg.is_error;
                     }
                     Some("bash_poll") => {
                         if let Some((true, edit)) = poll_jobs.get(id).and_then(|job| jobs.get(job))
@@ -856,6 +859,48 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_parents_survive_but_never_cross_a_root() {
+        for (input, expected) in [
+            ("../../src", "../../src"),
+            ("a/../../../b", "../../b"),
+            ("../a/../..", "../.."),
+            ("a/b/../../c", "c"),
+        ] {
+            assert_eq!(
+                lexical_normalize(Path::new(input)),
+                Path::new(expected),
+                "{input}"
+            );
+        }
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let workspace = Path::new(root).join("project");
+        let target = Path::new(root).join("../../project/lib.rs");
+        assert!(path_in_workspace_lexical(
+            target.to_str().unwrap(),
+            &workspace
+        ));
+        assert!(path_in_workspace_lexical(
+            "../../project/lib.rs",
+            &workspace
+        ));
+        assert!(!path_in_workspace_lexical(
+            "../../outside/lib.rs",
+            &workspace
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folding_parents_preserves_drive_relative_and_unc_prefixes() {
+        for (input, expected) in [
+            (r"C:..\..\a", r"C:..\..\a"),
+            (r"\\host\share\..\..\a", r"\\host\share\a"),
+        ] {
+            assert_eq!(lexical_normalize(Path::new(input)), Path::new(expected));
+        }
+    }
+
+    #[test]
     fn path_in_workspace_lexical_classifies_paths() {
         // Anchor on an absolute path with a drive letter on Windows: a POSIX-style
         // `/tmp` or `/home` there is drive-relative, which `is_absolute()` rejects,
@@ -1151,5 +1196,23 @@ mod tests {
             );
             assert_eq!(owed_anywhere(&[call.clone(), result]).is_some(), expected);
         }
+    }
+
+    #[test]
+    fn a_check_that_outlived_its_timeout_verifies_nothing_until_it_ends() {
+        let mut messages = vec![
+            assistant_call("edit", "edit_file"),
+            tool_result("edit", false),
+            bash_call("check", "npm test"),
+            start_receipt("check", "bg-1"),
+        ];
+        assert!(owed_anywhere(&messages).is_some(), "it is still running");
+        messages.push(background_call("poll", "bash_poll", "bg-1"));
+        messages.push(Message::tool_result(
+            "poll",
+            "status: exited (code 0)",
+            false,
+        ));
+        assert!(owed_anywhere(&messages).is_none(), "now it passed");
     }
 }

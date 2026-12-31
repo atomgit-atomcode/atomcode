@@ -3,6 +3,7 @@
 //! Executions use the shared run ledger and the native headless runtime.
 
 use anyhow::{Context, Result};
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use clap::Subcommand;
 
 use atomcode_config::schedule::{self, Schedule, ScheduleTask};
@@ -179,38 +180,49 @@ fn parse_schedule(
 ) -> Result<Schedule> {
     if let Some(t) = daily {
         return atomcode_schedule::timing::normalized_schedule(&Schedule::Daily { time: t.into() })
-            .context("--daily expects a valid HH:MM time");
+            .context(pt(PMsg::CliDailyExpectsValidHhMmTime));
     }
     if let Some(w) = weekly {
         // Format: N@HH:MM
-        let (n_str, time) = w
-            .split_once('@')
-            .with_context(|| format!("--weekly expects N@HH:MM format, got {:?}", w))?;
-        let weekday: u8 = n_str
-            .parse()
-            .with_context(|| format!("--weekly weekday must be 1..7, got {:?}", n_str))?;
+        let (n_str, time) = w.split_once('@').with_context(|| {
+            pt(PMsg::CliWeeklyExpectsNHhMmFormat {
+                w: &format!("{:?}", w),
+            })
+            .into_owned()
+        })?;
+        let weekday: u8 = n_str.parse().with_context(|| {
+            pt(PMsg::CliWeeklyWeekdayGot {
+                n_str: &format!("{:?}", n_str),
+            })
+            .into_owned()
+        })?;
         if !(1..=7).contains(&weekday) {
-            anyhow::bail!("--weekly weekday must be 1..7, got {}", weekday);
+            anyhow::bail!(pt(PMsg::CliWeeklyWeekdayGot2 {
+                weekday: &weekday.to_string()
+            }));
         }
         return atomcode_schedule::timing::normalized_schedule(&Schedule::Weekly {
             weekday,
             time: time.into(),
         })
-        .context("--weekly expects N@HH:MM with a valid time");
+        .context(pt(PMsg::CliWeeklyExpectsNHhMmValid));
     }
     if let Some(e) = every {
         // Format: Nm  (e.g. "30m")
-        let minutes_str = e
-            .strip_suffix('m')
-            .with_context(|| format!("--every expects format like '30m', got {:?}", e))?;
+        let minutes_str = e.strip_suffix('m').with_context(|| {
+            pt(PMsg::CliEveryExpectsFormatLikeMGot {
+                error: &format!("{:?}", e),
+            })
+            .into_owned()
+        })?;
         let every_minutes: u32 = minutes_str.parse().with_context(|| {
-            format!(
-                "--every minutes value must be a positive integer, got {:?}",
-                minutes_str
-            )
+            pt(PMsg::CliEveryMinutesValuePositiveIntegerGot {
+                minutes_str: &format!("{:?}", minutes_str),
+            })
+            .into_owned()
         })?;
         if every_minutes == 0 {
-            anyhow::bail!("--every minutes must be > 0");
+            anyhow::bail!(pt(PMsg::CliEveryMinutes));
         }
         return Ok(Schedule::Interval { every_minutes });
     }
@@ -218,12 +230,9 @@ fn parse_schedule(
         return Ok(Schedule::Hourly);
     }
     if cron.is_some() {
-        anyhow::bail!("--cron is not supported by the OS adapters; use --daily, --weekly, --hourly or --every");
+        anyhow::bail!(pt(PMsg::CliCronSupportedOsAdaptersUseDaily));
     }
-    anyhow::bail!(
-        "one frequency flag is required: --daily HH:MM | --weekly N@HH:MM | \
-         --every Nm | --hourly"
-    )
+    anyhow::bail!(pt(PMsg::CliOneFrequencyFlagRequiredDailyHh))
 }
 
 /// Build a [`ScheduleTask`] from raw CLI arguments.  Pure function — no I/O.
@@ -437,7 +446,7 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
             let cwd = match cwd {
                 Some(cwd) => cwd,
                 None => std::env::current_dir()
-                    .context("cannot determine current directory; pass --cwd")?
+                    .context(pt(PMsg::CliCannotDetermineCurrentDirectoryPassCwd))?
                     .to_string_lossy()
                     .into_owned(),
             };
@@ -451,9 +460,20 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
                 allow_unattended_auto,
             );
             let entry = task_service().save(&task, None)?;
-            println!("  Added task {} ({})", task.id, task.title);
+            println!(
+                "{}",
+                pt(PMsg::CliAddedTask {
+                    id: &task.id.to_string(),
+                    title: &task.title.to_string()
+                })
+            );
             if let Some(error) = entry.registration_error {
-                eprintln!("[schedule] saved but registration failed: {error}");
+                eprintln!(
+                    "{}",
+                    pt(PMsg::CliScheduleSavedRegistrationFailed {
+                        error: &error.to_string()
+                    })
+                );
                 return Ok(1);
             }
             Ok(0)
@@ -513,9 +533,20 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
                 )?;
             }
             let entry = service.save(&task, Some(&observed))?;
-            println!("  Updated task {} ({})", task.id, entry.definition.revision);
+            println!(
+                "{}",
+                pt(PMsg::CliUpdatedTask {
+                    id: &task.id.to_string(),
+                    revision: &entry.definition.revision.to_string()
+                })
+            );
             if let Some(error) = entry.registration_error {
-                eprintln!("[schedule] saved but registration failed: {error}");
+                eprintln!(
+                    "{}",
+                    pt(PMsg::CliScheduleSavedRegistrationFailed {
+                        error: &error.to_string()
+                    })
+                );
                 return Ok(1);
             }
             Ok(0)
@@ -528,7 +559,7 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
         ScheduleCli::List => {
             let entries = task_service().catalog()?;
             if entries.is_empty() {
-                println!("  No scheduled tasks. Use `atomcode schedule add` to create one.");
+                println!("{}", pt(PMsg::CliScheduledTasksUseAtomcodeScheduleAdd));
             }
             for entry in entries {
                 let next = entry
@@ -542,20 +573,29 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
                     _ => entry.definition.task.last_status.as_deref().unwrap_or("-"),
                 };
                 println!(
-                    "  {} | {} | next:{} | last:{} | {} | {}",
-                    entry.definition.task.id,
-                    entry.definition.task.title,
-                    next,
-                    last,
-                    if entry.definition.task.enabled {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                    entry.registration
+                    "{}",
+                    pt(PMsg::CliScheduleLine {
+                        id: &entry.definition.task.id,
+                        title: &entry.definition.task.title,
+                        next: &next,
+                        last: &pt(PMsg::ScheduleStatusWord { code: last }),
+                        state: &pt(if entry.definition.task.enabled {
+                            PMsg::CliScheduleOn
+                        } else {
+                            PMsg::CliScheduleOff
+                        }),
+                        registration: &pt(PMsg::ScheduleStatusWord {
+                            code: &entry.registration
+                        }),
+                    })
                 );
                 if let Some(error) = entry.registration_error {
-                    eprintln!("  registration: {error}");
+                    eprintln!(
+                        "{}",
+                        pt(PMsg::CliRegistration {
+                            error: &error.to_string()
+                        })
+                    );
                 }
             }
             Ok(0)
@@ -566,7 +606,12 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
             if let Some(warning) = service.remove(&id, &definition.revision)? {
                 eprintln!("[schedule] {warning}");
             }
-            println!("  Removed task {id}");
+            println!(
+                "{}",
+                pt(PMsg::CliRemovedTask {
+                    id: &id.to_string()
+                })
+            );
             Ok(0)
         }
         ScheduleCli::Enable { id } => set_enabled(&id, true),
@@ -598,8 +643,11 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
                         errors += 1;
                         if let Some(error) = entry.registration_error {
                             eprintln!(
-                                "[schedule] {}: registration failed: {error}",
-                                entry.definition.task.id
+                                "{}",
+                                pt(PMsg::CliScheduleRegistrationFailed {
+                                    id: &entry.definition.task.id.to_string(),
+                                    error: &error.to_string()
+                                })
                             );
                         }
                     }
@@ -621,12 +669,21 @@ fn set_enabled(id: &str, enabled: bool) -> Result<i32> {
     task.enabled = enabled;
     let entry = service.save(&task, Some(&definition.revision))?;
     if let Some(error) = entry.registration_error {
-        eprintln!("[schedule] registration failed: {error}");
+        eprintln!(
+            "{}",
+            pt(PMsg::CliScheduleRegistrationFailed2 {
+                error: &error.to_string()
+            })
+        );
         return Ok(1);
     }
     println!(
-        "  {} task {id}",
-        if enabled { "Enabled" } else { "Disabled" }
+        "{}",
+        pt(if enabled {
+            PMsg::CliScheduleEnabled { id }
+        } else {
+            PMsg::CliScheduleDisabled { id }
+        })
     );
     Ok(0)
 }
@@ -690,10 +747,15 @@ async fn run_task_in(
     if definition.task.follow_up.is_some()
         && (request_id != Some(id) || expected != Some(definition.revision.as_str()))
     {
-        anyhow::bail!("one-shot follow-up requires its original admission ID and exact revision");
+        anyhow::bail!(pt(PMsg::CliOneShotFollowUpRequiresOriginal));
     }
     if request_id.is_none() && !definition.task.enabled {
-        println!("  schedule run: task {id} is disabled, skipping");
+        println!(
+            "{}",
+            pt(PMsg::CliScheduleRunTaskDisabledSkipping {
+                id: &id.to_string()
+            })
+        );
         return Ok(0);
     }
     let lease = match store.begin_revision(id, request_id, expected) {
@@ -703,7 +765,7 @@ async fn run_task_in(
                 let record = store.record_rejected(id, request_id, format!("{error:#}"));
                 return Err(preserve_run_error(
                     error,
-                    record.context("could not record admission rejection"),
+                    record.context(pt(PMsg::CliNotRecordAdmissionRejection)),
                 ));
             }
             return Err(error);
@@ -719,7 +781,7 @@ async fn run_task_in(
             let record = lease.finish("error", Some(format!("{error:#}")));
             Err(preserve_run_error(
                 error,
-                record.context("could not record execution failure"),
+                record.context(pt(PMsg::CliNotRecordExecutionFailure)),
             ))
         }
     }
@@ -735,7 +797,7 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     // 3. Load user config from default path.
     let config_path = Config::default_path();
     let config = if config_path.exists() {
-        Config::load(&config_path).context("cannot load scheduled task configuration")?
+        Config::load(&config_path).context(pt(PMsg::CliCannotLoadScheduledTaskConfiguration))?
     } else {
         Config::default()
     };
@@ -744,10 +806,15 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     let cwd = std::path::PathBuf::from(&task.cwd);
     if !cwd.exists() {
         eprintln!(
-            "[schedule] working directory {:?} does not exist for task {}",
-            cwd, task.id
+            "{}",
+            pt(PMsg::CliScheduleWorkingDirectoryNotExistTask {
+                cwd: &format!("{:?}", cwd),
+                id: &task.id.to_string()
+            })
         );
-        anyhow::bail!("working directory does not exist: {:?}", cwd);
+        anyhow::bail!(pt(PMsg::CliWorkingDirectoryNotExist {
+            cwd: &format!("{:?}", cwd)
+        }));
     }
 
     // 5. Build runtime config.
@@ -779,15 +846,23 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     // a busy conversation or silently start over after deletion/resume failure.
     let resume_id = match lease.bound_session()? {
         Some((_, _)) if task.follow_up.is_some() => {
-            anyhow::bail!("one-shot follow-up already has a session; refusing to execute again")
+            anyhow::bail!(pt(PMsg::CliOneShotFollowUpAlreadySession))
         }
         Some((id, previous_cwd)) => {
             if std::fs::canonicalize(&previous_cwd).with_context(|| {
-                format!("cannot resolve automation conversation directory {previous_cwd}")
+                pt(PMsg::CliCannotResolveAutomationConversationDirectory {
+                    previous_cwd: &previous_cwd.to_string(),
+                })
+                .into_owned()
             })? != std::fs::canonicalize(&cwd).with_context(|| {
-                format!("cannot resolve task working directory {}", cwd.display())
+                pt(PMsg::CliCannotResolveTaskWorkingDirectory {
+                    cwd: &cwd.display().to_string(),
+                })
+                .into_owned()
             })? {
-                anyhow::bail!("automation conversation belongs to {previous_cwd}; create a new task to change its working directory");
+                anyhow::bail!(pt(PMsg::CliAutomationConversationBelongsCreateNewTask {
+                    previous_cwd: &previous_cwd.to_string()
+                }));
             }
             Some(id)
         }
@@ -806,7 +881,7 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
         resume_id,
         ProviderBootstrap::Required,
         false,
-        false,
+        crate::ToolAccess::All,
         false,
         false,
         None,
@@ -819,7 +894,7 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
         let session_info = runtime
             .session
             .as_ref()
-            .context("automation runtime has no persistent session")?;
+            .context(pt(PMsg::CliAutomationRuntimeNoPersistentSession))?;
         let sid = session_info.id.clone();
         lease.session(&sid)?;
         let manager = SessionManager::for_project(
@@ -914,11 +989,11 @@ fn task_notifications(
 }
 
 fn format_next_run(next: &atomcode_schedule::timing::NextRun) -> String {
-    format!(
-        "~{} (UTC; schedule zone: {})",
-        format_epoch(next.at),
-        next.time_zone
-    )
+    pt(PMsg::CliUtcScheduleZone {
+        at: &format_epoch(next.at).to_string(),
+        time_zone: &next.time_zone.to_string(),
+    })
+    .into_owned()
 }
 
 /// Format an epoch-seconds timestamp as a human-readable UTC string.
@@ -1054,7 +1129,7 @@ mod tests {
         };
         assert_eq!(
             format_next_run(&next),
-            "~1970-01-01 00:00:00Z (UTC; schedule zone: America/New_York)"
+            "~1970-01-01 00:00:00Z（UTC；任务时区：America/New_York）"
         );
     }
 
@@ -1081,7 +1156,7 @@ mod tests {
         let error = run_task_in(store, &task.id, Some("manual-retry"), None)
             .await
             .unwrap_err();
-        assert!(format!("{error:#}").contains("disabled"));
+        assert!(format!("{error:#}").contains("停用"));
     }
 
     // ── Pure-function tests (no I/O, no env) ──────────────────────────────────
@@ -1276,7 +1351,7 @@ mod tests {
             assert!(parse_schedule(None, None, None, false, Some(expr))
                 .unwrap_err()
                 .to_string()
-                .contains("not supported"));
+                .contains("不支持"));
         }
     }
 

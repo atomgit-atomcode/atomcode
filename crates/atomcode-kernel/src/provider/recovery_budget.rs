@@ -24,6 +24,10 @@ pub struct RecoverySnapshot {
     /// Optional transport-supplied cumulative allowance, including reserved backoff.
     pub transport_wait_limit: Option<Duration>,
     pub max_wait: Duration,
+    /// Time spent in attempts that never produced any content.
+    pub silent_wait: Duration,
+    /// Optional cumulative allowance for `silent_wait`, set by its recorder.
+    pub silent_wait_limit: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +62,14 @@ impl std::fmt::Display for RecoveryExhausted {
                 limit.as_millis()
             )?;
         }
+        if let Some(limit) = self.snapshot.silent_wait_limit {
+            write!(
+                f,
+                "; without content {}ms / {}ms",
+                self.snapshot.silent_wait.as_millis(),
+                limit.as_millis()
+            )?;
+        }
         Ok(())
     }
 }
@@ -71,6 +83,8 @@ impl RequestRecoveryBudget {
             transport_wait: Duration::ZERO,
             transport_wait_limit: None,
             max_wait,
+            silent_wait: Duration::ZERO,
+            silent_wait_limit: None,
         })))
     }
     pub fn snapshot(&self) -> RecoverySnapshot {
@@ -90,6 +104,13 @@ impl RequestRecoveryBudget {
     pub fn record_transport_wait(&self, elapsed: Duration) {
         let mut state = self.0.lock().expect("request recovery budget poisoned");
         state.transport_wait = state.transport_wait.saturating_add(elapsed);
+    }
+    /// Record an attempt that ended without producing any content. Once the
+    /// total reaches `limit`, no further attempt may be scheduled.
+    pub fn record_silent_wait(&self, elapsed: Duration, limit: Duration) {
+        let mut state = self.0.lock().expect("request recovery budget poisoned");
+        state.silent_wait = state.silent_wait.saturating_add(elapsed);
+        state.silent_wait_limit = Some(limit);
     }
     /// Count the initial request as well as every subsequent provider attempt.
     pub fn try_attempt(&self) -> Result<RecoverySnapshot, RecoveryExhausted> {
@@ -114,6 +135,9 @@ impl RequestRecoveryBudget {
                 wait > limit
                     .saturating_sub(state.transport_wait.saturating_add(state.reserved_wait))
             })
+            || state
+                .silent_wait_limit
+                .is_some_and(|limit| state.silent_wait >= limit)
         {
             Some(RecoveryLimit::Waiting)
         } else {
@@ -133,6 +157,20 @@ impl RequestRecoveryBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn silence_across_attempts_stops_scheduling_once_the_allowance_is_spent() {
+        let budget = RequestRecoveryBudget::new(6, Duration::from_secs(300));
+        let limit = Duration::from_secs(1200);
+        budget.try_attempt().unwrap();
+        budget.record_silent_wait(Duration::from_secs(600), limit);
+        budget.reserve_wait(Duration::from_secs(3)).unwrap();
+        budget.try_attempt().unwrap();
+        budget.record_silent_wait(Duration::from_secs(600), limit);
+        let refused = budget.reserve_wait(Duration::ZERO).unwrap_err();
+        assert_eq!(refused.limit, RecoveryLimit::Waiting);
+        assert!(refused.to_string().contains("without content 1200000ms"));
+    }
+
     #[test]
     fn clones_share_attempts_and_waits_without_refilling() {
         let budget = RequestRecoveryBudget::new(3, Duration::from_secs(10));

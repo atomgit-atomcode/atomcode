@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.persistence.WorkspaceTabState
 import com.atomcode.jetbrains.session.ChatRuntime
 import com.atomcode.jetbrains.session.SessionWorkspace
@@ -170,7 +171,7 @@ private fun installTabPopupMenu(toolWindow: ToolWindow, project: Project) {
                 val clickedContent = contentManager.getContent(index) ?: return
 
                 val menu = JPopupMenu()
-                menu.add(JMenuItem("关闭标签页").apply {
+                menu.add(JMenuItem(AtomCodeBundle.message("tab.close")).apply {
                     addActionListener {
                         if (contentManager.contentCount <= 1) {
                             val panel = clickedContent.component as? AtomCodeChatPanel
@@ -181,7 +182,7 @@ private fun installTabPopupMenu(toolWindow: ToolWindow, project: Project) {
                         }
                     }
                 })
-                menu.add(JMenuItem("关闭其他标签页").apply {
+                menu.add(JMenuItem(AtomCodeBundle.message("tab.closeOthers")).apply {
                     isEnabled = contentManager.contentCount > 1
                     addActionListener {
                         val others = contentManager.contents.filter { it != clickedContent }
@@ -192,7 +193,7 @@ private fun installTabPopupMenu(toolWindow: ToolWindow, project: Project) {
                     }
                 })
                 menu.add(JSeparator())
-                menu.add(JMenuItem("新建标签页").apply {
+                menu.add(JMenuItem(AtomCodeBundle.message("tab.new")).apply {
                     addActionListener { openAtomCodeChatTab(project, newTab = true) }
                 })
                 menu.show(tabPane, e.x, e.y)

@@ -1,23 +1,27 @@
+import { ask } from "../lib/ask";
 import { useDshBrowserCatalog } from './DshCardCatalog';
 import { canSplitDshPane, defaultFloatRect, dshDividerWidth } from '../lib/dshPaneLayout';
 import { randomId } from '../lib/randomId';
 import { DshPanelNavigation, DshPluginView, type PanelResource, type PanelPlacement } from './DshToolCard';
 import { lazy, Suspense } from "preact/compat";
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { ApiCallError, RelayRejectedError, workbenchRequest } from "../api";
+import { ApiCallError, workbenchRequest } from "../api";
 import { useSettings } from "../settings";
+import { CloseIcon, DiffIcon, FileIcon, FolderIcon, MaximizeIcon, PlusIcon, RefreshIcon, RestoreIcon, RightPanelIcon, SplitIcon, TerminalIcon } from "./icons";
+import { copyToClipboard } from "../lib/clipboard";
 import "./Workbench.css";
 import { WorkbenchEditor } from "./WorkbenchEditor";
-import { WorkbenchGit } from "./WorkbenchGit";
+import { WorkbenchFiles } from "./WorkbenchFiles";
+import { WorkbenchGit, type CommitDraft } from "./WorkbenchGit";
 import { FileContent, FileGitDiff } from "./WorkbenchViewer";
 import { WorkbenchCache } from "../lib/workbenchCache";
 import { draftDirty, type WorkbenchDraft } from "../lib/workbenchDraft";
 const TerminalView = lazy(() =>
   import("./WorkbenchTerminal").then((m) => ({ default: m.WorkbenchTerminal })),
 );
-type Entry = { name: string; directory: boolean };
 type Saved = {
-  path: string;
+  /** Folders open in the file tree, relative to the workspace. */
+  folders: string[];
   files: string[];
   selected: string;
   terminals: string[];
@@ -26,13 +30,16 @@ type Saved = {
   editing: string[];
   /** Open files showing their current Git diff instead of content. */
   diffing: string[];
+  /** The commit being written; other tabs unmount its form. */
+  commit: CommitDraft;
   positions: Record<string, number>;
+  /** 0 until someone drags the edge: the stylesheet gives it a share of the page. */
   width: number;
   dshSplitPercent?: number;
   dshLeftPane?: string;
 };
 const empty = (): Saved => ({
-  path: "",
+  folders: [],
   files: [],
   selected: "",
   terminals: [],
@@ -40,8 +47,9 @@ const empty = (): Saved => ({
   drafts: {},
   editing: [],
   diffing: [],
+  commit: { message: "", amend: false },
   positions: {},
-  width: 420,
+  width: 0,
 });
 const memory = new WorkbenchCache<Saved>();
 /** Presentation state of read-only (historical session) panels. Kept apart
@@ -165,9 +173,6 @@ export function Workbench({
     readOnly ? readOnlyMemory.get(session) ?? empty() : load(session),
   );
   useEffect(() => setContentMaximized(false), [session, saved.tab]);
-  useEffect(() => {
-    if (saved.tab === "files" && !saved.files.includes(saved.selected)) setContentMaximized(false);
-  }, [saved.tab, saved.selected, saved.files]);
   const current = useRef(saved);
   const dragCleanup = useRef<(() => void) | null>(null);
   function setSaved(update: Saved | ((old: Saved) => Saved)) {
@@ -187,10 +192,6 @@ export function Workbench({
       }
     }
   }
-  const [entries, setEntries] = useState<Entry[]>([]);
-  const directory = useRef<{ session: string; path: string; loaded: boolean } | null>(null);
-  const [filesState, setFilesState] = useState<"loading" | "ready" | "failed" | "stale">("loading");
-  const [directoryError, setDirectoryError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [version, setVersion] = useState(0);
@@ -249,44 +250,6 @@ export function Workbench({
     }, 400);
     return () => clearTimeout(timer);
   }, [saved, session]);
-  useEffect(() => {
-    if (!expanded) return;
-    let cancelled = false;
-    if (directory.current?.session !== session || directory.current.path !== saved.path) {
-      directory.current = { session, path: saved.path, loaded: false };
-    }
-    const scope = directory.current;
-    // Polling and focus refreshes must not unmount the current rows: doing so
-    // flashes the tree and resets its scroll/focus even when nothing changed.
-    // A new directory still clears the old rows while its first load is pending.
-    if (!scope.loaded) {
-      setDirectoryError("");
-      setEntries([]);
-      setFilesState("loading");
-    }
-    workbenchRequest<Entry[]>(
-      "files?" + new URLSearchParams({ session_id: session, path: saved.path }),
-    )
-      .then((data) => {
-        if (!cancelled) {
-          scope.loaded = true;
-          setDirectoryError("");
-          setEntries(old => old.length === data.length && old.every((entry, i) =>
-            entry.name === data[i].name && entry.directory === data[i].directory,
-          ) ? old : data);
-          setFilesState("ready");
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setDirectoryError(e instanceof RelayRejectedError ? "" : String(e));
-          setFilesState(scope.loaded ? "stale" : "failed");
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [expanded, session, saved.path, version]);
   const update = (patch: Partial<Saved>) =>
     setSaved((old) => ({ ...old, ...patch }));
   // Read-only panels claim under their own key: the same session may also
@@ -356,7 +319,7 @@ export function Workbench({
     setSaved((old) => ({
       ...old,
       terminals: old.terminals.filter((t) => t !== id),
-      selected: old.selected === id ? "" : old.selected,
+      ...(old.selected === id ? { selected: "", tab: "home" as const } : {}),
     }));
     return true;
   }
@@ -384,14 +347,15 @@ export function Workbench({
         : old.diffing.filter((f) => f !== path),
     }));
   }
-  function closeFile(file: string) {
+  async function closeFile(file: string) {
     if (
       draftDirty(current.current.drafts[file]) &&
-      !confirm(
-        zh
-          ? "关闭文件会丢弃它的未保存草稿，确定继续？"
-          : "Close this file and discard its unsaved draft?",
-      )
+      !(await ask({
+        title: zh ? "丢弃未保存的草稿？" : "Discard the unsaved draft?",
+        body: zh ? `关闭 ${file} 会丢弃它的未保存草稿。` : `Closing ${file} discards its unsaved draft.`,
+        confirmLabel: zh ? "丢弃并关闭" : "Discard and close",
+        cancelLabel: zh ? "继续编辑" : "Keep editing",
+      }))
     )
       return;
     setSaved((old) => {
@@ -407,15 +371,18 @@ export function Workbench({
       };
     });
   }
-  function closePanel() {
+  async function closePanel() {
     if (
       !readOnly &&
       Object.values(current.current.drafts).some(draftDirty) &&
-      !confirm(
-        zh
-          ? "有未保存的修改，草稿会保留在当前浏览器标签页。仍要关闭面板？"
-          : "Unsaved changes remain. Keep drafts in this browser tab and close the panel?",
-      )
+      !(await ask({
+        title: zh ? "关闭工作区面板？" : "Close the workspace panel?",
+        body: zh
+          ? "有未保存的修改。草稿会保留在当前浏览器标签页，重新打开面板后可以继续编辑。"
+          : "There are unsaved changes. The drafts stay in this browser tab, ready when you open the panel again.",
+        confirmLabel: zh ? "保留草稿并关闭" : "Keep drafts and close",
+        cancelLabel: zh ? "继续编辑" : "Keep editing",
+      }))
     )
       return;
     closeGeneration.current++;
@@ -423,18 +390,15 @@ export function Workbench({
     setContentMaximized(false);
     onClose();
   }
+  // The conversation keeps at least 30% of the row, as the stylesheet also says.
+  const clampWidth = (width: number) => Math.round(Math.max(320,
+    Math.min((panel.current?.closest(".session-body")?.clientWidth ?? window.innerWidth) * 0.7, width)));
   function resize(event: PointerEvent) {
     event.preventDefault();
     dragCleanup.current?.();
     const start = event.clientX;
-    const width = current.current.width;
-    const move = (e: PointerEvent) =>
-      update({
-        width: Math.max(
-          300,
-          Math.min(900, window.innerWidth * 0.6, width + start - e.clientX),
-        ),
-      });
+    const width = panel.current?.getBoundingClientRect().width ?? 0;
+    const move = (e: PointerEvent) => update({ width: clampWidth(width + start - e.clientX) });
     const stop = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", stop);
@@ -636,20 +600,27 @@ export function Workbench({
     onRetainedSession(session,true);
     return () => onRetainedSession(session,false);
   },[hasRetainedTabs,onRetainedSession,session]);
-  const tab = (!terminalsAllowed && saved.tab === "terminal") || (saved.tab.startsWith("plugin:") && !plugin) ? "home" : saved.tab;
+  const terminalSelected = terminalsAllowed && saved.terminals.includes(saved.selected);
+  const tab = (saved.tab === "terminal" && !terminalSelected) || (saved.tab.startsWith("plugin:") && !plugin) ? "home" : saved.tab;
   const fileSelected = saved.files.includes(saved.selected);
   const fileMode = !fileSelected
     ? "content"
     : !readOnly && saved.editing.includes(saved.selected)
       ? "edit"
       : saved.diffing.includes(saved.selected) ? "diff" : "content";
+  const [shownText, setShownText] = useState<string | null>(null);
+  const copyable = fileMode === "edit" ? saved.drafts[saved.selected]?.text ?? null : shownText;
+  // An open file or terminal is a tab of its own, so the one shown must be in view.
+  useLayoutEffect(() => {
+    panel.current?.querySelector(".workbench-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [tab, saved.selected, expanded]);
   return (
     <aside
       ref={panel}
       tabIndex={-1}
-      class={"workbench" + ((fullscreen || contentMaximized) ? " workbench-fullscreen" : "") + (contentMaximized ? " workbench-content-maximized" : "") + (readOnly ? " workbench-read-only" : "") + (tab === "files" && !fileSelected ? " workbench-files-list-only" : "")}
+      class={"workbench" + ((fullscreen || contentMaximized) ? " workbench-fullscreen" : "") + (contentMaximized ? " workbench-content-maximized" : "") + (readOnly ? " workbench-read-only" : "")}
       data-collapsed={!expanded || undefined}
-      style={{ width: saved.width + "px" }}
+      style={saved.width ? { width: saved.width + "px" } : undefined}
       aria-label={readOnly
         ? (zh ? "只读工作区面板：" : "Read-only workspace panel: ") + (title || session)
         : zh ? "工作区面板" : "Workspace panel"}
@@ -665,93 +636,89 @@ export function Workbench({
         onKeyDown={(event) => {
           if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
             event.preventDefault();
-            update({
-              width: Math.max(
-                300,
-                Math.min(
-                  900,
-                  window.innerWidth * 0.6,
-                  saved.width + (event.key === "ArrowLeft" ? 20 : -20),
-                ),
-              ),
-            });
+            update({ width: clampWidth((panel.current?.getBoundingClientRect().width ?? 0) + (event.key === "ArrowLeft" ? 20 : -20)) });
           }
         }}
       />
       <header>
-        <div>
-          <strong>
-            {readOnly ? (zh ? "工作区 · 只读" : "Workspace · read-only") : zh ? "工作区" : "Workspace"}
-          </strong>
-          {readOnly && title && <small class="workbench-session-name" title={title}>{title}</small>}
-          <small title={cwd}>{cwd}</small>
-        </div>
+        <nav aria-label={zh ? "工作区视图" : "Workspace views"}>
+          <button class={tab === "files" && !fileSelected ? "active" : ""} aria-current={tab === "files" && !fileSelected ? "page" : undefined}
+            onClick={() => update({ tab: "files", selected: "" })}>
+            <FolderIcon size={14} />{zh ? "文件" : "Files"}
+          </button>
+          <button class={tab === "git" ? "active" : ""} aria-current={tab === "git" ? "page" : undefined}
+            onClick={() => update({ tab: "git" })}>
+            <DiffIcon size={14} />{zh ? "变更" : "Git"}
+          </button>
+          {panels.map(({key,panel}) => <button key={key} class={tab === key ? 'active' : ''} aria-current={tab === key ? 'page' : undefined}
+            onClick={panel.openNew ?? (() => update({tab:key}))}>{panel.openNew ? '+ ' : ''}{panel.label}</button>)}
+          <div class="workbench-tabs">
+            {saved.files.map((file) => {
+              const active = tab === "files" && saved.selected === file;
+              return <div key={file} class={"workbench-tab" + (active ? " active" : "")}>
+                <button onClick={() => update({ tab: "files", selected: file })} title={file} aria-current={active ? "page" : undefined}>
+                  <FileIcon size={14} />{file.split("/").pop()}
+                  {draftDirty(saved.drafts[file]) ? <span class="workbench-unsaved" title={zh ? "未保存" : "Unsaved"}>●</span> : null}
+                </button>
+                <button class="workbench-tab-close" aria-label={(zh ? "关闭 " : "Close ") + file} onClick={() => closeFile(file)}>
+                  <CloseIcon size={12} />
+                </button>
+              </div>;
+            })}
+            {terminalsAllowed && saved.terminals.map((id, index) => {
+              const active = tab === "terminal" && saved.selected === id;
+              return <div key={id} class={"workbench-tab" + (active ? " active" : "")}>
+                <button onClick={() => update({ tab: "terminal", selected: id })} aria-current={active ? "page" : undefined}>
+                  <TerminalIcon size={14} />{zh ? "终端" : "Terminal"} {index + 1}
+                </button>
+                <button class="workbench-tab-close" aria-label={(zh ? "关闭终端 " : "Close terminal ") + (index + 1)} onClick={() => closeTerminal(id)}>
+                  <CloseIcon size={12} />
+                </button>
+              </div>;
+            })}
+          </div>
+        </nav>
         <div class="workbench-header-actions">
-        <button
-          hidden={contentMaximized}
-          onClick={() => setFullscreen(value => !value)}
-          aria-label={zh ? (fullscreen ? "退出工作区全屏" : "工作区全屏") : (fullscreen ? "Exit workspace fullscreen" : "Fullscreen workspace")}
-          title={zh ? (fullscreen ? "退出全屏（Esc）" : "全屏") : (fullscreen ? "Exit fullscreen (Esc)" : "Fullscreen")}
-          aria-pressed={fullscreen}
-        >{fullscreen ? "⤡" : "⤢"}</button>
-        <button
-          onClick={closePanel}
-          aria-label={zh ? "关闭工作区面板" : "Close workspace panel"}
-        >
-          ×
-        </button>
+          <button class={tab === "home" ? "active" : ""} aria-label={zh ? "打开新标签" : "Open a new tab"} title={zh ? "打开新标签" : "Open a new tab"}
+            onClick={() => update({ tab: "home" })}><PlusIcon /></button>
+          <span class="workbench-header-gap" />
+          {plugin && visiblePanels.size === 1 && !showGuide && <button ref={splitButton}
+            aria-label={zh ? '向右拆分插件窗格' : 'Split plugin pane to the right'}
+            title={zh ? '向右拆分插件窗格' : 'Split plugin pane to the right'}
+            onClick={() => {
+              const source = paneOf(plugin);
+              if (!canSplitDshPane(new Set(visiblePanels.keys()),source,panel.current?.clientWidth ?? 0)) return;
+              setSplitGuide({source,destination:randomId()});
+              update({dshLeftPane:source});
+            }}><SplitIcon /></button>}
+          <button
+            title={plugin ? (zh ? "刷新面板" : "Refresh panel") : (zh ? "刷新文件" : "Refresh files")}
+            aria-label={plugin ? (zh ? "刷新面板" : "Refresh panel") : (zh ? "刷新文件" : "Refresh files")}
+            disabled={Boolean(plugin) && !refreshPanel}
+            onClick={() => plugin ? refreshPanel?.() : setVersion((v) => v + 1)}
+          ><RefreshIcon /></button>
+          <button
+            hidden={contentMaximized}
+            onClick={() => setFullscreen(value => !value)}
+            aria-label={zh ? (fullscreen ? "退出工作区全屏" : "工作区全屏") : (fullscreen ? "Exit workspace fullscreen" : "Fullscreen workspace")}
+            title={zh ? (fullscreen ? "退出全屏（Esc）" : "全屏") : (fullscreen ? "Exit fullscreen (Esc)" : "Fullscreen")}
+            aria-pressed={fullscreen}
+          >{fullscreen ? <RestoreIcon /> : <MaximizeIcon />}</button>
+          <button
+            onClick={closePanel}
+            aria-label={zh ? "关闭工作区面板" : "Close workspace panel"}
+            title={zh ? "关闭工作区面板" : "Close workspace panel"}
+          ><RightPanelIcon /></button>
         </div>
       </header>
-      <nav aria-label={zh ? "工作区视图" : "Workspace views"}>
-        <button class={tab === "home" ? "active" : ""} onClick={() => update({ tab: "home" })}>
-          {zh ? "开始" : "Start"}
-        </button>
-        <button
-          class={tab === "files" ? "active" : ""}
-          onClick={() => update({ tab: "files" })}
-        >
-          {zh ? "文件" : "Files"}
-        </button>
-        {terminalsAllowed && <button
-          class={tab === "terminal" ? "active" : ""}
-          onClick={() => update({ tab: "terminal" })}
-        >
-          {zh ? "终端" : "Terminal"}
-        </button>}
-        <button
-          class={tab === "git" ? "active" : ""}
-          onClick={() => update({ tab: "git" })}
-        >
-          Git
-        </button>
-        {panels.map(({key,panel}) => <button key={key} class={tab === key ? 'active' : ''}
-          onClick={panel.openNew ?? (() => update({tab:key}))}>{panel.openNew ? '+ ' : ''}{panel.label}</button>)}
-        <span />
-        {plugin && visiblePanels.size === 1 && !showGuide && <button ref={splitButton}
-          aria-label={zh ? '向右拆分插件窗格' : 'Split plugin pane to the right'}
-          title={zh ? '向右拆分插件窗格' : 'Split plugin pane to the right'}
-          onClick={() => {
-            const source = paneOf(plugin);
-            if (!canSplitDshPane(new Set(visiblePanels.keys()),source,panel.current?.clientWidth ?? 0)) return;
-            setSplitGuide({source,destination:randomId()});
-            update({dshLeftPane:source});
-          }}>◫</button>}
-        <button
-          title={plugin ? (zh ? "刷新面板" : "Refresh panel") : (zh ? "刷新文件" : "Refresh files")}
-          disabled={Boolean(plugin) && !refreshPanel}
-          onClick={() => plugin ? refreshPanel?.() : setVersion((v) => v + 1)}
-        >
-          ↻
-        </button>
-      </nav>
       {readOnly && (
         <p role="note" class="workbench-read-only-note">
+          {title && <strong class="workbench-session-name">{title}</strong>}
           {zh
-            ? "正在浏览历史会话：可查看文件与当前 Git 差异，不能编辑、保存或打开终端。内容是磁盘此刻的状态，不是当时的快照。"
-            : "Browsing a past session: view files and current Git diffs only — no editing, saving or terminals. Content is the disk as it is now, not a snapshot from then."}
+            ? "只读 · 正在浏览历史会话：可查看文件与当前 Git 差异，不能编辑、保存或打开终端。内容是磁盘此刻的状态，不是当时的快照。"
+            : "Read-only · Browsing a past session: view files and current Git diffs only — no editing, saving or terminals. Content is the disk as it is now, not a snapshot from then."}
         </p>
       )}
-      {tab === "files" && directoryError && <p role="alert" class="workbench-error">{directoryError}</p>}
       {error && (
         <p role="alert" class="workbench-error">
           {error}
@@ -825,94 +792,52 @@ export function Workbench({
       </div>
       {!expanded || plugin ? null : tab === "home" ? (
         <div class="workbench-home">
-          <div class="workbench-home-heading">
-            <span aria-hidden="true" class="workbench-home-symbol">⌘</span>
-            <h2>{zh ? "项目工作区" : "Project workspace"}</h2>
-            <p>{readOnly
-              ? zh ? "浏览文件或检查当前代码变更" : "Browse files or review current changes"
-              : zh ? "浏览文件、运行命令或检查代码变更" : "Browse files, run commands, or review changes"}</p>
-          </div>
+          <h2>{zh ? "打开一个标签" : "Open a tab"}</h2>
           <div class="workbench-home-options">
-            <button onClick={() => update({ tab: "files" })}>
-              <span class="workbench-home-icon files" aria-hidden="true">▤</span>
+            <button onClick={() => update({ tab: "files", selected: "" })}>
+              <FolderIcon />
               <span><strong>{zh ? "文件" : "Files"}</strong><small>{readOnly
                 ? zh ? "浏览与预览项目文件" : "Browse and preview project files"
                 : zh ? "浏览、预览与编辑项目文件" : "Browse, preview, and edit project files"}</small></span>
-              <span aria-hidden="true">→</span>
             </button>
             {terminalsAllowed && <button disabled={busy} onClick={createTerminal}>
-              <span class="workbench-home-icon terminal" aria-hidden="true">›_</span>
-              <span><strong>{zh ? "新建终端" : "New terminal"}</strong><small>{zh ? "在当前项目中打开终端" : "Open a terminal in this project"}</small></span>
-              <span aria-hidden="true">＋</span>
+              <TerminalIcon />
+              <span><strong>{zh ? "新建终端" : "New terminal"}</strong><small>{zh
+                ? "在运行 AtomCode 的主机上执行；关闭标签会结束其中的进程，15 分钟未访问自动回收"
+                : "Runs on the AtomCode host. Closing its tab ends its processes; unattended for 15 minutes, it is closed"}</small></span>
             </button>}
             <button onClick={() => update({ tab: "git" })}>
-              <span class="workbench-home-icon git" aria-hidden="true">⑂</span>
-              <span><strong>Git</strong><small>{zh ? "查看工作区变更与差异" : "Inspect working tree changes and diffs"}</small></span>
-              <span aria-hidden="true">→</span>
+              <DiffIcon />
+              <span><strong>{zh ? "变更" : "Git"}</strong><small>{zh ? "查看工作区变更与差异" : "Inspect working tree changes and diffs"}</small></span>
             </button>
           </div>
+          <code class="workbench-home-path" title={cwd}>{cwd}</code>
         </div>
       ) : tab === "files" ? (
         <>
-          <div class="workbench-path">
-            <button
-              disabled={!saved.path}
-              onClick={() =>
-                update({ path: saved.path.split("/").slice(0, -1).join("/") })
-              }
-            >
-              ↑
-            </button>
-            <code>{saved.path || "/"}</code>
-          </div>
-          <div
-            class="workbench-tree"
-            aria-label={zh ? "文件列表" : "File list"}
-          >
-            {filesState === "loading" && <p role="status">{zh ? "正在加载目录…" : "Loading directory…"}</p>}
-            {(filesState === "failed" || filesState === "stale") && <p role="status">
-              {filesState === "stale"
-                ? (zh ? "刷新失败，显示上次的目录。" : "Refresh failed. Showing the last directory listing.")
-                : (zh ? "目录加载失败。" : "Directory could not be loaded.")}
-              <button onClick={() => setVersion(v => v + 1)}>{zh ? "重试" : "Retry"}</button>
-            </p>}
-            {filesState === "ready" && entries.length === 0 && <p role="status">{zh ? "空目录" : "Empty directory"}</p>}
-            {entries.map((entry) => (
-              <button
-                key={entry.name}
-                onClick={() => {
-                  const path = [saved.path, entry.name]
-                    .filter(Boolean)
-                    .join("/");
-                  if (entry.directory) update({ path });
-                  else openFile(path);
-                }}
-              >
-                <span>{entry.directory ? "▸" : "·"}</span>
-                {entry.name}
-                {entry.directory && <span class="workbench-folder">/</span>}
-              </button>
-            ))}
-          </div>
-          <div class="workbench-tabs">
-            {saved.files.map((file) => (
-              <div key={file} class={saved.selected === file ? "active" : ""}>
-                <button onClick={() => update({ selected: file })} title={file}>
-                  {file.split("/").pop()}
-                  {draftDirty(saved.drafts[file]) ? " ●" : ""}
-                </button>
-                <button
-                  aria-label={(zh ? "关闭 " : "Close ") + file}
-                  onClick={() => closeFile(file)}
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-          </div>
+          <WorkbenchFiles
+            session={session}
+            cwd={cwd}
+            hidden={fileSelected}
+            open={saved.folders}
+            active={expanded}
+            version={version}
+            zh={zh}
+            onToggle={(path) => setSaved((old) => ({
+              ...old,
+              folders: old.folders.includes(path) ? old.folders.filter((folder) => folder !== path) : [...old.folders, path],
+            }))}
+            onReveal={(path) => setSaved((old) => ({
+              ...old,
+              folders: [...new Set([...old.folders, ...path.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"))])],
+            }))}
+            onOpenFile={(path) => openFile(path)}
+            onRetry={() => setVersion((v) => v + 1)}
+          />
           {fileSelected ? (
             <>
               <div class="workbench-file-mode" role="group" aria-label={zh ? "文件视图" : "File view"}>
+                  <code title={saved.selected}>{saved.selected}</code>
                   <button
                     class={fileMode === "content" ? "active" : ""}
                     aria-pressed={fileMode === "content"}
@@ -934,15 +859,9 @@ export function Workbench({
                     title={zh ? "仓库此刻的差异，不是历史快照" : "The repository's diff now, not a historical snapshot"}
                     onClick={() => setFileMode(saved.selected, "diff")}
                   >
-                    {zh ? "当前 Git 差异" : "Current Git diff"}
+                    {zh ? "差异" : "Current Git diff"}
                   </button>
-                  <code title={saved.selected}>{saved.selected}</code>
-                  <button
-                    aria-label={zh ? (contentMaximized ? "恢复文件布局" : "最大化文件") : (contentMaximized ? "Restore file layout" : "Maximize file")}
-                    title={zh ? "最大化 / 恢复（Esc）" : "Maximize / restore (Esc)"}
-                    aria-pressed={contentMaximized}
-                    onClick={() => setContentMaximized(v => !v)}
-                  >{contentMaximized ? "⤡" : "⤢"}</button>
+                  {fileMode !== "diff" && copyable !== null && <CopyButton key={saved.selected} text={copyable} zh={zh} />}
               </div>
               {fileMode === "diff" ? (
                 <FileGitDiff key={saved.selected} session={session}
@@ -979,10 +898,11 @@ export function Workbench({
                 />
               ) : (
                 <FileContent
+                  onText={setShownText}
                   key={saved.selected}
                   session={session}
                   path={saved.selected}
-                  draftText={readOnly ? undefined : saved.drafts[saved.selected]?.text}
+                  draftText={!readOnly && draftDirty(saved.drafts[saved.selected]) ? saved.drafts[saved.selected].text : undefined}
                   position={saved.positions[saved.selected] || 0}
                   onPosition={(value) =>
                     setSaved((old) => ({
@@ -1004,39 +924,11 @@ export function Workbench({
       ) : tab === "git" ? (
         <WorkbenchGit session={session} version={version} onOpen={(path) => openFile(path, "content")}
           readOnly={readOnly}
+          commit={saved.commit} onCommit={(commit) => update({ commit })}
           requested={gitRequest?.sessionId === session ? gitRequest : undefined}
           maximized={contentMaximized} onMaximize={() => setContentMaximized(v => !v)}
           onRestore={() => setContentMaximized(false)} />
-      ) : !terminalsAllowed ? null : (
-        <>
-          <div class="workbench-terminal-actions">
-            <button disabled={busy} onClick={createTerminal}>
-              ＋ {zh ? "新建终端" : "New terminal"}
-            </button>
-            <small>
-              {zh
-                ? "在运行 AtomCode 的主机上执行"
-                : "Runs on the AtomCode host"}
-            </small>
-          </div>
-          <div class="workbench-tabs">
-            {saved.terminals.map((id, index) => (
-              <div key={id} class={saved.selected === id ? "active" : ""}>
-                <button onClick={() => update({ selected: id })}>
-                  {zh ? "终端" : "Terminal"} {index + 1}
-                </button>
-                <button
-                  aria-label={
-                    (zh ? "关闭终端 " : "Close terminal ") + (index + 1)
-                  }
-                  onClick={() => closeTerminal(id)}
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-          </div>
-          {saved.terminals.includes(saved.selected) ? (
+      ) : (
             <Suspense fallback={<div class="workbench-empty">…</div>}>
               <TerminalView
                 key={saved.selected}
@@ -1045,18 +937,21 @@ export function Workbench({
                 onRestart={async () => { if (await closeTerminal(saved.selected)) await createTerminal(); }}
               />
             </Suspense>
-          ) : (
-            <div class="workbench-empty">
-              <strong>{zh ? "项目终端" : "Project terminal"}</strong>
-              <p>
-                {zh
-                  ? "新建终端以运行命令。关闭面板不会结束进程；关闭终端页签会结束进程。15 分钟未访问将自动回收。"
-                  : "Create a terminal to run commands. Closing this panel keeps processes; closing a terminal ends it. Unattended terminals expire after 15 minutes."}
-              </p>
-            </div>
-          )}
-        </>
       )}
     </aside>
+  );
+}
+
+function CopyButton({ text, zh }: { text: string; zh: boolean }) {
+  const [result, setResult] = useState<"copied" | "failed" | null>(null);
+  useEffect(() => {
+    if (!result) return;
+    const timer = setTimeout(() => setResult(null), 1600);
+    return () => clearTimeout(timer);
+  }, [result]);
+  return (
+    <button onClick={() => void copyToClipboard(text).then((ok) => setResult(ok ? "copied" : "failed"))}>
+      {result === "copied" ? (zh ? "已复制" : "Copied") : result === "failed" ? (zh ? "复制失败" : "Copy failed") : zh ? "复制" : "Copy"}
+    </button>
   );
 }

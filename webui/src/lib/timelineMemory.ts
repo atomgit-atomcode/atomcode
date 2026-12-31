@@ -1,13 +1,19 @@
 import type { MsgPart } from './toolRows';
+import { selfStartedTurns } from './turnBoundary.ts';
 
 /** Display segments, not runtime messages. Splitting never changes the session log. */
 export interface TimelineMessage {
   role: 'user' | 'assistant' | 'system';
   parts: MsgPart[];
   ts?: number;
+  replyId?: string;
+  selfStarted?: boolean;
   pendingSteerId?: string;
+  retryDiagnostics?: string[];
   archiveKey?: string;
   archiveBytes?: number;
+  /** Which tools an archived message called: a plugin may draw one as a card. */
+  toolNames?: string[];
   images?: { data: string }[];
 }
 export const SEGMENT_PARTS = 8;
@@ -30,7 +36,7 @@ export function segmentMessages<T extends TimelineMessage>(messages: T[]): T[] {
     const safeEnd = pending < 0 ? message.parts.length - 1 : pending;
     let start = 0;
     while (start + SEGMENT_PARTS <= safeEnd) {
-      result.push({ ...message, ts: undefined, parts: message.parts.slice(start, start + SEGMENT_PARTS) });
+      result.push({ ...message, ts: undefined, retryDiagnostics: undefined, parts: message.parts.slice(start, start + SEGMENT_PARTS) });
       start += SEGMENT_PARTS;
       changed = true;
     }
@@ -42,8 +48,16 @@ export function segmentMessages<T extends TimelineMessage>(messages: T[]): T[] {
 /** Only small labels remain resident. Full search/copy reads the archived payload. */
 export function archivedMessage<T extends TimelineMessage>(message: T, archiveKey: string): T {
   const text = message.parts.filter(part => part.kind === 'text').map(part => part.text.slice(0, 240)).join('').slice(0, 240);
-  return { ...message, archiveKey, archiveBytes: timelineWeight(message), parts: text ? [{ kind: 'text', text }] : [],
+  const toolNames = [...new Set(message.parts.flatMap(part => part.kind === 'tool' ? [part.tool.name] : []))];
+  return { ...message, archiveKey, archiveBytes: timelineWeight(message), toolNames: toolNames.length ? toolNames : undefined, parts: text ? [{ kind: 'text', text }] : [],
     ...('images' in message ? { images: undefined } : {}) };
+}
+
+/** Whether anything of a message is on the page while its steps are not: what
+ * was said, a step waiting for the person, and one a plugin draws as a card. */
+export function speaks(message: TimelineMessage, isCard: (toolName: string) => boolean): boolean {
+  return message.role !== 'assistant' || Boolean(message.toolNames?.some(isCard)) || message.parts.some(part => part.kind === 'tool'
+    ? part.tool.status === 'waiting_approval' || isCard(part.tool.name) : Boolean(part.text.trim()));
 }
 
 export function timelineRange(count: number, size: number, start: number | null) {
@@ -52,10 +66,11 @@ export function timelineRange(count: number, size: number, start: number | null)
 }
 
 export function assistantTurnRange(messages: readonly TimelineMessage[], index: number) {
+  const selfStarted = selfStartedTurns(messages);
   let start = index;
-  while (start > 0 && messages[start - 1].role !== 'user') start -= 1;
+  while (start > 0 && messages[start - 1].role !== 'user' && !selfStarted.has(start)) start -= 1;
   let end = index + 1;
-  while (end < messages.length && messages[end].role !== 'user') end += 1;
+  while (end < messages.length && messages[end].role !== 'user' && !selfStarted.has(end)) end += 1;
   return { start, end };
 }
 

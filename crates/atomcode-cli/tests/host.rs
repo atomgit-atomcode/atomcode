@@ -331,7 +331,24 @@ async fn started_with_vision(
 ) -> (HostConnection, Arc<FrontEnd>) {
     // The configuration source goes to `connect`, not onto the front end: the
     // front end no longer carries it (2026-09-18, the adapter moved here).
-    let host_config = config;
+    let (start, front_end) = scripted_start(env, subagents, skill_dirs, mcp, image_preprocessor);
+    let agent = start.agent.clone();
+    let runtime = CodingRuntime::start(start)
+        .await
+        .expect("the runtime starts");
+    (
+        connect(runtime, front_end.clone(), agent, config).expect("connects once"),
+        front_end,
+    )
+}
+
+fn scripted_start(
+    env: &Env,
+    subagents: SubagentPolicy,
+    skill_dirs: Vec<std::path::PathBuf>,
+    mcp: bool,
+    image_preprocessor: Option<Arc<dyn atomcode_coding::runtime::ImagePreprocessor>>,
+) -> (CodingRuntimeStart, Arc<FrontEnd>) {
     let front_end = FrontEnd::new();
     let mut agent = CodingAgentConfig::new(
         "key",
@@ -342,12 +359,13 @@ async fn started_with_vision(
     );
     agent.interactive = true;
     let start = CodingRuntimeStart {
-        agent: agent.clone(),
+        agent,
         prepare: PrepareOptions {
             prompt_overrides: Default::default(),
             request_user_input: true,
             session: SessionMode::Fresh,
             tools: true,
+            read_only: false,
             skill_dirs: Some(skill_dirs),
             plugin_skill_dirs: Vec::new(),
             mcp,
@@ -360,8 +378,10 @@ async fn started_with_vision(
             web: false,
             review: false,
             subagents,
+            grants: None,
             rate_limit_source: None,
             front_end: Some(front_end.clone()),
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             identity: Default::default(),
@@ -370,13 +390,7 @@ async fn started_with_vision(
         plugin_hooks: Arc::new(StaticPluginHookSource::default()),
         image_preprocessor,
     };
-    let runtime = CodingRuntime::start(start)
-        .await
-        .expect("the runtime starts");
-    (
-        connect(runtime, front_end.clone(), agent, host_config).expect("connects once"),
-        front_end,
-    )
+    (start, front_end)
 }
 
 fn message(text: &str) -> AgentCommand {
@@ -524,7 +538,7 @@ async fn a_front_end_talks_to_a_member_stops_it_and_reads_it_after() {
         })
         .unwrap();
     until(&mut connection, |e| {
-        matches!(e, AgentEvent::Invoked { id, output, .. } if id == "stop" && output == "stopped: scout")
+        matches!(e, AgentEvent::Invoked { id, output, .. } if id == "stop" && output == "Stopped `scout`")
     })
     .await;
     quiet(&mut connection).await;
@@ -606,6 +620,7 @@ async fn a_finished_turn_offers_what_might_be_said_next() {
             request_user_input: true,
             session: SessionMode::Fresh,
             tools: true,
+            read_only: false,
             skill_dirs: Some(Vec::new()),
             plugin_skill_dirs: Vec::new(),
             mcp: false,
@@ -618,8 +633,10 @@ async fn a_finished_turn_offers_what_might_be_said_next() {
             web: false,
             review: false,
             subagents: SubagentPolicy::Disabled,
+            grants: None,
             rate_limit_source: None,
             front_end: Some(front_end.clone()),
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             identity: Default::default(),
@@ -922,6 +939,108 @@ async fn an_empty_project_listing_explains_other_history_and_local_scan_issues()
             local_issue.then(|| bad_index.display().to_string())
         );
     }
+}
+
+#[tokio::test]
+async fn terminal_and_web_can_claim_a_recovered_draft_only_once() {
+    use atomcode_coding::{CodingRuntimeEvent, QueuedAction};
+    use atomcode_daemon::live_hub::{LiveViewEvent, LiveViewHub};
+
+    let env = env();
+    let mut first = connected(&env).await;
+    let session = first.session.clone();
+    first.commands.send(message("first")).unwrap();
+    through_turn(&mut first).await;
+    first
+        .control
+        .call(HostCommand::NewSession {
+            session: session.clone(),
+        })
+        .await
+        .unwrap();
+    // Simulate a checkpoint left by a previous process. The crash tests in
+    // runtime_criteria cover how it gets written.
+    let manager = atomcode_capabilities::session::SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    {
+        let lease = manager.acquire_lease(&session).unwrap();
+        manager
+            .write_queued_inputs(
+                &lease,
+                &serde_json::json!({
+                    "version": 1, "session_id": session,
+                    "items": [{"receipt": "web-1", "input": {"text": "send once", "images": []}}]
+                }),
+            )
+            .unwrap();
+    }
+    let (mut start, front) =
+        scripted_start(&env, SubagentPolicy::Disabled, Vec::new(), false, None);
+    start.prepare.session = SessionMode::Resume(session.clone());
+    let config = start.agent.clone();
+    let rt = CodingRuntime::start(start).await.unwrap();
+    let hub = LiveViewHub::new();
+    hub.bind_live_view(
+        rt.handle.live_view().unwrap(),
+        "mock".into(),
+        "mock".into(),
+        Arc::new(rt.handle.clone()),
+    )
+    .unwrap();
+    let (mut terminal, _) = atomcode::background::connect(
+        rt,
+        front,
+        config,
+        None,
+        Arc::new(|_| Box::pin(async { Err("unexpected spawn".into()) })),
+    )
+    .unwrap();
+    terminal.commands.send(subscribe(&session)).unwrap();
+    // A terminal can attach after the two event pumps have finished seeding.
+    let mut watching = terminal.control.subscribe();
+    let HostEvent::QueueChanged {
+        items, session: id, ..
+    } = watching
+        .try_recv()
+        .expect("an immediate seed for late subscribers")
+    else {
+        panic!("expected a queue snapshot");
+    };
+    assert_eq!(id, session);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].recovered);
+    let receipt = items[0].receipt.clone();
+    let browser = hub.join().unwrap();
+    assert!(browser.replay.iter().any(|o| matches!(&o.event,
+        LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { items, .. })
+            if items.len() == 1 && items[0].recovered && items[0].receipt == receipt
+    )));
+    let (tui, web) = tokio::join!(
+        terminal.control.call(HostCommand::QueueDraft {
+            session,
+            receipt: receipt.clone(),
+            discard: false
+        }),
+        hub.queued_action(receipt, QueuedAction::Steer)
+    );
+    match (tui, web.unwrap()) {
+        (Ok(HostReply::Done), false) | (Err(HostError::Cancelled), true) => {}
+        other => panic!("expected exactly one successful send: {other:?}"),
+    }
+    through_turn(&mut terminal).await;
+    let requests = env.script.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(
+                |(_, messages)| user_texts_in(messages).last().map(String::as_str)
+                    == Some("send once")
+            )
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1676,6 +1795,20 @@ fn runtime_errors_are_host_errors_by_the_table() {
                 message: "no git".into(),
             },
         ),
+        (
+            RuntimeError::RewindConfirmationExpired,
+            HostError::RewindConfirmationExpired,
+        ),
+        (
+            RuntimeError::RewindTakesOtherEdits {
+                files: vec!["a.rs".into()],
+                seen: "4f2a".into(),
+            },
+            HostError::RewindTakesOtherEdits {
+                files: vec!["a.rs".into()],
+                seen: "4f2a".into(),
+            },
+        ),
     ];
     for (runtime, host) in cases {
         assert_eq!(
@@ -1737,6 +1870,17 @@ async fn an_undo_through_host_control_hands_the_prompt_back_and_the_model_no_lon
     ]
     .concat();
     let before_second = last_seen(&seen, &session);
+    // A numbered undo may already have picked a point when new input arrives.
+    let Ok(HostReply::RewindPoints { points, .. }) = connection
+        .control
+        .call(HostCommand::RewindPoints {
+            session: session.clone(),
+        })
+        .await
+    else {
+        panic!("no rewind points");
+    };
+    let selected = points[0].turn;
     connection.commands.send(message("second thing")).unwrap();
     let seen = [
         through_turn(&mut connection).await,
@@ -1745,17 +1889,19 @@ async fn an_undo_through_host_control_hands_the_prompt_back_and_the_model_no_lon
     .concat();
     let latest = last_seen(&seen, &session);
 
-    assert!(matches!(
-        connection
-            .control
-            .call(HostCommand::Undo {
-                session: session.clone(),
-                turn: None,
-                based_on: before_second,
-            })
-            .await,
-        Err(HostError::Stale { .. })
-    ));
+    for turn in [None, Some(selected)] {
+        assert!(matches!(
+            connection
+                .control
+                .call(HostCommand::Undo {
+                    session: session.clone(),
+                    turn,
+                    based_on: before_second,
+                })
+                .await,
+            Err(HostError::Stale { .. })
+        ));
+    }
     assert_eq!(
         connection
             .control
@@ -2196,6 +2342,7 @@ async fn a_rewind_through_host_control_goes_back_to_a_listed_turn() {
                 turn: 999,
                 scope: atomcode_kernel::session::RewindScope::Conversation,
                 based_on,
+                agreed: None,
             })
             .await,
         Err(HostError::RewindPointNotFound { turn: 999 })
@@ -2207,6 +2354,7 @@ async fn a_rewind_through_host_control_goes_back_to_a_listed_turn() {
             turn: two,
             scope: atomcode_kernel::session::RewindScope::Conversation,
             based_on,
+            agreed: None,
         })
         .await;
     assert!(
@@ -2235,6 +2383,154 @@ fn env_with_code_rewind() -> Env {
         .unwrap();
     assert!(status.success(), "the project is a git repository");
     env
+}
+
+async fn workspace_with_intervening_edit() -> (Env, HostConnection, u64) {
+    let env = env_with_code_rewind();
+    let notes = env.project.path().join("notes.txt");
+    let mut connection = connected(&env).await;
+    let session = connection.session.clone();
+    connection.commands.send(subscribe(&session)).unwrap();
+    let mut seen = Vec::new();
+    for text in ["one", "two"] {
+        connection.commands.send(message(text)).unwrap();
+        seen.extend(through_turn(&mut connection).await);
+        seen.extend(quiet(&mut connection).await);
+        if text == "one" {
+            std::fs::write(&notes, "mine\n").unwrap();
+        }
+    }
+    (env, connection, last_seen(&seen, &session))
+}
+
+/// A file the person changed between two turns: the host names it instead of taking it
+/// back, and goes back once the same command says the person agreed.
+#[tokio::test]
+async fn a_workspace_rewind_asks_about_edits_made_between_turns() {
+    use atomcode_kernel::session::RewindScope;
+    let (env, connection, based_on) = workspace_with_intervening_edit().await;
+    let notes = env.project.path().join("notes.txt");
+    let session = connection.session.clone();
+    let rewind = |agreed: Option<String>| HostCommand::Rewind {
+        session: session.clone(),
+        turn: 1,
+        scope: RewindScope::Both,
+        based_on,
+        agreed,
+    };
+    let refused = connection.control.call(rewind(None)).await;
+    let Err(HostError::RewindTakesOtherEdits { files, seen }) = refused else {
+        panic!("the edit between the turns is asked about: {refused:?}");
+    };
+    assert_eq!(files, ["notes.txt"]);
+    assert_eq!(
+        connection
+            .control
+            .call(rewind(Some("another list".into())))
+            .await,
+        Err(HostError::RewindTakesOtherEdits {
+            files,
+            seen: seen.clone(),
+        }),
+        "agreeing to something else is not agreeing to this"
+    );
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine\n");
+    let rewound = connection.control.call(rewind(Some(seen))).await;
+    assert!(
+        matches!(&rewound, Ok(HostReply::Undone { prompt: Some(p), restored_files }) if p == "one" && restored_files == &["notes.txt"]),
+        "{rewound:?}"
+    );
+    assert!(!notes.exists());
+}
+
+/// The same trees and paths are not enough to identify the pending operation.
+/// These connections have distinct live sessions and separate project directories.
+#[tokio::test]
+async fn a_rewind_confirmation_belongs_to_one_session_scope_and_conversation_revision() {
+    use atomcode_kernel::session::RewindScope;
+    let (env, mut connection, based_on) = workspace_with_intervening_edit().await;
+    let session = connection.session.clone();
+    let request = |c: &HostConnection, based_on, scope, agreed| HostCommand::Rewind {
+        session: c.session.clone(),
+        turn: 1,
+        scope,
+        based_on,
+        agreed,
+    };
+    let asked = |reply| {
+        let Err(HostError::RewindTakesOtherEdits { files, seen }) = reply else {
+            panic!("expected a fresh question, got {reply:?}");
+        };
+        assert_eq!(files, ["notes.txt"]);
+        seen
+    };
+    let seen = asked(
+        connection
+            .control
+            .call(request(&connection, based_on, RewindScope::Code, None))
+            .await,
+    );
+    let both = asked(
+        connection
+            .control
+            .call(request(
+                &connection,
+                based_on,
+                RewindScope::Both,
+                Some(seen.clone()),
+            ))
+            .await,
+    );
+    assert_ne!(both, seen);
+    assert_eq!(
+        connection
+            .control
+            .call(request(
+                &connection,
+                based_on,
+                RewindScope::Conversation,
+                Some(seen.clone())
+            ))
+            .await,
+        Err(HostError::RewindConfirmationExpired)
+    );
+
+    // Only conversation facts changed. The caller has already refreshed based_on.
+    connection.commands.send(message("chat only")).unwrap();
+    let mut events = through_turn(&mut connection).await;
+    events.extend(quiet(&mut connection).await);
+    let now = last_seen(&events, &session);
+    assert!(now > based_on);
+    let again = asked(
+        connection
+            .control
+            .call(request(
+                &connection,
+                now,
+                RewindScope::Both,
+                Some(both.clone()),
+            ))
+            .await,
+    );
+    assert_ne!(both, again);
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+
+    let (other, second, seq) = workspace_with_intervening_edit().await;
+    assert_ne!(second.session, session);
+    let other_seen = asked(
+        second
+            .control
+            .call(request(&second, seq, RewindScope::Code, Some(seen.clone())))
+            .await,
+    );
+    assert_ne!(seen, other_seen);
+    assert_eq!(
+        std::fs::read_to_string(other.project.path().join("notes.txt")).unwrap(),
+        "mine\n"
+    );
 }
 
 /// The workspace checkpoint a turn started from is a fact in the session's log,
@@ -2295,6 +2591,7 @@ async fn a_turn_logs_the_checkpoint_it_started_from_and_so_does_a_workspace_rewi
             turn: one,
             scope: RewindScope::Both,
             based_on,
+            agreed: None,
         })
         .await;
     assert!(
@@ -2412,7 +2709,7 @@ async fn the_runtimes_own_capabilities_are_commands_in_the_catalog() {
     assert!(
         seen.iter().any(|e| matches!(
             e,
-            AgentEvent::Invoked { id, output, .. } if id == "p" && output.contains("策略")
+            AgentEvent::Invoked { id, output, .. } if id == "p" && output.contains("No policy decision")
         )),
         "the row says nothing is waiting: {seen:#?}"
     );
@@ -3081,6 +3378,7 @@ async fn the_mode_a_session_is_in_can_be_read_back_from_the_runtime() {
             })
             .await,
         Ok(HostReply::Mode {
+            temporary_project_access: false,
             mode: Some(atomcode_host_api::Mode::Ask),
         })
     );
@@ -3103,6 +3401,7 @@ async fn the_mode_a_session_is_in_can_be_read_back_from_the_runtime() {
             })
             .await,
         Ok(HostReply::Mode {
+            temporary_project_access: false,
             mode: Some(atomcode_host_api::Mode::Auto),
         })
     );
@@ -3675,12 +3974,143 @@ fn provider_readiness_explains_recovery_without_automatically_signing_in() {
 /// thrown away with a `.len()` on this side.
 #[tokio::test]
 async fn a_listed_turn_says_which_files_it_changed() {
+    use atomcode_capabilities::project_trust::directory::Decision;
+    check_listed_write(Decision::Trusted).await;
+    check_listed_write(Decision::Restricted).await;
+}
+
+#[tokio::test]
+async fn explicit_auto_only_lifts_directory_review_for_this_session_until_exit() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    use atomcode_host_api::Mode;
     let env = env_with_code_rewind();
+    let project = env.project.path().canonicalize().unwrap();
+    let dirs = atomcode_capabilities::ProductDirs::new(
+        atomcode_config::config::Config::config_dir(),
+        atomcode_config::distribution::PROJECT_DIR_NAME,
+    );
+    directory::set(&dirs, &project, &project, Decision::Restricted).unwrap();
+    let saved = directory::list(&dirs).unwrap();
     let mut connection = connected(&env).await;
     let session = connection.session.clone();
     connection.commands.send(subscribe(&session)).unwrap();
-    // Writes go through without a question, so the turn this judges is about
-    // the listing rather than about approval.
+    let control = connection.control.clone();
+    let enable = HostCommand::EnableAutoForProject {
+        session: session.clone(),
+    };
+    let read = HostCommand::Mode {
+        session: session.clone(),
+    };
+    // An inherited Auto and an explicit selection can have the same mode flag.
+    control
+        .call(HostCommand::SetMode {
+            session: session.clone(),
+            mode: Mode::Auto,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        control.call(read.clone()).await,
+        Ok(HostReply::Mode {
+            temporary_project_access: false,
+            ..
+        })
+    ));
+    control.call(enable.clone()).await.unwrap();
+    assert_eq!(
+        control.call(read.clone()).await,
+        Ok(HostReply::Mode {
+            mode: Some(Mode::Auto),
+            temporary_project_access: true
+        })
+    );
+    assert_eq!(directory::list(&dirs).unwrap(), saved);
+    let written = project.join("auto.txt");
+    connection
+        .commands
+        .send(message(&format!("write {}", written.display())))
+        .unwrap();
+    let request_or_end = |event: &AgentEvent| {
+        matches!(
+            event,
+            AgentEvent::Request { .. } | AgentEvent::TurnComplete { .. }
+        )
+    };
+    assert!(matches!(
+        until(&mut connection, request_or_end).await.last(),
+        Some(AgentEvent::TurnComplete { .. })
+    ));
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "written\n");
+    control
+        .call(HostCommand::SetMode {
+            session: session.clone(),
+            mode: Mode::Ask,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        control.call(read).await,
+        Ok(HostReply::Mode {
+            mode: Some(Mode::Ask),
+            temporary_project_access: false
+        })
+    );
+    let guarded = project.join("guarded.txt");
+    connection
+        .commands
+        .send(message(&format!("write {}", guarded.display())))
+        .unwrap();
+    let Some(AgentEvent::Request { id, payload, .. }) =
+        until(&mut connection, request_or_end).await.pop()
+    else {
+        panic!("approval not restored")
+    };
+    assert_eq!(payload["requires_explicit_approval"], true);
+    assert!(!guarded.exists());
+    connection
+        .commands
+        .send(AgentCommand::Respond {
+            id,
+            value: serde_json::json!({"decision":"deny"}),
+        })
+        .unwrap();
+    through_turn(&mut connection).await;
+    control.call(enable).await.unwrap();
+    let HostReply::SessionChanged { session: other } = control
+        .call(HostCommand::NewSession { session })
+        .await
+        .unwrap()
+    else {
+        panic!("session did not change")
+    };
+    assert!(matches!(
+        control.call(HostCommand::Mode { session: other }).await,
+        Ok(HostReply::Mode {
+            temporary_project_access: false,
+            mode: Some(Mode::Ask)
+        })
+    ));
+    assert_eq!(directory::list(&dirs).unwrap(), saved);
+}
+
+async fn check_listed_write(trust: atomcode_capabilities::project_trust::directory::Decision) {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    let env = env_with_code_rewind();
+    let project = env.project.path().canonicalize().unwrap();
+    directory::set(
+        &atomcode_capabilities::ProductDirs::new(
+            atomcode_config::config::Config::config_dir(),
+            atomcode_config::distribution::PROJECT_DIR_NAME,
+        ),
+        &project,
+        &project,
+        trust,
+    )
+    .unwrap();
+    let mut connection = connected(&env).await;
+    let session = connection.session.clone();
+    connection.commands.send(subscribe(&session)).unwrap();
+    // Auto writes directly in a trusted project and asks once in a restricted one.
     assert_eq!(
         connection
             .control
@@ -3696,11 +4126,54 @@ async fn a_listed_turn_says_which_files_it_changed() {
         .commands
         .send(message(&format!("write {}", written.display())))
         .unwrap();
-    through_turn(&mut connection).await;
+    let request_or_end = |event: &AgentEvent| {
+        matches!(
+            event,
+            AgentEvent::Request { .. } | AgentEvent::TurnComplete { .. }
+        )
+    };
+    if trust == Decision::Restricted {
+        let Some(AgentEvent::Request { id, kind, payload }) =
+            until(&mut connection, request_or_end).await.pop()
+        else {
+            panic!("the write finished without asking for approval");
+        };
+        let args = payload["args"]
+            .as_str()
+            .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok());
+        let expected_write = kind == "approval"
+            && payload["requires_explicit_approval"] == true
+            && payload["tool"] == "write_file"
+            && args == Some(serde_json::json!({"file_path": written, "content": "written\n"}));
+        assert!(
+            !written.try_exists().unwrap(),
+            "file written before approval"
+        );
+        let decision = if expected_write { "allow" } else { "deny" };
+        connection
+            .commands
+            .send(AgentCommand::Respond {
+                id,
+                value: serde_json::json!({"decision": decision}),
+            })
+            .unwrap();
+        assert!(expected_write, "unexpected request: {kind} {payload}");
+    }
+    let Some(AgentEvent::TurnComplete {
+        turn: Some(write_turn),
+        ..
+    }) = until(&mut connection, request_or_end).await.pop()
+    else {
+        panic!("unexpected approval request or missing write turn");
+    };
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "written\n");
     // A second turn, so the first one's checkpoint has a later tree to be
     // compared against.
     connection.commands.send(message("two")).unwrap();
-    through_turn(&mut connection).await;
+    assert!(matches!(
+        until(&mut connection, request_or_end).await.last(),
+        Some(AgentEvent::TurnComplete { .. })
+    ));
     quiet(&mut connection).await;
 
     let Ok(HostReply::RewindPoints { points, .. }) = connection
@@ -3712,14 +4185,10 @@ async fn a_listed_turn_says_which_files_it_changed() {
     else {
         panic!("rewind points");
     };
-    let changed: Vec<&str> = points
-        .iter()
-        .flat_map(|point| point.changes.iter())
-        .map(|file| file.path.as_str())
-        .collect();
     assert!(
-        changed.iter().any(|path| path.ends_with("a.txt")),
-        "the turn that wrote a file says which one: {points:#?}"
+        points.iter().any(|point| point.turn == write_turn
+            && point.changes.iter().any(|file| file.path == "a.txt")),
+        "a.txt must be listed on the write turn: {points:#?}"
     );
 }
 
@@ -4211,6 +4680,7 @@ async fn started_without_a_provider_on(
             request_user_input: true,
             session: SessionMode::Fresh,
             tools: true,
+            read_only: false,
             skill_dirs: Some(Vec::new()),
             plugin_skill_dirs: Vec::new(),
             mcp: false,
@@ -4223,8 +4693,10 @@ async fn started_without_a_provider_on(
             web: false,
             review: false,
             subagents: SubagentPolicy::Disabled,
+            grants: None,
             rate_limit_source: None,
             front_end: Some(front_end.clone()),
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             identity: Default::default(),

@@ -42,6 +42,7 @@
 
 use crate::caps::{Caps, Colors};
 use crate::frame::{Color, Style};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 
 /// A colour as the terminal renders it.
 pub type Rgb = (u8, u8, u8);
@@ -393,7 +394,10 @@ fn named_theme(named: Option<&str>) -> Result<Option<Theme>, String> {
         None | Some("auto") => Ok(None),
         Some("dark") => Ok(Some(Theme::Dark)),
         Some("light") => Ok(Some(Theme::Light)),
-        Some(other) => Err(format!("theme `{other}` is not auto, dark or light")),
+        Some(other) => Err(pt(PMsg::TuiThemeNotAutoDarkLight {
+            value: &other.to_string(),
+        })
+        .into_owned()),
     }
 }
 
@@ -1480,6 +1484,31 @@ mod tests {
                 contrast(pointed, bg) > contrast(panel, bg),
                 "and the step has to be *away* from the ground: {pointed:?} over {bg:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_grey_line_on_a_panel_still_shows() {
+        // The prompt preview is boxed in `Muted`, which is balanced against the
+        // screen and not the panel, so it loses some contrast there. 3:1 is what
+        // `floor` asks of a line.
+        for colors in [Colors::Ansi16, Colors::Ansi256, Colors::True] {
+            for bg in [
+                (0, 0, 0),
+                (0x1e, 0x1e, 0x1e),
+                (255, 255, 255),
+                (0xfd, 0xf6, 0xe3),
+            ] {
+                let caps = Caps {
+                    colors,
+                    ..caps_on(bg)
+                };
+                let line = seen(Role::Muted, caps).unwrap();
+                let panel = seen(Role::PanelBg, caps).unwrap();
+                let ratio = contrast(line, panel);
+                println!("{colors:?} {bg:?} {line:?} on {panel:?} {ratio:.2}");
+                assert!(ratio >= 3.0, "{colors:?} over {bg:?} is {ratio:.2}");
+            }
         }
     }
 

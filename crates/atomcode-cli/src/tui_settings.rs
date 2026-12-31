@@ -17,6 +17,7 @@
 //!   the configuration again and rebuilds only what changed
 //!   (`atomcode-coding/src/front_end.rs`).
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -178,7 +179,7 @@ const SEARCH_PROVIDER: &str = "web_search.provider";
 fn write_search_provider(path: &std::path::Path, provider: Option<&str>) -> Result<(), String> {
     if let Some(provider) = provider {
         if !atomcode_config::config::WebSearchConfig::PROVIDERS.contains(&provider) {
-            return Err("Unknown web search provider".into());
+            return Err(pt(PMsg::CliUnknownWebSearchProvider).into());
         }
     }
     atomcode_config::ConfigStore::new(path.to_owned())
@@ -984,7 +985,7 @@ reasoning_effort_levels=["low","high"]
         let err = port
             .set("coding.max_rounds", "not-a-number")
             .expect_err("a non-number is refused");
-        assert!(err.contains("integer") || err.contains("between"), "{err}");
+        assert!(err.contains("整数"), "{err}");
     }
 
     #[test]

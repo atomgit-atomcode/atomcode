@@ -15,6 +15,7 @@
 //! elicitation wire format is currently identical to v1 (pinned by
 //! `v1_elicitation_wire_deserializes_into_v2_shape`).
 
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::event::AgentCommand;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -38,9 +39,7 @@ use agent_client_protocol::schema::v2::{
     StopReason, TextContent, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
     UpdateSessionNotification, UsageUpdate, UserMessage,
 };
-use agent_client_protocol::{
-    Agent, Client, ConnectTo, ConnectionTo, Dispatch, Handled, RequestCancellation,
-};
+use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, RequestCancellation};
 use atomcode_capabilities::mcp::config::McpConfigSource;
 use atomcode_capabilities::mcp::{McpServerConfig, McpTransportConfig};
 use atomcode_capabilities::session::SessionManager;
@@ -619,7 +618,11 @@ impl TurnWire for V2Wire {
                     &v1_sid,
                 )
                 .await;
-                Ok(reply)
+                if let Some(plan) = reply.as_ref().and_then(|reply| reply.plan.as_ref()) {
+                    let native = crate::acp::sessions::native_id_from_wire(&v1_sid);
+                    self.notify(self.plan_update(plan, native.unwrap_or_default()))?;
+                }
+                Ok(reply.map(|reply| reply.text))
             }
         };
         let Ok(Some(reply)) = reply else {
@@ -782,7 +785,7 @@ impl TurnWire for V2Wire {
 
     fn kernel_dead(&mut self, msg_id: &str) -> Result<(), agent_client_protocol::Error> {
         let _ = self.notify(SessionUpdate::AgentMessageChunk(ContentChunk::new(
-            ContentBlock::Text(TextContent::new("acp: kernel agent is no longer running")),
+            ContentBlock::Text(TextContent::new(t(Msg::AcpAgentStopped))),
             MessageId::new(msg_id.to_string()),
         )));
         self.notify(SessionUpdate::StateUpdate(StateUpdate::Idle(
@@ -841,7 +844,13 @@ impl V2Wire {
                 self.notify(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
                     v1_to_v2_config_options(&catalog),
                 )))?;
-                Ok(Some(format!("/{cmd}: {value} applied")))
+                Ok(Some(
+                    t(Msg::AcpApplied {
+                        command: cmd,
+                        value,
+                    })
+                    .into_owned(),
+                ))
             }
             Err(error) => Ok(Some(format!("/{cmd}: {error}"))),
         }
@@ -897,7 +906,7 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                     if advertises_auth {
                         response = response.auth_methods(vec![AuthMethod::Agent(
                             AuthMethodAgent::new(authentication::METHOD, authentication::NAME)
-                                .description(authentication::DESCRIPTION),
+                                .description(authentication::description()),
                         )]);
                     }
                     responder.respond(response)
@@ -1099,7 +1108,8 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                         .sessions
                         .into_iter()
                         .map(|s| {
-                            let mut info = SessionInfo::new(s.session_id.0.as_ref(), s.cwd);
+                            let mut info =
+                                SessionInfo::new(s.session_id.0.as_ref(), s.cwd).title(s.title);
                             if !s.additional_directories.is_empty() {
                                 info = info.additional_directories(s.additional_directories);
                             }
@@ -1274,21 +1284,6 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                 }
             },
             agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_dispatch(
-            async move |message: Dispatch, _cx: ConnectionTo<Client>| match message {
-                Dispatch::Request(_, responder) => {
-                    responder.respond_with_error(agent_client_protocol::util::internal_error(
-                        "unhandled request",
-                    ))?;
-                    Ok(Handled::Yes)
-                }
-                _ => Ok(Handled::No {
-                    message,
-                    retry: false,
-                }),
-            },
-            agent_client_protocol::on_receive_dispatch!(),
         )
 }
 
@@ -1927,7 +1922,7 @@ mod tests {
         let first = serde_json::to_value(&updates[3]).unwrap();
         assert_eq!(first["sessionUpdate"], "tool_call_update");
         assert_eq!(first["toolCallId"], "call-1");
-        assert_eq!(first["title"], "Run ls");
+        assert_eq!(first["title"], "运行 ls");
         assert_eq!(first["status"], "in_progress");
         assert_eq!(first["rawInput"]["cmd"], "ls");
         let second = serde_json::to_value(&updates[4]).unwrap();

@@ -11,7 +11,7 @@ use super::{
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
-use super::MAX_OUTPUT_BYTES;
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 pub(super) struct ReadOnlyCliBackend(pub(super) ExternalSubagentProfile);
 

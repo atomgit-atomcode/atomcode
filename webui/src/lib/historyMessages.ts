@@ -1,4 +1,5 @@
 import type { ImageData, SessionMessage } from '../api';
+import { selfStartedTurns } from './turnBoundary.ts';
 
 const INTERNAL_USER_PREFIXES = [
   '<system-reminder>',
@@ -44,16 +45,18 @@ export function shouldShowAssistantTimestamp(
   return isLastInTurn && !streaming && text.length > 0 && !isError;
 }
 
-/** Return one flag per timeline message. System notices are transparent and only
- * a real user message closes the preceding assistant turn. */
-export function assistantTurnEndFlags(roles: readonly string[]): boolean[] {
-  const result = roles.map(() => false);
+/** Return one flag per timeline message. System notices are transparent; a real
+ * user message, or a turn that started by itself, closes the preceding one. */
+export function assistantTurnEndFlags(messages: Parameters<typeof selfStartedTurns>[0]): boolean[] {
+  const result = messages.map(() => false);
+  const selfStarted = selfStartedTurns(messages);
   let lastAssistant = -1;
 
-  for (let index = 0; index < roles.length; index += 1) {
-    if (roles[index] === 'assistant') {
+  for (let index = 0; index < messages.length; index += 1) {
+    if (messages[index].role === 'assistant') {
+      if (selfStarted.has(index)) result[lastAssistant] = true;
       lastAssistant = index;
-    } else if (roles[index] === 'user' && lastAssistant >= 0) {
+    } else if (messages[index].role === 'user' && lastAssistant >= 0) {
       result[lastAssistant] = true;
       lastAssistant = -1;
     }

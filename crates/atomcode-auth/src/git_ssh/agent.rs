@@ -1,5 +1,6 @@
 //! Do not send decrypted identities to an arbitrary environment-selected agent.
 use anyhow::{bail, Result};
+use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 
 /// Something answers on the agent's socket and the system does not say what
@@ -12,7 +13,7 @@ pub struct AgentUnidentified;
 
 impl std::fmt::Display for AgentUnidentified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Cannot confirm that the SSH agent is the system's OpenSSH agent, so no key was loaded and no passphrase saved. Load the key with ssh-add instead")
+        f.write_str(&t(Msg::AuthConfirmSshAgentSystemSOpenssh))
     }
 }
 
@@ -26,9 +27,9 @@ pub(super) fn verify(socket: Option<&std::path::Path>) -> Result<()> {
     let inherited = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
     let path = socket
         .or(inherited.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("No SSH agent socket is configured"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSshAgentSocketConfigured)))?;
     let stream =
-        UnixStream::connect(path).map_err(|_| anyhow::anyhow!("Cannot connect to SSH agent"))?;
+        UnixStream::connect(path).map_err(|_| anyhow::anyhow!(t(Msg::AuthConnectSshAgent)))?;
     #[cfg(target_os = "linux")]
     let pid = {
         let mut peer: libc::ucred = unsafe { mem::zeroed() };
@@ -44,7 +45,7 @@ pub(super) fn verify(socket: Option<&std::path::Path>) -> Result<()> {
         } == -1
             || peer.uid != unsafe { libc::geteuid() }
         {
-            bail!("Cannot verify SSH agent ownership");
+            bail!(t(Msg::AuthVerifySshAgentOwnership));
         }
         peer.pid
     };
@@ -62,26 +63,26 @@ pub(super) fn verify(socket: Option<&std::path::Path>) -> Result<()> {
             )
         } == -1
         {
-            bail!("Cannot identify SSH agent process");
+            bail!(t(Msg::AuthIdentifySshAgentProcess));
         }
         let mut uid = 0;
         let mut gid = 0;
         if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == -1
             || (pid != 1 && uid != unsafe { libc::geteuid() })
         {
-            bail!("SSH agent belongs to a different OS user");
+            bail!(t(Msg::AuthSshAgentBelongsDifferentOsUser));
         }
         pid
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (stream, io::Error::last_os_error(), mem::size_of::<usize>());
-        bail!("Agent identity verification is unavailable on this platform");
+        bail!(t(Msg::AuthAgentIdentityVerificationUnavailablePlatform));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if pid <= 0 {
-            bail!("Cannot identify SSH agent process");
+            bail!(t(Msg::AuthIdentifySshAgentProcess));
         }
         // macOS's system agent inherits its listening socket from launchd;
         // LOCAL_PEERPID reports launchd (pid 1), not the later acceptor.
@@ -110,12 +111,12 @@ pub(super) fn verify(socket: Option<&std::path::Path>) -> Result<()> {
             .filter_map(|p| std::fs::canonicalize(p).ok())
             .any(|p| p == actual)
         {
-            bail!("Saved credentials can only load into a system OpenSSH agent; custom agents require external setup");
+            bail!(t(Msg::AuthSavedCredentialsLoadSystemOpensshAgent));
         }
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&actual)?;
         if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-            bail!("SSH agent executable is not system-owned and protected");
+            bail!(t(Msg::AuthSshAgentExecutableSystemOwnedProtected));
         }
         Ok(())
     }
@@ -188,12 +189,12 @@ fn verify_launchd_agent(socket: &std::path::Path) -> Result<()> {
         .join()
         .ok()
         .and_then(|r| r.ok())
-        .ok_or_else(|| anyhow::anyhow!("Cannot inspect system SSH agent job"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthInspectSystemSshAgentJob)))?;
     if !success
         || bytes.len() > 65536
         || !std::str::from_utf8(&bytes).is_ok_and(|text| launchd_description_matches(text, socket))
     {
-        bail!("Agent socket does not match the protected macOS OpenSSH launchd job");
+        bail!(t(Msg::AuthAgentSocketMatchProtectedMacosOpenssh));
     }
     Ok(())
 }
@@ -209,7 +210,7 @@ pub(super) fn system_directory() -> Result<PathBuf> {
         )
     } as usize;
     if n == 0 || n >= path.len() {
-        bail!("Cannot locate Windows system directory");
+        bail!(t(Msg::AuthLocateWindowsSystemDirectory));
     }
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&path[..n])))
 }
@@ -251,23 +252,23 @@ pub(super) fn verify(_: Option<&std::path::Path>) -> Result<()> {
         )
     };
     if raw == INVALID_HANDLE_VALUE {
-        bail!("Windows OpenSSH agent service is unavailable");
+        bail!(t(Msg::AuthWindowsOpensshAgentServiceUnavailable));
     }
     let pipe = Handle(raw);
     let mut pid = 0;
     if unsafe { GetNamedPipeServerProcessId(pipe.0, &mut pid) } == 0 {
-        bail!("Cannot identify Windows SSH agent");
+        bail!(t(Msg::AuthIdentifyWindowsSshAgent));
     }
     verify_windows_service_pid(pid)?;
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if raw.is_null() {
-        bail!("Cannot inspect Windows SSH agent");
+        bail!(t(Msg::AuthInspectWindowsSshAgent));
     }
     let process = Handle(raw);
     let mut path = [0u16; 32768];
     let mut size = path.len() as u32;
     if unsafe { QueryFullProcessImageNameW(process.0, 0, path.as_mut_ptr(), &mut size) } == 0 {
-        bail!("Cannot identify Windows SSH agent executable");
+        bail!(t(Msg::AuthIdentifyWindowsSshAgentExecutable));
     }
     let actual = std::fs::canonicalize(PathBuf::from(std::ffi::OsString::from_wide(
         &path[..size as usize],
@@ -278,7 +279,7 @@ pub(super) fn verify(_: Option<&std::path::Path>) -> Result<()> {
         .to_string_lossy()
         .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
     {
-        bail!("Saved credentials require the system Windows OpenSSH agent service");
+        bail!(t(Msg::AuthSavedCredentialsRequireSystemWindowsOpenssh));
     }
     Ok(())
 }
@@ -300,13 +301,13 @@ fn verify_windows_service_pid(pid: u32) -> Result<()> {
     }
     let raw = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
     if raw.is_null() {
-        bail!("Cannot inspect the Windows OpenSSH service");
+        bail!(t(Msg::AuthInspectWindowsOpensshService));
     }
     let manager = Service(raw);
     let name: Vec<u16> = "ssh-agent".encode_utf16().chain(Some(0)).collect();
     let raw = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS) };
     if raw.is_null() {
-        bail!("Windows OpenSSH agent service is not configured");
+        bail!(t(Msg::AuthWindowsOpensshAgentServiceNotConfigured));
     }
     let service = Service(raw);
     let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
@@ -323,14 +324,14 @@ fn verify_windows_service_pid(pid: u32) -> Result<()> {
         || status.dwCurrentState != SERVICE_RUNNING
         || status.dwProcessId != pid
     {
-        bail!("Agent pipe does not belong to the running Windows OpenSSH service");
+        bail!(t(Msg::AuthAgentPipeBelongRunningWindowsOpenssh));
     }
     Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn verify(_: Option<&std::path::Path>) -> Result<()> {
-    bail!("Agent verification unsupported")
+    bail!(t(Msg::AuthAgentVerificationUnsupported))
 }
 
 #[cfg(all(test, unix))]

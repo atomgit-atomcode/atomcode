@@ -10,8 +10,9 @@
 #
 # 这条闸门数的是非测试代码里的 `.atomcode` 目录字面量（后面不是 `.`、`-`、字母
 # 数字下划线）。于是规则文件 `.atomcode.md`、插件清单目录 `.atomcode-plugin/`、
-# launchd 的 `com.atomcode.*` 这些另有契约的名字天然不在口径里。唯一允许写它的
-# 是 crates/atomcode-config/src/distribution.rs。
+# launchd 的 `com.atomcode.*` 这些另有契约的名字天然不在口径里。应用包名
+# （`"com.atomgit.atomcode"`）整个字符串就是一个反向域名，也不是目录，先去掉再数。
+# 唯一允许写它的是 crates/atomcode-config/src/distribution.rs。
 #
 # 棘轮：数字只能降。降了自动抬低基线；升了判红并列出新增的位置。
 #   PRODUCT_DIR_LIST=1 bash gates/product-dir.sh   顺带列出每一处
@@ -34,7 +35,8 @@ armed && /[{]/ {
 armed && /;[[:space:]]*$/ { armed = 0; next }
 { armed = 0 }
 /^[[:space:]]*(\/\/|\*)/ { next }
-/\.atomcode([^.a-zA-Z0-9_-]|$)/ { print f ":" NR ":" $0 }
+{ text = $0; gsub(/"com\.[a-z0-9]+\.atomcode"/, "", text) }
+text ~ /\.atomcode([^.a-zA-Z0-9_-]|$)/ { print f ":" NR ":" $0 }
 '
 
 hits=$(

@@ -14,8 +14,8 @@ use super::claude_code::ClaudeCodeBackend;
 use super::codex::CodexBackend;
 use super::read_only_cli::ReadOnlyCliBackend;
 use super::{
-    ExternalSubagentProfile, PermissionMode, SubagentBackend, SubagentError, SubagentEvent,
-    SubagentKind, SubagentRun, SubagentStopReason,
+    ExternalSubagentProfile, PermissionMode, RunOptions, SubagentBackend, SubagentError,
+    SubagentEvent, SubagentKind, SubagentRun, SubagentStopReason,
 };
 
 /// Derive the tool name for a profile: `subagent_<sanitized name>`. Any char
@@ -60,39 +60,40 @@ pub fn build_backend(profile: &ExternalSubagentProfile) -> Box<dyn SubagentBacke
     }
 }
 
-/// Whether an EXECUTABLE named `bin` is found on `PATH`. Bare probe (no spawn):
-/// scans `PATH` entries for a matching file (and, on Windows, common extensions).
-/// On Unix the file must also have an execute bit — a plain data file named
-/// `codex`/`claude` (e.g. a not-yet-`chmod`ed download) is not a runnable agent,
-/// so it is rejected here rather than surfacing as a spawn `Permission denied`
-/// only when the model first calls the tool.
+/// Whether an EXECUTABLE named `bin` is found on `PATH`. Bare probe (no spawn), by the
+/// same lookup that starts it, so a tool is never mounted for a program that cannot run.
 pub fn binary_on_path(bin: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let exts: &[&str] = if cfg!(windows) {
-        &["", ".exe", ".cmd", ".bat"]
-    } else {
-        &[""]
-    };
-    std::env::split_paths(&path).any(|dir| {
-        exts.iter()
-            .any(|ext| is_executable_file(&dir.join(format!("{bin}{ext}"))))
-    })
+    crate::process_utils::find_on_path(bin).is_some()
 }
 
-#[cfg(unix)]
-fn is_executable_file(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &std::path::Path) -> bool {
-    // On Windows executability is implied by the extension (probed above).
-    path.is_file()
+/// Serialize writable external CLIs across sessions/processes sharing a
+/// product directory. A linked worktree has its own .git file. Keep the
+/// lock file in place so competing opens always refer to the same inode.
+fn workspace_writer(cwd: &Path, lock_dir: &Path) -> Result<std::fs::File, String> {
+    use sha2::{Digest, Sha256};
+    let fail = |e| format!("cannot lock external agent workspace: {e}");
+    let cwd = crate::pathnorm::canonicalize(cwd).map_err(fail)?;
+    let mut root = cwd.as_path();
+    for dir in cwd.ancestors() {
+        if dir.join(".git").try_exists().map_err(fail)? {
+            root = dir;
+            break;
+        }
+    }
+    std::fs::create_dir_all(lock_dir).map_err(fail)?;
+    let key = Sha256::digest(crate::pathnorm::path_case_key(root).as_bytes());
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_dir.join(format!("{key:x}.lock")))
+        .map_err(fail)?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => "another writable external agent is active in this workspace. Wait for it to finish or use a separate Git worktree.".to_owned(),
+        std::fs::TryLockError::Error(e) => fail(e),
+    })?;
+    Ok(file)
 }
 
 /// A named external-agent instance mounted as a kernel tool.
@@ -102,11 +103,18 @@ pub struct ExternalSubagentTool {
     backend: Box<dyn SubagentBackend>,
     /// Whether the instance is read-only (drives `read_only_hint` / `risk`).
     read_only: bool,
+    lock_dir: PathBuf,
+    default_effort: Option<String>,
+    timeout_ceiling: std::time::Duration,
 }
 
 impl ExternalSubagentTool {
     /// Build a tool from a profile-built backend.
-    pub fn new(backend: Box<dyn SubagentBackend>, permission: PermissionMode) -> Self {
+    pub fn new(
+        backend: Box<dyn SubagentBackend>,
+        permission: PermissionMode,
+        lock_dir: &Path,
+    ) -> Self {
         let name = backend.name().to_string();
         let tool_name = tool_name_for(&name);
         let agent = match backend.kind() {
@@ -121,10 +129,14 @@ impl ExternalSubagentTool {
              prompt in `prompt`: the agent runs in a separate process with no \
              access to this conversation, so include all needed context. List essential \
              workspace-relative files in `required_files` for a launch-time read check. \
-             Returns the agent's final answer.",
-            perm = permission
+             Returns the agent's final answer.{limits}",
+            perm = permission,
+            limits = read_only_limits(backend.kind(), permission),
         );
         Self {
+            lock_dir: lock_dir.to_owned(),
+            default_effort: None,
+            timeout_ceiling: super::DEFAULT_AGENT_TIMEOUT,
             tool_name,
             description,
             backend,
@@ -133,15 +145,37 @@ impl ExternalSubagentTool {
     }
 }
 
+/// What a read-only agent cannot find out for itself, so that the prompt says it.
+/// Codex runs its commands in a sandbox and needs none of this.
+fn read_only_limits(kind: SubagentKind, permission: PermissionMode) -> &'static str {
+    match kind {
+        _ if permission != PermissionMode::ReadOnly => "",
+        SubagentKind::Codex => "",
+        SubagentKind::ClaudeCode => {
+            " It can only read and search files. It runs no commands and does not see the \
+             project's instruction files: put a diff or any project rule it needs in the prompt."
+        }
+        SubagentKind::Grok | SubagentKind::OpenCode => {
+            " It can only read and search files: put a diff or other command output it needs \
+             in the prompt."
+        }
+    }
+}
+
 /// Accept the standard object or a bare non-JSON prompt.
-fn parse_request(args: &str) -> Result<(String, Vec<PathBuf>), &'static str> {
+fn parse_request(args: &str) -> Result<(String, Vec<PathBuf>, RunOptions), &'static str> {
     const MISSING_PROMPT: &str = "missing required `prompt` (a self-contained task string).";
     let trimmed = args.trim();
     if trimmed.is_empty() {
         return Err(MISSING_PROMPT);
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return Ok((trimmed.to_owned(), Vec::new()));
+        // A truncated request must not silently discard its workspace checks
+        // or deadline and launch the serialized arguments as a bare task.
+        if trimmed.starts_with('{') {
+            return Err("malformed JSON task object; supply a complete object with `prompt`");
+        }
+        return Ok((trimmed.to_owned(), Vec::new(), RunOptions::default()));
     };
     let prompt = value["prompt"]
         .as_str()
@@ -151,7 +185,10 @@ fn parse_request(args: &str) -> Result<(String, Vec<PathBuf>), &'static str> {
         .get("required_files")
         .map(required_files)
         .transpose()?;
-    Ok((prompt.to_owned(), files.unwrap_or_default()))
+    let prompt = prompt.to_owned();
+    let options = serde_json::from_value(value)
+        .map_err(|_| "invalid model, reasoning_effort or timeout_secs")?;
+    Ok((prompt, files.unwrap_or_default(), options))
 }
 
 fn err(content: impl Into<String>) -> ToolResult {
@@ -250,7 +287,7 @@ impl Tool for ExternalSubagentTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut schema = serde_json::json!({
             "type": "object",
             "properties": {
                 "prompt": {
@@ -265,7 +302,15 @@ impl Tool for ExternalSubagentTool {
                 }
             },
             "required": ["prompt"]
-        })
+        });
+        let efforts = self.backend.kind().efforts();
+        if !efforts.is_empty() {
+            let fields = &mut schema["properties"];
+            fields["model"] = serde_json::json!({"type":"string","description":"External CLI model ID. Only override the profile when requested."});
+            fields["reasoning_effort"] = serde_json::json!({"type":"string","enum":efforts,"description":"Use a level supported by the selected external model."});
+            fields["timeout_secs"] = serde_json::json!({"type":"integer","minimum":1,"maximum":self.timeout_ceiling.as_secs(),"description":"Optional shorter deadline in seconds. Omit for the full profile budget."});
+        }
+        schema
     }
 
     fn read_only_hint(&self) -> bool {
@@ -289,10 +334,19 @@ impl Tool for ExternalSubagentTool {
     }
 
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
-        let (prompt, files) = match parse_request(args) {
+        let (prompt, files, mut options) = match parse_request(args) {
             Ok(request) => request,
             Err(e) => return err(format!("{}: {e}", self.tool_name)),
         };
+        options.reasoning_effort = options
+            .reasoning_effort
+            .or_else(|| self.default_effort.clone());
+        if let Err(e) = options.validate(self.backend.kind()) {
+            return err(format!("{}: {e}", self.tool_name));
+        }
+        if let Err(e) = options.timeout(self.timeout_ceiling) {
+            return err(format!("{}: {e}", self.tool_name));
+        }
         tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => {
@@ -305,9 +359,18 @@ impl Tool for ExternalSubagentTool {
             }
         }
 
+        let _writer = if self.read_only {
+            None
+        } else {
+            match workspace_writer(&ctx.working_dir, &self.lock_dir) {
+                Ok(file) => Some(file),
+                Err(reason) => return err(format!("{}: {reason}", self.tool_name)),
+            }
+        };
         // Forward the agent's activity stream to the driver progress channel.
         let progress = ctx.progress.clone();
         let mut run = SubagentRun::new(prompt, ctx.working_dir.clone());
+        run.options = options;
         run.cancel = ctx.cancel.clone();
         run.on_event = Some(Box::new(move |ev| {
             if let SubagentEvent::Activity(line) = ev {
@@ -317,6 +380,10 @@ impl Tool for ExternalSubagentTool {
 
         match self.backend.run(run).await {
             Ok(res) => match res.stop_reason {
+                SubagentStopReason::Completed if res.output.trim().is_empty() => err(format!(
+                    "{}: external agent exited without a final answer.",
+                    self.tool_name
+                )),
                 SubagentStopReason::Completed => ToolResult {
                     call_id: String::new(),
                     content: res.output,
@@ -348,10 +415,22 @@ impl Tool for ExternalSubagentTool {
                 "{}: {e}. Verify access using this agent's execution environment before retrying.",
                 self.tool_name
             )),
-            Err(e @ SubagentError::RateLimited { .. }) => err(format!(
-                "{}: {e}. Wait for the provider quota to reset before retrying.",
-                self.tool_name
-            )),
+            Err(e @ SubagentError::RateLimited { .. }) => {
+                // A limit on one model leaves the others usable.
+                let family = match &e {
+                    SubagentError::RateLimited { message, .. } => {
+                        super::failure::claude_limited_family(message)
+                    }
+                    _ => None,
+                };
+                let next = match family {
+                    Some(family) => format!(
+                        "Only {family} is used up: pass another `model`, or wait for the quota to reset."
+                    ),
+                    None => "Wait for the provider quota to reset before retrying.".to_owned(),
+                };
+                err(format!("{}: {e}. {next}", self.tool_name))
+            }
             Err(e) => err(format!("{}: {e}", self.tool_name)),
         }
     }
@@ -365,13 +444,15 @@ impl Tool for ExternalSubagentTool {
 pub fn register_external_subagent_tools(
     registry: &mut ToolRegistry,
     profiles: &[ExternalSubagentProfile],
+    lock_dir: &Path,
 ) -> (Vec<String>, Vec<String>) {
-    register_external_subagent_tools_with(registry, profiles, binary_on_path)
+    register_external_subagent_tools_with(registry, profiles, lock_dir, binary_on_path)
 }
 
 fn register_external_subagent_tools_with(
     registry: &mut ToolRegistry,
     profiles: &[ExternalSubagentProfile],
+    lock_dir: &Path,
     binary_available: impl Fn(&str) -> bool,
 ) -> (Vec<String>, Vec<String>) {
     let mut registered = Vec::new();
@@ -397,7 +478,9 @@ fn register_external_subagent_tools_with(
             continue;
         }
         let backend = build_backend(profile);
-        let tool = ExternalSubagentTool::new(backend, profile.permission);
+        let mut tool = ExternalSubagentTool::new(backend, profile.permission, lock_dir);
+        tool.default_effort = profile.reasoning_effort.clone();
+        tool.timeout_ceiling = profile.timeout.unwrap_or(super::DEFAULT_AGENT_TIMEOUT);
         let tool_name = tool.name().to_string();
         // Two profiles whose names sanitize to the same tool id would silently
         // overwrite in the registry (BTreeMap::insert) — the later one winning
@@ -455,7 +538,11 @@ mod tests {
                 stop_reason: SubagentStopReason::Completed,
             },
         };
-        ExternalSubagentTool::new(Box::new(backend), PermissionMode::ReadOnly)
+        ExternalSubagentTool::new(
+            Box::new(backend),
+            PermissionMode::ReadOnly,
+            Path::new("unused"),
+        )
     }
 
     fn ctx() -> ToolContext {
@@ -465,6 +552,84 @@ mod tests {
             progress: atomcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         }
+    }
+
+    #[tokio::test]
+    async fn writer_lock_covers_subdirectories_but_allows_readers_and_other_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let locks = tmp.path().join("locks");
+        let root = tmp.path().join("project");
+        let child = root.join("src");
+        let linked = root.join("other");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: elsewhere").unwrap();
+        let lease = workspace_writer(&root, &locks).unwrap();
+        let mut context = ctx();
+        context.working_dir = child;
+        let mut tool = stub_tool("OK");
+        tool.lock_dir = locks.clone();
+        assert!(!tool.execute("read", &context).await.is_error);
+        tool.read_only = false;
+        let conflict = tool.execute("write", &context).await;
+        assert!(conflict.is_error && conflict.content.contains("separate Git worktree"));
+        assert!(workspace_writer(&linked, &locks).is_ok());
+        drop(lease);
+        assert!(!tool.execute("write", &context).await.is_error);
+        assert!(workspace_writer(&root, &locks).is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn validates_per_task_options_before_launch_and_rejects_empty_answers() {
+        let mut tool = stub_tool("OK");
+        tool.timeout_ceiling = std::time::Duration::from_secs(90);
+        let fields = &tool.parameters_schema()["properties"];
+        assert_eq!(fields["timeout_secs"]["maximum"], 90);
+        let levels = fields["reasoning_effort"]["enum"].as_array().unwrap();
+        for effort in ["max", "ultra"] {
+            assert!(levels.iter().any(|v| v == effort));
+        }
+        for args in [
+            r#"{"prompt":"x","required_files":["missing"],"timeout_secs":1"#,
+            r#"{"prompt":"x","timeout_secs":91}"#,
+            r#"{"prompt":"x","timeout_secs":0}"#,
+            r#"{"prompt":"x","timeout_secs":"1"}"#,
+            r#"{"prompt":"x","model":"--help"}"#,
+            r#"{"prompt":"x","reasoning_effort":"invalid"}"#,
+        ] {
+            assert!(tool.execute(args, &ctx()).await.is_error, "{args}");
+        }
+        let args =
+            r#"{"prompt":"x","model":"special","reasoning_effort":"ultra","timeout_secs":90}"#;
+        assert_eq!(tool.execute(args, &ctx()).await.content, "OK");
+        assert!(stub_tool("  ").execute("task", &ctx()).await.is_error);
+        let (_, _, options) = parse_request(args).unwrap();
+        assert!(options.validate(SubagentKind::OpenCode).is_err());
+        assert!(options.validate(SubagentKind::ClaudeCode).is_err());
+    }
+
+    #[tokio::test]
+    async fn long_final_answer_survives_artifact_spill_without_progress() {
+        use crate::tools::output_artifact::{ArtifactMiddleware, ArtifactStore};
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(ArtifactStore::new(dir.path()));
+        let answer = format!("{}中间结论{}", "a".repeat(45000), "b".repeat(45000));
+        let mut result = stub_tool(&answer).execute("progress only", &ctx()).await;
+        assert_eq!(result.content, answer);
+        ArtifactMiddleware::new(store.clone())
+            .spill(&mut result, false)
+            .await;
+        let id = result
+            .content
+            .split_once("artifact_id=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let bytes = store.get(id, 0, answer.len()).unwrap().unwrap();
+        assert_eq!(bytes, answer.as_bytes());
     }
 
     #[test]
@@ -498,16 +663,85 @@ mod tests {
                 stop_reason: SubagentStopReason::Completed,
             },
         };
-        let rw = ExternalSubagentTool::new(Box::new(backend), PermissionMode::AcceptEdits);
+        let rw = ExternalSubagentTool::new(
+            Box::new(backend),
+            PermissionMode::AcceptEdits,
+            Path::new("unused"),
+        );
         assert!(!rw.read_only_hint());
         assert!(matches!(rw.risk(""), RiskLevel::Risky));
+    }
+
+    /// The caller has to put in the prompt what the delegate cannot look up.
+    #[test]
+    fn a_read_only_delegate_says_what_it_cannot_see() {
+        let describe = |kind, permission| {
+            let profile = ExternalSubagentProfile {
+                permission,
+                ..ExternalSubagentProfile::new("x", kind)
+            };
+            ExternalSubagentTool::new(build_backend(&profile), permission, Path::new("unused"))
+                .description()
+                .to_owned()
+        };
+        let read_only = PermissionMode::ReadOnly;
+        let claude = describe(SubagentKind::ClaudeCode, read_only);
+        assert!(claude.contains("project's instruction files"), "{claude}");
+        for kind in [SubagentKind::Grok, SubagentKind::OpenCode] {
+            assert!(describe(kind, read_only).contains("command output"));
+        }
+        for (kind, permission) in [
+            (SubagentKind::Codex, read_only),
+            (SubagentKind::ClaudeCode, PermissionMode::AcceptEdits),
+        ] {
+            assert!(!describe(kind, permission).contains("only read"));
+        }
+    }
+
+    /// A limit on one model has a way round it that a limit on the account has not.
+    #[tokio::test]
+    async fn a_used_up_model_is_answered_with_another_model() {
+        struct Limited(&'static str);
+        #[async_trait]
+        impl SubagentBackend for Limited {
+            fn name(&self) -> &str {
+                "claude"
+            }
+            fn kind(&self) -> SubagentKind {
+                SubagentKind::ClaudeCode
+            }
+            fn capabilities(&self) -> super::super::SubagentCapabilities {
+                super::super::SubagentCapabilities::default()
+            }
+            async fn run(&self, _: SubagentRun) -> Result<SubagentResult, SubagentError> {
+                Err(SubagentError::RateLimited {
+                    message: format!("You've hit your {} limit", self.0),
+                    retry_at: None,
+                })
+            }
+        }
+        for (limit, another_model) in [("Opus", true), ("weekly", false)] {
+            let tool = ExternalSubagentTool::new(
+                Box::new(Limited(limit)),
+                PermissionMode::ReadOnly,
+                Path::new("unused"),
+            );
+            let said = tool.execute(r#"{"prompt":"x"}"#, &ctx()).await;
+            assert!(said.is_error);
+            assert_eq!(
+                said.content.contains("another `model`"),
+                another_model,
+                "{}",
+                said.content
+            );
+        }
     }
 
     #[test]
     fn parse_request_accepts_object_and_bare_string() {
         assert_eq!(
             parse_request(r#"{"prompt":"do it"}"#).unwrap(),
-            ("do it".into(), Vec::new())
+            ("do it".into(), Vec::new(), RunOptions::default())
         );
         assert_eq!(parse_request("bare prompt").unwrap().0, "bare prompt");
         assert!(parse_request(r#"{"prompt":"  "}"#).is_err());
@@ -570,8 +804,12 @@ mod tests {
             ExternalSubagentProfile::new("opencode", SubagentKind::OpenCode),
             writer,
         ];
-        let (registered, warnings) =
-            register_external_subagent_tools_with(&mut registry, &profiles, |_| true);
+        let (registered, warnings) = register_external_subagent_tools_with(
+            &mut registry,
+            &profiles,
+            Path::new("unused"),
+            |_| true,
+        );
         assert_eq!(registered, ["subagent_grok", "subagent_opencode"]);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("only read-only"));
@@ -588,8 +826,12 @@ mod tests {
             ExternalSubagentProfile::new("codex", SubagentKind::Codex),
             ExternalSubagentProfile::new("claude-code", SubagentKind::ClaudeCode),
         ];
-        let (registered, warnings) =
-            register_external_subagent_tools_with(&mut registry, &profiles, |_| false);
+        let (registered, warnings) = register_external_subagent_tools_with(
+            &mut registry,
+            &profiles,
+            Path::new("unused"),
+            |_| false,
+        );
         assert!(registered.is_empty());
         assert!(registry
             .mount(&["subagent_codex"])
@@ -610,8 +852,12 @@ mod tests {
             ExternalSubagentProfile::new("claude_code", SubagentKind::ClaudeCode),
             ExternalSubagentProfile::new("codex", SubagentKind::Codex),
         ];
-        let (registered, warnings) =
-            register_external_subagent_tools_with(&mut registry, &profiles, |_| true);
+        let (registered, warnings) = register_external_subagent_tools_with(
+            &mut registry,
+            &profiles,
+            Path::new("unused"),
+            |_| true,
+        );
         assert_eq!(registered, ["subagent_claude_code", "subagent_codex"]);
         assert!(registry
             .mount(&["subagent_claude_code"])

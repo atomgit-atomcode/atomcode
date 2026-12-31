@@ -278,6 +278,7 @@ impl Env {
             prepare: PrepareOptions {
                 session: SessionMode::Disabled,
                 tools: true,
+                read_only: false,
                 skill_dirs: Some(Vec::new()),
                 plugin_skill_dirs: Vec::new(),
                 mcp: true,
@@ -291,8 +292,10 @@ impl Env {
                 review: false,
                 subagents: SubagentPolicy::Disabled,
                 request_user_input: true,
+                grants: None,
                 rate_limit_source: None,
                 front_end: None,
+                restrict_undecided_projects: false,
                 review_delegate: None,
                 host_plugins: Default::default(),
                 prompt_overrides: Default::default(),
@@ -473,11 +476,12 @@ async fn the_runtime_edits_the_host_kept_documents_through_update() {
         .await
         .expect("disable");
     assert_eq!(user_config.json()["mcpServers"]["u"]["disabled"], true);
-    runtime
+    assert!(runtime
         .handle
-        .mcp_act("u".into(), McpAction::Enable)
+        .mcp_act_with_change("u".into(), McpAction::Enable)
         .await
-        .expect("enable");
+        .expect("enable")
+        .is_none());
     assert_eq!(
         spawned(),
         before,
@@ -611,11 +615,12 @@ async fn enabling_a_server_disabled_at_start_still_prepares_it() {
         .await
         .unwrap();
     assert!(!env.spawns().exists());
-    runtime
+    assert!(runtime
         .handle
-        .mcp_act("u".into(), McpAction::Enable)
+        .mcp_act_with_change("u".into(), McpAction::Enable)
         .await
-        .unwrap();
+        .unwrap()
+        .is_some());
     runtime
         .handle
         .wait_mcp_ready(std::time::Duration::from_secs(10))

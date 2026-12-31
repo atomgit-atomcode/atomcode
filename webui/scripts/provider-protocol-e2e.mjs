@@ -12,6 +12,10 @@ const connections = [
   { type: 'anthropic', base_urls: ['https://taotoken.net/api', 'https://api.taotoken.net/coding', 'https://api.taotoken.net/token'] },
 ];
 const config = { providers: [], provider_accounts: [], provider_presets: [{ id: 'taotoken', display_name: 'TaoToken', type: 'openai', default_base_url: connections[0].base_urls[0], requires_api_key: true, discoverable: true, connections }], provider_protocols: [] };
+config.provider_accounts.push({
+  id: 'saved', provider: 'taotoken', type: 'openai', base_url: connections[0].base_urls[0],
+  has_api_key: true, header_names: ['authorization'], model_ids: [], legacy: false, managed: false,
+});
 config.provider_presets.push({ id: 'aliyun', display_name: 'Alibaba', type: 'openai', default_base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', requires_api_key: true, discoverable: true, connections: [
   { type: 'openai', base_urls: ['https://dashscope.aliyuncs.com/compatible-mode/v1'] },
   { type: 'anthropic', base_urls: ['https://dashscope.aliyuncs.com/apps/anthropic'] },
@@ -49,10 +53,10 @@ const server = createServer(async (req, res) => {
     }
     writes.push(JSON.parse(body)); return json({ account: 'taotoken', models: ['taotoken/manual-model'], config });
   }
-  if (path === '/config') return json(config);
+  if (path === '/config' || path === '/config/reload') return json(config);
   if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
   if (['/models', '/projects', '/sessions', '/skills', '/chat/active'].includes(path)) return json([]);
-  if (path === '/live/mode') return json({ mode: 'build' });
+  if (path === '/live/mode' || path === '/approval_mode') return json({ ok: true, mode: 'build' });
   try {
     const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
     if (!file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/')) throw new Error('path');
@@ -71,7 +75,25 @@ try {
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     if (width < 768) await page.locator('.mobile-menu-btn').click();
     await page.locator('.sidebar-settings-btn:visible, .rail-btn-settings:visible').first().click();
-    await page.getByRole('button', { name: 'Model configuration', exact: true }).click();
+    await page.getByRole('button', { name: 'Models', exact: true }).click();
+    await page.getByRole('button', { name: 'Edit connection' }).click();
+    const edit = page.locator('.account-card .inline-editor');
+    const editUrl = edit.getByLabel('Base URL');
+    const save = edit.getByRole('button', { name: 'Save', exact: true });
+    await edit.getByLabel('API Key').fill('saved-origin-only');
+    await edit.getByLabel('Header value').fill('saved-header-only');
+    await editUrl.fill('https://taotoken.net/other');
+    assert.equal(await edit.getByLabel('API Key').inputValue(), 'saved-origin-only');
+    assert.ok(await save.isEnabled());
+    await editUrl.fill('https://another.example/v1');
+    assert.equal(await edit.getByLabel('API Key').inputValue(), '');
+    assert.equal(await edit.getByLabel('Header value').inputValue(), '');
+    assert.ok(await save.isDisabled());
+    await edit.getByRole('checkbox', { name: /another\.example/ }).check();
+    assert.ok(await save.isEnabled());
+    await editUrl.fill('https://third.example/v1');
+    assert.ok(await save.isDisabled(), 'consent is scoped to one origin');
+    await edit.getByRole('button', { name: 'Cancel' }).click();
     await page.getByRole('button', { name: 'Add model provider' }).click();
     const form = page.locator('.add-provider-card');
     const endpoint = form.getByRole('textbox', { name: 'Base URL', exact: true });
@@ -86,6 +108,7 @@ try {
       await form.locator('.custom-select-trigger').first().click();
       await form.locator('.custom-select-option').filter({ hasText: name }).click();
       assert.equal(await endpoint.inputValue(), openai, name);
+      assert.equal(await key.inputValue(), '', 'another vendor starts without a key');
       await key.fill('fixture-plan-key');
       if (anthropic) {
         await select('Anthropic');
@@ -113,15 +136,27 @@ try {
     await key.fill('fixture-key');
     await model.fill('old-openai-model');
     await endpoint.fill(connections[0].base_urls[1]);
+    assert.equal(await key.inputValue(), '', 'another subdomain requires a new key');
+    await key.fill('fixture-key');
     await select('Anthropic');
     assert.equal(await endpoint.inputValue(), connections[1].base_urls[1]);
     assert.equal(await key.inputValue(), 'fixture-key');
     assert.equal(await model.inputValue(), '', 'staged models must be reselected for a new protocol');
     await select('OpenAI');
     assert.equal(await endpoint.inputValue(), connections[0].base_urls[1]);
+    await form.getByRole('button', { name: 'Add header' }).click();
+    await form.getByLabel('Header name').fill('Authorization');
+    await form.getByLabel('Header value').fill('Bearer vendor-a-only');
     await form.locator('.custom-select-trigger').first().click();
     await form.locator('.custom-select-option').filter({ hasText: /^Alibaba ·/ }).click();
     assert.equal(await endpoint.inputValue(), 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+    assert.equal(await key.inputValue(), '');
+    assert.equal(await form.getByLabel('Header value').count(), 0);
+    await form.getByRole('button', { name: 'Fetch available models' }).click();
+    await page.locator('.model-picker-modal').getByRole('button', { name: 'Cancel' }).click();
+    assert.equal(discoveries.at(-1).base_url, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+    assert.equal('api_key' in discoveries.at(-1), false);
+    assert.deepEqual(discoveries.at(-1).headers, {});
     await select('Anthropic');
     assert.equal(await endpoint.inputValue(), 'https://dashscope.aliyuncs.com/apps/anthropic');
     await form.locator('.custom-select-trigger').first().click();
@@ -135,12 +170,14 @@ try {
     assert.equal(await endpoint.inputValue(), 'https://custom.example/team');
     await endpoint.fill(connections[0].base_urls[1]);
     await select('Anthropic');
+    await key.fill('new-target-key');
     await form.getByRole('button', { name: 'Fetch available models' }).click();
     const picker = page.locator('.model-picker-modal');
     await picker.getByText('listed-model', { exact: true }).waitFor();
     await picker.getByText('models.dev suggestions · account access unverified', { exact: true }).waitFor();
     assert.equal(discoveries.at(-1).type, 'anthropic');
     assert.equal(discoveries.at(-1).base_url, connections[1].base_urls[1]);
+    assert.equal(discoveries.at(-1).api_key, 'new-target-key');
     await picker.getByText('Default level high', { exact: true }).waitFor();
     await picker.getByText('listed-model', { exact: true }).click();
     await picker.getByRole('button', { name: 'Add selected (1)', exact: true }).click();
@@ -163,6 +200,8 @@ try {
     assert.equal(writes.at(-1).provider, 'taotoken');
     assert.equal(writes.at(-1).protocol, 'anthropic');
     assert.equal(writes.at(-1).base_url, connections[1].base_urls[1]);
+    assert.equal(writes.at(-1).api_key, 'new-target-key');
+    assert.deepEqual(writes.at(-1).headers, {});
     assert.deepEqual(writes.at(-1).models[0], { model: 'manual-model', context_window: 64000 });
   }
   assert.deepEqual(errors, []);

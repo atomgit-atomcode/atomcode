@@ -1,4 +1,5 @@
 //! `POST /command`: 无状态斜杠命令执行器（对已持久化会话/记忆施加一次性变更）。
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use axum::{extract::State, response::IntoResponse, Json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -61,6 +62,7 @@ pub(crate) enum CommandResult {
     },
     Forget {
         removed: Vec<String>,
+        text: String,
     },
     Memory {
         global: Vec<String>,
@@ -145,7 +147,7 @@ fn command_project_bucket(
         )
     });
     if bucket.len() != 16 || !bucket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        anyhow::bail!("invalid project session bucket")
+        anyhow::bail!(pt(PMsg::WebInvalidProjectSessionBucket))
     }
     Ok(bucket)
 }
@@ -171,7 +173,7 @@ fn load_native_command_session(
         return Ok(None);
     }
     let lease = manager.acquire_lease(id)?;
-    crate::legacy_convert::converge_session(&manager, &lease)?;
+    crate::legacy_convert::ensure_native(&manager, &lease)?;
     // A session's content is its log (`docs/adr/0024`): one stored as a
     // snapshot becomes one here, once, and every change below is a fact.
     manager.open_as_events(&lease)?;
@@ -188,8 +190,20 @@ fn load_command_session_view(
     project_hash: Option<&str>,
     id: &str,
 ) -> anyhow::Result<crate::legacy_convert::CatalogSessionView> {
+    Ok(load_command_session(working_dir, project_hash, id)?.0)
+}
+
+/// The view, and the log it was read from where it has one.
+fn load_command_session(
+    working_dir: &std::path::Path,
+    project_hash: Option<&str>,
+    id: &str,
+) -> anyhow::Result<(
+    crate::legacy_convert::CatalogSessionView,
+    crate::legacy_convert::SessionLog,
+)> {
     let bucket = command_project_bucket(working_dir, project_hash)?;
-    crate::legacy_convert::load_catalog_session_view_in_project(&bucket, id)?.ok_or_else(|| {
+    crate::legacy_convert::load_catalog_session_in_project(&bucket, id)?.ok_or_else(|| {
         anyhow::anyhow!(atomcode_i18n::product::t(
             atomcode_i18n::product::Msg::DaemonSessionNotFound { id }
         ))
@@ -215,25 +229,26 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
     let target = undo.snapshot.messages.clone();
     let manager = &session.manager;
     let lease = &session.lease;
-    manager.commit_native_runtime_mutation(
+    manager.commit_event_change(
         lease,
-        &undo.snapshot,
-        move |current_snapshot, meta, presentation| {
-            if current_snapshot != &expected_snapshot {
+        |log| {
+            if log.snapshot != expected_snapshot {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session mutation",
-                    message: "session snapshot changed while preparing undo".into(),
+                    message: pt(PMsg::WebSessionSnapshotChangedWhilePreparingUndo).into(),
                 });
             }
-            let plan = manager.plan_conversation_change(
-                lease.id(),
+            let plan = log.plan_conversation_change(
                 &target,
                 &undo.taken_back,
                 u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
-            )?;
-            let visible = plan.visible_turns();
-            meta.turn_stats.retain(|stat| {
-                !stat.position_valid || stat.turn_id == 0 || visible.contains(&stat.turn_id)
+            );
+            Ok(((plan.visible_turns(), plan.message_count()), plan.change))
+        },
+        |(visible, message_count), meta, presentation| {
+            // Undone, and paid for all the same.
+            let _ = meta.archive_turn_stats_where(|stat| {
+                stat.position_valid && stat.turn_id != 0 && !visible.contains(&stat.turn_id)
             });
             let surviving_turn_ids: std::collections::BTreeSet<_> = meta
                 .turn_stats
@@ -243,7 +258,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
                 })
                 .collect();
             presentation.retain_turns(&surviving_turn_ids);
-            meta.message_count = plan.message_count();
+            meta.message_count = message_count;
             meta.turn_count =
                 u32::try_from(meta.turn_stats.len()).map_err(|_| SessionStoreError::TooLarge {
                     kind: "session turn stats",
@@ -251,7 +266,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
                     actual: meta.turn_stats.len(),
                 })?;
             meta.updated_at = atomcode_capabilities::session::now_ms();
-            manager.append_events(lease, &plan.change)
+            Ok(())
         },
     )?;
     Ok(CommandResult::Undo {
@@ -261,41 +276,33 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
     })
 }
 
+/// `facts` were decided on a log that ended at `last`.
 fn commit_native_compaction(
     session: NativeCommandSession,
-    messages: Vec<atomcode_kernel::message::Message>,
-    mutation: atomcode_coding::runtime::SnapshotCompactionMutation,
+    last: Option<atomcode_kernel::session::SeqNo>,
+    facts: Vec<atomcode_kernel::session::SessionEvent>,
 ) -> anyhow::Result<()> {
-    use atomcode_coding::runtime::SnapshotCompactionMutation;
-
-    let expected_snapshot = session.loaded.snapshot;
-    let mut snapshot = expected_snapshot.clone();
-    snapshot.messages = messages;
-    let target = snapshot.messages.clone();
     let manager = &session.manager;
     let lease = &session.lease;
-    manager.commit_native_runtime_mutation(
+    manager.commit_event_change(
         lease,
-        &snapshot,
-        move |current_snapshot, meta, presentation| {
-            if current_snapshot != &expected_snapshot {
+        |log| {
+            if log.events.last().map(|logged| logged.seq) != last {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session mutation",
-                    message: "session snapshot changed while preparing compaction".into(),
+                    message: pt(PMsg::WebSessionLogChangedWhilePreparingCompaction).into(),
                 });
             }
-            let plan = manager.plan_conversation_change(
-                lease.id(),
-                &target,
-                &[],
+            let plan = log.plan_facts(
+                facts.clone(),
                 u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
-            )?;
-            if let SnapshotCompactionMutation::Replace { .. } = mutation {
-                let visible = plan.visible_turns();
-                let _ = meta.archive_turn_stats_where(|stat| {
-                    stat.position_valid && stat.turn_id != 0 && !visible.contains(&stat.turn_id)
-                });
-            }
+            );
+            Ok(((plan.visible_turns(), plan.message_count()), plan.change))
+        },
+        |(visible, message_count), meta, presentation| {
+            let _ = meta.archive_turn_stats_where(|stat| {
+                stat.position_valid && stat.turn_id != 0 && !visible.contains(&stat.turn_id)
+            });
             let surviving_turn_ids: std::collections::BTreeSet<_> = meta
                 .turn_stats
                 .iter()
@@ -304,7 +311,7 @@ fn commit_native_compaction(
                 })
                 .collect();
             presentation.retain_turns(&surviving_turn_ids);
-            meta.message_count = plan.message_count();
+            meta.message_count = message_count;
             meta.turn_count =
                 u32::try_from(meta.turn_stats.len()).map_err(|_| SessionStoreError::TooLarge {
                     kind: "session turn stats",
@@ -312,7 +319,7 @@ fn commit_native_compaction(
                     actual: meta.turn_stats.len(),
                 })?;
             meta.updated_at = atomcode_capabilities::session::now_ms();
-            manager.append_events(lease, &plan.change)
+            Ok(())
         },
     )?;
     Ok(())
@@ -332,7 +339,9 @@ async fn exec_native_compact(
     // `providers.get(...).ok_or("Provider not found")`); without this a missing
     // key surfaces as a murkier build/network failure deeper in.
     if !config.selection_exists(&resolved) {
-        anyhow::bail!("Provider '{resolved}' not found");
+        anyhow::bail!(pt(PMsg::WebProviderNotFound4 {
+            resolved: &resolved.to_string()
+        }));
     }
 
     // Build the summarizing provider via the SAME native chain `/chat` uses
@@ -345,21 +354,42 @@ async fn exec_native_compact(
     let stub_recent_budget = coding_cfg
         .compact_stub_recent_budget
         .map(|limit| limit as usize);
+    // The summary is a paid call like any other, and `/cost` counts it.
+    let usage = atomcode_capabilities::session::DetachedUsageRecorder::new(
+        Arc::new(NativeSessionManager::with_root(session.manager.root())),
+        session.lease.id(),
+        &coding_cfg.provider_name,
+        &coding_cfg.model,
+    );
     let factory = crate::runtime_host::coding_provider_factory();
     let provider = tokio::task::spawn_blocking(move || factory.build(&coding_cfg, None))
         .await
-        .map_err(|e| anyhow::anyhow!("provider build task panicked: {e}"))?
-        .map_err(|e| anyhow::anyhow!("provider construction failed: {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!(pt(PMsg::WebProviderBuildTaskPanicked {
+                error: &e.to_string()
+            }))
+        })?
+        .map_err(|e| {
+            anyhow::anyhow!(pt(PMsg::WebProviderConstructionFailed {
+                error: &e.to_string()
+            }))
+        })?;
+    let provider = Arc::new(atomcode_capabilities::session::UsageRecordingProvider::new(
+        provider, usage,
+    ));
 
-    let compacted = atomcode_coding::runtime::compact_snapshot(
-        session.loaded.snapshot.messages.clone(),
+    let events = session.manager.load_events(session.lease.id())?;
+    let last = events.last().map(|logged| logged.seq);
+    let compacted = atomcode_coding::runtime::compact_log(
+        session.lease.id(),
+        events,
         provider,
         (!arg.trim().is_empty()).then(|| arg.trim().to_string()),
         stub_recent_budget,
     )
     .await;
     if compacted.outcome.committed {
-        commit_native_compaction(session, compacted.messages, compacted.mutation)?;
+        commit_native_compaction(session, last, compacted.facts)?;
     }
     Ok(CommandResult::Compact {
         diagnostic: compacted.outcome.diagnostic_message(),
@@ -504,25 +534,24 @@ fn exec_undo(
     arg: &str,
     project_hash: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for undo"))?;
-    let native = load_native_command_session(working_dir, project_hash, sid)?
-        .ok_or_else(|| anyhow::anyhow!("session {sid:?} not found"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredUndo)))?;
+    let native = load_native_command_session(working_dir, project_hash, sid)?.ok_or_else(|| {
+        anyhow::anyhow!(pt(PMsg::WebSessionNotFound {
+            sid: &format!("{:?}", sid)
+        }))
+    })?;
     exec_native_undo(native, arg)
 }
 
-/// The session's current context size for `/context`: the prompt tokens the
-/// provider reported on the most recent assistant turn (`meta.used_tokens`), or
-/// 0 before any assistant turn. Mirrors kernel `Conversation::last_pressure`'s
-/// used-tokens read, but works directly off a persisted snapshot so `/context`
-/// reflects what the live (native) turn actually sent — no parallel tool assembly.
-pub(crate) fn snapshot_used_tokens(messages: &[atomcode_kernel::message::Message]) -> u32 {
-    use atomcode_kernel::message::Role;
+/// The context size a session stored without a log last reported: what the
+/// provider counted, kept on the answer it came with.
+fn last_reading(messages: &[atomcode_kernel::message::Message]) -> u32 {
     messages
         .iter()
         .rev()
-        .find(|m| m.role == Role::Assistant)
-        .and_then(|m| m.meta.as_ref())
+        .filter_map(|m| m.meta.as_ref())
         .map(|meta| meta.used_tokens)
+        .find(|used| *used > 0)
         .unwrap_or(0)
 }
 
@@ -532,20 +561,28 @@ async fn exec_context(
     session_id: Option<&str>,
     provider: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for context"))?;
-    let session = load_command_session_view(working_dir, project_hash, sid)?;
-    // Report the SAME context the live (native) turn tracks: the prompt tokens the
-    // provider reported on the last assistant turn, projected onto the CURRENT
-    // provider window. No parallel core tool-assembly (which diverged from the
-    // native turn's actual tools/prompt and produced misleading per-zone numbers).
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredContext)))?;
+    let (session, log) = load_command_session(working_dir, project_hash, sid)?;
+    // Report the SAME context the live (native) turn tracks, off the same log:
+    // what the provider counted of the last request that still stands, less what
+    // was taken out since, projected onto the CURRENT provider window. No parallel
+    // tool assembly (which diverged from the native turn's actual tools/prompt and
+    // produced misleading per-zone numbers).
     let config =
         atomcode_config::config::Config::load(&atomcode_config::config::Config::default_path())?;
     let resolved = crate::live_api::resolve_provider_name(&config, provider);
     let provider_config = config
         .provider_config_for_selection(&resolved)
-        .ok_or_else(|| anyhow::anyhow!("Provider '{}' not found", resolved))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(pt(PMsg::WebProviderNotFound4 {
+                resolved: &resolved.to_string()
+            }))
+        })?;
     let ctx_window = provider_config.context_window as u32;
-    let used_tokens = snapshot_used_tokens(&session.snapshot.messages);
+    let used_tokens = match &log {
+        Some(events) => atomcode_kernel::session::context_tokens(events),
+        None => last_reading(&session.snapshot.messages),
+    };
     let utilization = if ctx_window > 0 {
         used_tokens as f32 / ctx_window as f32
     } else {
@@ -577,12 +614,18 @@ async fn exec_memory_command(
     let input =
         atomcode_capabilities::memory::input::parse(base, arg).map_err(anyhow::Error::msg)?;
     let action = input.call["action"].as_str().unwrap();
-    // Preserve the old keyword-deletion result (actual removed strings), with
-    // all managed stores still enforcing strict parsing and atomic writes.
-    if action == "forget" && input.call.as_object().unwrap().len() == 2 {
-        return exec_forget(working_dir, input.call["keyword"].as_str().unwrap(), &dirs);
+    let tool = atomcode_capabilities::tools::MemoryTool::new(dirs.clone());
+    // Keyword deletion keeps its own result kind: the strings it removed.
+    if let ("forget", Some(keyword)) = (action, input.call["keyword"].as_str()) {
+        let done = tool
+            .forget(keyword, input.call["scope"].as_str(), working_dir)
+            .map_err(|failed| anyhow::anyhow!(failed.describe()))?;
+        return Ok(CommandResult::Forget {
+            text: done.describe(keyword),
+            removed: done.removed.into_iter().map(|(_, entry)| entry).collect(),
+        });
     }
-    let result = atomcode_capabilities::tools::MemoryTool::new(dirs.clone())
+    let result = tool
         .execute(
             &input.call.to_string(),
             &ToolContext {
@@ -617,29 +660,6 @@ async fn exec_memory_command(
     })
 }
 
-fn exec_forget(
-    working_dir: &Path,
-    keyword: &str,
-    dirs: &atomcode_capabilities::ProductDirs,
-) -> anyhow::Result<CommandResult> {
-    let mut removed = Vec::new();
-    for store in [
-        MemoryStore::global(dirs.user()),
-        MemoryStore::project(&dirs.project(working_dir)),
-        MemoryStore::local(&dirs.project(working_dir)),
-    ] {
-        match store.remove_matching(keyword) {
-            Ok(entries) => removed.extend(entries),
-            Err(error) => anyhow::bail!(
-                "memory: deletion failed after {} entries were removed: {}: {error}",
-                removed.len(),
-                store.path().display()
-            ),
-        }
-    }
-    Ok(CommandResult::Forget { removed })
-}
-
 async fn exec_compact(
     working_dir: &std::path::Path,
     project_hash: Option<&str>,
@@ -649,9 +669,12 @@ async fn exec_compact(
     telemetry: Arc<atomcode_telemetry::Telemetry>,
     compactions: &RunningCompactions,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for compact"))?;
-    let native = load_native_command_session(working_dir, project_hash, sid)?
-        .ok_or_else(|| anyhow::anyhow!("session {sid:?} not found"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredCompact)))?;
+    let native = load_native_command_session(working_dir, project_hash, sid)?.ok_or_else(|| {
+        anyhow::anyhow!(pt(PMsg::WebSessionNotFound {
+            sid: &format!("{:?}", sid)
+        }))
+    })?;
     // Registered once the session's lease is held, so there is one per session.
     let running = compactions.start(sid);
     // The commit runs after the last await, in one piece: a stop comes before it
@@ -903,7 +926,7 @@ fn render_codingplan_status_for_status_cmd() -> String {
                 .filter(|w| w.show_enable == 1)
             {
                 out.push_str(&t(Msg::StatusCpUsage {
-                    usage: &w.usage_status_desc,
+                    usage: &w.display_desc(),
                     reset_at: &w.reset_at_display,
                     duration: &format_duration_secs(w.seconds_until_reset),
                 }));
@@ -979,7 +1002,12 @@ fn exec_status(
         .map(|c| c.network.model_proxy.mode())
         .filter(|mode| *mode != atomcode_config::proxy::ModelProxyMode::Inherit)
     {
-        proxy_line.push_str(&format!("  Model proxy:  {}\n", mode.as_str()));
+        proxy_line.push_str(
+            &pt(PMsg::WebModelProxy {
+                mode: &mode.as_str().to_string(),
+            })
+            .into_owned(),
+        );
     }
 
     let text = assemble_status(
@@ -1006,7 +1034,7 @@ fn exec_cost(
     project_hash: Option<&str>,
     session_id: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for cost"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredCost)))?;
     let session = load_command_session_view(working_dir, project_hash, sid)?;
     let report = atomcode_capabilities::session::aggregate_session_cost(&session.meta);
     Ok(CommandResult::Cost {
@@ -1032,7 +1060,7 @@ fn exec_todo(
     project_hash: Option<&str>,
     session_id: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
-    let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for todo"))?;
+    let sid = session_id.ok_or_else(|| anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredTodo)))?;
     let session = load_command_session_view(working_dir, project_hash, sid)?;
 
     Ok(CommandResult::Todo {
@@ -1068,7 +1096,7 @@ pub(crate) async fn run_command(
         Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
         _ => {
             return Json(CommandResult::Error {
-                message: "working_dir required".into(),
+                message: pt(PMsg::WebWorkingDirRequired).into(),
             })
         }
     };
@@ -1087,9 +1115,11 @@ pub(crate) async fn run_command(
                 .await
                 .map(|text| CommandResult::Quality { text })
                 .map_err(|error| {
-                    anyhow::anyhow!("Quality command requires the current live session: {error:?}")
+                    anyhow::anyhow!(pt(PMsg::WebQualityCommandRequiresCurrentLiveSession {
+                        error: &error.to_string()
+                    }))
                 }),
-            None => Err(anyhow::anyhow!("session_id required for quality")),
+            None => Err(anyhow::anyhow!(pt(PMsg::WebSessionIdRequiredQuality))),
         },
         "undo" => exec_undo(
             &working_dir,
@@ -1141,7 +1171,9 @@ pub(crate) async fn run_command(
             req.project_hash.as_deref(),
             req.session_id.as_deref(),
         ),
-        other => Err(anyhow::anyhow!("unknown command: {other}")),
+        other => Err(anyhow::anyhow!(pt(PMsg::WebUnknownCommand {
+            value: &other.to_string()
+        }))),
     };
     match result {
         Ok(r) => Json(r),
@@ -1276,23 +1308,23 @@ mod tests {
         assert!(status.contains("(PROJECT)") || status.contains("（PROJECT）"));
     }
 
+    /// Without a log, the last answer that carries a reading has the figure: one
+    /// stopped halfway, or from a provider that reported nothing, does not.
     #[test]
-    fn snapshot_used_tokens_reads_latest_assistant_meta() {
+    fn a_session_without_a_log_shows_its_last_reading() {
         use atomcode_kernel::message::{Message, MessageMeta};
-
-        // No assistant turn yet → zero.
-        assert_eq!(snapshot_used_tokens(&[Message::user("hi")]), 0);
-
-        // The most recent assistant meta's recorded prompt tokens win.
-        let mut a = Message::assistant("ans", Vec::new());
-        a.meta = Some(MessageMeta {
-            ctx_window: 128_000,
-            used_tokens: 40_000,
-            utilization: 0.3125,
-            ..Default::default()
-        });
-        let msgs = vec![Message::user("hi"), a];
-        assert_eq!(snapshot_used_tokens(&msgs), 40_000);
+        let answer = |used_tokens| {
+            let mut answer = Message::assistant("ans", Vec::new());
+            answer.meta = Some(MessageMeta {
+                used_tokens,
+                ..Default::default()
+            });
+            answer
+        };
+        assert_eq!(super::last_reading(&[Message::user("hi")]), 0);
+        let half = Message::assistant("half", Vec::new());
+        let messages = [Message::user("hi"), answer(40_000), answer(0), half];
+        assert_eq!(super::last_reading(&messages), 40_000);
     }
 
     #[test]
@@ -1424,7 +1456,7 @@ mod tests {
         use atomcode_capabilities::session::{
             DisplayAnchor, PresentationEntry, PresentationRole, TurnStat,
         };
-        use atomcode_coding::runtime::SnapshotCompactionMutation;
+        use atomcode_kernel::session::SessionEvent;
 
         let dir = tempfile::tempdir().unwrap();
         let manager = NativeSessionManager::with_root(dir.path());
@@ -1496,26 +1528,29 @@ mod tests {
             )
             .unwrap();
 
+        // The first two turns are folded.
+        let events = manager.load_events(id).unwrap();
+        let last = events.last().map(|logged| logged.seq);
+        let start = |wanted| {
+            let found = events.iter().find(
+                |logged| matches!(logged.event, SessionEvent::TurnStart { turn } if turn == wanted),
+            );
+            found.unwrap().seq
+        };
+        let facts = vec![SessionEvent::Compacted {
+            turn: 3,
+            from: 0,
+            through: start(3) - 1,
+            summary: "summary".into(),
+        }];
         commit_native_compaction(
             NativeCommandSession {
                 manager: NativeSessionManager::with_root(dir.path()),
                 lease,
                 loaded,
             },
-            vec![
-                {
-                    let mut summary = atomcode_kernel::message::Message::system("summary");
-                    summary.synthetic = true;
-                    summary
-                },
-                atomcode_kernel::message::Message::user("u3"),
-                atomcode_kernel::message::Message::assistant("a3", Vec::new()),
-            ],
-            SnapshotCompactionMutation::Replace {
-                old_start: 0,
-                old_end: 4,
-                new_end: 1,
-            },
+            last,
+            facts,
         )
         .unwrap();
 
@@ -1623,7 +1658,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(result, CommandResult::Forget { removed } if removed == vec!["temporary fact"])
+            matches!(result, CommandResult::Forget { removed, text } if removed == vec!["temporary fact"] && text.contains("[local] temporary fact"))
         );
         assert!(store.entries().unwrap().is_empty());
     }

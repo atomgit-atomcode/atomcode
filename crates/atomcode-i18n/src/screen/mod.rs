@@ -219,11 +219,16 @@ mod provider_message_tests {
     #[test]
     fn provider_stop_and_retry_are_localized_without_a_global_locale_change() {
         for (locale, stopped, denied, retry_word) in [
-            (Locale::ZhCn, "模型服务错误", "模型服务拒绝了请求", "重试"),
+            (
+                Locale::ZhCn,
+                "模型请求失败",
+                "模型服务不允许这个账号使用当前模型",
+                "重试",
+            ),
             (
                 Locale::En,
-                "Model service error",
-                "Model service denied the request",
+                "The model request failed",
+                "The model service refused this account or this model",
                 "retry",
             ),
         ] {

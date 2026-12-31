@@ -159,6 +159,11 @@ pub enum Msg<'a> {
     MentionSessionsWorkspace,
     MentionSelected,
     MentionFilter,
+    /// Turn count in an `@`-session row's gloss ("时间 · N 轮 · 目录"): ahead of the
+    /// directory, which is what a narrow terminal cuts.
+    MentionSessionTurns {
+        count: usize,
+    },
 
     // ── the providers panel (`providers.rs`) ──
 
@@ -252,6 +257,8 @@ pub enum Msg<'a> {
     // ── the ask panel (`modules/ask.rs`) ──
     AskLegendChoose,
     AskLegendConfirm,
+    /// Another panel is up and has the keys, so the question cannot hear them.
+    AskLegendPanelFirst,
     AskFromMember {
         who: &'a str,
     },
@@ -320,11 +327,9 @@ pub enum Msg<'a> {
     },
     StatusStopping,
     StatusGoal,
-    GoalStageEvaluating,
     GoalStageContinuing {
         detail: &'a str,
     },
-    GoalStageRecovering,
     GoalStagePaused {
         detail: &'a str,
     },
@@ -394,8 +399,6 @@ pub enum Msg<'a> {
     /// `/todo`: the plan, printed — finished items too, since that is when the
     /// panel has left and the list can be seen no other way.
     TodoListed,
-    /// `/todo` with no plan in this conversation (or one that was cancelled).
-    TodoNoPlan,
     /// `/todo` with a word it does not know.
     TodoUsage {
         other: &'a str,
@@ -439,6 +442,18 @@ pub enum Msg<'a> {
     },
     /// The second step's question: this turn goes back — carrying what?
     RewindPanelScopeAsk,
+    RewindPanelOtherEdits,
+    /// Goes before that question when it follows a confirmation: why it is asked again.
+    RewindAskedAgain,
+    RewindPanelKeepOtherEdits,
+    RewindPanelTakeOtherEdits,
+    RewindPanelEnlarge,
+    RewindConfirmationExpired,
+    /// Rows of the file list out of view, above and below, and the keys that show them.
+    RewindOtherEditsHidden {
+        above: usize,
+        below: usize,
+    },
     /// The workspace half is off in this build, and how to turn it on.
     RewindCodeNotEnabled,
     /// This session is not written down, so there is nothing to put back.
@@ -510,9 +525,6 @@ pub enum Msg<'a> {
     InjectedFromBackground,
     /// Work or steering the lead sent into a member's conversation.
     InjectedFromLead,
-    TranscriptDropped {
-        through: u64,
-    },
     /// A 429 the runtime is waiting out on its own; the turn goes on after it.
     TranscriptRateLimitWaiting {
         secs: u64,
@@ -580,6 +592,11 @@ pub enum Msg<'a> {
     /// Ctrl+Z where it cannot stop: no job control (Windows), or started with
     /// suspending switched off.
     SuspendUnsupported,
+    /// What the terminal is told a wait is for (OSC 7501's `msg`). One line, and
+    /// never what the approval, the question or the prompt says.
+    StatusNeedsApproval,
+    StatusNeedsAnswer,
+    StatusNeedsPassword,
     CmdAboutRaw,
     CmdAboutRead,
     ReadLegend,
@@ -614,6 +631,16 @@ pub enum Msg<'a> {
     CmdAboutClear,
     CmdAboutSession,
     CmdAboutResume,
+    CmdAboutBtw,
+    CmdTakesBtw,
+    BtwUsage,
+    BtwLeadOnly,
+    BtwTitle,
+    BtwWaiting,
+    BtwUnavailable,
+    BtwTimedOut,
+    BtwReloading,
+    BtwPutBack,
     CmdAboutFork,
     ForkLeadOnly,
     SessionForked {
@@ -681,9 +708,8 @@ pub enum Msg<'a> {
     /// An undo or rewind based on less than the log now holds: a message or a
     /// turn arrived after what the screen had when it asked (`HostError::Stale`).
     HostStale,
-    HostNoProvider {
-        reason: &'a str,
-    },
+    /// An undo or rewind past the first turn, or to one that is not there.
+    HostNoTurnToGoBackTo,
     HostSaidSomethingElse {
         reply: &'a str,
     },
@@ -1104,6 +1130,23 @@ pub enum Msg<'a> {
     RewindScopeUnknown {
         what: &'a str,
     },
+    /// `/rewind N scope` typed: what else goes back, and the line that goes on anyway.
+    RewindOtherEditsTyped {
+        files: &'a str,
+        again: &'a str,
+    },
+    RewindTypedConfirm {
+        typed: &'a str,
+    },
+    /// The confirmation typed with no list of this very rewind waiting for it. `typed` is
+    /// the turn and scope, for the line to type first.
+    RewindNothingToConfirm {
+        typed: &'a str,
+    },
+    /// A word after the scope that is not the confirmation, or one after that.
+    RewindTypedAstray {
+        what: &'a str,
+    },
     RewindRestored {
         files: usize,
     },
@@ -1118,6 +1161,7 @@ pub enum Msg<'a> {
         wanted: &'a str,
     },
     ModeWhatEachDoes,
+    AutoEnabled,
     ModeUnknown {
         what: &'a str,
     },
@@ -1235,9 +1279,7 @@ pub enum Msg<'a> {
     ModelNotKept {
         error: &'a str,
     },
-    RuntimeStopped {
-        how: &'a str,
-    },
+    RuntimeStopped,
     GoalMet {
         condition: &'a str,
     },
@@ -1436,7 +1478,6 @@ pub enum Msg<'a> {
     SetupRunningSkill,
     SetupCapabilities,
     SetupAutomations,
-    SetupDismiss,
     SetupConfirm,
     SetupWorking,
     SetupUsage,
@@ -1643,10 +1684,6 @@ pub enum Msg<'a> {
     LegendRestoreDefault,
     LegendClearSearch,
 
-    // ── the host loop: what it says while it works (`plugin.rs`) ──
-    SwitchedToSession {
-        session: &'a str,
-    },
     TurnNotStored {
         message: &'a str,
     },
@@ -1780,14 +1817,12 @@ pub enum Msg<'a> {
     MouseHandedBackArrowScrollAtStart,
     /// The terminal reports no mouse (HarmonyOS): what works instead, at start.
     MouseUnreportedAtStart,
-    /// tmux has its mouse off, at start and on ctrl-g. The command comes before
+    /// tmux has its mouse off and shows other panes: at start, on ctrl-g, and
+    /// when it becomes so. The command comes before
     /// the reason: the tip row is one line and cuts at its end.
     MouseDisabledByTmux,
     /// ctrl-g on a terminal that reports no mouse.
     MouseUnreported,
-    /// Said once, after a turn whose reasoning is off the screen: the key that
-    /// brings it back, since nothing on screen says there is any.
-    ReasoningHiddenHint,
     ReasoningNotReceived,
     NoProviderPanel,
     NoPluginPanel,
@@ -1873,6 +1908,29 @@ pub enum Msg<'a> {
     MarketActionRemoveAbout,
 
     // ── how the conversation reads (`content.rs`) ──
+    TrustTitle,
+    TrustWarning,
+    TrustAllow,
+    TrustRestrict,
+    TrustDetails,
+    TrustQuit,
+    TrustStandard,
+    TrustLimited,
+    TrustSeparate,
+    TrustRemember,
+    TrustKeys,
+    TrustBack,
+    TrustStatusTrusted,
+    TrustStatusRestricted,
+    TrustAbout,
+    TrustUsage,
+    TrustEmpty,
+    TrustNoProject,
+    TrustError {
+        error: &'a str,
+    },
+    TrustSmall,
+    ProcessNote,
     ThoughtLines {
         gutter: &'a str,
         n: usize,
@@ -1900,8 +1958,43 @@ pub enum Msg<'a> {
     /// A fetched page with nothing to read in it.
     WebPageUnreadable,
     OutcomeInterrupted,
+    /// A command that ran and exited with an error.
+    StepExitCode {
+        code: i32,
+    },
     OutcomeFailedWith {
         first: &'a str,
+    },
+    /// A command that goes on by itself; the conversation does not wait for it.
+    RunsInBackground,
+    /// What a call about a background job found or does, and which job that is.
+    JobNamed {
+        state: &'a str,
+        job: &'a str,
+    },
+    JobWait,
+    JobRunning,
+    JobDone,
+    JobFailed,
+    JobStopped,
+    JobKill,
+    /// How far a todo update leaves the list.
+    TodoProgress {
+        done: usize,
+        total: usize,
+    },
+    TodoDoing {
+        done: usize,
+        total: usize,
+        doing: &'a str,
+    },
+    TodoDid {
+        done: usize,
+        total: usize,
+        did: &'a str,
+    },
+    TodoAllDone {
+        total: usize,
     },
     OutcomeLines {
         lines: usize,
@@ -1950,10 +2043,19 @@ pub enum Msg<'a> {
         turns: u64,
     },
     StopProviderError,
+    StopContextFull,
+    ContextFull,
+    ContextFullAdvice,
     ProviderBusy,
     ProviderUnavailable,
     ProviderAccessDenied,
     ProviderAuthenticationFailed,
+    ProviderOutOfCredit,
+    ProviderNotFound,
+    ProviderRequestTooLarge,
+    ProviderRequestRefused,
+    ProviderCertificateFailed,
+    ProviderAddressInvalid,
     ProviderRateLimitError,
     ProviderConnectionError,
     ProviderSystemProxyReadFailed,
@@ -1973,12 +2075,29 @@ pub enum Msg<'a> {
     ProviderTryAgain,
     ProviderCheckAccess,
     ProviderCheckCredentials,
+    ProviderTopUp,
+    ProviderCheckModelAndAddress,
+    ProviderShrinkRequest,
+    ProviderCheckCertificate,
+    ProviderFixAddress,
+    ProviderOriginalError {
+        error: &'a str,
+    },
+    /// A reason followed by the service's own words, for a failure that has no
+    /// name of its own here.
+    ProviderReasonQuoted {
+        reason: &'a str,
+        words: &'a str,
+    },
     ProviderCheckConnection,
     ProviderCheckRequest,
     ProviderNoFallback,
     ProviderErrorDetails,
     ProviderRetryDetailsHint,
     ProviderRetryProlonged,
+    ProviderRetryAfter {
+        secs: u64,
+    },
     TeamPanelEmpty,
     TeamPanelExpanded,
     TeamPanelCollapsed,
@@ -1993,6 +2112,7 @@ pub enum Msg<'a> {
     StopTimeout,
     StopInvariantViolated,
     StopInternalError,
+    StopUnfinished,
     StopMaxContinuations,
 
     // ── the live strip and the folded-lines notes (`modules/live.rs`, `host.rs`) ──
@@ -2280,11 +2400,6 @@ pub enum Msg<'a> {
         id: &'a str,
     },
 
-    // ── installing plugins, from the launcher's side (`atomcode-cli`) ──
-    SeedMarketFetched {
-        name: &'a str,
-        plugins: usize,
-    },
     SeedPluginInstalled {
         plugin: &'a str,
         marketplace: &'a str,
@@ -2366,16 +2481,6 @@ pub enum Msg<'a> {
     },
     QuotaAvailableContinueManually,
     QuotaRefreshCheckingCurrentConfig,
-    // ── the CodingPlan model list, refreshed in the background ──
-    CpRefreshUpdated {
-        detail: &'a str,
-    },
-    CpRefreshAdded {
-        models: &'a str,
-    },
-    CpRefreshRemoved {
-        models: &'a str,
-    },
     CpRefreshSwitched {
         to: &'a str,
     },
@@ -2383,6 +2488,7 @@ pub enum Msg<'a> {
     CpRefreshReloadFailed {
         error: &'a str,
     },
+    CpRefreshNoAnswer,
     CpRefreshDetailJoiner,
     GoalQuotaWaiting {
         secs: u64,
@@ -2504,6 +2610,12 @@ pub enum Msg<'a> {
         path: &'a str,
         error: &'a str,
     },
+    /// It did not start, and whether it is installed could not be told.
+    DesktopLaunchUnconfirmed {
+        path: &'a str,
+        error: &'a str,
+        url: &'a str,
+    },
     DesktopNotInstalled {
         url: &'a str,
     },
@@ -2578,6 +2690,7 @@ pub enum Msg<'a> {
     GcPreview {
         used: &'a str,
         count: usize,
+        empty: usize,
         estimated: &'a str,
         skipped: usize,
     },
@@ -2619,6 +2732,7 @@ pub enum Msg<'a> {
     /// Header above the messages queued with `/queue` (or a WebUI card) to run
     /// as turns of their own after the current one (issue #1909).
     QueueWaiting,
+    QueueDraftUsage,
     /// `/queue` in the command menu.
     CmdAboutQueue,
     /// `/queue` with nothing after it.
@@ -2650,8 +2764,7 @@ pub enum Msg<'a> {
         count: usize,
     },
     CopyTooLarge,
-    ClipboardRemoteText,
-    ClipboardRemoteImage,
+    ClipboardRemote,
     /// Local Linux clipboard backends failed, with an actionable fallback.
     CopyLocalUnavailable,
     /// A background copy could not be queued.
@@ -2785,4 +2898,7 @@ pub enum Msg<'a> {
         source: &'a str,
         count: usize,
     },
+
+    // ── reasoning thrown away ──
+    ReasoningDiscarded,
 }

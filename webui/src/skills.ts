@@ -3,7 +3,7 @@ import { getSkills } from './api';
 import { createRefreshingList } from './refreshingList';
 
 const skills = createRefreshingList(getSkills);
-export const refreshSkills = () => skills.refresh();
+export const refreshSkills = (fresh = false) => skills.refresh(fresh);
 export const invalidateSkills = () => skills.invalidate();
 
 /** All skill browsers share updates; every opening requests a fresh list. */

@@ -181,9 +181,9 @@ pub struct DirEntry {
     pub is_dir: bool,
 }
 
-/// A caller's "do not descend into a directory with this name". Shared and
-/// `'static` because a walker hands it to a filter that outlives the call frame.
-pub type SkipDir = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// A caller's "do not descend into this directory". Shared and `'static` because a
+/// walker hands it to a filter that outlives the call frame.
+pub type SkipDir = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 /// A caller's "do not search this file" — by path, so an extension rule or a
 /// size rule both fit.
@@ -196,6 +196,10 @@ pub struct FileInfo {
     pub len: u64,
 }
 
+/// More than this gains nothing on files already in memory, and takes the
+/// machine from the person at it on files that are not.
+pub const MAX_SEARCH_THREADS: usize = 8;
+
 /// Read-only discovery policy. Defaults preserve existing ignore and link behavior.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -205,6 +209,9 @@ pub struct WalkOptions {
     pub follow_symlinks: bool,
     pub timeout_secs: u64,
     pub max_entries: usize,
+    /// How many files a content search reads at once, at most; fewer on a
+    /// machine with fewer cores, or while other searches are running.
+    pub threads: usize,
     #[serde(skip)]
     pub progress: atomcode_kernel::tool::ProgressSink,
 }
@@ -216,6 +223,7 @@ impl Default for WalkOptions {
             follow_symlinks: false,
             timeout_secs: 30,
             max_entries: 100_000,
+            threads: MAX_SEARCH_THREADS,
             progress: Default::default(),
         }
     }
@@ -224,6 +232,7 @@ impl WalkOptions {
     pub fn bounded(mut self) -> Self {
         self.timeout_secs = self.timeout_secs.clamp(1, 300);
         self.max_entries = self.max_entries.clamp(1, 1_000_000);
+        self.threads = self.threads.clamp(1, MAX_SEARCH_THREADS);
         self
     }
     pub fn filter_hint(&self, scope: &str) -> String {
@@ -248,11 +257,14 @@ pub struct ScanReport {
 }
 impl ScanReport {
     pub fn incomplete(&self) -> bool {
+        self.stopped_early() || self.skipped_entries > 0
+    }
+    /// Whether a limit ended the scan before it had been everywhere.
+    pub fn stopped_early(&self) -> bool {
         self.entry_limit_reached
             || self.result_limit_reached
             || self.byte_limit_reached
             || self.timed_out
-            || self.skipped_entries > 0
     }
     pub fn summary(&self) -> String {
         format!("Scan {}: {} entries visited; {} unreadable, restricted or invalid entries skipped{}{}{}{}. Narrow the search path if needed.",
@@ -292,8 +304,8 @@ pub struct SearchQuery {
 }
 
 /// One bounded line preview, **undecoded** — the world's bytes, for the same
-/// reason [`Chunk`] carries bytes. Line endings are omitted; a shortened
-/// preview ends with a UTF-8 ellipsis.
+/// reason [`Chunk`] carries bytes. Line endings are omitted; where a preview is
+/// shortened stands a UTF-8 ellipsis. That of a match shows where it is.
 #[cfg(feature = "tools")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SearchLine {
@@ -544,7 +556,7 @@ pub trait FileSystem: Send + Sync {
 
     /// Every file under `root`, recursively, in the order the world walks them.
     ///
-    /// `skip_dir` is the **caller's** policy — directory names it does not want
+    /// `skip_dir` is the **caller's** policy — directories it does not want
     /// descended (`target`, `node_modules`, …) — for the same reason
     /// [`list`](Self::list) takes no skip-list: which subtrees are noise is the
     /// tool's opinion, and two tools hold different ones. What the world adds on
@@ -588,7 +600,7 @@ pub trait FileSystem: Send + Sync {
                     continue;
                 }
                 if entry.is_dir {
-                    if !skip_dir(&name) {
+                    if !skip_dir(&entry.path) {
                         subdirs.push(entry.path);
                     }
                 } else {
@@ -637,7 +649,7 @@ pub trait FileSystem: Send + Sync {
     #[cfg(feature = "tools")]
     async fn search(&self, root: &Path, query: &SearchQuery) -> Result<SearchResult, FsError> {
         let matcher = build_matcher(query)?;
-        let mut searcher = build_searcher(query.context);
+        let mut searcher = build_searcher(query.context, &matcher);
         let mut result = SearchResult::default();
         let walked = self
             .walk_with_options(root, &query.skip_dir, &query.cancel, &query.walk)
@@ -657,12 +669,10 @@ pub trait FileSystem: Send + Sync {
                 continue;
             };
             result.files_searched += 1;
-            let sink = CollectingSink {
-                path: &path,
-                result: &mut result,
-                max: query.max_matches,
-            };
-            let _ = searcher.search_slice(&matcher, &bytes, sink);
+            let sink = CollectingSink::new(&path, &matcher, &mut result, query.max_matches);
+            let text = legacy_text(&path, &bytes);
+            let bytes = text.as_ref().map_or(&bytes[..], |text| text.as_bytes());
+            let _ = searcher.search_slice(&matcher, bytes, sink);
         }
         result.scan.result_limit_reached = result.matches >= query.max_matches;
         Ok(result)
@@ -1306,6 +1316,13 @@ pub trait Shell: Send + Sync {
         String::from_utf8_lossy(bytes).into_owned()
     }
 
+    /// Decode output that begins in the middle of a stream, and so perhaps in the
+    /// middle of a character. `before` is what came right before it, as much of it
+    /// as is needed to complete one, and empty when that is gone.
+    fn decode_piece(&self, _before: &[u8], bytes: &[u8]) -> String {
+        self.decode(bytes)
+    }
+
     /// Decode captured output and render any gap as text. Shells that detect
     /// encoding from a stream header can reuse that encoding for the tail.
     fn decode_capture(&self, output: CapturedOutput) -> String {
@@ -1528,36 +1545,10 @@ impl LocalFs {
         Ok(full)
     }
 
-    /// The real path of something that may not exist yet: the deepest existing
-    /// ancestor is canonicalized (so a symlink out of the tree is caught) and
-    /// the rest is re-attached, so a write to a not-yet-existing file still gets
-    /// a real-path check.
+    /// The real path of something that may not exist yet, so that a write to it gets a
+    /// real-path check like any other: see [`crate::pathutil::landing_path`].
     fn real_path(joined: &Path) -> Result<PathBuf, FsError> {
-        let mut existing = joined;
-        let mut trailing = PathBuf::new();
-        loop {
-            if existing.exists() {
-                break;
-            }
-            let Some(parent) = existing.parent() else {
-                return Err(FsError::denied("path has no resolvable ancestor"));
-            };
-            let name = existing
-                .file_name()
-                .ok_or_else(|| FsError::denied("path has no file name"))?;
-            trailing = if trailing.as_os_str().is_empty() {
-                PathBuf::from(name)
-            } else {
-                PathBuf::from(name).join(&trailing)
-            };
-            existing = parent;
-        }
-        let real = existing.canonicalize().map_err(FsError::io)?;
-        Ok(if trailing.as_os_str().is_empty() {
-            real
-        } else {
-            real.join(&trailing)
-        })
+        crate::pathutil::landing_path(joined).map_err(|error| FsError::denied(error.to_string()))
     }
 
     fn deny_write(&self) -> Result<(), FsError> {
@@ -1618,6 +1609,116 @@ async fn read_up_to(
         .await
         .map_err(FsError::io)?;
     Ok(buf)
+}
+
+/// Run a write to its end on the blocking pool. A caller dropped halfway (Esc
+/// during an edit) must not leave the file between its old and new contents.
+async fn run_write<T: Send + 'static>(
+    write: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, FsError> {
+    tokio::task::spawn_blocking(write)
+        .await
+        .map_err(FsError::io)?
+        .map_err(FsError::io)
+}
+
+/// Write `bytes` as the whole contents of `path`, creating it if needed.
+fn write_contents(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Read};
+    let regular = match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => return fill_created(&mut file, path, bytes),
+                // Made by someone else since, or a link to a missing file.
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => path.is_file(),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if !regular {
+        return std::fs::write(path, bytes);
+    }
+    let (mut file, readable) = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            (std::fs::OpenOptions::new().write(true).open(path)?, false)
+        }
+        Err(error) => return Err(error),
+    };
+    let old_len = file.metadata()?.len();
+    let mut head = Vec::new();
+    if readable {
+        // Only what is about to be overwritten: the file may be far larger.
+        (&mut file)
+            .take(old_len.min(bytes.len() as u64))
+            .read_to_end(&mut head)?;
+    }
+    overwrite(&mut file, old_len, &head, bytes)
+}
+
+/// Fill a file this call created; a partial one is removed again.
+fn fill_created(file: &mut std::fs::File, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    file.write_all(bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Replace a file's contents through `file`, keeping its inode (links, owner,
+/// mode, bind mounts), without emptying it first: a full disk used to leave
+/// neither the old text nor the new. What makes the file longer is written
+/// first, while the old text is untouched; a later failure puts `head`, the old
+/// bytes from the start, back.
+fn overwrite(
+    file: &mut std::fs::File,
+    old_len: u64,
+    head: &[u8],
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let common = usize::try_from(old_len).map_or(bytes.len(), |old| old.min(bytes.len()));
+    if common < bytes.len() {
+        let grown = file
+            .seek(SeekFrom::Start(old_len))
+            .and_then(|_| file.write_all(&bytes[common..]));
+        if let Err(error) = grown {
+            let _ = file.set_len(old_len);
+            return Err(error);
+        }
+    }
+    let replaced = file.seek(SeekFrom::Start(0)).and_then(|_| {
+        file.write_all(&bytes[..common])?;
+        if (bytes.len() as u64) < old_len {
+            file.set_len(bytes.len() as u64)?;
+        }
+        Ok(())
+    });
+    let Err(error) = replaced else {
+        return Ok(());
+    };
+    let restored = head.len() >= common
+        && file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&head[..common]))
+            .and_then(|_| file.set_len(old_len))
+            .is_ok();
+    if restored {
+        return Err(error);
+    }
+    Err(std::io::Error::new(
+        error.kind(),
+        format!("{error}; the original contents could not be put back, so the file is damaged"),
+    ))
 }
 
 #[async_trait]
@@ -1735,7 +1836,8 @@ impl FileSystem for LocalFs {
                 .await
                 .map_err(FsError::io)?;
         }
-        tokio::fs::write(&path, bytes).await.map_err(FsError::io)
+        let bytes = bytes.to_vec();
+        run_write(move || write_contents(&path, &bytes)).await
     }
 
     async fn write_text_with_previous(
@@ -1744,8 +1846,6 @@ impl FileSystem for LocalFs {
         content: &str,
         max_previous_bytes: usize,
     ) -> Result<PreviousText, FsError> {
-        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-
         let target = self.resolve_write(path)?;
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent)
@@ -1758,11 +1858,10 @@ impl FileSystem for LocalFs {
             .open(&target)
             .await
         {
-            Ok(mut file) => {
-                file.write_all(content.as_bytes())
-                    .await
-                    .map_err(FsError::io)?;
-                file.flush().await.map_err(FsError::io)?;
+            Ok(file) => {
+                let mut file = file.into_std().await;
+                let bytes = content.as_bytes().to_vec();
+                run_write(move || fill_created(&mut file, &target, &bytes)).await?;
                 return Ok(PreviousText::Created);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1789,16 +1888,15 @@ impl FileSystem for LocalFs {
             Some((file, String::from_utf8(before).ok()?))
         }
         .await;
-        if let Some((mut file, before)) = previous {
+        if let Some((file, before)) = previous {
             // Use the same descriptor for the captured bytes and the overwrite.
-            file.seek(std::io::SeekFrom::Start(0))
-                .await
-                .map_err(FsError::io)?;
-            file.set_len(0).await.map_err(FsError::io)?;
-            file.write_all(content.as_bytes())
-                .await
-                .map_err(FsError::io)?;
-            file.flush().await.map_err(FsError::io)?;
+            let mut file = file.into_std().await;
+            let bytes = content.as_bytes().to_vec();
+            let before = run_write(move || {
+                let old_len = before.len() as u64;
+                overwrite(&mut file, old_len, before.as_bytes(), &bytes).map(|()| before)
+            })
+            .await?;
             return Ok(PreviousText::Replaced(before));
         }
         self.write_text(path, content).await?;
@@ -2016,74 +2114,546 @@ impl FileSystem for LocalFs {
         .map_err(FsError::io)?
     }
 
-    /// The streaming search `grep` always ran, verbatim: the same walker, one
-    /// [`grep::searcher::Searcher`] per call with a per-file heap cap so a
-    /// multi-MB single line cannot grow the buffer without bound, matches
-    /// stopping the walk at the cap. Fenced like everything else here.
+    /// The files are read by several threads and their matches put together in
+    /// the order of the walk, so the answer, its limits included, is the one a
+    /// single thread gives. A per-file heap cap keeps a multi-MB single line
+    /// from growing a searcher's buffer without bound. Fenced like everything
+    /// else here.
     #[cfg(feature = "tools")]
     async fn search(&self, root: &Path, query: &SearchQuery) -> Result<SearchResult, FsError> {
         let root = self.resolve(root)?;
         let matcher = build_matcher(query)?;
         let query = query.clone();
         let world = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut result = SearchResult::default();
-            let mut searcher = build_searcher(query.context);
-            let mut budget = ScanBudget::new(query.walk.clone().bounded());
-            let skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            for entry in option_walker(
-                &root,
-                Arc::clone(&query.skip_dir),
-                world.clone(),
-                &query.walk,
-                skipped.clone(),
-            ) {
-                if result.matches >= query.max_matches
-                    || result.scan.byte_limit_reached
-                    || !budget.next(&query.cancel)
-                {
-                    break;
-                }
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(_) => {
-                        budget.scan.skipped_entries += 1;
-                        continue;
+        tokio::task::spawn_blocking(move || Ok(search_tree(&world, &root, &query, &matcher)))
+            .await
+            .map_err(FsError::io)?
+    }
+}
+
+/// Entries of the walk one thread takes at a time.
+#[cfg(feature = "tools")]
+const SEARCH_BATCH: usize = 32;
+
+/// What became of one entry of the walk.
+#[cfg(feature = "tools")]
+enum Visit {
+    /// Unreadable, or outside what may be read.
+    Skipped,
+    /// A directory, or a file the search leaves out.
+    Passed,
+    /// Its rows in the batch end at `rows`; `cut` when no more bytes fitted.
+    Searched {
+        rows: usize,
+        failed: bool,
+        cut: bool,
+    },
+    /// The time ran out before it was looked at.
+    OutOfTime,
+}
+
+/// Consecutive entries of the walk, searched.
+#[cfg(feature = "tools")]
+struct SearchedBatch {
+    /// With each, how many entries the walk had held back by the time it came.
+    visits: Vec<(Visit, usize)>,
+    /// Held to the limits of a whole search, which it can reach no later than
+    /// the search does: what is cut off here would have been cut off there.
+    found: SearchResult,
+    /// What the walk had held back when the entry after these came; `None` when
+    /// these are the last.
+    after: Option<usize>,
+}
+
+/// Entries of the walk, each with how many it had held back by then.
+#[cfg(feature = "tools")]
+struct EntryBatch {
+    number: usize,
+    entries: Vec<WalkedEntry>,
+    after: Option<usize>,
+}
+
+#[cfg(feature = "tools")]
+type WalkedEntry = (Result<ignore::DirEntry, ignore::Error>, usize);
+
+/// The walk, and how much of it was handed out.
+#[cfg(feature = "tools")]
+struct SearchSource {
+    walk: ignore::Walk,
+    held_back: Arc<std::sync::atomic::AtomicUsize>,
+    ahead: Option<WalkedEntry>,
+    batches: usize,
+}
+
+#[cfg(feature = "tools")]
+impl SearchSource {
+    fn new(walk: ignore::Walk, held_back: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let mut source = Self {
+            walk,
+            held_back,
+            ahead: None,
+            batches: 0,
+        };
+        source.step();
+        source
+    }
+
+    /// Hand out the entry ahead and look for the one after it.
+    fn step(&mut self) -> Option<WalkedEntry> {
+        let next = self.walk.next().map(|entry| {
+            (
+                entry,
+                self.held_back.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        });
+        std::mem::replace(&mut self.ahead, next)
+    }
+
+    /// The next entries, fewer once `stopped`; `None` past the last.
+    fn next(&mut self, stopped: &dyn Fn() -> bool) -> Option<EntryBatch> {
+        self.ahead.as_ref()?;
+        let mut entries = Vec::with_capacity(SEARCH_BATCH);
+        while entries.len() < SEARCH_BATCH && !(stopped() && !entries.is_empty()) {
+            let Some(entry) = self.step() else { break };
+            entries.push(entry);
+        }
+        self.batches += 1;
+        Some(EntryBatch {
+            number: self.batches - 1,
+            entries,
+            after: self.ahead.as_ref().map(|(_, held_back)| *held_back),
+        })
+    }
+}
+
+/// One thread's means of searching.
+#[cfg(feature = "tools")]
+struct BatchSearcher<'a> {
+    world: &'a LocalFs,
+    query: &'a SearchQuery,
+    matcher: grep::regex::RegexMatcher,
+    searcher: grep::searcher::Searcher,
+    deadline: std::time::Instant,
+}
+
+#[cfg(feature = "tools")]
+impl<'a> BatchSearcher<'a> {
+    fn new(
+        world: &'a LocalFs,
+        query: &'a SearchQuery,
+        matcher: &grep::regex::RegexMatcher,
+        deadline: std::time::Instant,
+    ) -> Self {
+        Self {
+            world,
+            query,
+            matcher: matcher.clone(),
+            searcher: build_searcher(query.context, matcher),
+            deadline,
+        }
+    }
+
+    /// Search `batch`, until `stopped` says nobody will look at the rest.
+    fn search(&mut self, batch: EntryBatch, stopped: &dyn Fn() -> bool) -> SearchedBatch {
+        let mut searched = SearchedBatch {
+            visits: Vec::with_capacity(batch.entries.len()),
+            found: SearchResult::default(),
+            after: batch.after,
+        };
+        for (entry, held_back) in batch.entries {
+            // The search ends no later than here; the entry only says where.
+            if stopped() || searched.found.is_full(self.query.max_matches) {
+                searched.visits.push((Visit::Passed, held_back));
+                break;
+            }
+            let visit = if std::time::Instant::now() >= self.deadline {
+                Visit::OutOfTime
+            } else {
+                self.visit(entry, &mut searched.found)
+            };
+            searched.visits.push((visit, held_back));
+        }
+        searched
+    }
+
+    fn visit(
+        &mut self,
+        entry: Result<ignore::DirEntry, ignore::Error>,
+        found: &mut SearchResult,
+    ) -> Visit {
+        let Ok(entry) = entry else {
+            return Visit::Skipped;
+        };
+        let path = entry.path();
+        // Recheck file containment even when an iterator reports a link as a file.
+        if self.world.resolve(path).is_err() {
+            return Visit::Skipped;
+        }
+        let skip_file = &self.query.skip_file;
+        if !path.is_file()
+            || skip_file(path)
+            || LocalFs::real_path(path)
+                .ok()
+                .is_some_and(|real| skip_file(&real))
+        {
+            return Visit::Passed;
+        }
+        // io / binary / decode errors ⇒ skip the file.
+        let failed = self.search_file(path, found).is_err();
+        Visit::Searched {
+            rows: found.lines.len(),
+            failed,
+            cut: found.scan.byte_limit_reached,
+        }
+    }
+
+    /// Search one file, decoded first when it is text in a legacy encoding: its bytes
+    /// neither contain a pattern in that script nor make rows anybody can read, and the `.`
+    /// of `printf.*msg` stands for none of them. Only plain ASCII text is the same in both.
+    fn search_file(&mut self, path: &Path, found: &mut SearchResult) -> std::io::Result<()> {
+        let max = self.query.max_matches;
+        let legacy = crate::tools::encoding::has_text_extension(path);
+        let pattern = &self.query.pattern;
+        if legacy && !(pattern.is_ascii() && regex::escape(pattern) == *pattern) {
+            if let Some(bytes) = read_small_file(path)? {
+                let text = legacy_text(path, &bytes);
+                let bytes = text.as_ref().map_or(&bytes[..], |text| text.as_bytes());
+                let sink = CollectingSink::new(path, &self.matcher, found, max);
+                return self.searcher.search_slice(&self.matcher, bytes, sink);
+            }
+        }
+        let before = (found.lines.len(), found.retained_bytes, found.matches);
+        let sink = CollectingSink::new(path, &self.matcher, found, max);
+        self.searcher.search_path(&self.matcher, path, sink)?;
+        // What an ASCII pattern found is found either way; only its rows are not readable.
+        let readable = found.lines[before.0..].iter().all(|row| match row {
+            SearchLine::Match { text, .. } | SearchLine::Context { text, .. } => {
+                std::str::from_utf8(text).is_ok()
+            }
+            SearchLine::Break => true,
+        });
+        if legacy && !readable {
+            let bytes = read_small_file(path)?;
+            if let Some(text) = bytes.and_then(|bytes| legacy_text(path, &bytes)) {
+                found.lines.truncate(before.0);
+                (found.retained_bytes, found.matches) = (before.1, before.2);
+                found.scan.byte_limit_reached = false;
+                let sink = CollectingSink::new(path, &self.matcher, found, max);
+                return self
+                    .searcher
+                    .search_slice(&self.matcher, text.as_bytes(), sink);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether [`FileSystem::search`] on this machine finds `pattern` in one of `files`, written
+/// in upper or lower case. For the rules that say which files a search may read: asked in
+/// any other way, they would let through what it then shows. `None` for a pattern that
+/// cannot be searched for.
+#[cfg(feature = "tools")]
+pub(crate) fn found_in_any(
+    pattern: &str,
+    files: impl IntoIterator<Item = PathBuf>,
+) -> Option<bool> {
+    // In any case `[^a]` leaves out `A` as well, which the search itself may not.
+    let cases: &[bool] = if pattern.contains("[^") {
+        &[true, false]
+    } else {
+        &[true]
+    };
+    let queries: Vec<SearchQuery> = cases
+        .iter()
+        .map(|case_insensitive| SearchQuery {
+            pattern: pattern.to_string(),
+            case_insensitive: *case_insensitive,
+            context: 0,
+            max_matches: 1,
+            skip_dir: Arc::new(|_| false),
+            skip_file: Arc::new(|_| false),
+            cancel: CancellationToken::new(),
+            walk: WalkOptions::default(),
+        })
+        .collect();
+    let world = LocalFs::unfenced();
+    let mut searchers = Vec::new();
+    for query in &queries {
+        let matcher = build_matcher(query).ok()?;
+        let now = std::time::Instant::now();
+        searchers.push(BatchSearcher::new(&world, query, &matcher, now));
+    }
+    Some(files.into_iter().any(|path| {
+        searchers.iter_mut().any(|searcher| {
+            let mut found = SearchResult::default();
+            let _ = searcher.search_file(&path, &mut found);
+            found.matches > 0
+        })
+    }))
+}
+
+/// The bytes of a file no larger than the search may hold; `None` for a larger one.
+#[cfg(feature = "tools")]
+fn read_small_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_LINE_BUF_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= MAX_LINE_BUF_BYTES).then_some(bytes))
+}
+
+/// `bytes` decoded, when they are text in a legacy encoding that `read_file` reads too.
+/// `None` for UTF-8, which is searched as it is, and for anything else.
+#[cfg(feature = "tools")]
+fn legacy_text(path: &Path, bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_ok() {
+        return None;
+    }
+    crate::tools::encoding::decode_non_utf8_text(path, bytes)
+}
+
+/// Batches put together in the order of the walk, to the limits of the search.
+#[cfg(feature = "tools")]
+struct SearchMerge<'a> {
+    query: &'a SearchQuery,
+    max_entries: usize,
+    result: SearchResult,
+}
+
+#[cfg(feature = "tools")]
+impl SearchMerge<'_> {
+    /// Whether the search goes on after `batch`.
+    fn add(&mut self, batch: SearchedBatch) -> bool {
+        let mut rows = batch.found.lines.into_iter();
+        let mut taken = 0;
+        for (visit, held_back) in batch.visits {
+            let result = &mut self.result;
+            let mut go_on =
+                !result.is_full(self.query.max_matches) && !self.query.cancel.is_cancelled();
+            if go_on && matches!(visit, Visit::OutOfTime) {
+                result.scan.timed_out = true;
+                go_on = false;
+            }
+            if go_on && result.scan.entries_scanned >= self.max_entries {
+                result.scan.entry_limit_reached = true;
+                go_on = false;
+            }
+            if !go_on {
+                result.scan.skipped_entries += held_back;
+                return false;
+            }
+            result.scan.entries_scanned += 1;
+            match visit {
+                Visit::Skipped => result.scan.skipped_entries += 1,
+                Visit::Passed | Visit::OutOfTime => {}
+                Visit::Searched {
+                    rows: end,
+                    failed,
+                    cut,
+                } => {
+                    result.files_searched += 1;
+                    let mut whole = true;
+                    for row in rows.by_ref().take(end - taken) {
+                        whole = whole && result.keep(row, self.query.max_matches);
                     }
-                };
-                let path = entry.path();
-                // Recheck file containment even when an iterator reports a link as a file.
-                if world.resolve(path).is_err() {
-                    budget.scan.skipped_entries += 1;
-                    continue;
-                }
-                if !path.is_file()
-                    || (query.skip_file)(path)
-                    || Self::real_path(path)
-                        .ok()
-                        .is_some_and(|real| (query.skip_file)(&real))
-                {
-                    continue;
-                }
-                result.files_searched += 1;
-                let sink = CollectingSink {
-                    path,
-                    result: &mut result,
-                    max: query.max_matches,
-                };
-                // io / binary / decode errors ⇒ skip the file, as before.
-                if searcher.search_path(&matcher, path, sink).is_err() {
-                    budget.scan.skipped_entries += 1;
+                    taken = end;
+                    if whole && cut {
+                        // The row that did not fit there does not fit here.
+                        result.scan.byte_limit_reached = true;
+                    } else if whole && failed {
+                        result.scan.skipped_entries += 1;
+                    }
                 }
             }
-            budget.scan.skipped_entries += skipped.load(std::sync::atomic::Ordering::Relaxed);
-            budget.scan.result_limit_reached = result.matches >= query.max_matches;
-            budget.scan.byte_limit_reached = result.scan.byte_limit_reached;
-            result.scan = budget.scan;
-            Ok(result)
-        })
-        .await
-        .map_err(FsError::io)?
+        }
+        if let Some(held_back) = batch.after {
+            if self.result.is_full(self.query.max_matches) || self.query.cancel.is_cancelled() {
+                self.result.scan.skipped_entries += held_back;
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(feature = "tools")]
+fn search_tree(
+    world: &LocalFs,
+    root: &Path,
+    query: &SearchQuery,
+    matcher: &grep::regex::RegexMatcher,
+) -> SearchResult {
+    let options = query.walk.clone().bounded();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(options.timeout_secs);
+    let held_back = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut source = SearchSource::new(
+        option_walker(
+            root,
+            Arc::clone(&query.skip_dir),
+            world.clone(),
+            &query.walk,
+            held_back.clone(),
+        ),
+        held_back.clone(),
+    );
+    let mut merge = SearchMerge {
+        query,
+        max_entries: options.max_entries,
+        result: SearchResult::default(),
+    };
+    let mut own = BatchSearcher::new(world, query, matcher, deadline);
+    let stopped = || query.cancel.is_cancelled();
+    // The first batch is searched right here: a small tree, or a common word,
+    // is done with it, and is not worth starting threads for.
+    let to_the_end = loop {
+        if source.batches > 0 && source.ahead.is_some() {
+            if let Some(threads) = SearchThreads::take(options.threads) {
+                break search_in_parallel(
+                    threads.0,
+                    &mut source,
+                    || BatchSearcher::new(world, query, matcher, deadline),
+                    &mut merge,
+                );
+            }
+        }
+        let Some(batch) = source.next(&stopped) else {
+            break true;
+        };
+        if !merge.add(own.search(batch, &stopped)) {
+            break false;
+        }
+    };
+    let mut result = merge.result;
+    if to_the_end {
+        result.scan.skipped_entries += held_back.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    result.scan.result_limit_reached = result.matches >= query.max_matches;
+    result
+}
+
+/// Search what is left of `source` on `threads` threads. Whether the search got
+/// to the end of it.
+#[cfg(feature = "tools")]
+fn search_in_parallel<'a>(
+    threads: usize,
+    source: &mut SearchSource,
+    searcher: impl Fn() -> BatchSearcher<'a> + Sync,
+    merge: &mut SearchMerge<'_>,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex, PoisonError};
+
+    /// Tells the threads to finish, on a panic of the merging one too.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let first = source.batches;
+    let cancel = merge.query.cancel.clone();
+    let stop = AtomicBool::new(false);
+    // One batch is taken per ticket, and one ticket given back per batch put
+    // together: a slow file holds up a bounded number of results behind it.
+    let (give, tickets) = mpsc::channel::<()>();
+    for _ in 0..threads * 2 {
+        let _ = give.send(());
+    }
+    let queue = Mutex::new((source, tickets));
+    let (done, batches) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (queue, searcher, stop, cancel) = (&queue, &searcher, &stop, &cancel);
+            let done = done.clone();
+            scope.spawn(move || {
+                let stopped = || stop.load(Ordering::Relaxed) || cancel.is_cancelled();
+                let mut searcher = searcher();
+                let mut work = || {
+                    let batch = {
+                        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        queue.1.recv().ok()?;
+                        if stopped() {
+                            return None;
+                        }
+                        queue.0.next(&stopped)?
+                    };
+                    Some((batch.number, searcher.search(batch, &stopped)))
+                };
+                // A panic is handed over: the merging thread would otherwise
+                // wait for a batch that never comes.
+                loop {
+                    let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut work));
+                    let failed = batch.is_err();
+                    let Some(batch) = batch.transpose() else {
+                        break;
+                    };
+                    if done.send(batch).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(done);
+        let _stop = Stop(&stop);
+        let give = give;
+        let mut early = std::collections::BTreeMap::new();
+        let mut next = first;
+        for batch in batches {
+            let (number, batch) = batch.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            early.insert(number, batch);
+            while let Some(batch) = early.remove(&next) {
+                next += 1;
+                if !merge.add(batch) {
+                    return false;
+                }
+                let _ = give.send(());
+            }
+        }
+        true
+    })
+}
+
+/// Threads searching, over all searches of this process: several at once share
+/// them rather than each taking a machine's worth.
+#[cfg(feature = "tools")]
+struct SearchThreads(usize);
+
+#[cfg(feature = "tools")]
+static SEARCH_THREADS_TAKEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "tools")]
+impl SearchThreads {
+    /// Up to `wanted` of those free; `None` when that would be no more than the
+    /// thread asking.
+    fn take(wanted: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        if wanted < 2 {
+            return None;
+        }
+        let all = *ALL.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_SEARCH_THREADS)
+        });
+        let mut count = 0;
+        SEARCH_THREADS_TAKEN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+                count = wanted.min(all.saturating_sub(taken));
+                (count > 1).then_some(taken + count)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+#[cfg(feature = "tools")]
+impl Drop for SearchThreads {
+    fn drop(&mut self) {
+        SEARCH_THREADS_TAKEN.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2141,8 +2711,7 @@ fn option_walker(
                 skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return false;
             }
-            !entry.file_type().is_some_and(|t| t.is_dir())
-                || !entry.file_name().to_str().is_some_and(|name| skip(name))
+            !entry.file_type().is_some_and(|t| t.is_dir()) || !skip(entry.path())
         })
         .build()
 }
@@ -2159,22 +2728,112 @@ fn local_walker(root: &Path, skip_dir: SkipDir) -> ignore::Walk {
         .git_exclude(true)
         .filter_entry(move |e| {
             // Drop the caller's skip-dirs (gitignore already covers most).
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                if let Some(name) = e.file_name().to_str() {
-                    return !skip_dir(name);
-                }
-            }
-            true
+            !e.file_type().is_some_and(|t| t.is_dir()) || !skip_dir(e.path())
         })
         .build()
 }
 
+/// Whether `pattern` is about more than one line: it asks for text across them without
+/// naming a line end, or names one among the characters of a class. Any other place for one
+/// is refused by a matcher that goes line by line, but in a class it is dropped in silence,
+/// and `[\r\n]` would find nothing anywhere.
+#[cfg(feature = "tools")]
+fn spans_lines(pattern: &str) -> bool {
+    if SPANS_LINES.iter().any(|asks| pattern.contains(asks)) {
+        return true;
+    }
+    // The classes that are open, and whether each says what does *not* match.
+    let mut negated: Vec<bool> = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        let line_end = match c {
+            '\\' => chars.next() == Some('n'),
+            '[' => {
+                negated.push(chars.next_if_eq(&'^').is_some());
+                chars.next_if_eq(&']');
+                false
+            }
+            ']' => {
+                negated.pop();
+                false
+            }
+            c => c == '\n',
+        };
+        if line_end && !negated.is_empty() && !negated.contains(&true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// How a pattern asks for text across lines without naming a line end: a class of
+/// everything, or `.` made to match everything.
+#[cfg(feature = "tools")]
+const SPANS_LINES: [&str; 8] = [
+    r"[\s\S]", r"[\S\s]", r"[\w\W]", r"[\W\w]", r"[\d\D]", r"[\D\d]", "(?s)", "(?s:",
+];
+
+/// The matcher for `query`. Its line terminator says how it is to be used, see
+/// [`build_searcher`]: one that has none matches across lines.
 #[cfg(feature = "tools")]
 fn build_matcher(query: &SearchQuery) -> Result<grep::regex::RegexMatcher, FsError> {
-    grep::regex::RegexMatcherBuilder::new()
-        .case_insensitive(query.case_insensitive)
-        .build(&query.pattern)
+    let builder = || {
+        let mut builder = grep::regex::RegexMatcherBuilder::new();
+        builder
+            .case_insensitive(query.case_insensitive)
+            .multi_line(true);
+        builder
+    };
+    if !spans_lines(&query.pattern) {
+        // `$` stands before `\r\n` as well as before `\n`. This refuses a pattern that
+        // names a line end, which one naming only `\r` means as a character of the line.
+        if let Ok(matcher) = builder().crlf(true).build(&query.pattern) {
+            return Ok(matcher);
+        }
+        if let Ok(matcher) = builder().line_terminator(Some(b'\n')).build(&query.pattern) {
+            return Ok(matcher);
+        }
+    }
+    builder()
+        .crlf(true)
+        .line_terminator(None)
+        .build(&any_line_end(&query.pattern))
         .map_err(|e| FsError::io(format!("invalid pattern '{}': {e}", query.pattern)))
+}
+
+/// `pattern` with each `\n` matching `\r\n` too: whoever writes it means the end of a
+/// line, whichever of the two the file has.
+#[cfg(feature = "tools")]
+fn any_line_end(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut chars = pattern.chars().peekable();
+    // How many character classes are open: there, `\n` is one character of several.
+    let mut classes = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' if classes == 0 => out.push_str(r"(?:\r?\n)"),
+            '\\' => match chars.next() {
+                Some('n') if classes == 0 => out.push_str(r"(?:\r?\n)"),
+                escaped => {
+                    out.push(c);
+                    out.extend(escaped);
+                }
+            },
+            '[' => {
+                classes += 1;
+                out.push(c);
+                out.extend(chars.next_if_eq(&'^'));
+                // A bracket that comes first is not the end.
+                out.extend(chars.next_if_eq(&']'));
+            }
+            ']' if classes > 0 => {
+                classes -= 1;
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Per-file heap cap for the searcher's line buffer. Without it the searcher
@@ -2184,21 +2843,47 @@ fn build_matcher(query: &SearchQuery) -> Result<grep::regex::RegexMatcher, FsErr
 #[cfg(feature = "tools")]
 pub const MAX_LINE_BUF_BYTES: usize = 10 * 1024 * 1024;
 
-/// Keep enough bytes for grep's 1000-character display, including four-byte
-/// UTF-8 characters. Truncated previews append an ellipsis (three bytes).
+/// Characters of a line that `grep` shows.
 #[cfg(feature = "tools")]
-pub const MAX_SEARCH_LINE_BYTES: usize = 4_000;
+pub const SHOWN_LINE_CHARS: usize = 1_000;
+
+/// Keep enough bytes for [`SHOWN_LINE_CHARS`], including four-byte UTF-8
+/// characters. An ellipsis (three bytes) stands for what is cut off.
+#[cfg(feature = "tools")]
+pub const MAX_SEARCH_LINE_BYTES: usize = 4 * SHOWN_LINE_CHARS;
 
 /// One search's retained previews, paths and records, shared across files.
 #[cfg(feature = "tools")]
 pub const MAX_SEARCH_RESULT_BYTES: usize = 1024 * 1024;
 
+/// Where to begin a line of which `shown` characters fit, so that what stands at the byte
+/// `at` is among them: at its start as long as that does.
 #[cfg(feature = "tools")]
-fn search_line_preview(bytes: &[u8]) -> (&[u8], bool) {
+pub(crate) fn line_window_start(line: &[u8], at: usize, shown: usize) -> usize {
+    let begins = |byte: &u8| byte & 0xC0 != 0x80;
+    let chars = |bytes: &[u8]| bytes.iter().filter(|byte| begins(byte)).count();
+    let before = &line[..at.min(line.len())];
+    if line.len() <= shown || chars(before) <= shown / 5 * 4 || chars(line) <= shown {
+        return 0;
+    }
+    let mut starts = before.iter().enumerate().rev();
+    starts
+        .by_ref()
+        .filter(|(_, byte)| begins(byte))
+        .nth(shown / 5 - 1)
+        .map_or(0, |(start, _)| start)
+}
+
+/// What to keep of a line whose match is at the byte `at`, and whether something before
+/// and after it is cut off.
+#[cfg(feature = "tools")]
+fn search_line_preview(bytes: &[u8], at: usize) -> (bool, &[u8], bool) {
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let start = line_window_start(bytes, at, SHOWN_LINE_CHARS);
+    let bytes = &bytes[start..];
     if bytes.len() <= MAX_SEARCH_LINE_BYTES {
-        return (bytes, false);
+        return (start > 0, bytes, false);
     }
     let mut end = MAX_SEARCH_LINE_BYTES;
     // Do not split a UTF-8 character. Invalid source text remains bytes and is
@@ -2208,12 +2893,17 @@ fn search_line_preview(bytes: &[u8]) -> (&[u8], bool) {
             end = error.valid_up_to();
         }
     }
-    (&bytes[..end], true)
+    (start > 0, &bytes[..end], true)
 }
 
 #[cfg(feature = "tools")]
-fn build_searcher(context: usize) -> grep::searcher::Searcher {
+fn build_searcher(context: usize, matcher: &grep::regex::RegexMatcher) -> grep::searcher::Searcher {
+    let line_end = grep::matcher::Matcher::line_terminator(matcher);
     grep::searcher::SearcherBuilder::new()
+        // The two have to agree on it. Matches across lines need the whole file at
+        // once, which the heap limit bounds as well.
+        .multi_line(line_end.is_none())
+        .line_terminator(line_end.unwrap_or_default())
         .line_number(true)
         .before_context(context)
         .after_context(context)
@@ -2229,42 +2919,87 @@ fn build_searcher(context: usize) -> grep::searcher::Searcher {
 #[cfg(feature = "tools")]
 struct CollectingSink<'a> {
     path: &'a Path,
+    matcher: &'a grep::regex::RegexMatcher,
     result: &'a mut SearchResult,
     max: usize,
 }
 
 #[cfg(feature = "tools")]
-impl CollectingSink<'_> {
+impl SearchResult {
+    fn is_full(&self, max: usize) -> bool {
+        self.matches >= max || self.scan.byte_limit_reached
+    }
+
     /// Charge before allocating the path or preview. Empty lines and group
     /// separators still cost a record, so they cannot bypass the byte budget.
     fn reserve(&mut self, bytes: usize) -> bool {
-        if self.result.scan.byte_limit_reached
-            || bytes > MAX_SEARCH_RESULT_BYTES.saturating_sub(self.result.retained_bytes)
+        if self.scan.byte_limit_reached
+            || bytes > MAX_SEARCH_RESULT_BYTES.saturating_sub(self.retained_bytes)
         {
-            self.result.scan.byte_limit_reached = true;
+            self.scan.byte_limit_reached = true;
             return false;
         }
-        self.result.retained_bytes += bytes;
-        self.result.scan.byte_limit_reached = self.result.retained_bytes == MAX_SEARCH_RESULT_BYTES;
+        self.retained_bytes += bytes;
+        self.scan.byte_limit_reached = self.retained_bytes == MAX_SEARCH_RESULT_BYTES;
         true
     }
 
-    fn collect(&mut self, bytes: &[u8], line: u64, matched: bool) -> bool {
-        let (preview, truncated) = search_line_preview(bytes);
-        let text_len = preview.len() + if truncated { "…".len() } else { 0 };
+    /// Take a row another result collected, as if it had been collected here.
+    /// Whether the next one is wanted.
+    fn keep(&mut self, row: SearchLine, max: usize) -> bool {
+        let bytes = std::mem::size_of::<SearchLine>()
+            + match &row {
+                SearchLine::Match { path, text, .. } | SearchLine::Context { path, text, .. } => {
+                    path.as_os_str().as_encoded_bytes().len() + text.len()
+                }
+                SearchLine::Break => 0,
+            };
+        if !self.reserve(bytes) {
+            return false;
+        }
+        self.matches += usize::from(matches!(row, SearchLine::Match { .. }));
+        self.lines.push(row);
+        !self.is_full(max)
+    }
+}
+
+#[cfg(feature = "tools")]
+impl<'a> CollectingSink<'a> {
+    fn new(
+        path: &'a Path,
+        matcher: &'a grep::regex::RegexMatcher,
+        result: &'a mut SearchResult,
+        max: usize,
+    ) -> Self {
+        Self {
+            path,
+            matcher,
+            result,
+            max,
+        }
+    }
+
+    /// Where the first match in `bytes` begins.
+    fn find(&self, bytes: &[u8]) -> Option<usize> {
+        let found = grep::matcher::Matcher::find(self.matcher, bytes);
+        found.ok().flatten().map(|found| found.start())
+    }
+
+    /// Keep a row, with the match at the byte `at` of it when it is one.
+    fn collect(&mut self, bytes: &[u8], line: u64, at: Option<usize>) -> bool {
+        let (cut_before, preview, cut_after) = search_line_preview(bytes, at.unwrap_or(0));
+        let ellipsis = |cut| if cut { "…" } else { "" };
+        let (before, after) = (ellipsis(cut_before), ellipsis(cut_after));
+        let text_len = before.len() + preview.len() + after.len();
         let retained = std::mem::size_of::<SearchLine>()
             .saturating_add(self.path.as_os_str().as_encoded_bytes().len())
             .saturating_add(text_len);
-        if !self.reserve(retained) {
+        if !self.result.reserve(retained) {
             return false;
         }
-        let mut text = Vec::with_capacity(text_len);
-        text.extend_from_slice(preview);
-        if truncated {
-            text.extend_from_slice("…".as_bytes());
-        }
+        let text = [before.as_bytes(), preview, after.as_bytes()].concat();
         let path = self.path.to_path_buf();
-        self.result.lines.push(if matched {
+        self.result.lines.push(if at.is_some() {
             SearchLine::Match { path, line, text }
         } else {
             SearchLine::Context { path, line, text }
@@ -2282,11 +3017,30 @@ impl grep::searcher::Sink for CollectingSink<'_> {
         _: &grep::searcher::Searcher,
         mat: &grep::searcher::SinkMatch<'_>,
     ) -> Result<bool, std::io::Error> {
-        if !self.collect(mat.bytes(), mat.line_number().unwrap_or(0), true) {
-            return Ok(false);
+        // More than one line only for a match across lines; each is a row of its own.
+        let first = mat.line_number().unwrap_or(0);
+        let mut row_start = 0;
+        for (line, bytes) in (first..).zip(mat.lines()) {
+            // Only a long row is not shown from its start. One that is part of a match
+            // across lines may hold no match by itself, but the beginning of that one.
+            let at = if bytes.len() > SHOWN_LINE_CHARS {
+                self.find(bytes).or_else(|| {
+                    let at = self.find(mat.bytes())?.checked_sub(row_start)?;
+                    (at < bytes.len()).then_some(at)
+                })
+            } else {
+                None
+            };
+            row_start += bytes.len();
+            if !self.collect(bytes, line, Some(at.unwrap_or(0))) {
+                return Ok(false);
+            }
+            self.result.matches += 1;
+            if self.result.is_full(self.max) {
+                return Ok(false);
+            }
         }
-        self.result.matches += 1;
-        Ok(self.result.matches < self.max && !self.result.scan.byte_limit_reached)
+        Ok(true)
     }
 
     fn context(
@@ -2294,12 +3048,12 @@ impl grep::searcher::Sink for CollectingSink<'_> {
         _: &grep::searcher::Searcher,
         ctx: &grep::searcher::SinkContext<'_>,
     ) -> Result<bool, std::io::Error> {
-        let retained = self.collect(ctx.bytes(), ctx.line_number().unwrap_or(0), false);
+        let retained = self.collect(ctx.bytes(), ctx.line_number().unwrap_or(0), None);
         Ok(retained && !self.result.scan.byte_limit_reached)
     }
 
     fn context_break(&mut self, _: &grep::searcher::Searcher) -> Result<bool, std::io::Error> {
-        if !self.reserve(std::mem::size_of::<SearchLine>()) {
+        if !self.result.reserve(std::mem::size_of::<SearchLine>()) {
             return Ok(false);
         }
         self.result.lines.push(SearchLine::Break);
@@ -2323,6 +3077,176 @@ mod search_memory_tests {
             cancel: CancellationToken::new(),
             walk: WalkOptions::default(),
         }
+    }
+
+    /// The threads are shared by the whole process: tests about them take turns,
+    /// or one finds none free and has nothing to show.
+    static THREADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Several hundred files over nested directories: ignored ones, binary ones,
+    /// links, and one much slower to search than the rest near the front.
+    fn a_large_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored*\n").unwrap();
+        for d in 0..12 {
+            let sub = dir.path().join(format!("d{d}/inner"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..40 {
+                let text = match f % 8 {
+                    0 => "a\nb\nNEEDLE one\nc\nNEEDLE two\nd\ne\nf\nNEEDLE three\n".to_string(),
+                    1 => format!("NEEDLE {}\n", "x".repeat(3_000)).repeat(3),
+                    2 => "NEEDLE\nbin\0ary NEEDLE\n".to_string(),
+                    _ => "nothing here\n".repeat(20),
+                };
+                let name = if f == 16 {
+                    "ignored".into()
+                } else {
+                    format!("f{f}")
+                };
+                let at = if f % 2 == 0 {
+                    &sub
+                } else {
+                    sub.parent().unwrap()
+                };
+                std::fs::write(at.join(format!("{name}.txt")), text).unwrap();
+            }
+        }
+        let slow = "nothing here at all\n".repeat(200_000);
+        std::fs::write(dir.path().join("d3/slow.txt"), slow + "NEEDLE late\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("d0/f1.txt"), dir.path().join("d5/link.txt"))
+            .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn several_threads_answer_exactly_as_one_does() {
+        let _turn = THREADS.lock().await;
+        let dir = a_large_tree();
+        let world = LocalFs::unfenced();
+        for context in [0, 2] {
+            for max_matches in [1, 7, 50, 200, 10_000] {
+                for max_entries in [1, 31, 32, 33, 300, 100_000] {
+                    let ask = |threads| SearchQuery {
+                        max_matches,
+                        walk: WalkOptions {
+                            max_entries,
+                            threads,
+                            ..Default::default()
+                        },
+                        ..query(context)
+                    };
+                    let one = world.search(dir.path(), &ask(1)).await.unwrap();
+                    let many = world.search(dir.path(), &ask(8)).await.unwrap();
+                    assert!(one.matches <= max_matches);
+                    assert_eq!(
+                        format!("{one:?}"),
+                        format!("{many:?}"),
+                        "context {context}, {max_matches} matches, {max_entries} entries"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_byte_limit_is_the_same_on_several_threads() {
+        let _turn = THREADS.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        for f in 0..200 {
+            // The last ones alone hold more than a whole search may keep.
+            let rows = if f < 100 { 1 } else { 400 };
+            let text = format!("NEEDLE {}\n", "x".repeat(3_000)).repeat(rows);
+            std::fs::write(dir.path().join(format!("f{f:03}")), text).unwrap();
+        }
+        let ask = |threads| SearchQuery {
+            walk: WalkOptions {
+                threads,
+                ..Default::default()
+            },
+            ..query(1)
+        };
+        let world = LocalFs::unfenced();
+        let one = world.search(dir.path(), &ask(1)).await.unwrap();
+        let many = world.search(dir.path(), &ask(8)).await.unwrap();
+        assert!(many.scan.byte_limit_reached);
+        assert!(many.retained_bytes <= MAX_SEARCH_RESULT_BYTES);
+        assert_eq!(format!("{one:?}"), format!("{many:?}"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_every_thread_of_a_search() {
+        let _turn = THREADS.lock().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = a_large_tree();
+        let looked_at = Arc::new(AtomicUsize::new(0));
+        let mut query = query(0);
+        let (cancel, count) = (query.cancel.clone(), looked_at.clone());
+        query.skip_file = Arc::new(move |_| {
+            if count.fetch_add(1, Ordering::Relaxed) == 150 {
+                cancel.cancel();
+            }
+            false
+        });
+        LocalFs::unfenced()
+            .search(dir.path(), &query)
+            .await
+            .unwrap();
+        let at_return = looked_at.load(Ordering::Relaxed);
+        // Each file is looked at twice; every thread may finish the one it has.
+        assert!(
+            at_return <= 151 + 2 * (MAX_SEARCH_THREADS + 1),
+            "{at_return}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(looked_at.load(Ordering::Relaxed), at_return);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_panics_fails_the_search_instead_of_hanging_it() {
+        let _turn = THREADS.lock().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = a_large_tree();
+        let count = AtomicUsize::new(0);
+        let mut query = query(0);
+        query.skip_file = Arc::new(move |_| {
+            assert!(count.fetch_add(1, Ordering::Relaxed) != 150, "on purpose");
+            false
+        });
+        let world = LocalFs::unfenced();
+        let search = world.search(dir.path(), &query);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(20), search).await;
+        assert!(answer.expect("the search hangs").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn searches_at_once_share_the_threads() {
+        let _turn = THREADS.lock().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = a_large_tree();
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let searches: Vec<_> = (0..6)
+            .map(|_| {
+                let (now, most) = (now.clone(), most.clone());
+                let mut query = query(0);
+                query.skip_file = Arc::new(move |_| {
+                    let running = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(running, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    false
+                });
+                let root = dir.path().to_path_buf();
+                tokio::spawn(async move { LocalFs::unfenced().search(&root, &query).await })
+            })
+            .collect();
+        for search in searches {
+            assert!(search.await.unwrap().unwrap().matches > 0);
+        }
+        // The shared ones, and the one each search has of its own.
+        let most = most.load(Ordering::SeqCst);
+        assert!(most <= MAX_SEARCH_THREADS + 6, "{most} at once");
     }
 
     #[tokio::test]
@@ -2381,7 +3305,8 @@ mod search_memory_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut bytes = b"NEEDLE ".to_vec();
         bytes.extend(std::iter::repeat_n(0x80, 8_000));
-        std::fs::write(dir.path().join("invalid.txt"), bytes).unwrap();
+        // Not a name that says "text": that would be decoded as GBK first.
+        std::fs::write(dir.path().join("invalid.dat"), bytes).unwrap();
         let result = LocalFs::unfenced()
             .search(dir.path(), &query(0))
             .await
@@ -2509,23 +3434,17 @@ mod search_memory_tests {
     fn paths_and_context_separators_cannot_bypass_the_budget() {
         let path = PathBuf::from("p".repeat(MAX_SEARCH_RESULT_BYTES));
         let mut result = SearchResult::default();
-        let mut sink = CollectingSink {
-            path: &path,
-            result: &mut result,
-            max: 1,
-        };
-        assert!(!sink.collect(b"tiny", 1, false));
+        let matcher = build_matcher(&query(0)).unwrap();
+        let mut sink = CollectingSink::new(&path, &matcher, &mut result, 1);
+        assert!(!sink.collect(b"tiny", 1, None));
         assert!(result.lines.is_empty());
         assert_eq!(result.retained_bytes, 0);
         assert!(result.scan.byte_limit_reached);
 
         let mut result = SearchResult::default();
-        let mut sink = CollectingSink {
-            path: Path::new("a"),
-            result: &mut result,
-            max: 1,
-        };
-        let searcher = build_searcher(0);
+        let matcher = build_matcher(&query(0)).unwrap();
+        let mut sink = CollectingSink::new(Path::new("a"), &matcher, &mut result, 1);
+        let searcher = build_searcher(0, &matcher);
         while grep::searcher::Sink::context_break(&mut sink, &searcher).unwrap() {}
         assert!(result.scan.byte_limit_reached);
         assert!(result.retained_bytes <= MAX_SEARCH_RESULT_BYTES);
@@ -2640,6 +3559,36 @@ mod tests {
         assert_eq!(
             fs.read_bytes(Path::new("a.txt")).await.unwrap(),
             "héllo".as_bytes()
+        );
+    }
+
+    /// Writing through a link makes the file it leads to, so that is where the fence has
+    /// to look when the file is not there yet.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_missing_file_outside_is_outside() {
+        let dir = scratch("dangling");
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        for (name, target) in [
+            ("out", "../made.txt"),
+            ("in", "made.txt"),
+            ("round", "round"),
+        ] {
+            std::os::unix::fs::symlink(target, inner.join(name)).unwrap();
+            let expected = name == "in";
+            assert_eq!(
+                crate::tools::write_approval::path_in_workspace(name, &inner),
+                expected,
+                "{name}"
+            );
+            let wrote = LocalFs::new(&inner).write_text(Path::new(name), "x").await;
+            assert_eq!(wrote.is_ok(), expected, "{name}: {wrote:?}");
+        }
+        assert!(!dir.join("made.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(inner.join("made.txt")).unwrap(),
+            "x"
         );
     }
 
@@ -2951,7 +3900,7 @@ mod tests {
             m.insert(PathBuf::from(file), Some(Vec::new()));
         }
         let world = Memory(m);
-        let skip: SkipDir = Arc::new(|name: &str| name == "target");
+        let skip: SkipDir = Arc::new(|dir: &Path| dir.ends_with("target"));
         let mut found = world
             .walk(Path::new("/"), &skip, &CancellationToken::new())
             .await
@@ -2985,7 +3934,7 @@ mod tests {
         std::fs::write(dir.join("outside.rs"), "").unwrap();
         let fs = LocalFs::new(dir.join("inside"));
 
-        let skip: SkipDir = Arc::new(|name: &str| name == "target");
+        let skip: SkipDir = Arc::new(|dir: &Path| dir.ends_with("target"));
         let mut found = fs
             .walk(Path::new("."), &skip, &CancellationToken::new())
             .await
@@ -3020,7 +3969,7 @@ mod tests {
             std::fs::write(dir.join("src").join(name), "").unwrap();
         }
         let fs = LocalFs::new(&dir);
-        let skip: SkipDir = Arc::new(|_: &str| false);
+        let skip: SkipDir = Arc::new(|_: &Path| false);
 
         let running = CancellationToken::new();
         assert_eq!(
@@ -3049,6 +3998,76 @@ mod tests {
         let fs = LocalFs::new(&dir);
         let info = fs.info(Path::new("nope.txt")).await.unwrap();
         assert!(!info.exists);
+    }
+
+    /// The size limit stands in for a full disk: the write fails partway.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_that_runs_out_of_room_leaves_the_old_contents() {
+        const DIR: &str = "ATOMCODE_TEST_NO_ROOM_DIR";
+        let old = "old\n".repeat(75);
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = PathBuf::from(dir);
+            let new = "new\n".repeat(5000);
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let fs = LocalFs::unfenced();
+                let file = dir.join("f.txt");
+                assert!(fs.write_bytes(&file, new.as_bytes()).await.is_err());
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+                assert!(fs
+                    .write_text_with_previous(&file, &new, 1 << 20)
+                    .await
+                    .is_err());
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+                for made in ["one.txt", "two.txt"] {
+                    let made = dir.join(made);
+                    let failed = if made.ends_with("one.txt") {
+                        fs.write_bytes(&made, new.as_bytes()).await.is_err()
+                    } else {
+                        fs.write_text_with_previous(&made, &new, 1 << 20)
+                            .await
+                            .is_err()
+                    };
+                    assert!(failed && !made.exists(), "a partial new file stayed");
+                }
+            });
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), &old).unwrap();
+        // Output goes nowhere: the limit covers the harness's own files too.
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f 1; exec \"$0\" \"$@\" >/dev/null 2>&1",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "world::tests::a_write_that_runs_out_of_room_leaves_the_old_contents",
+            ])
+            .env(DIR, dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_replaces_the_whole_contents_whatever_the_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = LocalFs::unfenced();
+        let file = dir.path().join("f.txt");
+        for contents in ["first", "a much longer second", "3rd", "", "again"] {
+            fs.write_bytes(&file, contents.as_bytes()).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+        }
+        for contents in ["first", "a much longer second", "3rd", "", "again"] {
+            fs.write_text_with_previous(&file, contents, 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+        }
     }
 }
 

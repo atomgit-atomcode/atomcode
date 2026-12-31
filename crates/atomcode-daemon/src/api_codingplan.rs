@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
 
@@ -131,7 +132,7 @@ pub(crate) async fn codingplan_usage_summary() -> impl IntoResponse {
             tracing::error!(?error, "codingplan usage summary task failed");
             json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Unable to load CodingPlan usage",
+                t(Msg::WebUnableLoadCodingplanUsage),
             )
             .into_response()
         }
@@ -179,7 +180,7 @@ pub(crate) async fn codingplan_usage_daily() -> impl IntoResponse {
             tracing::error!(?error, "codingplan daily usage task failed");
             json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Unable to load CodingPlan usage",
+                t(Msg::WebUnableLoadCodingplanUsage),
             )
             .into_response()
         }
@@ -306,20 +307,21 @@ fn normalized_percentage(server_value: f64, used: i64, limit: i64) -> f64 {
 }
 
 fn codingplan_usage_error(context: &'static str, error: anyhow::Error) -> axum::response::Response {
-    let unauthorized = coding_plan::is_auth_expired(&error)
-        || error
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("not logged in");
+    let unauthorized =
+        coding_plan::is_auth_expired(&error) || error.is::<coding_plan::NotLoggedIn>();
     tracing::warn!(context, ?error, "codingplan usage query failed");
     if unauthorized {
         json_error(
             StatusCode::UNAUTHORIZED,
-            "CodingPlan account is not logged in",
+            t(Msg::WebCodingplanAccountNotLogged),
         )
         .into_response()
     } else {
-        json_error(StatusCode::BAD_GATEWAY, "Unable to load CodingPlan usage").into_response()
+        json_error(
+            StatusCode::BAD_GATEWAY,
+            t(Msg::WebUnableLoadCodingplanUsage),
+        )
+        .into_response()
     }
 }
 
@@ -346,12 +348,12 @@ pub(crate) async fn codingplan_setup(
                         error_kind: Some(CodingplanErrorKind::AuthError),
                         error_data: Some(serde_json::json!({
                             "step": "login",
-                            "message": "Not logged in. Call /auth/login/start first.",
+                            "message": t(Msg::WebLoggedCallAuthLoginStartFirst),
                         }).to_string()),
                     });
                     return json_error(
                         StatusCode::UNAUTHORIZED,
-                        "Not logged in. Call /auth/login/start first.",
+                        t(Msg::WebLoggedCallAuthLoginStartFirst),
                     )
                     .into_response();
                 }
@@ -384,16 +386,15 @@ pub(crate) async fn codingplan_setup(
                                 let (status, message) = match step {
                                     LoginPollStep::Pending => (
                                         StatusCode::CONFLICT,
-                                        "Login still pending. Poll the login endpoint until authorized."
-                                            .to_string(),
+                                        t(Msg::WebLoginStillPendingPollLoginEndpoint).into_owned(),
                                     ),
                                     LoginPollStep::Expired => (
                                         StatusCode::GONE,
-                                        "Login session expired".to_string(),
+                                        t(Msg::WebLoginSessionExpired).into_owned(),
                                     ),
                                     LoginPollStep::Cancelled => (
                                         StatusCode::GONE,
-                                        "Login session was cancelled".to_string(),
+                                        t(Msg::WebLoginSessionCancelled).into_owned(),
                                     ),
                                     LoginPollStep::Failed { message, .. } => {
                                         (StatusCode::INTERNAL_SERVER_ERROR, message)
@@ -474,12 +475,12 @@ pub(crate) async fn codingplan_setup(
                     error_kind: Some(CodingplanErrorKind::ExecutionFailed),
                     error_data: Some(serde_json::json!({
                         "step": "claim",
-                        "message": format!("CodingPlan setup failed: {:#}", e),
+                        "message": t(Msg::WebCodingplanSetupFailed { error: &format!("{:#}", e) }).into_owned(),
                     }).to_string()),
                 });
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("CodingPlan setup failed: {:#}", e),
+                    t(Msg::WebCodingplanSetupFailed { error: &format!("{:#}", e) }).into_owned(),
                 )
                 .into_response();
             }
@@ -489,12 +490,12 @@ pub(crate) async fn codingplan_setup(
                     error_kind: Some(CodingplanErrorKind::ExecutionFailed),
                     error_data: Some(serde_json::json!({
                         "step": "claim",
-                        "message": format!("CodingPlan setup task failed: {:#}", e),
+                        "message": t(Msg::WebCodingplanSetupTaskFailed { error: &format!("{:#}", e) }).into_owned(),
                     }).to_string()),
                 });
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("CodingPlan setup task failed: {:#}", e),
+                    t(Msg::WebCodingplanSetupTaskFailed { error: &format!("{:#}", e) }).into_owned(),
                 )
                 .into_response();
             }
@@ -536,12 +537,12 @@ pub(crate) async fn codingplan_setup(
                     error_kind: Some(CodingplanErrorKind::ExecutionFailed),
                     error_data: Some(serde_json::json!({
                         "step": "sync_marker",
-                        "message": format!("Failed to write CodingPlan sync marker: {:#}", e),
+                        "message": t(Msg::WebFailedWriteCodingplanSyncMarker { error: &format!("{:#}", e) }).into_owned(),
                     }).to_string()),
                 });
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to write CodingPlan sync marker: {:#}", e),
+                    t(Msg::WebFailedWriteCodingplanSyncMarker { error: &format!("{:#}", e) }).into_owned(),
                 )
                 .into_response();
             }
@@ -676,7 +677,7 @@ pub(crate) fn sync_codingplan_after_login(state: AppState, client_mode: SessionM
                         error_data: Some(
                             serde_json::json!({
                                 "step": "claim",
-                                "message": format!("CodingPlan auto-sync failed: {:#}", e),
+                                "message": t(Msg::WebCodingplanAutoSyncFailed { error: &format!("{:#}", e) }).into_owned(),
                             })
                             .to_string(),
                         ),

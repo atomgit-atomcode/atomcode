@@ -258,6 +258,31 @@ async fn an_ordinary_in_workspace_write_is_not_asked_about() {
     );
 }
 
+#[tokio::test]
+async fn a_write_that_names_no_file_is_not_asked_about() {
+    let dir = scratch("write-nowhere");
+    let script = script_one("write_file", r#"{ content = "x" }"#);
+    let asked = questions_from(&dir, "tool-write-approval", &script).await;
+    assert!(asked.is_empty(), "there is nothing to approve: {asked:?}");
+}
+
+#[tokio::test]
+async fn a_read_outside_is_not_called_a_write() {
+    let dir = scratch("read-outside");
+    for (command, title) in [
+        ("cat /usr/x", "bash (reads outside the workspace)"),
+        ("cat $X/y", "bash (may read outside the workspace)"),
+        ("rm /usr/x", "bash (destructive, sensitive target)"),
+    ] {
+        let asked = questions_from(&dir, "tool-bash-workspace", &bash_script(command)).await;
+        assert_eq!(asked.len(), 1, "{command}: {asked:?}");
+        assert!(asked[0].0.contains(title), "{command}: {}", asked[0].0);
+    }
+    let inside = bash_script("cd docs && cat a.md");
+    let asked = questions_from(&dir, "tool-bash-workspace", &inside).await;
+    assert!(asked.is_empty(), "it stays in the project: {asked:?}");
+}
+
 /// What the gate rows change, stated as a pair.
 ///
 /// Mounting them was the point of putting them in `plugins::catalog()`: they

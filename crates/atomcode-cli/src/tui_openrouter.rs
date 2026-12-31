@@ -26,7 +26,7 @@ use atomcode_auth::openrouter::{provision_with_listed, FreeCatalog, Provisioned}
 use atomcode_harness::seams::{UiSvc, UserInterface};
 use atomcode_host_api::HostCommand;
 use atomcode_plexus::{Context, Plugin};
-use atomcode_tui::command::{Command, CommandSet, Outcome};
+use atomcode_tui::command::{Category, Command, CommandSet, Outcome};
 use atomcode_tui::plugin::{AgentClientSvc, CommandsSvc, Repaint, RepaintSvc};
 use serde_json::Value;
 
@@ -233,6 +233,7 @@ impl CommandSet for OpenRouterCommands {
             tr(SMsg::OpenRouterTakes),
             tr(SMsg::CmdAboutOpenRouter),
         )
+        .with_category(Category::Config)
         .taking_a_secret()]
     }
 

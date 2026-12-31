@@ -143,6 +143,9 @@ impl McpToolDefinition {
 #[derive(Debug, Deserialize)]
 pub struct ListToolsResult {
     pub tools: Vec<McpToolDefinition>,
+    /// Set when the server has more tools than it put in this page.
+    #[serde(default, rename = "nextCursor")]
+    pub next_cursor: Option<String>,
 }
 
 /// Tool call result content.
@@ -159,6 +162,17 @@ pub enum ContentBlock {
     },
     #[serde(rename = "resource")]
     Resource { resource: ResourceContent },
+    #[serde(rename = "resource_link")]
+    ResourceLink {
+        uri: String,
+        #[serde(default)]
+        name: String,
+    },
+    #[serde(rename = "audio")]
+    Audio {},
+    /// A kind this client does not know. The rest of the result still counts.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Resource content in tool result.
@@ -177,7 +191,12 @@ pub struct ResourceContent {
 /// Tool call result.
 #[derive(Debug, Deserialize)]
 pub struct CallToolResult {
+    #[serde(default)]
     pub content: Vec<ContentBlock>,
+    /// The answer as data. A server that sends it is asked to send it as text too, and
+    /// some do not.
+    #[serde(default, rename = "structuredContent")]
+    pub structured_content: Option<serde_json::Value>,
     #[serde(default, rename = "isError", alias = "is_error")]
     pub is_error: bool,
 }

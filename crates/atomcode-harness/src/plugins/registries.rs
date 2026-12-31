@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_plexus::{Context, Plugin};
 use serde_json::Value;
 
@@ -220,8 +221,8 @@ impl crate::commands::CatalogCommand for ToolsCommand {
     fn describe(&self) -> atomcode_kernel::agent::CommandDescription {
         atomcode_kernel::agent::CommandDescription {
             name: "toolbox".into(),
-            usage: Some("[off|on <名字或 mcp__server__*>]".into()),
-            summary: "模型现在能调哪些工具,以及临时关掉/放回其中一些".into(),
+            usage: Some(t(Msg::CmdCatalogToolboxUsage).into_owned()),
+            summary: t(Msg::CmdCatalogToolbox).into_owned(),
             target: atomcode_kernel::agent::CommandTarget::Session,
             ..Default::default()
         }
@@ -236,57 +237,68 @@ impl crate::commands::CatalogCommand for ToolsCommand {
         match verb {
             "" => Ok(self.listing()),
             "off" | "on" if pattern.is_empty() => {
-                Err(format!("`{verb}` 要一个名字或模式,例如 `mcp__github__*`"))
+                Err(t(Msg::ToolboxNeedsName { verb }).into_owned())
             }
             "off" => {
                 let hidden = self.0.turn_off(pattern);
                 if hidden.is_empty() {
                     // The switch is still recorded: a server that connects later
                     // is what the person is usually aiming at.
-                    return Ok(format!(
-                        "现在没有工具叫 `{pattern}`。开关已记下,之后注册的同名工具也不会进来。"
-                    ));
+                    return Ok(t(Msg::ToolboxNoneYet { pattern }).into_owned());
                 }
-                Ok(format!("关掉了:{}", hidden.join("、")))
+                Ok(t(Msg::ToolboxTurnedOff {
+                    names: &listed(&hidden),
+                })
+                .into_owned())
             }
             "on" => {
                 let back = self.0.turn_on(pattern);
                 if back.is_empty() {
                     let away = self.0.turned_away();
                     if away.iter().any(|name| name.ends_with(pattern)) {
-                        return Err(format!(
-                            "`{pattern}` 是这棵树的配置排除掉的,不是本次会话关掉的 —— 改配置才能放回来"
-                        ));
+                        return Err(t(Msg::ToolboxExcluded { pattern }).into_owned());
                     }
-                    return Ok(format!("没有被关掉的工具叫 `{pattern}`"));
+                    return Ok(t(Msg::ToolboxNotOff { pattern }).into_owned());
                 }
-                Ok(format!("放回来了:{}", back.join("、")))
+                Ok(t(Msg::ToolboxTurnedOn {
+                    names: &listed(&back),
+                })
+                .into_owned())
             }
-            other => Err(format!("不认识 `{other}`,只有 `off` 和 `on`")),
+            other => Err(t(Msg::ToolboxUnknownWord { word: other }).into_owned()),
         }
     }
 }
 
+/// `names`, separated the way the language does.
+fn listed(names: &[String]) -> String {
+    names.join(&t(Msg::ListSeparator))
+}
+
 impl ToolsCommand {
     fn listing(&self) -> String {
-        let mut out = String::new();
         let live = self.0.names();
-        out.push_str(&format!("能调的({}):{}\n", live.len(), live.join("、")));
+        let mut out = t(Msg::ToolboxAvailable {
+            count: live.len(),
+            names: &listed(&live),
+        })
+        .into_owned();
+        out.push('\n');
         let held = self.0.held_back();
         if !held.is_empty() {
-            out.push_str(&format!(
-                "本次会话关掉的({}):{} —— `/toolbox on <名字>` 放回来\n",
-                held.len(),
-                held.join("、")
-            ));
+            out.push_str(&t(Msg::ToolboxHeldBack {
+                count: held.len(),
+                names: &listed(&held),
+            }));
+            out.push('\n');
         }
         let away = self.0.turned_away();
         if !away.is_empty() {
-            out.push_str(&format!(
-                "配置排除的({}):{} —— 改配置才能放回来\n",
-                away.len(),
-                away.join("、")
-            ));
+            out.push_str(&t(Msg::ToolboxTurnedAway {
+                count: away.len(),
+                names: &listed(&away),
+            }));
+            out.push('\n');
         }
         out
     }

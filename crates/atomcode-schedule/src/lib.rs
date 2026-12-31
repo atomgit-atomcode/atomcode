@@ -10,6 +10,7 @@ pub mod service;
 pub mod timing;
 
 use anyhow::{bail, Context, Result};
+use atomcode_config::i18n::{t, Msg};
 use atomcode_config::schedule::ScheduleTask;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,28 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
 };
+
+/// A request refused because the task is not as the caller last saw it: edited
+/// since, already running, or already done under this request id.
+///
+/// A caller that answers by kind (the daemon's HTTP status) looks for this type.
+/// The text is for a person and is written in their language.
+#[derive(Debug)]
+pub struct Conflict(String);
+
+impl Conflict {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Conflict {}
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -94,6 +117,24 @@ fn revision(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Where the last whole line ends. What follows it is a line whose write was cut short,
+/// by a full disk or lost power, and was never reported as recorded.
+fn committed_end(file: &mut File) -> Result<u64> {
+    let mut end = file.metadata()?.len();
+    let mut chunk = [0; 4096];
+    while end > 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let part = &mut chunk[..usize::try_from(end - start)?];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(part)?;
+        if let Some(at) = part.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + at as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
 /// Read one committed JSONL record backwards without scanning older history.
 fn line_before(file: &mut File, end: u64) -> Result<Option<(Vec<u8>, u64)>> {
     if end == 0 {
@@ -103,7 +144,7 @@ fn line_before(file: &mut File, end: u64) -> Result<Option<(Vec<u8>, u64)>> {
     let mut last = [0];
     file.read_exact(&mut last)?;
     if last[0] != b'\n' {
-        bail!("invalid history cursor or incomplete journal; refresh or repair run history");
+        bail!(t(Msg::ScheduleInvalidHistoryCursorIncompleteJournalRefresh));
     }
     let mut cursor = end - 1;
     let mut chunks = Vec::new();
@@ -118,7 +159,7 @@ fn line_before(file: &mut File, end: u64) -> Result<Option<(Vec<u8>, u64)>> {
         let slice = bytes[begin..].to_vec();
         total += slice.len();
         if total > 1024 * 1024 {
-            bail!("run metadata event exceeds one MiB");
+            bail!(t(Msg::ScheduleRunMetadataEventExceedsOneMib));
         }
         chunks.push(slice);
         if boundary.is_some() || start == 0 {
@@ -174,7 +215,7 @@ impl Store {
     }
     fn path(&self, id: &str) -> Result<PathBuf> {
         if !valid_id(id) {
-            bail!("invalid task id");
+            bail!(t(Msg::ScheduleInvalidTaskId));
         }
         Ok(self.root.join(format!("{id}.json")))
     }
@@ -228,11 +269,11 @@ impl Store {
         }
     }
     pub fn get(&self, id: &str) -> Result<Definition> {
-        let bytes = fs::read(self.path(id)?).context("cannot read scheduled task")?;
+        let bytes = fs::read(self.path(id)?).context(t(Msg::ScheduleCannotReadScheduledTask))?;
         let task: ScheduleTask =
-            serde_json::from_slice(&bytes).context("invalid scheduled task data")?;
+            serde_json::from_slice(&bytes).context(t(Msg::ScheduleInvalidScheduledTaskData))?;
         if task.id != id {
-            bail!("task identity does not match its filename");
+            bail!(t(Msg::ScheduleTaskIdentityNotMatchFilename));
         }
         Ok(Definition {
             task,
@@ -299,7 +340,7 @@ impl Store {
             let id = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .context("invalid task filename")?;
+                .context(t(Msg::ScheduleInvalidTaskFilename))?;
             tasks.push(self.get(id)?);
         }
         tasks.sort_by(|a, b| a.task.id.cmp(&b.task.id));
@@ -314,13 +355,15 @@ impl Store {
             Some(expected) => {
                 let current = self.get(&task.id)?;
                 if current.revision != expected {
-                    bail!("task changed; reload before editing");
+                    bail!(Conflict::new(t(
+                        Msg::ScheduleTaskChangedReloadBeforeEditing
+                    )));
                 }
                 if serde_json::to_value(&current.task)? == serde_json::to_value(task)? {
                     return Ok(current);
                 }
             }
-            None if path.exists() => bail!("task already exists"),
+            None if path.exists() => bail!(Conflict::new(t(Msg::ScheduleTaskAlreadyExists))),
             _ => {}
         }
         let bytes = serde_json::to_vec_pretty(task)?;
@@ -336,7 +379,9 @@ impl Store {
     pub fn remove(&self, id: &str, expected: &str) -> Result<()> {
         let _lock = self.lock()?;
         if self.get(id)?.revision != expected {
-            bail!("task changed; reload before deleting");
+            bail!(Conflict::new(t(
+                Msg::ScheduleTaskChangedReloadBeforeDeleting
+            )));
         }
         fs::remove_file(self.path(id)?)?;
         Ok(())
@@ -360,10 +405,12 @@ impl Store {
             .write(true)
             .open(path)?;
         file.lock_exclusive()?;
-        file.seek(SeekFrom::End(0))?;
+        let end = committed_end(&mut file)?;
+        file.set_len(end)?;
+        file.seek(SeekFrom::Start(end))?;
         let mut bytes = serde_json::to_vec(event)?;
         if bytes.len() > 1024 * 1024 {
-            bail!("run metadata event exceeds one MiB");
+            bail!(t(Msg::ScheduleRunMetadataEventExceedsOneMib));
         }
         bytes.push(b'\n');
         file.write_all(&bytes)?;
@@ -372,13 +419,15 @@ impl Store {
     }
     pub fn history(&self, id: &str) -> Result<Vec<RunEvent>> {
         self.path(id)?;
-        let file = match File::open(self.root.join("runs").join(id).join("events.jsonl")) {
+        let mut file = match File::open(self.root.join("runs").join(id).join("events.jsonl")) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
         fs2::FileExt::lock_shared(&file)?;
-        BufReader::new(file)
+        let end = committed_end(&mut file)?;
+        file.seek(SeekFrom::Start(0))?;
+        BufReader::new(file.take(end))
             .lines()
             .map(|line| Ok(serde_json::from_str(&line?)?))
             .collect()
@@ -391,7 +440,7 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         fs2::FileExt::lock_shared(&file)?;
-        let end = file.metadata()?.len();
+        let end = committed_end(&mut file)?;
         Ok(line_before(&mut file, end)?
             .map(|(bytes, _)| serde_json::from_slice(&bytes))
             .transpose()?)
@@ -405,7 +454,7 @@ impl Store {
         limit: usize,
     ) -> Result<HistoryPage> {
         if !(1..=100).contains(&limit) {
-            bail!("history limit must be 1–100");
+            bail!(t(Msg::ScheduleHistoryLimit));
         }
         self.recover_interrupted(id)?;
         let mut file = match File::open(self.root.join("runs").join(id).join("events.jsonl")) {
@@ -420,10 +469,10 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         fs2::FileExt::lock_shared(&file)?;
-        let end = file.metadata()?.len();
+        let end = committed_end(&mut file)?;
         let mut cursor = before.map(|v| v as u64).unwrap_or(end);
         if cursor > end {
-            bail!("invalid history cursor; refresh run history");
+            bail!(t(Msg::ScheduleInvalidHistoryCursorRefreshRunHistory));
         }
         let mut events = Vec::new();
         for _ in 0..limit {
@@ -495,7 +544,7 @@ impl Store {
                 &RunEvent::Finished {
                     run_id,
                     status: "interrupted".into(),
-                    error: Some("previous worker exited without a terminal record".into()),
+                    error: Some(t(Msg::SchedulePreviousWorkerExitedWithoutTerminalRecord).into()),
                     at: now(),
                 },
             )?;
@@ -513,7 +562,7 @@ impl Store {
     pub fn request_claimed(&self, id: &str, request_id: &str) -> Result<bool> {
         self.path(id)?;
         if !valid_id(request_id) {
-            bail!("invalid request id");
+            bail!(t(Msg::ScheduleInvalidRequestId));
         }
         match fs::metadata(
             self.root
@@ -529,7 +578,7 @@ impl Store {
     }
     pub fn record_rejected(&self, id: &str, request_id: &str, error: String) -> Result<()> {
         if !valid_id(request_id) {
-            bail!("invalid run request id");
+            bail!(t(Msg::ScheduleInvalidRunRequestId));
         }
         let _catalog = self.lock()?;
         if self.request_claimed(id, request_id)? {
@@ -575,19 +624,23 @@ impl Store {
             // refusing would mean no scheduled task ever runs on such a
             // filesystem.
             Err(error) if Self::lock_unsupported(&error) => {}
-            Err(error) => return Err(error).context("task is already running"),
+            Err(error) => {
+                return Err(error).context(Conflict::new(t(Msg::ScheduleTaskAlreadyRunning)))
+            }
         }
         let _catalog = self.lock()?;
         let definition = self.get(id)?;
         if expected.is_some_and(|expected| expected != definition.revision) {
-            bail!("task changed before execution; reload before running");
+            bail!(Conflict::new(t(
+                Msg::ScheduleTaskChangedBeforeExecutionReloadBefore
+            )));
         }
         if !definition.task.enabled {
-            bail!("task is disabled");
+            bail!(t(Msg::ScheduleTaskDisabled));
         }
         if let Some(request_id) = request_id {
             if !valid_id(request_id) || request_id.len() > 128 {
-                bail!("invalid run request id");
+                bail!(t(Msg::ScheduleInvalidRunRequestId));
             }
             let requests = dir.join("requests");
             fs::create_dir_all(&requests)?;
@@ -598,7 +651,9 @@ impl Store {
                 .create_new(true)
                 .write(true)
                 .open(requests.join(request_id))
-                .context("run request already accepted; inspect its history")?;
+                .context(Conflict::new(t(
+                    Msg::ScheduleRunRequestAlreadyAcceptedInspectHistory,
+                )))?;
             claim.write_all(now().to_string().as_bytes())?;
             claim.sync_all()?;
         }
@@ -647,7 +702,7 @@ impl RunLease {
             .join("events.jsonl");
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         fs2::FileExt::lock_shared(&file)?;
-        let mut cursor = file.metadata()?.len();
+        let mut cursor = committed_end(&mut file)?;
         let mut selected: Option<(String, String)> = None;
         while let Some((bytes, start)) = line_before(&mut file, cursor)? {
             cursor = start;
@@ -656,7 +711,7 @@ impl RunLease {
                     run_id, session_id, ..
                 } if selected.is_none() => {
                     if !valid_id(&session_id) {
-                        bail!("invalid automation session id");
+                        bail!(t(Msg::ScheduleInvalidAutomationSessionId));
                     }
                     selected = Some((run_id, session_id));
                 }
@@ -670,7 +725,7 @@ impl RunLease {
                     .is_some_and(|(selected, _)| *selected == run_id) =>
                 {
                     if task_id != self.definition.task.id {
-                        bail!("automation binding belongs to another task");
+                        bail!(t(Msg::ScheduleAutomationBindingBelongsAnotherTask));
                     }
                     return Ok(selected.map(|(_, session)| (session, cwd)));
                 }
@@ -678,16 +733,16 @@ impl RunLease {
             }
         }
         if selected.is_some() {
-            bail!("automation session has no matching run admission");
+            bail!(t(Msg::ScheduleAutomationSessionNoMatchingRunAdmission));
         }
         Ok(None)
     }
     pub fn session(&self, session_id: &str) -> Result<()> {
         if self.write_failed.load(std::sync::atomic::Ordering::SeqCst) {
-            bail!("run metadata persistence is uncertain");
+            bail!(t(Msg::ScheduleRunMetadataPersistenceUncertain));
         }
         if !valid_id(session_id) {
-            bail!("invalid automation session id");
+            bail!(t(Msg::ScheduleInvalidAutomationSessionId));
         }
         let bound = self.bound_session().map_err(|error| {
             self.write_failed
@@ -695,8 +750,20 @@ impl RunLease {
             error
         })?;
         if bound.is_some_and(|(bound, _)| bound != session_id) {
-            bail!("automation is already bound to another session");
+            bail!(Conflict::new(t(
+                Msg::ScheduleAutomationAlreadyBoundAnotherSession
+            )));
         }
+        self.record_session(session_id)
+    }
+    /// The conversation of this run alone, for a host that starts a new one every time.
+    pub fn own_session(&self, session_id: &str) -> Result<()> {
+        if !valid_id(session_id) {
+            bail!(t(Msg::ScheduleInvalidAutomationSessionId));
+        }
+        self.record_session(session_id)
+    }
+    fn record_session(&self, session_id: &str) -> Result<()> {
         let result = self.store.append(
             &self.definition.task.id,
             &RunEvent::Session {
@@ -714,7 +781,7 @@ impl RunLease {
     pub fn finish(mut self, status: &str, error: Option<String>) -> Result<()> {
         self.finished = true;
         if self.write_failed.load(std::sync::atomic::Ordering::SeqCst) {
-            bail!("run metadata persistence is uncertain");
+            bail!(t(Msg::ScheduleRunMetadataPersistenceUncertain));
         }
         self.store.append(
             &self.definition.task.id,
@@ -737,7 +804,7 @@ impl Drop for RunLease {
                 &RunEvent::Finished {
                     run_id: self.run_id.clone(),
                     status: "interrupted".into(),
-                    error: Some("execution ended before a terminal result was recorded".into()),
+                    error: Some(t(Msg::ScheduleExecutionEndedBeforeTerminalResultRecorded).into()),
                     at: now(),
                 },
             );
@@ -748,7 +815,7 @@ impl Drop for RunLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn task() -> ScheduleTask {
+    pub(super) fn task() -> ScheduleTask {
         serde_json::from_value(serde_json::json!({ "id":"daily-test", "title":"Daily review", "prompt":"Review changes", "cwd":std::env::temp_dir(), "schedule":{"kind":"daily","time":"09:00"} })).unwrap()
     }
     #[test]
@@ -1077,5 +1144,37 @@ mod persistence_failure_tests {
             assert!(!valid_id(id), "{id}");
         }
         assert!(valid_id("daily-review-abc123"));
+    }
+
+    #[test]
+    fn a_line_cut_short_does_not_stop_the_task() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        let task = super::tests::task();
+        let id = task.id.clone();
+        store.put(&task, None).unwrap();
+        let first = store.begin(&id).unwrap();
+        first.own_session("first-session").unwrap();
+        first.finish("ok", None).unwrap();
+        let log = root.path().join("runs").join(&id).join("events.jsonl");
+        let whole = fs::read(&log).unwrap();
+        for torn in [
+            br#"{"kind":"started","run_id":"half"#.to_vec(),
+            vec![0; 5000],
+        ] {
+            fs::write(&log, [whole.clone(), torn].concat()).unwrap();
+            assert_eq!(store.history(&id).unwrap().len(), 3);
+            assert!(matches!(
+                store.latest_event(&id).unwrap(),
+                Some(RunEvent::Finished { .. })
+            ));
+            assert_eq!(store.history_page(&id, None, 10).unwrap().events.len(), 3);
+            let next = store.begin(&id).unwrap();
+            assert_eq!(next.bound_session().unwrap().unwrap().0, "first-session");
+            // A host that opens a conversation for every run records each of them.
+            next.own_session("second-session").unwrap();
+            next.finish("ok", None).unwrap();
+            assert_eq!(store.history(&id).unwrap().len(), 6);
+        }
     }
 }

@@ -18,6 +18,7 @@
 //! 是记下这件活,等它落地之后把它卸掉——否则磁盘上会留下一个人已经放弃、却装好了
 //! 的插件。老前端在模态里做的也是这件事（`cancelled_installs`）。
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -127,20 +128,13 @@ fn bootstrap(ctx: Context, config_path: PathBuf) {
 
 /// 开机那一下有什么值得说的。
 ///
-/// 只说**变化**:装上了什么、加上了哪个市场。更新到同一个 commit、没网、没装 git,
+/// 只说**变化**:装上了什么。加上了哪个市场、更新到同一个 commit、没网、没装 git,
 /// 都不说——每次启动都念一遍「今天也没拉到」的产品,人会学会不看它说的任何话。
 fn startup_lines(events: &[atomcode_capabilities::plugin::PluginJobEvent]) -> Vec<String> {
     use atomcode_capabilities::plugin::PluginJobEvent as Ev;
     let mut out = Vec::new();
     for event in events {
         match event {
-            Ev::MarketplaceAdded(info) => out.push(
-                tr(SMsg::SeedMarketFetched {
-                    name: &info.name,
-                    plugins: info.plugins.len(),
-                })
-                .into_owned(),
-            ),
             Ev::PluginInstalled(info) => out.push(
                 tr(SMsg::SeedPluginInstalled {
                     plugin: &info.plugin,
@@ -148,7 +142,9 @@ fn startup_lines(events: &[atomcode_capabilities::plugin::PluginJobEvent]) -> Ve
                 })
                 .into_owned(),
             ),
-            Ev::MarketplaceUpdated(_)
+            // Where plugins can come from; the list is in /plugin.
+            Ev::MarketplaceAdded(_)
+            | Ev::MarketplaceUpdated(_)
             | Ev::PluginUpdated(_)
             | Ev::PluginAlreadyInstalled { .. }
             | Ev::Failed { .. }
@@ -437,7 +433,7 @@ impl Plugins for DiskPlugins {
             )
         })
         .await?;
-        self.settle(job, done, &tr(SMsg::PluginInstalledVerb))
+        self.settle(job, done, &tr(SMsg::PluginInstalledVerb), true)
     }
 
     async fn update(&self, plugin: &str, market: &str, scope: Scope) -> Result<String, String> {
@@ -447,8 +443,16 @@ impl Plugins for DiskPlugins {
         let job = format!("{plugin}@{market}");
         let (plugin, market) = (plugin.to_string(), market.to_string());
         let scope = scope_in(scope);
+        let refresh_user = matches!(scope, InstallScope::User);
         let done = spawn(move || {
-            // 先卸后装,两步当一件事:中途断了该说的是「更新没成」,而不是「卸好了」
+            if refresh_user {
+                return installer::refresh_user_plugin(
+                    &atomcode_coding::config::product_dirs_from_env(),
+                    &plugin,
+                    &market,
+                );
+            }
+            // 项目和本地范围先卸后装,两步当一件事:中途断了该说的是「更新没成」,而不是「卸好了」
             // 再加一句「装不上」。卸不掉不当失败——它可能本来就没装干净,而这一步
             // 的目的是让下面那一步能装。
             let _ = installer::uninstall(
@@ -465,7 +469,7 @@ impl Plugins for DiskPlugins {
             )
         })
         .await?;
-        self.settle(job, done, &tr(SMsg::PluginUpdatedVerb))
+        self.settle(job, done, &tr(SMsg::PluginUpdatedVerb), !refresh_user)
     }
 
     async fn uninstall(&self, plugin: &str, market: &str, scope: Scope) -> Result<String, String> {
@@ -514,7 +518,7 @@ impl Plugins for DiskPlugins {
             // The panel lists a digest for every package it offers to trust;
             // without one there is nothing the person saw to approve.
             let expected = digest
-                .ok_or_else(|| "Missing installed package digest".to_owned())?
+                .ok_or_else(|| pt(PMsg::CliMissingInstalledPackageDigest).into_owned())?
                 .to_owned();
             spawn(move || dsh_trust::trust_for_digest(&dirs, &package, &expected))
                 .await?
@@ -758,6 +762,7 @@ impl DiskPlugins {
         job: String,
         done: Result<InstalledPluginInfo, anyhow::Error>,
         verb: &str,
+        remove_on_cancel: bool,
     ) -> Result<String, String> {
         let info = match done {
             Ok(info) => info,
@@ -773,7 +778,9 @@ impl DiskPlugins {
             }
         };
         let id = format!("{}@{}", info.plugin, info.marketplace);
-        if !self.wanted(&job) {
+        // A refresh replaces files of a previously installed plugin. Cancelling
+        // the wait must never remove that existing installation.
+        if !self.wanted(&job) && remove_on_cancel {
             let (p, m, s) = (info.plugin, info.marketplace, info.scope);
             let _ =
                 installer::uninstall(&atomcode_coding::config::product_dirs_from_env(), &p, &m, s);
@@ -1051,12 +1058,8 @@ mod tests {
             }),
         ];
         let said = startup_lines(&loud);
-        assert_eq!(said.len(), 2);
-        assert!(
-            said[0].contains("official") && said[0].contains('2'),
-            "{said:?}"
-        );
-        assert!(said[1].contains("tidy@official"), "{said:?}");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("tidy@official"), "{said:?}");
     }
 
     /// An installed plugin is matched by the name the marketplace lists it
@@ -1186,10 +1189,10 @@ mod tests {
 
         assert_eq!(count_in(&dir.join("nothing-here"), is_skill), 0);
 
-        assert_eq!(tally(2, 1, true), ",带来 2 个技能、1 条命令、钩子");
+        assert_eq!(tally(2, 1, true), "，带来 2 个技能、1 条命令、钩子");
         assert_eq!(
             tally(0, 0, true),
-            ",带来 钩子",
+            "，带来 钩子",
             "hooks alone are worth saying"
         );
         assert_eq!(

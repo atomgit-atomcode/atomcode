@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use atomcode_i18n::product::{t, Msg};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -257,10 +258,18 @@ pub fn load_marketplace_manifest(marketplace_root: &Path) -> Result<Option<Marke
     ] {
         let path = marketplace_root.join(rel);
         if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            let manifest: MarketplaceManifest =
-                serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+            let raw = std::fs::read_to_string(&path).with_context(|| {
+                t(Msg::CapRead {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?;
+            let manifest: MarketplaceManifest = serde_json::from_str(&raw).with_context(|| {
+                t(Msg::CapParse {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?;
             return Ok(Some(manifest));
         }
     }
@@ -281,10 +290,18 @@ pub fn load_plugin_manifest(plugin_dir: &Path) -> Result<PluginManifest> {
     ] {
         let path = plugin_dir.join(rel);
         if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            let manifest: PluginManifest =
-                serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+            let raw = std::fs::read_to_string(&path).with_context(|| {
+                t(Msg::CapRead {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?;
+            let manifest: PluginManifest = serde_json::from_str(&raw).with_context(|| {
+                t(Msg::CapParse {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?;
             return Ok(manifest);
         }
     }

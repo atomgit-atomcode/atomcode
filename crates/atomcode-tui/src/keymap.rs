@@ -4,6 +4,7 @@
 //! two rows claiming one key can be found the moment they mount rather than the
 //! moment someone presses it.
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -14,7 +15,7 @@ use crate::surface::{Key, KeyPress, Mods};
 pub fn parse_chord(text: &str) -> Result<KeyPress, String> {
     let parts: Vec<_> = text.trim().split('+').map(str::trim).collect();
     let Some((last, modifiers)) = parts.split_last() else {
-        return Err("empty shortcut".into());
+        return Err(t(Msg::TuiEmptyShortcut).into());
     };
     let mut mods = Mods::NONE;
     for modifier in modifiers {
@@ -23,14 +24,26 @@ pub fn parse_chord(text: &str) -> Result<KeyPress, String> {
             "alt" | "option" => &mut mods.alt,
             "shift" => &mut mods.shift,
             "cmd" | "super" | "meta" => &mut mods.cmd,
-            _ => return Err(format!("unknown modifier {modifier:?}")),
+            _ => {
+                return Err(t(Msg::TuiUnknownModifier {
+                    modifier: &format!("{:?}", modifier),
+                })
+                .into_owned())
+            }
         };
         if *flag {
-            return Err(format!("duplicate modifier {modifier:?}"));
+            return Err(t(Msg::TuiDuplicateModifier {
+                modifier: &format!("{:?}", modifier),
+            })
+            .into_owned());
         }
         *flag = true;
     }
     let name = last.to_ascii_lowercase();
+    let function = name
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .filter(|n| (1..=24).contains(n));
     let key = match name.as_str() {
         "enter" | "return" => Key::Enter,
         "tab" => Key::Tab,
@@ -46,11 +59,7 @@ pub fn parse_chord(text: &str) -> Result<KeyPress, String> {
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
         "space" => Key::Char(' '),
-        _ if name.starts_with('f')
-            && name[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) =>
-        {
-            Key::F(name[1..].parse().unwrap())
-        }
+        _ if function.is_some() => Key::F(function.unwrap_or_default()),
         _ if name.len() == 1 && name.is_ascii() && name.as_bytes()[0].is_ascii_graphic() => {
             let c = name.chars().next().unwrap();
             Key::Char(if mods.shift {
@@ -59,10 +68,15 @@ pub fn parse_chord(text: &str) -> Result<KeyPress, String> {
                 c
             })
         }
-        _ => return Err(format!("unsupported shortcut {text:?}")),
+        _ => {
+            return Err(t(Msg::TuiUnsupportedShortcut {
+                text: &format!("{:?}", text),
+            })
+            .into_owned())
+        }
     };
     if matches!(key, Key::Char(_)) && !(mods.ctrl || mods.alt || mods.cmd) {
-        return Err("a text shortcut needs Ctrl, Alt or Cmd".into());
+        return Err(t(Msg::TuiTextShortcutNeedsCtrlAltCmd).into());
     }
     Ok(KeyPress::new(key, mods))
 }
@@ -115,7 +129,10 @@ pub fn parse_question_edit_key(text: &str) -> Result<KeyPress, String> {
             }
         )
     {
-        return Err(format!("{} is reserved in questions", chord_name(key)));
+        return Err(t(Msg::TuiReservedQuestions {
+            key: &chord_name(key).to_string(),
+        })
+        .into_owned());
     }
     Ok(key)
 }
@@ -131,7 +148,10 @@ pub fn parse_newline_bindings(text: &str) -> Result<Option<Vec<KeyPress>>, Strin
     for name in text.split(',') {
         let key = parse_chord(name)?;
         if keys.contains(&key) {
-            return Err(format!("duplicate shortcut {}", chord_name(key)));
+            return Err(t(Msg::TuiDuplicateShortcut {
+                key: &chord_name(key).to_string(),
+            })
+            .into_owned());
         }
         keys.push(key);
     }
@@ -201,6 +221,8 @@ pub enum Action {
     Scroll(i32),
     PageScroll(i32),
     ScrollToBottom,
+    /// Put the previous (`-1`) or next (`1`) prompt at the top of the view.
+    StepPrompt(i32),
     /// A click landed on this cell. What it means is decided by what is drawn
     /// there — a caret in the composer, a fold on a tool call, the way back
     /// down on the badge — because the alternative is three actions that all
@@ -271,6 +293,8 @@ pub enum Action {
     ToggleFolds(Vec<&'static str>),
     /// Paste arrived as one event rather than N keystrokes.
     Paste(String),
+    /// Continuation chunk of a paste split at [`crate::surface::BURST_CAP`].
+    PasteContinuation(String),
     /// Paste from a forwarded key. The composer prefers a clipboard image
     /// and falls back to text. Password fields accept only text.
     AttachImage,
@@ -317,6 +341,11 @@ pub enum Action {
     /// answer with — the panel every other working surface already is, rather
     /// than a modal over the conversation.
     OpenSheet(crate::sheet::Sheet),
+    /// Ask in a disposable sheet, outside the lead's turn and history.
+    SideQuestion {
+        session: String,
+        question: String,
+    },
     /// Put the providers panel into its effort pick, for this model and these
     /// levels. What a model switch lands on when the model declares levels.
     ///
@@ -471,18 +500,19 @@ impl Keys {
             if newline.as_ref().is_some_and(|keys| keys.contains(&press))
                 && !yields_to_newline(press, &action)
             {
-                return Err(format!(
-                    "{} conflicts with custom newline",
-                    chord_name(press)
-                ));
+                return Err(t(Msg::TuiConflictsCustomNewline {
+                    press: &chord_name(press).to_string(),
+                })
+                .into_owned());
             }
             if let Some((owner, _)) = candidate.get(&press) {
                 if !taken_over.contains(&press) {
-                    return Err(format!(
-                        "`{}` and `{}` both bind {press:?}; disable one",
-                        owner,
-                        km.id()
-                    ));
+                    return Err(t(Msg::TuiBothBindDisableOne {
+                        owner: &owner.to_string(),
+                        id: &km.id().to_string(),
+                        press: &format!("{:?}", press),
+                    })
+                    .into_owned());
                 }
             }
             candidate.insert(press, (km.id(), action));
@@ -500,17 +530,17 @@ impl Keys {
             if matches!(key.key, Key::Tab | Key::BackTab | Key::Esc)
                 || (key.mods == Mods::CTRL && matches!(key.key, Key::Char('i' | 'm' | '[')))
             {
-                return Err(format!(
-                    "{} is reserved for navigation or cancellation",
-                    chord_name(*key)
-                ));
+                return Err(t(Msg::TuiReservedNavigationCancellation {
+                    key: &chord_name(*key).to_string(),
+                })
+                .into_owned());
             }
             if let Some((_, action)) = map.get(key) {
                 if !yields_to_newline(*key, action) {
-                    return Err(format!(
-                        "{} is already assigned to another action",
-                        chord_name(*key)
-                    ));
+                    return Err(t(Msg::TuiAlreadyAssignedAnotherAction {
+                        key: &chord_name(*key).to_string(),
+                    })
+                    .into_owned());
                 }
             }
         }
@@ -740,6 +770,9 @@ impl Keymap for Default_ {
             (KeyPress::plain(Key::End), Action::CaretEnd),
             (KeyPress::plain(Key::PageUp), Action::PageScroll(-1)),
             (KeyPress::plain(Key::PageDown), Action::PageScroll(1)),
+            // From prompt to prompt, for a terminal whose mouse is not ours.
+            (KeyPress::new(Key::Up, Mods::ALT), Action::StepPrompt(-1)),
+            (KeyPress::new(Key::Down, Mods::ALT), Action::StepPrompt(1)),
             // The arrows belong to the field, the way they do in every other
             // text input. Scrolling the conversation is pgup/pgdn and the
             // wheel — which now moves a line a notch, so nothing was lost.
@@ -1239,7 +1272,7 @@ mod tests {
         let keys = Keys::new();
         keys.add(&Default_).unwrap();
         let err = keys.add(&Rival).unwrap_err();
-        assert!(err.contains("both bind"), "{err}");
+        assert!(err.contains("都绑定了"), "{err}");
         assert!(err.contains("rival"), "it names the newcomer: {err}");
     }
 

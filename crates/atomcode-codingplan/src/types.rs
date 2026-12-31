@@ -5,6 +5,7 @@
 // `#[serde(default)]` where the backend has historically returned `null`
 // or omitted fields, so the client doesn't blow up on minor schema drift.
 
+use atomcode_config::i18n::{current_locale, t_with, Locale, Msg};
 use serde::{Deserialize, Deserializer};
 
 /// Treat both missing and explicit-null JSON values as the type's
@@ -330,32 +331,53 @@ pub struct UsageInfo {
 }
 
 impl UsageInfo {
-    /// One-line description of the current window's usage, intended
-    /// for the `Usage:` prefix on `/status` and `/codingplan` output.
-    /// Prefers the backend-supplied `usage_status_desc` (already
-    /// localised to Chinese, e.g. "当前时间窗口用量约 7%"); falls back
-    /// to a computed percentage string when the backend hasn't sent
-    /// one so the line still conveys how much of the window is spent.
+    /// One line on how much of the current window is used, for the `Usage:`
+    /// prefix on `/status` and `/codingplan` output.
     pub fn display_desc(&self) -> String {
-        if !self.usage_status_desc.is_empty() {
-            return self.usage_status_desc.clone();
-        }
-        let pct = if self.window_token_limit > 0 {
-            // Prefer the backend-computed percent when available —
-            // it can carry rounding decisions we don't want to
-            // duplicate. Only compute from tokens if that's also
-            // missing.
-            if self.usage_percent > 0.0 {
-                self.usage_percent.round() as i64
-            } else {
-                (self.window_tokens_used as f64 * 100.0 / self.window_token_limit as f64).round()
-                    as i64
-            }
-        } else {
-            0
-        };
-        format!("当前时间窗口用量约 {}%", pct)
+        window_used(
+            current_locale(),
+            &self.usage_status_desc,
+            self.usage_percent,
+            self.window_tokens_used as f64,
+            self.window_token_limit as f64,
+        )
     }
+}
+
+impl RateLimitWindow {
+    /// The same line for one rate-limit window.
+    pub fn display_desc(&self) -> String {
+        window_used(
+            current_locale(),
+            &self.usage_status_desc,
+            self.usage_percent,
+            self.calls_used as f64,
+            self.call_limit as f64,
+        )
+    }
+}
+
+/// The backend's own sentence (`said`) where it can be read: it writes it in
+/// Chinese only (e.g. "当前时间窗口用量约 7%"). On a screen in another language,
+/// or when it sent none, the percentage says it. A window with nothing measured
+/// keeps the backend's sentence, since a percentage would be made up.
+fn window_used(locale: Locale, said: &str, percent: f64, used: f64, limit: f64) -> String {
+    let chinese = said.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    let readable = !chinese || locale == Locale::ZhCn;
+    let measured = percent > 0.0 || limit > 0.0;
+    if !said.is_empty() && (readable || !measured) {
+        return said.to_owned();
+    }
+    // The backend's percentage carries its own rounding, so it goes first.
+    let percent = if percent > 0.0 {
+        percent
+    } else if limit > 0.0 {
+        used * 100.0 / limit
+    } else {
+        0.0
+    };
+    let percent = percent.round() as i64;
+    t_with(locale, Msg::CodingPlanWindowUsed { percent }).into_owned()
 }
 
 #[cfg(test)]
@@ -507,20 +529,26 @@ mod tests {
         }
     }
 
-    /// `display_desc` prefers the backend-supplied localised string
-    /// when present — that's the contract the `/status` and
-    /// `/codingplan` renderers rely on for the unified
-    /// `Usage: {desc}  ·  resets ...` line.
+    /// The backend's sentence is Chinese: a Chinese screen shows it, an English
+    /// one says the measured share instead. With nothing measured the backend's
+    /// sentence is all there is, whatever the language.
     #[test]
-    fn display_desc_prefers_backend_supplied_text() {
-        let u = UsageInfo {
-            usage_status_desc: "当前时间窗口用量约 7%".into(),
-            window_tokens_used: 3952,
-            window_token_limit: 50000,
-            usage_percent: 7.904,
-            ..blank_usage()
-        };
-        assert_eq!(u.display_desc(), "当前时间窗口用量约 7%");
+    fn a_window_is_described_in_the_language_of_the_screen() {
+        let said = "当前时间窗口用量约 7%";
+        let zh = window_used(Locale::ZhCn, said, 7.904, 3952.0, 50000.0);
+        assert_eq!(zh, said);
+        let en = |said, percent, used, limit| window_used(Locale::En, said, percent, used, limit);
+        assert_eq!(
+            en(said, 7.904, 3952.0, 50000.0),
+            "About 8% of the current window used"
+        );
+        assert_eq!(
+            en("当前时间窗口用量约 5%", 5.0, 0.0, 0.0),
+            "About 5% of the current window used",
+            "a percentage without a limit still counts"
+        );
+        assert_eq!(en("暂无用量", 0.0, 0.0, 0.0), "暂无用量");
+        assert_eq!(en("42% used", 40.0, 0.0, 0.0), "42% used");
     }
 
     /// Fallback when backend omits `usage_status_desc`: use the
@@ -532,7 +560,7 @@ mod tests {
             window_token_limit: 50000,
             ..blank_usage()
         };
-        assert_eq!(u.display_desc(), "当前时间窗口用量约 43%");
+        assert_eq!(u.display_desc(), "About 43% of the current window used");
     }
 
     /// Last-resort fallback: compute from tokens when both the
@@ -544,14 +572,14 @@ mod tests {
             window_token_limit: 50_000,
             ..blank_usage()
         };
-        assert_eq!(u.display_desc(), "当前时间窗口用量约 25%");
+        assert_eq!(u.display_desc(), "About 25% of the current window used");
     }
 
     /// Edge: zero limit shouldn't divide-by-zero — reports 0%.
     #[test]
     fn display_desc_handles_zero_limit() {
         let u = blank_usage();
-        assert_eq!(u.display_desc(), "当前时间窗口用量约 0%");
+        assert_eq!(u.display_desc(), "About 0% of the current window used");
     }
 
     #[test]
@@ -733,6 +761,6 @@ mod tests {
         // display_desc falls back to a computed percentage when
         // usage_status_desc is empty — should not panic on the
         // null-collapsed-to-"" path.
-        assert_eq!(u.display_desc(), "当前时间窗口用量约 0%");
+        assert_eq!(u.display_desc(), "About 0% of the current window used");
     }
 }

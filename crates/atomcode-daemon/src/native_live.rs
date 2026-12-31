@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -171,8 +172,10 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
                 // A runtime with a turn running, or a goal, loop, compaction or
                 // queue still to go on, is not idle: it belongs to
                 // whoever is watching it, and stopping it would cancel their
-                // work. It goes back into the map.
+                // work. Nor is one that goes on when a background command ends.
+                // It goes back into the map.
                 if runtime.handle.has_unfinished_work()
+                    || runtime.handle.awaits_background_job()
                     || runtime.handle.status().phase == RuntimePhase::Reconfiguring
                 {
                     owner.insert(hub_id, runtime);
@@ -244,6 +247,40 @@ fn hub_of(binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
 /// the copy this map holds is from bind time.
 fn headless() -> &'static Mutex<std::collections::HashMap<u64, HeadlessRuntime>> {
     HEADLESS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The turn a session's runtimes are started and handed over in.
+///
+/// Starting one can wait half a minute for an MCP server that does not answer, so
+/// it does not hold the table of runtimes: every other conversation would wait
+/// with it. Taken **before** the table, never while holding it.
+async fn session_start(session: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    static STARTS: std::sync::Mutex<
+        std::collections::BTreeMap<String, std::sync::Weak<Mutex<()>>>,
+    > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let turn = {
+        let mut starts = STARTS.lock().unwrap_or_else(|error| error.into_inner());
+        starts.retain(|_, turn| turn.strong_count() > 0);
+        match starts.get(session).and_then(std::sync::Weak::upgrade) {
+            Some(turn) => turn,
+            None => {
+                let turn = Arc::new(Mutex::new(()));
+                starts.insert(session.to_string(), Arc::downgrade(&turn));
+                turn
+            }
+        }
+    };
+    turn.lock_owned().await
+}
+
+/// Whether a live conversation has something left to go on with: a turn, or a goal, a
+/// loop, a queue between two of them.
+pub async fn has_unfinished_work() -> bool {
+    headless()
+        .lock()
+        .await
+        .values()
+        .any(|runtime| runtime.handle.has_unfinished_work())
 }
 
 /// The session a headless runtime is in, as its hub now says.
@@ -695,10 +732,13 @@ pub async fn resolve_policy_intervention_in(
 /// The pending request of `kind` as the runtime raised it (id and payload).
 ///
 /// In the current session's hub — see [`respond`].
-pub fn pending_of_kind(
-    kind: &str,
+/// The approval `token` was given out for, in whichever session raised it.
+pub fn pending_approval(
+    token: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
-    hub().pending_of_kind(kind)
+    hubs()
+        .hub_with_pending_approval(token)?
+        .pending_approval(token)
 }
 
 /// How many live-runtime requests of `kind` are blocked waiting for a person.
@@ -789,8 +829,9 @@ pub async fn force_release(session: Option<String>) -> Result<bool, String> {
     // The conversations the WebUI runs beside it are the daemon's, and a wedged
     // one still needs this way out.
     if embedded_binding().is_some_and(|binding| binding.session_id == session) {
-        return Err("live runtime is owned by the in-process TUI; not force-releasing it".into());
+        return Err(t(Msg::WebLiveRuntimeOwnedProcessTuiForce).into());
     }
+    let _start = session_start(&session).await;
     let old = {
         let mut owner = headless().lock().await;
         // Found by the session its hub now names: a runtime that switched
@@ -902,9 +943,11 @@ pub async fn update_mode_bindings(
 ) -> Result<(), HubError> {
     hub().update_mode_bindings(bindings).await
 }
+/// The model the running turn of `binding`'s session is on.
 pub async fn current_turn_model(
+    binding: &LiveBinding,
 ) -> Result<Option<atomcode_coding::runtime::RunningModelIdentity>, HubError> {
-    hub().current_turn_model().await
+    hub_of(binding)?.current_turn_model().await
 }
 
 pub async fn model_selection() -> Result<atomcode_config::mode_models::ModeSelection, HubError> {
@@ -978,25 +1021,34 @@ pub async fn reload_provider(
         .await
 }
 
-pub fn provider_fingerprint(
-    config: &atomcode_config::config::Config,
-    provider_name: &str,
-) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-
-    if !config.selection_exists(provider_name) {
-        return Err(format!("provider {provider_name:?} not found"));
+/// Whether the runtime `expected` names already runs on `provider` as `config`
+/// describes it. A mode bound to a model moves the runtime there by itself,
+/// with the effort bound to that mode; reloading the same configuration over
+/// it would throw that effort away.
+pub async fn runs_on(expected: &LiveBinding, provider: &str, fingerprint: &str) -> bool {
+    let Ok(hub) = hub_of(expected) else {
+        return false;
+    };
+    match hub.configuration(expected).await {
+        Ok(running) => holds_provider(&running, provider, fingerprint),
+        Err(_) => false,
     }
-    let mut normalized = config.clone();
-    normalized.default_provider = provider_name.to_string();
-    // Serialize through Value so map keys are canonicalized before hashing;
-    // Config contains HashMaps whose iteration order differs across processes.
-    let canonical = serde_json::to_value(&normalized)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
-    let bytes = serde_json::to_vec(&canonical)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
+
+fn holds_provider(
+    running: &atomcode_coding::CodingAgentConfig,
+    provider: &str,
+    fingerprint: &str,
+) -> bool {
+    running.provider_name == provider
+        && running
+            .subagent_config
+            .as_deref()
+            .and_then(|config| provider_fingerprint(config, provider).ok())
+            .is_some_and(|held| held == fingerprint)
+}
+
+pub use atomcode_config::provider_fingerprint::provider_fingerprint;
 
 /// Where a switch landed, and whether it is the session asked for or a copy of it.
 pub struct Resumed {
@@ -1052,7 +1104,12 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
             return tokio::spawn(async move { owner.switch(binding.session_id, session_id).await })
                 .await
                 .map_err(|error| {
-                    HubError::RuntimeRejected(format!("session navigation failed: {error}"))
+                    HubError::RuntimeRejected(
+                        t(Msg::WebSessionNavigationFailed {
+                            error: &error.to_string(),
+                        })
+                        .into_owned(),
+                    )
                 })?;
         }
     }
@@ -1079,15 +1136,33 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
         Ok(None) => prepare_any(&session_id)
             .map_err(|error| HubError::RuntimeRejected(error.to_string()))?
             .ok_or_else(|| {
-                HubError::RuntimeRejected(format!("session {session_id:?} not found in catalog"))
+                HubError::RuntimeRejected(
+                    t(Msg::WebSessionNotFoundCatalog {
+                        session_id: &format!("{:?}", session_id),
+                    })
+                    .into_owned(),
+                )
             })?,
     };
-    let target_dir = PathBuf::from(&prepared.view.meta.working_dir);
+    let target_dir = PathBuf::from(&prepared.meta.working_dir);
     // A copy is resumed under its own id; the original stays where it is.
-    let resumed_id = prepared.view.meta.id.clone();
-    let changed = current
+    let resumed_id = prepared.meta.id.clone();
+    let copy = prepared
+        .forked_from
+        .as_ref()
+        .map(|_| prepared.lease.clone());
+    let changed = match current
         .resume_session_with_lease(resumed_id, target_dir, prepared.lease)
-        .await?;
+        .await
+    {
+        Ok(changed) => changed,
+        Err(error) => {
+            if let Some(copy) = copy {
+                atomcode_coding::runtime::discard_refused_copy(copy).await;
+            }
+            return Err(error);
+        }
+    };
     Ok(Resumed {
         changed,
         forked_from: prepared.forked_from,
@@ -1103,12 +1178,13 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
 /// the terminal cannot leave its own: a question on its screen stays there.
 ///
 /// A session the WebUI runs beside the terminal is handed over: that runtime is
-/// stopped first, or its lease would make the terminal open a copy. The headless
-/// lock is held until the terminal has arrived, so a page reconnecting to the
-/// session in between cannot take the lease back.
+/// stopped first, or its lease would make the terminal open a copy. No runtime of
+/// the session is started until the terminal has arrived, so a page reconnecting
+/// to it in between cannot take the lease back.
 pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resumed>, HubError> {
     // Detached: a browser that goes away must not leave the handover half done.
     tokio::spawn(async move {
+        let _start = session_start(&session).await;
         let mut owner = headless().lock().await;
         match embedded_binding() {
             Some(terminal) if terminal.session_id != session && !terminal_holds(&session) => {}
@@ -1137,9 +1213,12 @@ pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resum
                         .await,
                     Ok(Ok(_))
                 ) {
-                    return Err(HubError::RuntimeRejected(format!(
-                        "session {session} could not be handed to the terminal"
-                    )));
+                    return Err(HubError::RuntimeRejected(
+                        t(Msg::WebSessionNotHandedTerminal {
+                            session: &session.to_string(),
+                        })
+                        .into_owned(),
+                    ));
                 }
             }
         }
@@ -1149,7 +1228,14 @@ pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resum
         }
     })
     .await
-    .map_err(|error| HubError::RuntimeRejected(format!("session navigation failed: {error}")))?
+    .map_err(|error| {
+        HubError::RuntimeRejected(
+            t(Msg::WebSessionNavigationFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
+        )
+    })?
 }
 
 /// The session a conversation opened beside the terminal runs in: `session`
@@ -1172,15 +1258,20 @@ pub fn session_to_open_beside(session: &str, around: &Path) -> Result<OpenBeside
             crate::legacy_convert::prepare_catalog_session_resume_or_fork_any_project(session)
                 .map_err(|error| HubError::RuntimeRejected(error.to_string()))?
                 .ok_or_else(|| {
-                    HubError::RuntimeRejected(format!("session {session:?} not found in catalog"))
+                    HubError::RuntimeRejected(
+                        t(Msg::WebSessionNotFoundCatalog2 {
+                            session: &format!("{:?}", session),
+                        })
+                        .into_owned(),
+                    )
                 })?
         }
     };
     let opened = OpenBeside {
-        id: prepared.view.meta.id.clone(),
+        id: prepared.meta.id.clone(),
         pending_lease: prepared.forked_from.as_ref().map(|_| prepared.lease),
         forked_from: prepared.forked_from,
-        working_dir: PathBuf::from(&prepared.view.meta.working_dir),
+        working_dir: PathBuf::from(&prepared.meta.working_dir),
     };
     Ok(opened)
 }
@@ -1256,6 +1347,25 @@ pub async fn reload_capabilities() -> Result<atomcode_coding::SessionChanged, Hu
     hub().reload_capabilities().await
 }
 
+/// Only runtimes serving this project's /mcp/status need to reconnect.
+/// A project without a live connection reads trust on its next prepare.
+pub(crate) async fn reload_trusted_project(project: &Path) -> Result<(), HubError> {
+    let mut failure = None;
+    for hub in hubs().distinct() {
+        match hub.binding() {
+            Ok(binding) if binding.working_dir == project => {
+                if let Err(error) = hub.reload_capabilities_for(Some(&binding)).await {
+                    failure = Some(error);
+                }
+            }
+            Ok(_) => {}
+            Err(HubError::Unbound) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 /// "Always allow" an MCP tool through the live runtime — see
 /// [`atomcode_coding::CodingRuntimeHandle::approve_mcp_tool`].
 pub async fn approve_mcp_tool(
@@ -1270,6 +1380,29 @@ pub async fn mcp_session(session: String, paused: Option<bool>) -> Result<bool, 
         Some(hub) => hub.mcp_session(session, paused).await,
         None => Err(HubError::Unbound),
     }
+}
+
+pub(crate) async fn mcp_server_action(
+    session: &str,
+    server: String,
+    action: atomcode_coding::parts::McpAction,
+) -> Result<(), HubError> {
+    let hub = hubs().existing(session).ok_or(HubError::Unbound)?;
+    hub.mcp_server_action(session, server, action).await
+}
+
+/// The live sessions whose `server` comes from the user's own file. Asked before
+/// that file changes: afterwards a removed server is in nobody's list.
+pub(crate) async fn sessions_with_user_mcp_server(
+    server: &str,
+) -> Vec<Arc<crate::live_hub::LiveViewHub>> {
+    let mut found = Vec::new();
+    for hub in hubs().distinct() {
+        if hub.has_user_mcp_server(server).await {
+            found.push(hub);
+        }
+    }
+    found
 }
 
 pub async fn mcp_servers() -> Result<(PathBuf, Vec<crate::live_hub::LiveMcpServer>), HubError> {
@@ -1335,7 +1468,12 @@ fn load_snapshot(working_dir: &Path, session_id: &str) -> Result<SessionSnapshot
     crate::legacy_convert::load_catalog_session_view_in_project(&bucket, session_id)
         .map_err(|error| error.to_string())?
         .map(|session| session.snapshot)
-        .ok_or_else(|| format!("session {session_id:?} not found"))
+        .ok_or_else(|| {
+            t(Msg::WebSessionNotFound3 {
+                session_id: &format!("{:?}", session_id),
+            })
+            .into_owned()
+        })
 }
 
 async fn bind_after_mcp_ready<T, E>(
@@ -1345,9 +1483,12 @@ async fn bind_after_mcp_ready<T, E>(
 where
     E: std::fmt::Debug,
 {
-    readiness
-        .await
-        .map_err(|error| format!("MCP readiness wait failed: {error:?}"))?;
+    readiness.await.map_err(|error| {
+        t(Msg::WebMcpReadinessWaitFailed {
+            error: &format!("{:?}", error),
+        })
+        .into_owned()
+    })?;
     bind()
 }
 
@@ -1494,8 +1635,13 @@ pub(crate) async fn ensure_headless_with_lease(
             // Join the embedded session's own hub, not the registry's current
             // one: serving another session headlessly moves `current` there,
             // and an unscoped request (`GET /live`) still means the TUI's view.
-            return join_for(&binding.session_id)
-                .map_err(|error| format!("live hub join failed: {error:?}").into());
+            return join_for(&binding.session_id).map_err(|error| {
+                t(Msg::WebLiveHubJoinFailed {
+                    error: &format!("{:?}", error),
+                })
+                .into_owned()
+                .into()
+            });
         }
     }
 
@@ -1505,6 +1651,12 @@ pub(crate) async fn ensure_headless_with_lease(
     let target = match requested_session_id.as_deref() {
         Some(id) => Some(id.to_string()),
         None => hubs().current_session(),
+    };
+
+    // One start at a time for a session. Another conversation's does not wait.
+    let _start = match target.as_deref() {
+        Some(session) => Some(session_start(session).await),
+        None => None,
     };
 
     // The runtimes this daemon started and is not serving any more. A daemon
@@ -1561,7 +1713,13 @@ pub(crate) async fn ensure_headless_with_lease(
             }
         }
         hubs().set_current(&id);
-        return join_for(&id).map_err(|error| format!("live hub join failed: {error:?}").into());
+        return join_for(&id).map_err(|error| {
+            t(Msg::WebLiveHubJoinFailed {
+                error: &format!("{:?}", error),
+            })
+            .into_owned()
+            .into()
+        });
     }
 
     // The session's own runtime, if it had one: it is replaced, but only that
@@ -1580,10 +1738,12 @@ pub(crate) async fn ensure_headless_with_lease(
             owner.insert(old.hub.hub_id(), old);
             return Err(refused);
         }
+        // Out of the table; stopping it is only this session's wait.
+        drop(owner);
         old.handle
             .shutdown()
             .await
-            .map_err(|_| "failed to stop previous live runtime".to_string())?;
+            .map_err(|_| t(Msg::WebFailedStopPreviousLiveRuntime).into_owned())?;
         // Shut down, so there is no turn left to protect: a `turn_active` the
         // hub still holds only means the terminal event never reached it, and
         // the plain `unbind` would refuse — leaving this dead runtime bound and
@@ -1596,16 +1756,26 @@ pub(crate) async fn ensure_headless_with_lease(
         match old.hub.unbind_retired(&old.binding) {
             Ok(()) | Err(HubError::Unbound) | Err(HubError::StaleBinding) => {}
             Err(error) => {
-                return Err(format!("failed to unbind previous live runtime: {error:?}").into())
+                return Err(t(Msg::WebFailedUnbindPreviousLiveRuntime {
+                    error: &format!("{:?}", error),
+                })
+                .into_owned()
+                .into())
             }
         }
+    } else {
+        drop(owner);
     }
 
     let config =
         atomcode_config::config::Config::load(&atomcode_config::config::Config::default_path())
             .map_err(|error| error.to_string())?;
     if !config.selection_exists(&provider_name) {
-        return Err(format!("provider {provider_name:?} not found").into());
+        return Err(t(Msg::ConfigProviderNotFound {
+            provider_name: &format!("{:?}", provider_name),
+        })
+        .into_owned()
+        .into());
     }
     let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
     let runtime_config: CodingRuntimeConfig = crate::live_api::live_runtime_config(
@@ -1618,10 +1788,10 @@ pub(crate) async fn ensure_headless_with_lease(
         let lease = copy
             .pending_lease
             .as_ref()
-            .ok_or_else(|| "missing pending fork lease".to_string())?;
+            .ok_or_else(|| t(Msg::WebMissingPendingForkLease).into_owned())?;
         if requested_session_id.as_deref() != Some(lease.id()) {
-            return Err("fork lease does not match requested session"
-                .to_string()
+            return Err(t(Msg::WebForkLeaseNotMatchRequestedSession)
+                .into_owned()
                 .into());
         }
         crate::kernel_runtime::start_fork_runtime(runtime_config, lease.clone()).await
@@ -1642,15 +1812,27 @@ pub(crate) async fn ensure_headless_with_lease(
         task,
         ..
     } = runtime;
+    // Taken once the servers are in, and before the runtime is published: nothing
+    // may be awaited between binding it and putting it in the table, or a request
+    // given up there would leave a bound runtime nobody owns.
+    let mut owner = None;
     let binding = async {
-        handle
-            .set_mode(mode)
-            .await
-            .map_err(|error| format!("failed to set live mode: {error}"))?;
+        handle.set_mode(mode).await.map_err(|error| {
+            t(Msg::WebFailedSetLiveMode {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         // Publish the initial runtime view only after MCP is ready or has timed
         // out. Use the session's own hub, never an alias bound to another agent.
         bind_after_mcp_ready(
-            handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
+            async {
+                let ready = handle
+                    .wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT)
+                    .await;
+                owner = Some(headless().lock().await);
+                ready
+            },
             || {
                 let mut view = handle.live_view().map_err(|error| error.to_string())?;
                 // SetMode has acknowledged the mode. Its observation may still
@@ -1672,7 +1854,12 @@ pub(crate) async fn ensure_headless_with_lease(
                         Arc::new(handle.clone()),
                     )
                     .map(|binding| (binding, session_hub))
-                    .map_err(|error| format!("live hub bind failed: {error:?}"))
+                    .map_err(|error| {
+                        t(Msg::WebLiveHubBindFailed {
+                            error: &format!("{:?}", error),
+                        })
+                        .into_owned()
+                    })
             },
         )
         .await
@@ -1681,6 +1868,7 @@ pub(crate) async fn ensure_headless_with_lease(
     let (binding, session_hub) = match binding {
         Ok(binding) => binding,
         Err(error) => {
+            drop(owner);
             if let Err(shutdown_error) = handle.shutdown().await {
                 // An unconfirmed shutdown may leave the runtime writing.
                 if let Some(copy) = pending_copy {
@@ -1742,6 +1930,7 @@ pub(crate) async fn ensure_headless_with_lease(
     });
     let runtime_session = binding.session_id.clone();
     let hub_id = session_hub.hub_id();
+    let mut owner = owner.expect("a runtime is bound with the table held");
     owner.insert(
         hub_id,
         HeadlessRuntime {
@@ -1760,7 +1949,13 @@ pub(crate) async fn ensure_headless_with_lease(
     if headless_over_limit().await {
         evict_idle_runtimes(Some(&runtime_session)).await;
     }
-    join_for(&runtime_session).map_err(|error| format!("live hub join failed: {error:?}").into())
+    join_for(&runtime_session).map_err(|error| {
+        t(Msg::WebLiveHubJoinFailed {
+            error: &format!("{:?}", error),
+        })
+        .into_owned()
+        .into()
+    })
 }
 
 #[cfg(test)]
@@ -1768,6 +1963,65 @@ mod tests {
     use super::bind_after_mcp_ready;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// A mode bound to a model moves the runtime there with the bound effort,
+    /// and the next message names that model. It is already on it: reloading
+    /// put the model's own effort back and lost the one bound to the mode.
+    #[test]
+    fn a_runtime_moved_by_its_mode_is_not_reloaded_over_the_same_configuration() {
+        let mut config: atomcode_config::config::Config = toml::from_str(
+            r#"
+            default_provider = "fast"
+            [providers.fast]
+            type = "openai"
+            api_key = "k"
+            model = "fast-wire"
+            [providers.deep]
+            type = "openai"
+            api_key = "k"
+            model = "deep-wire"
+            reasoning_effort_levels = ["low", "high"]
+            "#,
+        )
+        .unwrap();
+        let telemetry = atomcode_telemetry::Telemetry::init(
+            atomcode_telemetry::config::ResolvedConfig {
+                state: atomcode_telemetry::config::TelemetryState::Disabled("test"),
+                endpoint: String::new(),
+                atomcode_dir: std::env::temp_dir(),
+            },
+            "test".into(),
+        );
+        let running = crate::kernel_runtime::coding_config_from_runtime(
+            &crate::live_api::chat_runtime_config(
+                &config,
+                "deep",
+                std::path::Path::new("/work"),
+                telemetry,
+            ),
+        );
+        let now = |config: &atomcode_config::config::Config, provider: &str| {
+            super::provider_fingerprint(config, provider).unwrap()
+        };
+
+        assert!(super::holds_provider(
+            &running,
+            "deep",
+            &now(&config, "deep")
+        ));
+        // Another model, or a configuration edited since, still reloads.
+        assert!(!super::holds_provider(
+            &running,
+            "fast",
+            &now(&config, "fast")
+        ));
+        config.providers.get_mut("deep").unwrap().api_key = Some("rotated".into());
+        assert!(!super::holds_provider(
+            &running,
+            "deep",
+            &now(&config, "deep")
+        ));
+    }
 
     /// Refused because another runtime is busy: the refusal says **which one
     /// and doing what**. "cannot replace an active live runtime" alone left an
@@ -1973,11 +2227,11 @@ pub async fn respond_approval_confirmed_in(
         .await
 }
 
-/// The pending approval of the session, as the runtime raised it.
+/// [`pending_approval`] of the session `session` only.
 pub fn pending_approval_of(
     session: &str,
+    token: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
-    use atomcode_capabilities::tools::APPROVAL_KIND;
     // The hub must still be **this** session's: a hub that moved leaves its old
     // name behind, and reading through it would hand back the pending request
     // of the session it moved to.
@@ -1985,5 +2239,5 @@ pub fn pending_approval_of(
         hub.binding()
             .is_ok_and(|binding| binding.session_id == session)
     })?;
-    hub.pending_of_kind(APPROVAL_KIND)
+    hub.pending_approval(token)
 }

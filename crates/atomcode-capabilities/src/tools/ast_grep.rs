@@ -20,6 +20,7 @@ use std::path::Path;
 const BINARIES: &[&str] = &["ast-grep", "sg"];
 /// Cap rendered matches so a broad pattern can't flood the context window.
 const MAX_MATCHES: usize = 100;
+const TIMEOUT_SECS: u64 = 60;
 
 pub struct AstGrepTool;
 
@@ -54,7 +55,7 @@ impl Tool for AstGrepTool {
             "type": "object",
             "properties": {
                 "pattern": { "type": "string", "description": "Single AST pattern, e.g. \"$X.unwrap()\" or \"fn $NAME($$$) { $$$ }\"" },
-                "paths": { "type": "array", "items": { "type": "string" }, "description": "Files/dirs/globs to search (default: working directory)" },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Files and directories, or globs such as src/**/*.ts, to search (default: working directory)" },
                 "lang": { "type": "string", "description": "Force a language (e.g. rust, typescript); omit to infer from file extensions" }
             },
             "required": ["pattern"]
@@ -73,40 +74,39 @@ impl Tool for AstGrepTool {
         if a.pattern.trim().is_empty() {
             return err("ast_grep: `pattern` must be non-empty.");
         }
-        // Resolve paths against the working dir (default to it). ast-grep also runs WITH
-        // cwd set, but resolving here keeps absolute paths explicit in the output.
-        let paths: Vec<String> = if a.paths.iter().any(|p| !p.trim().is_empty()) {
-            a.paths
-                .iter()
-                .filter(|p| !p.trim().is_empty())
-                .map(|p| {
-                    resolve_path(p, &ctx.working_dir)
-                        .to_string_lossy()
-                        .to_string()
-                })
-                .collect()
-        } else {
-            vec![ctx.working_dir.to_string_lossy().to_string()]
+        let paths = match search_paths(&a.paths, &ctx.working_dir) {
+            Ok(paths) => paths,
+            Err(e) => return err(e),
         };
 
         let mut argv: Vec<String> = vec![
             "run".into(),
-            "--pattern".into(),
-            a.pattern.clone(),
+            // Joined, or a pattern that starts with `-` is taken for an option.
+            format!("--pattern={}", a.pattern),
             "--json=compact".into(),
         ];
         if let Some(lang) = a.lang.as_deref().filter(|s| !s.trim().is_empty()) {
-            argv.push("--lang".into());
-            argv.push(lang.to_string());
+            argv.push(format!("--lang={lang}"));
         }
         argv.extend(paths);
 
-        let out = match run_ast_grep(&argv, &ctx.working_dir).await {
-            Ok(o) => o,
-            Err(e) => return err(e),
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(TIMEOUT_SECS),
+            run_ast_grep(&argv, &ctx.working_dir),
+        );
+        let out = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return err("ast_grep: cancelled before completion."),
+            out = run => match out {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => return err(e),
+                Err(_) => return err(format!(
+                    "ast_grep: timed out after {TIMEOUT_SECS}s. Narrow `paths`."
+                )),
+            },
         };
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if search_failed(out.status.code(), &stderr) {
             let detail = stderr.trim();
             // A pattern that fails to parse is the common case — surface ast-grep's reason.
             return err(format!(
@@ -119,7 +119,7 @@ impl Tool for AstGrepTool {
             ));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
-        if let Some(warning) = pattern_error_warning(&String::from_utf8_lossy(&out.stderr)) {
+        if let Some(warning) = pattern_error_warning(&stderr) {
             return err(format!(
                 "ast_grep: pattern does not parse as a valid AST node for the target \
                  language ({warning}). Refine the pattern — each `$NAME`/`$$$` metavariable \
@@ -131,6 +131,61 @@ impl Tool for AstGrepTool {
             return ok(format!("No matches for pattern: {}", a.pattern));
         }
         ok(render_matches(&matches, MAX_MATCHES))
+    }
+}
+
+/// The option a glob is given with.
+pub(super) const GLOBS: &str = "--globs=";
+
+/// What to search, as arguments: files and directories are named outright, globs go by an
+/// option of their own (named outright they are files that do not exist).
+pub(super) fn search_paths(paths: &[String], working_dir: &Path) -> Result<Vec<String>, String> {
+    let given: Vec<&str> = paths.iter().map(|p| p.trim()).collect();
+    let resolved = |path: &str| resolve_path(path, working_dir);
+    let (globs, named): (Vec<&str>, Vec<&str>) = given
+        .into_iter()
+        .filter(|path| !path.is_empty())
+        .partition(|path| path.contains(['*', '?', '[', '{']) && !resolved(path).exists());
+    let here = working_dir.to_string_lossy().to_string();
+    if globs.is_empty() {
+        let mut named: Vec<String> = named
+            .into_iter()
+            .map(|path| resolved(path).to_string_lossy().to_string())
+            .collect();
+        if named.is_empty() {
+            named.push(here);
+        }
+        return Ok(named);
+    }
+    if !named.is_empty() {
+        return Err(format!(
+            "ast_grep: `paths` mixes globs ({}) with files or directories ({}). Pass one kind, \
+             e.g. `src/**` for a directory.",
+            globs.join(", "),
+            named.join(", ")
+        ));
+    }
+    // They are matched against paths inside the working directory.
+    let prefix = format!("{}/", crate::pathnorm::to_display(working_dir));
+    let mut argv: Vec<String> = globs
+        .into_iter()
+        .map(|glob| {
+            let inside = glob.strip_prefix(&prefix).unwrap_or(glob);
+            format!("{GLOBS}{}", inside.strip_prefix("./").unwrap_or(inside))
+        })
+        .collect();
+    argv.push(here);
+    Ok(argv)
+}
+
+/// `ast-grep run` ends with 1 when nothing matches, as grep does; then it says nothing.
+fn search_failed(code: Option<i32>, stderr: &str) -> bool {
+    match code {
+        Some(0) => false,
+        Some(1) => stderr
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("error")),
+        _ => true,
     }
 }
 
@@ -223,24 +278,33 @@ fn render_matches(matches: &[AstMatch], max: usize) -> String {
 /// Try each candidate binary in order; the first that is INSTALLED runs. A `NotFound`
 /// spawn error falls through to the next; if none are found, return an install hint.
 async fn run_ast_grep(argv: &[String], cwd: &Path) -> Result<std::process::Output, String> {
-    let mut last_err = None;
     for bin in BINARIES {
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.args(argv).current_dir(cwd);
-        // No console-window flash when spawned from a console-less daemon (Windows-only).
-        crate::process_utils::suppress_console_window(&mut cmd);
-        match cmd.output().await {
-            Ok(o) => return Ok(o),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                last_err = Some(e);
+        let program = crate::process_utils::program_to_start(bin, None);
+        let command = |args: &[String]| {
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.args(args)
+                .current_dir(cwd)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            // No console-window flash when spawned from a console-less daemon (Windows-only).
+            crate::process_utils::suppress_console_window(&mut cmd);
+            cmd
+        };
+        // On Linux `sg` is usually the command that runs another as a different group.
+        if *bin == "sg" {
+            let version = command(&["--version".to_string()]).output().await;
+            if !version.is_ok_and(|out| out.stdout.starts_with(b"ast-grep")) {
                 continue;
             }
+        }
+        match command(argv).output().await {
+            Ok(o) => return Ok(o),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("ast_grep: failed to run `{bin}`: {e}")),
         }
     }
-    let _ = last_err;
     Err(format!(
-        "ast_grep: the `ast-grep` binary is not installed (tried {}). Install it (e.g. \
+        "ast_grep: the `ast-grep` binary is not installed (tried `{}`). Install it (e.g. \
          `cargo install ast-grep`, `brew install ast-grep`, or `npm i -g @ast-grep/cli`), \
          or use `grep` for a text search.",
         BINARIES.join("`, `")
@@ -377,5 +441,47 @@ mod tests {
             "capped: {}",
             &out[out.len().saturating_sub(60)..]
         );
+    }
+
+    /// As ast-grep 0.51 ends: 1 and silence for no match, 1 and a line for a missing path.
+    #[test]
+    fn nothing_found_is_not_a_failed_search() {
+        assert!(!search_failed(Some(0), "Warning: something"));
+        assert!(!search_failed(Some(1), ""));
+        assert!(search_failed(
+            Some(1),
+            "ERROR: src/x: No such file or directory (os error 2)"
+        ));
+        assert!(search_failed(
+            Some(2),
+            "error: invalid value 'x' for '--lang <LANG>'"
+        ));
+        assert!(search_failed(None, ""));
+    }
+
+    #[test]
+    fn globs_and_named_paths_are_passed_each_in_their_way() {
+        let d = tempfile::tempdir().unwrap();
+        let here = d.path().to_string_lossy().to_string();
+        std::fs::create_dir_all(d.path().join("app/[id]")).unwrap();
+        let args = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+            search_paths(&paths, d.path())
+        };
+        assert_eq!(args(&[""]).unwrap(), [here.clone()]);
+        assert_eq!(
+            args(&["./src/**/*.ts", "*.js"]).unwrap(),
+            [
+                "--globs=src/**/*.ts".to_string(),
+                "--globs=*.js".into(),
+                here.clone()
+            ]
+        );
+        let absolute = format!("{}/src/*.ts", crate::pathnorm::to_display(d.path()));
+        assert_eq!(args(&[&absolute]).unwrap()[0], "--globs=src/*.ts");
+        // A directory may be named like one.
+        let named = args(&["app/[id]"]).unwrap();
+        assert!(named.len() == 1 && !named[0].starts_with("--"), "{named:?}");
+        assert!(args(&["src", "*.js"]).is_err());
     }
 }

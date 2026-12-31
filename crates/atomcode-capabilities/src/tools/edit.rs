@@ -170,7 +170,8 @@ impl Tool for EditFileTool {
             None => {
                 return err(format!(
                     "edit_file: cannot read {} as UTF-8 or a supported legacy text encoding \
-                     (GBK/GB18030). Convert it to UTF-8 first. The file was NOT modified.",
+                     (GBK/GB18030, or UTF-16 with a byte order mark). Convert it to UTF-8 first. \
+                     The file was NOT modified.",
                     crate::pathnorm::to_display(&path)
                 ))
             }
@@ -185,9 +186,16 @@ impl Tool for EditFileTool {
         // match fails do we coerce BOTH old_string and new_string to the file's EOL — that
         // rescues an LF-copied edit of a CRLF file without injecting mixed endings, and
         // (unlike coercing unconditionally) leaves verbatim edits of LF files untouched.
-        let literal = content.matches(&a.old_string).count();
+        let literal = literal_matches(&content, &a.old_string);
         let (old_match, new_match, count) = if literal > 0 {
-            (a.old_string.clone(), a.new_string.clone(), literal)
+            // One line of a file that ends every line with CRLF matches as it is, and
+            // the lines the edit adds must end the same way.
+            let new = if crlf_only(&content) {
+                coerce_eol(&a.new_string, "\r\n")
+            } else {
+                a.new_string.clone()
+            };
+            (a.old_string.clone(), new, literal)
         } else {
             let file_eol = if content.contains("\r\n") {
                 "\r\n"
@@ -381,7 +389,9 @@ async fn write_encoded(
             "edit_file: failed to write {}: {e}",
             crate::pathnorm::to_display(path)
         )
-    })
+    })?;
+    super::git_index::note_write(path, &bytes);
+    Ok(())
 }
 
 /// Commit an edit only while the file still contains the bytes read at the start of
@@ -631,6 +641,22 @@ pub fn unified_diff(old_file: &str, new_file: &str, paths: Option<(&str, &str)>)
     unified.to_string()
 }
 
+/// Whether every line of `content` ends with CRLF, so that a line added to it must too.
+pub(super) fn crlf_only(content: &str) -> bool {
+    let crlf = content.matches("\r\n").count();
+    crlf > 0 && content.matches('\n').count() == crlf
+}
+
+/// How often `old` stands in `content` as it is. Where every line ends with CRLF, one that
+/// ends lines with a bare `\n` does not: starting with it, `old` would be found from the
+/// middle of a line end on, and the `\r` before it stay behind.
+pub(super) fn literal_matches(content: &str, old: &str) -> usize {
+    if old.replace("\r\n", "").contains('\n') && crlf_only(content) {
+        return 0;
+    }
+    content.matches(old).count()
+}
+
 /// Number of leading whitespace **characters** in `s`. Counts Unicode
 /// whitespace consistently with `chars().take(n)` — both operate on
 /// characters, not bytes. This is the correct unit for indent arithmetic:
@@ -639,45 +665,101 @@ fn leading_ws_chars(s: &str) -> usize {
     s.chars().take_while(|c| c.is_whitespace()).count()
 }
 
-/// Re-anchor `new_lines` to the file's REAL indentation at `original_line`: the first
-/// non-empty new line is the anchor, and each line's SIGNED indent offset from it is
-/// re-applied on top of the matched file line's actual leading whitespace (tabs
-/// preserved, multi-byte whitespace counted by CHARACTER). Shared by both fuzzy tiers
-/// ([`try_fuzzy_replace`] and [`try_block_anchor_replace`]).
-fn reanchored_replacement(new_lines: &[&str], original_line: &str) -> Vec<String> {
-    // Anchor indent = the first non-empty line of new_string. Using the first non-empty
-    // line (NOT the min indent) avoids the indent-drift an outdented closing `}` causes.
-    let new_base_indent = new_lines
+/// The whitespace a line begins with.
+fn indent_of(line: &str) -> &str {
+    line.split_at(line.len() - line.trim_start().len()).0
+}
+
+/// Write `new_lines` with the FILE's indentation. `old_lines` is the block as the model
+/// gave it and `file_lines` the lines it matched, one for one: together they say what the
+/// file has where the model wrote a given indentation, for every depth in the block. A
+/// depth that is not in it is measured from the nearest one that is, in the file's own
+/// characters where the two differ (four spaces for each tab). Shared by all tolerant
+/// tiers ([`try_normalized_replace`] and [`try_block_anchor_replace`]).
+///
+/// The first line alone used to be the measure, and its tabs were counted against the
+/// model's spaces: a line two levels in the file and one level out in the model's text
+/// lost all of its indentation, whether the edit was about it or not.
+fn reanchored_replacement(
+    new_lines: &[&str],
+    old_lines: &[&str],
+    file_lines: &[&str],
+) -> Vec<String> {
+    struct Depth<'a> {
+        at: usize,
+        text: &'a str,
+        /// Characters of indentation in the model's text.
+        width: usize,
+        /// The indentation in the file.
+        indent: &'a str,
+    }
+    let depths: Vec<Depth> = old_lines
         .iter()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| leading_ws_chars(l))
-        .unwrap_or(0);
-    let file_indent = leading_ws_chars(original_line);
-    let file_indent_str: String = original_line.chars().take(file_indent).collect();
+        .zip(file_lines)
+        .enumerate()
+        .filter(|(_, (old, file))| !old.trim().is_empty() && !file.trim().is_empty())
+        .map(|(at, (old, file))| Depth {
+            at,
+            text: old.trim(),
+            width: leading_ws_chars(old),
+            indent: indent_of(file),
+        })
+        .collect();
+    let Some(first) = depths.first() else {
+        return new_lines.iter().map(|line| line.to_string()).collect();
+    };
+    // `from` of the model's characters stand for `to` times `with` in the file.
+    let only = |indent: &str| {
+        let first = indent.chars().next()?;
+        indent.chars().all(|c| c == first).then_some(first)
+    };
+    let scale = depths.iter().find_map(|depth| {
+        let (model, with) = (only(indent_of(old_lines[depth.at]))?, only(depth.indent)?);
+        (model != with).then(|| (depth.width, depth.indent.chars().count(), with))
+    });
+    // A new text that starts at a depth the old one does not have was written with another
+    // margin: its first line belongs where the old one's was.
+    let base = new_lines
+        .iter()
+        .find(|line| !line.trim().is_empty())
+        .map_or(first.width, |line| leading_ws_chars(line));
+    let margin = if depths.iter().any(|depth| depth.width == base) {
+        0
+    } else {
+        first.width as isize - base as isize
+    };
+    let indent_for = |at: usize, line: &str| -> String {
+        let own = leading_ws_chars(line);
+        let width = own.saturating_add_signed(margin);
+        let near = |depth: &&Depth| (depth.text != line.trim(), depth.at.abs_diff(at));
+        if let Some(same) = depths.iter().filter(|d| d.width == width).min_by_key(near) {
+            return same.indent.to_string();
+        }
+        let shallower = depths.iter().filter(|d| d.width < width);
+        if let Some(outer) = shallower.max_by_key(|d| d.width) {
+            let more = width - outer.width;
+            let added = match scale {
+                Some((from, to, with)) if more * to % from == 0 => {
+                    String::from(with).repeat(more * to / from)
+                }
+                // As the model wrote it.
+                _ if own >= more => line.chars().take(own).skip(own - more).collect(),
+                _ => " ".repeat(more),
+            };
+            return format!("{}{added}", outer.indent);
+        }
+        let inner = depths.iter().min_by_key(|d| d.width).unwrap_or(first);
+        let less = inner.width - width;
+        let less = scale.map_or(less, |(from, to, _)| (less * to).div_ceil(from));
+        let kept = inner.indent.chars().count().saturating_sub(less);
+        inner.indent.chars().take(kept).collect()
+    };
     new_lines
         .iter()
-        .map(|l| {
-            if l.trim().is_empty() {
-                String::new()
-            } else {
-                let line_indent = leading_ws_chars(l);
-                let signed_relative = line_indent as isize - new_base_indent as isize;
-                let total_indent = if signed_relative >= 0 {
-                    // Same/deeper than anchor: keep the file's indent prefix (preserves the
-                    // tab/space mix) and extend with plain spaces.
-                    format!(
-                        "{}{}",
-                        file_indent_str,
-                        " ".repeat(signed_relative as usize)
-                    )
-                } else {
-                    // Outdented from anchor: drop chars from the tail of the file's indent.
-                    let drop = (-signed_relative) as usize;
-                    let keep = file_indent.saturating_sub(drop);
-                    file_indent_str.chars().take(keep).collect()
-                };
-                format!("{}{}", total_indent, l.trim())
-            }
+        .enumerate()
+        .map(|(at, line)| match line.trim() {
+            "" => String::new(),
+            text => format!("{}{text}", indent_for(at, line)),
         })
         .collect()
 }
@@ -686,9 +768,7 @@ fn reanchored_replacement(new_lines: &[&str], original_line: &str) -> Vec<String
 /// `try_fuzzy_replace`). Matches `old_string` against `content` line-by-line with each
 /// line `.trim()`-ed, so a model that reproduced indentation with the wrong whitespace
 /// (spaces vs the file's tabs, or a slightly-off indent) still matches. The replacement
-/// is re-anchored to the file's REAL indentation: the first non-empty line of
-/// `new_string` is the anchor, and each line's signed offset from it is re-applied on
-/// top of the matched file line's actual leading whitespace (tabs preserved).
+/// is re-anchored to the file's REAL indentation (see [`reanchored_replacement`]).
 ///
 /// Returns `None` (caller falls back to the normal "not found" error) when: the old
 /// string is empty, its trimmed content totals < 10 chars (too short to match safely),
@@ -760,8 +840,7 @@ fn try_normalized_replace(
     }
 
     let content_lines: Vec<&str> = content.lines().collect();
-    let has_trailing_newline = content.ends_with('\n');
-    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut matches: Vec<std::ops::Range<usize>> = Vec::new();
 
     // Only attempt a fuzzy match if old_string has substantial content (guards against
     // a short fragment matching the wrong place after normalizing).
@@ -771,14 +850,12 @@ fn try_normalized_replace(
     }
 
     // Slide a window over content lines (normalized), skipping past each match.
+    let normalized: Vec<String> = content_lines.iter().map(|l| normalize(l)).collect();
     let mut i = 0;
-    while i + old_normalized.len() <= content_lines.len() {
-        let window: Vec<String> = content_lines[i..i + old_normalized.len()]
-            .iter()
-            .map(|l| normalize(l))
-            .collect();
-        if window == old_normalized {
-            matches.push((i, i + old_normalized.len()));
+    while i + old_normalized.len() <= normalized.len() {
+        let window = i..i + old_normalized.len();
+        if normalized[window.clone()] == old_normalized[..] {
+            matches.push(window);
             i += old_normalized.len();
         } else {
             i += 1;
@@ -795,30 +872,69 @@ fn try_normalized_replace(
     }
 
     // Re-anchor the replacement to each match's REAL indentation (see `reanchored_replacement`).
+    let old_lines: Vec<&str> = old_string.lines().collect();
     let new_lines: Vec<&str> = new_string.lines().collect();
-    let mut result_lines: Vec<String> = content_lines.iter().map(|l| l.to_string()).collect();
-    let to_replace = if replace_all {
-        &matches[..]
-    } else {
-        &matches[..1]
-    };
-    for &(start, end) in to_replace.iter().rev() {
-        let replacement = reanchored_replacement(&new_lines, content_lines[start]);
-        result_lines.splice(start..end, replacement);
-    }
+    let edits: Vec<_> = matches
+        .into_iter()
+        .map(|block| {
+            let replacement =
+                reanchored_replacement(&new_lines, &old_lines, &content_lines[block.clone()]);
+            (block, replacement)
+        })
+        .collect();
+    let count = edits.len();
+    Some((replace_lines(content, edits), count))
+}
 
-    let mut result = result_lines.join("\n");
-    if has_trailing_newline && !result.ends_with('\n') {
-        result.push('\n');
+/// `content` with blocks of its lines replaced, in order, and everything else byte for byte
+/// as it was: a file may mix `\r\n` and `\n`, and an edit must not change the endings of
+/// lines it does not touch. A new line ends as the one it takes the place of did, and lines
+/// beyond those as the last of them.
+fn replace_lines(content: &str, edits: Vec<(std::ops::Range<usize>, Vec<String>)>) -> String {
+    fn ending(line: &str) -> &'static str {
+        if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        }
     }
-    // `lines()` stripped every `\r`, so a CRLF file would otherwise be rewritten to LF
-    // across the WHOLE file (incl. untouched lines) — a silent whole-file EOL downgrade.
-    // Restore the file's convention, mirroring the exact-match path's EOL preservation.
-    if content.contains("\r\n") {
-        result = coerce_eol(&result, "\r\n");
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    // For what now follows a line that ended the file without one.
+    let usual = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut out = String::with_capacity(content.len());
+    let mut at = 0;
+    for (block, replacement) in edits {
+        out.extend(lines[at..block.start].iter().copied());
+        at = block.end;
+        let replaced = &lines[block];
+        let last = replaced.last().map_or("", |line| ending(line));
+        for (i, line) in replacement.iter().enumerate() {
+            out.push_str(line);
+            out.push_str(if i + 1 == replacement.len() {
+                last
+            } else {
+                match replaced.get(i).map_or(last, |line| ending(line)) {
+                    "" => usual,
+                    own => own,
+                }
+            });
+        }
+        if replacement.is_empty() && last.is_empty() {
+            // The end of the file is gone, and what comes before it had no newline to give.
+            let kept = out.strip_suffix('\n').map_or(out.len(), |rest| {
+                rest.strip_suffix('\r').unwrap_or(rest).len()
+            });
+            out.truncate(kept);
+        }
     }
-    let count = if replace_all { matches.len() } else { 1 };
-    Some((result, count))
+    out.extend(lines[at..].iter().copied());
+    out
 }
 
 /// BLOCK-ANCHOR fuzzy replace — the tier below [`try_fuzzy_replace`]. When the model
@@ -853,7 +969,6 @@ fn try_block_anchor_replace(
     }
 
     let content_lines: Vec<&str> = content.lines().collect();
-    let has_trailing_newline = content.ends_with('\n');
     let mut matches: Vec<usize> = Vec::new();
     let mut i = 0;
     while i + n <= content_lines.len() {
@@ -878,18 +993,36 @@ fn try_block_anchor_replace(
 
     let start = matches[0];
     let new_lines: Vec<&str> = new_string.lines().collect();
-    let replacement = reanchored_replacement(&new_lines, content_lines[start]);
-    let mut result_lines: Vec<String> = content_lines.iter().map(|l| l.to_string()).collect();
-    result_lines.splice(start..start + n, replacement);
-
-    let mut result = result_lines.join("\n");
-    if has_trailing_newline && !result.ends_with('\n') {
-        result.push('\n');
+    let mut replacement =
+        reanchored_replacement(&new_lines, &old_lines, &content_lines[start..start + n]);
+    // The line that differs may be one the edit is not about: the file moved on (the
+    // person changed it) and the model repeats the old text on both sides. Writing
+    // that back would undo the change without a word, so the file's line stays.
+    let drifted = (0..n).find(|&k| content_lines[start + k].trim() != old_lines[k].trim());
+    if let Some(k) = drifted {
+        let same = |line: &&&str| line.trim() == old_lines[k].trim();
+        let kept = new_lines.iter().filter(same).count();
+        if kept > 0 {
+            // Which of several the file's line belongs to would be a guess.
+            if kept > 1 || old_lines.iter().filter(same).count() > 1 {
+                return None;
+            }
+            let at = new_lines.iter().position(|line| same(&line))?;
+            let own = content_lines[start + k];
+            let depth = |lines: &[&str], line: usize| {
+                leading_ws_chars(lines[line]) as isize - leading_ws_chars(lines[0]) as isize
+            };
+            replacement[at] = if depth(&new_lines, at) == depth(&old_lines, k) {
+                own.to_string()
+            } else {
+                let indent = leading_ws_chars(&replacement[at]);
+                let indent: String = replacement[at].chars().take(indent).collect();
+                format!("{indent}{}", own.trim())
+            };
+        }
     }
-    if content.contains("\r\n") {
-        result = coerce_eol(&result, "\r\n");
-    }
-    Some((result, 1))
+    let edits = vec![(start..start + n, replacement)];
+    Some((replace_lines(content, edits), 1))
 }
 
 #[cfg(test)]
@@ -1613,6 +1746,63 @@ mod tests {
     }
 
     // Safety guard: a tiny fragment must NOT fuzzy-match (too ambiguous to be safe).
+    /// Only the lines of the edit change, whichever tolerant match found them.
+    #[tokio::test]
+    async fn a_file_of_mixed_line_endings_keeps_those_of_other_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("mixed.c");
+        let file = "int first = 1;\r\nint second = 2;\nint third = 3;\r\nint fourth = 4;\nend";
+        for (old, new, want) in [
+            (
+                "int first = 1;\nint second = 2;\nint third = 3;",
+                "int first = 9;\nint second = 9;\nint third = 9;\nint more = 9;",
+                "int first = 9;\r\nint second = 9;\nint third = 9;\r\nint more = 9;\r\nint fourth = 4;\nend",
+            ),
+            // One line of the block is not what the file has.
+            (
+                "int first = 1;\nint 2nd = 2;\nint third = 3;",
+                "int first = 9;",
+                "int first = 9;\r\nint fourth = 4;\nend",
+            ),
+            (
+                "int  third = 3;\nint  fourth = 4;\nend",
+                "int third = 9;\nend\nmore",
+                "int first = 1;\r\nint second = 2;\nint third = 9;\r\nend\nmore",
+            ),
+            (
+                "int  fourth = 4;\nend",
+                "",
+                "int first = 1;\r\nint second = 2;\nint third = 3;",
+            ),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let args = json!({"file_path": "mixed.c", "old_string": old, "new_string": new});
+            let r = EditFileTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), want, "{old:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_utf16_file_is_edited_in_place_and_stays_utf16() {
+        use crate::tools::encoding::{encode, FileEncoding};
+        let d = tempfile::tempdir().unwrap();
+        // PowerShell's `>` gives it any name.
+        let path = d.path().join("build.out");
+        for encoding in [FileEncoding::Utf16Le, FileEncoding::Utf16Be] {
+            std::fs::write(&path, encode("结果 😀\r\nold\r\n", encoding).unwrap()).unwrap();
+            let args = r#"{"file_path":"build.out","old_string":"old","new_string":"新的"}"#;
+            let r = EditFileTool::default().execute(args, &ctx(d.path())).await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                encode("结果 😀\r\n新的\r\n", encoding).unwrap()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn fuzzy_does_not_fire_for_short_fragments() {
         let d = tempfile::tempdir().unwrap();
@@ -1794,6 +1984,99 @@ mod tests {
         );
     }
 
+    /// An edit of one line of a CRLF file that puts in several.
+    #[tokio::test]
+    async fn a_line_end_of_a_crlf_file_is_never_cut_in_two() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.txt");
+        for (old, new, left) in [
+            ("\nfoo", "", "bar\r\nbaz\r\n"),
+            ("\nfoo", "\nfood", "bar\r\nfood\r\nbaz\r\n"),
+            ("\n", "\n", "bar\r\nfoo\r\nbaz\r\n"),
+        ] {
+            std::fs::write(&path, "bar\r\nfoo\r\nbaz\r\n").unwrap();
+            let args = json!({"file_path": "a.txt", "old_string": old, "new_string": new});
+            EditFileTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), left, "{old:?}");
+            std::fs::write(&path, "bar\r\nfoo\r\nbaz\r\n").unwrap();
+            let args = json!({"search": old, "replace": new, "path": "."});
+            crate::tools::search_replace::SearchReplaceTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), left, "{old:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lines_added_to_a_crlf_file_end_the_way_its_lines_do() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a.cs");
+        for (file, expected) in [
+            ("one\r\ntwo\r\n", "one\r\n2\r\n3\r\n"),
+            ("one\ntwo\n", "one\n2\n3\n"),
+            // Mixed already: nothing says which it should be.
+            ("one\r\ntwo\n", "one\r\n2\n3\n"),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let r = EditFileTool::default()
+                .execute(
+                    r#"{"file_path":"a.cs","old_string":"two","new_string":"2\n3"}"#,
+                    &ctx(d.path()),
+                )
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+
+    /// The one line that differs was changed in the file, and the edit is about another
+    /// one: the change stays. Written back from the model's copy, it was undone and the
+    /// edit reported as done.
+    #[tokio::test]
+    async fn an_anchored_edit_keeps_a_line_the_file_changed_and_the_edit_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("f.py");
+        let file = "def f():\n\tretries = 3\n\ttimeout = 60\n\tverbose = False\n";
+        for (new_string, expected) in [
+            (
+                "    retries = 5\n    timeout = 30\n    verbose = False",
+                Some("def f():\n\tretries = 5\n\ttimeout = 60\n\tverbose = False\n"),
+            ),
+            // Moved under a condition: the file's line, at the new place.
+            (
+                "    retries = 3\n    if slow:\n        timeout = 30\n    verbose = False",
+                Some("def f():\n\tretries = 3\n\tif slow:\n\t\ttimeout = 60\n\tverbose = False\n"),
+            ),
+            // The edit is about that very line.
+            (
+                "    retries = 3\n    timeout = 90\n    verbose = False",
+                Some("def f():\n\tretries = 3\n\ttimeout = 90\n\tverbose = False\n"),
+            ),
+            // Twice in the new text: not a guess to make.
+            (
+                "    timeout = 30\n    retries = 3\n    timeout = 30\n    verbose = False",
+                None,
+            ),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            let args = serde_json::json!({
+                "file_path": "f.py",
+                "old_string": "    retries = 3\n    timeout = 30\n    verbose = False",
+                "new_string": new_string,
+            });
+            let r = EditFileTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert_eq!(r.is_error, expected.is_none(), "{}", r.content);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                expected.unwrap_or(file)
+            );
+        }
+    }
+
     // Guard: a block that merely SHARES its first/last line with an unrelated region (all
     // interior lines differ) must be REJECTED (< half match), not clobbered.
     #[tokio::test]
@@ -1875,6 +2158,73 @@ mod tests {
             "fn f() {\n\tlet a = 1;\ndone();\n}\n",
             "the kept line stays tab-indented; the outdented line drops to column 0"
         );
+    }
+
+    /// Every line keeps the depth it has in the file, also the ones the edit does not
+    /// change: measured from the first line alone, a tab-indented block copied with spaces
+    /// came back with lines at column 0 or with spaces among the tabs.
+    #[tokio::test]
+    async fn a_block_of_several_depths_keeps_each_of_them() {
+        let d = tempfile::tempdir().unwrap();
+        for (file, old, new, expected) in [
+            (
+                "def f(a):\n\tif a:\n\t\tx = 1\n\treturn x\n",
+                "        x = 1\n    return x",
+                "        x = 2\n    return x",
+                "def f(a):\n\tif a:\n\t\tx = 2\n\treturn x\n",
+            ),
+            (
+                "build:\n\tcargo build\n",
+                "build:\n    cargo build",
+                "build:\n    cargo build --release\n    cargo doc",
+                "build:\n\tcargo build --release\n\tcargo doc\n",
+            ),
+            // A blank line first says nothing about the depth; the file has blanks at the
+            // end of a line that the model left out.
+            (
+                "class A:\n\n    def one(self):  \n        return 1\n",
+                "\n    def one(self):\n        return 1",
+                "\n    def one(self):\n        return 2",
+                "class A:\n\n    def one(self):\n        return 2\n",
+            ),
+            // The first line goes away, the one left is less deep.
+            (
+                "\tif a {\n\t\tfoo_bar();\n\t}\n",
+                "        foo_bar();\n    }",
+                "    }",
+                "\tif a {\n\t}\n",
+            ),
+            // Deeper than anything in the block: in the file's tabs.
+            (
+                "func f() {\n\tfirst()\n\tsecond()\n}\n",
+                "    first()\n    second()",
+                "    if ok {\n        first()\n    }\n    second()",
+                "func f() {\n\tif ok {\n\t\tfirst()\n\t}\n\tsecond()\n}\n",
+            ),
+            // The other way round: tabs in the model's text, spaces in the file.
+            (
+                "fn f() {\n    first();\n    second();\n}\n",
+                "\tfirst();\n\tsecond();",
+                "\tif ok {\n\t\tfirst();\n\t}\n\tsecond();",
+                "fn f() {\n    if ok {\n        first();\n    }\n    second();\n}\n",
+            ),
+            // Written without the margin the old text has.
+            (
+                "fn f() {\n    first(1);  \n    second();\n}\n",
+                "    first(1);\n    second();",
+                "first(2);\nif ok {\n    second();\n}",
+                "fn f() {\n    first(2);\n    if ok {\n        second();\n    }\n}\n",
+            ),
+        ] {
+            std::fs::write(d.path().join("f"), file).unwrap();
+            let args = json!({"file_path": "f", "old_string": old, "new_string": new});
+            let r = EditFileTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert!(!r.is_error, "{}", r.content);
+            let written = std::fs::read_to_string(d.path().join("f")).unwrap();
+            assert_eq!(written, expected, "{old:?}");
+        }
     }
 
     // Guard: two windows share the same first/last anchors → ambiguous → refuse.

@@ -363,17 +363,19 @@ fn strip_dsml_parameter_fragments(input: &str) -> String {
 /// only ones that reach the retry notice.
 fn retry_reason(e: &crate::stream::ProviderError) -> &'static str {
     match e.http_status {
-        Some(429) => "请求过于频繁或额度已用尽",
-        Some(500 | 502 | 503 | 504 | 529) => "上游服务暂时不可用",
+        Some(429) => "too many requests, or the quota is used up",
+        Some(500 | 502 | 503 | 504 | 520..=524 | 529) => {
+            "the upstream service is temporarily unavailable"
+        }
         _ => {
             let m = e.message.to_ascii_lowercase();
             if e.code.as_deref() == Some(crate::stream::OPEN_TIMEOUT_CODE)
                 || m.contains("timeout")
                 || m.contains("timed out")
             {
-                "模型响应超时"
+                "the model did not respond in time"
             } else {
-                "网络连接失败"
+                "network connection failed"
             }
         }
     }
@@ -419,13 +421,16 @@ mod provider_retry_backoff_tests {
             code: Some(OPEN_TIMEOUT_CODE.into()),
             ..Default::default()
         };
-        assert_eq!(super::retry_reason(&silent), "模型响应超时");
+        assert_eq!(
+            super::retry_reason(&silent),
+            "the model did not respond in time"
+        );
         let refused = ProviderError {
             retryable: true,
             message: "error sending request: connection refused".into(),
             ..Default::default()
         };
-        assert_eq!(super::retry_reason(&refused), "网络连接失败");
+        assert_eq!(super::retry_reason(&refused), "network connection failed");
     }
 
     #[test]
@@ -523,7 +528,7 @@ pub(crate) fn is_terminal_rate_limit(e: &crate::stream::ProviderError) -> bool {
 /// exhausted. Honest about cause: a content-free 200 from some OpenAI-compatible
 /// gateways is a LIKELY symptom of an over-/near-window request, so when the
 /// outgoing prompt is `>= 90%` of the model's context window we SAY that (and
-/// suggest `/compact`) instead of asserting "与上下文长度无关". That
+/// suggest `/compact`) instead of asserting "unrelated to the context length". That
 /// size-independent claim is reserved for requests comfortably within the window
 /// (where an empty 200 really is upstream flakiness), or kept for the malformed
 /// case. `ctx_window == 0` (window unknown) can never claim an over-size cause.
@@ -536,7 +541,7 @@ fn empty_exhaustion_message(
 ) -> String {
     if saw_malformed {
         return format!(
-            "模型连续 {max_retries} 次返回无法解析的响应（上游偶发）。可直接重试，或稍后再试。"
+            "The model returned {max_retries} responses in a row that could not be parsed (an occasional upstream fault). Try again now or later."
         );
     }
     let near_window_threshold = (u64::from(ctx_window) * 9).div_ceil(10);
@@ -546,17 +551,17 @@ fn empty_exhaustion_message(
         // the remedy this turn — don't repeat the full size-blame. Keep a SHORT
         // terminal that points back to it.
         format!(
-            "模型连续 {max_retries} 次返回空响应。如开头所述，本次请求已超过模型上下文窗口——请精简输入或 /compact 后重试。"
+            "The model returned {max_retries} empty responses in a row. As said above, this request is over the model's context window: shorten the input or run /compact, then try again."
         )
     } else if near_or_over_window {
         format!(
-            "模型连续 {max_retries} 次返回空响应。当前请求约 {}K tokens，已接近或超过模型上下文窗口（约 {}K），很可能是请求过大所致。建议 /compact 或精简输入后重试。",
+            "The model returned {max_retries} empty responses in a row. This request is about {}K tokens, near or over the model's context window (about {}K), so it is most likely too large. Run /compact or shorten the input, then try again.",
             est_prompt_tokens / 1000,
             ctx_window / 1000,
         )
     } else {
         format!(
-            "模型连续 {max_retries} 次返回空响应（上游偶发，与上下文长度无关）。可直接重试，或稍后再试。"
+            "The model returned {max_retries} empty responses in a row (an occasional upstream fault, unrelated to the context length). Try again now or later."
         )
     }
 }
@@ -569,22 +574,32 @@ fn empty_exhaustion_message(
 /// the model's usable limit.
 pub fn effective_input_limit(window: u32, max_tokens: Option<u32>) -> u32 {
     let output_reserve = max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-    let margin = estimate_margin(window);
-    let reserve = output_reserve.saturating_add(margin);
     // If the reserve can't fit inside the window (unrealistically small windows,
     // e.g. test fixtures), don't reserve — fall back to the raw window so the guard
     // keeps its old `est >= window` behavior. Real model windows (>= 128K) always
     // leave room, so this only affects tiny windows.
-    if reserve >= window {
+    let reserve = output_reserve.saturating_add(estimate_margin(window));
+    if output_reserve
+        .saturating_add(MIN_ESTIMATE_MARGIN)
+        .max(reserve)
+        >= window
+    {
         window
     } else {
         window - reserve
     }
 }
 
-/// What an estimate of a whole request may undercount by, for `window`.
+/// The estimate margin from a 64K window up; a smaller window gives less.
+const MIN_ESTIMATE_MARGIN: u32 = 16_000;
+
+/// What an estimate of a whole request may undercount by, for `window`: an eighth,
+/// and no less than [`MIN_ESTIMATE_MARGIN`] where there is room for it. Below 64K
+/// that floor shrinks with the window. In a 32K one it would take half of all
+/// there is, and leave less than the system prompt needs.
 fn estimate_margin(window: u32) -> u32 {
-    (window / 8).clamp(16_000, 128_000)
+    let floor = (window.saturating_sub(MIN_ESTIMATE_MARGIN) / 3).min(MIN_ESTIMATE_MARGIN);
+    (window / 8).max(floor).min(128_000)
 }
 
 /// [`effective_input_limit`] for a size the provider measured except for the
@@ -616,7 +631,7 @@ fn over_window_advisory(
         return None;
     }
     Some(format!(
-        "请求约 {}K tokens 接近当前模型可用上限（窗口约 {}K，需为回复预留空间）：请精简输入或换用更大窗口的模型。",
+        "The request is about {}K tokens, near what this model can take (a window of about {}K, part of it kept for the reply): shorten the input or use a model with a larger window.",
         est_prompt_tokens / 1000,
         ctx_window / 1000,
     ))
@@ -2066,8 +2081,13 @@ impl RunningAgent {
         });
     }
 
-    fn emit_pending_reasoning(&self, prefix: &mut Option<usize>, reasoning: &str) {
-        if prefix.is_some() {
+    fn emit_pending_reasoning(
+        &self,
+        prefix: &mut Option<usize>,
+        reasoning: &str,
+        output_started: bool,
+    ) {
+        if prefix.is_some() && !output_started {
             let text = reasoning_without_legacy_tail(reasoning);
             if !text.trim().is_empty() && !crate::stream::is_reasoning_placeholder(text) {
                 *prefix = None;
@@ -2543,8 +2563,9 @@ impl RunningAgent {
                 if all_folded && !images_folded_warned {
                     images_folded_warned = true;
                     self.rt.emit(AgentEvent::Warning(format!(
-                        "本轮图片过大/过多,已折叠全部 {folded} 张图片以让请求通过约 20MB 的网关上限 —— \
-                         模型本轮看不到图片。请减少图片数量、换更小的图,或分多轮发送。"
+                        "The images of this turn are too large or too many. All {folded} were left out to stay under the \
+                         gateway's limit of about 20 MB, so the model cannot see them. Send fewer or smaller \
+                         images, or spread them over several turns."
                     )));
                 }
             }
@@ -2854,7 +2875,11 @@ impl RunningAgent {
                 let ev = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                        self.emit_pending_reasoning(
+                            &mut reasoning_prefix,
+                            &reasoning,
+                            !assistant_text.is_empty() || saw_tool_stream || !pending_calls.is_empty(),
+                        );
                         self.finish_cancelled(
                             convo,
                             rollback_len,
@@ -2889,9 +2914,9 @@ impl RunningAgent {
                             // case where prefill is bounded by stream_timeout).
                             let tuning_hint = if stream_retry == 1 {
                                 if self.first_token_timeout.is_some() {
-                                    " · 慢的本地/大 context 模型 prefill 慢可调高 ATOMCODE_FIRST_TOKEN_TIMEOUT_SECS(默认 600s)"
+                                    " · for a slow local or large-context model, raise ATOMCODE_FIRST_TOKEN_TIMEOUT_SECS (default 600s)"
                                 } else {
-                                    " · 慢的本地/大 context 模型可调高 ATOMCODE_STREAM_TIMEOUT_SECS(默认 300s)"
+                                    " · for a slow local or large-context model, raise ATOMCODE_STREAM_TIMEOUT_SECS (default 300s)"
                                 }
                             } else {
                                 ""
@@ -2925,7 +2950,11 @@ impl RunningAgent {
                         }
                         if saw_stream_content {
                             let progress_len = convo.messages.len();
-                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                            self.emit_pending_reasoning(
+                                &mut reasoning_prefix,
+                                &reasoning,
+                                !assistant_text.is_empty() || saw_tool_stream || !pending_calls.is_empty(),
+                            );
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3081,7 +3110,11 @@ impl RunningAgent {
                                 continue;
                             }
                             if assistant_text.is_empty() {
-                                self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                                self.emit_pending_reasoning(
+                                    &mut reasoning_prefix,
+                                    &reasoning,
+                                    saw_tool_stream || !pending_calls.is_empty(),
+                                );
                             }
                             assistant_text.push_str(&t);
                             self.rt.emit(AgentEvent::TextDelta(t));
@@ -3115,6 +3148,16 @@ impl RunningAgent {
                             // stored block is transformed consistently with the flat
                             // `reasoning` and the live channel.
                             reasoning_block_text.push_str(&t);
+                            // Reasoning that arrives after this round's visible
+                            // output (text or tool stream) is late/interleaved:
+                            // keep it in the stored reasoning, but never emit it
+                            // behind the answer on the live channel.
+                            if !assistant_text.is_empty()
+                                || saw_tool_stream
+                                || !pending_calls.is_empty()
+                            {
+                                continue;
+                            }
                             if let Some(verified) = reasoning_prefix {
                                 // A delta containing only "·" may be part of real
                                 // text. Wait until the accumulated prefix resolves.
@@ -3142,7 +3185,12 @@ impl RunningAgent {
                         if suppress_internal_stream {
                             continue;
                         }
-                        if reasoning_prefix.take().is_some() && !reasoning.is_empty() {
+                        if reasoning_prefix.take().is_some()
+                            && !reasoning.is_empty()
+                            && assistant_text.is_empty()
+                            && !saw_tool_stream
+                            && pending_calls.is_empty()
+                        {
                             self.rt.emit(AgentEvent::Reasoning(reasoning.clone()));
                         }
                         reasoning_blocks.push(crate::message::ReasoningBlock {
@@ -3209,7 +3257,13 @@ impl RunningAgent {
                         // but do not auto-retry this partially-consumed stream. A 429 before
                         // the first content event remains safe to retry below.
                         if saw_stream_content {
-                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                            self.emit_pending_reasoning(
+                                &mut reasoning_prefix,
+                                &reasoning,
+                                !assistant_text.is_empty()
+                                    || saw_tool_stream
+                                    || !pending_calls.is_empty(),
+                            );
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3327,7 +3381,13 @@ impl RunningAgent {
                             && !saw_tool_stream
                             && partial_stream_recoveries < MAX_PARTIAL_STREAM_RECOVERIES;
                         if saw_stream_content {
-                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                            self.emit_pending_reasoning(
+                                &mut reasoning_prefix,
+                                &reasoning,
+                                !assistant_text.is_empty()
+                                    || saw_tool_stream
+                                    || !pending_calls.is_empty(),
+                            );
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3375,7 +3435,7 @@ impl RunningAgent {
                     // The adapter dropped an unparseable chunk. Note it (to flavor the
                     // empty-response retry below) but do NOT treat it as content — a
                     // round that is ONLY malformed chunks is still content-free and gets
-                    // retried, just with a "格式异常" wording instead of "空响应".
+                    // retried, just with a "malformed" wording instead of "empty".
                     StreamEvent::Malformed => saw_malformed = true,
                     StreamEvent::Done { truncated: t } => {
                         truncated = t;
@@ -3439,7 +3499,12 @@ impl RunningAgent {
                 && crate::stream::is_reasoning_placeholder(&cleaned_reasoning);
             if is_placeholder {
                 cleaned_reasoning.clear();
-            } else if reasoning_prefix.is_some() && !cleaned_reasoning.trim().is_empty() {
+            } else if reasoning_prefix.is_some()
+                && !cleaned_reasoning.trim().is_empty()
+                && assistant_text.is_empty()
+                && !saw_tool_stream
+                && pending_calls.is_empty()
+            {
                 self.rt
                     .emit(AgentEvent::Reasoning(cleaned_reasoning.clone()));
             }
@@ -3461,9 +3526,9 @@ impl RunningAgent {
                     // Distinguish a GARBLED response (adapter dropped unparseable chunks)
                     // from a truly EMPTY one — different upstream faults, different wording.
                     let notice = if saw_malformed {
-                        format!("响应格式异常，{wait} 秒后重试({empty_retries}/{EMPTY_RESPONSE_MAX_RETRIES})...")
+                        format!("The response was malformed; retrying in {wait}s ({empty_retries}/{EMPTY_RESPONSE_MAX_RETRIES})...")
                     } else {
-                        format!("模型返回空响应，{wait} 秒后重试({empty_retries}/{EMPTY_RESPONSE_MAX_RETRIES})...")
+                        format!("The model returned an empty response; retrying in {wait}s ({empty_retries}/{EMPTY_RESPONSE_MAX_RETRIES})...")
                     };
                     self.rt.emit(AgentEvent::Warning(notice));
                     // Cancellable backoff: Esc during the wait aborts the turn instead
@@ -3775,7 +3840,7 @@ impl RunningAgent {
                 // user needs to see: real work was cut off and is not being finished.
                 if truncated {
                     self.rt.emit(AgentEvent::Warning(
-                        "模型这次回复达到了长度上限，内容可能没写完。可以让它「继续」，会接着把剩下的部分补完。".into(),
+                        "This reply reached the output limit and may be unfinished. Ask the model to continue and it will write the rest.".into(),
                     ));
                 }
                 if partial_stream_recoveries > 0 {
@@ -5144,9 +5209,9 @@ mod empty_exhaustion_message_tests {
         // 339k prompt into a 200k window (170%) must blame request size, NOT
         // assert it's context-independent.
         let m = empty_exhaustion_message(false, 339_000, 200_000, 5, false);
-        assert!(m.contains("请求过大"), "over-window must blame size: {m}");
+        assert!(m.contains("too large"), "over-window must blame size: {m}");
         assert!(
-            !m.contains("与上下文长度无关"),
+            !m.contains("unrelated to the context length"),
             "must not claim size-independent over window: {m}"
         );
     }
@@ -5155,10 +5220,10 @@ mod empty_exhaustion_message_tests {
     fn upstream_framing_when_comfortably_within_window() {
         let m = empty_exhaustion_message(false, 5_000, 200_000, 5, false);
         assert!(
-            m.contains("与上下文长度无关"),
+            m.contains("unrelated to the context length"),
             "small request keeps upstream framing: {m}"
         );
-        assert!(!m.contains("请求过大"), "{m}");
+        assert!(!m.contains("too large"), "{m}");
     }
 
     #[test]
@@ -5166,7 +5231,7 @@ mod empty_exhaustion_message_tests {
         // window unknown (0) — never attribute to size even with a huge estimate.
         let m = empty_exhaustion_message(false, 999_999, 0, 5, false);
         assert!(
-            !m.contains("请求过大"),
+            !m.contains("too large"),
             "unknown window cannot claim over-size: {m}"
         );
     }
@@ -5174,9 +5239,12 @@ mod empty_exhaustion_message_tests {
     #[test]
     fn malformed_keeps_distinct_wording_and_no_size_blame() {
         let m = empty_exhaustion_message(true, 339_000, 200_000, 5, false);
-        assert!(m.contains("无法解析"), "malformed keeps its wording: {m}");
         assert!(
-            !m.contains("请求过大"),
+            m.contains("could not be parsed"),
+            "malformed keeps its wording: {m}"
+        );
+        assert!(
+            !m.contains("too large"),
             "malformed is not size-attributed: {m}"
         );
     }
@@ -5185,14 +5253,14 @@ mod empty_exhaustion_message_tests {
     fn already_advised_avoids_duplicating_the_full_size_blame() {
         // When the pre-send over-window advisory already fired this turn, the
         // exhaustion terminal must be SHORT and reference it — not repeat the
-        // full "约 NNN K tokens … 接近或超过窗口" blurb (the double-show fix).
+        // full "about NNN K tokens … near or over the window" blurb (the double-show fix).
         let m = empty_exhaustion_message(false, 339_000, 200_000, 5, true);
         assert!(
-            m.contains("如开头"),
+            m.contains("As said above"),
             "should point back to the earlier advisory: {m}"
         );
         assert!(
-            !m.contains("约"),
+            !m.contains("tokens"),
             "must not restate the token estimate: {m}"
         );
         assert!(m.contains("/compact"), "still actionable: {m}");
@@ -5238,9 +5306,9 @@ mod over_window_advisory_tests {
     fn advisory_is_actionable_and_one_line() {
         let m = over_window_advisory(339_000, 200_000, 200_000).expect("over-window must warn");
         assert!(!m.contains('\n'), "must be a single line: {m}");
-        assert!(m.contains("窗口"), "must name the window: {m}");
+        assert!(m.contains("window"), "must name the window: {m}");
         assert!(
-            m.contains("精简") || m.contains("更大窗口"),
+            m.contains("shorten") || m.contains("larger window"),
             "must give actionable advice (trim / larger window): {m}"
         );
         assert!(
@@ -6519,6 +6587,11 @@ mod effective_input_limit_tests {
         // Small window: 64_000/8 = 8_000 → clamped UP to 16_000.
         // reserve = 16_384 + 16_000 = 32_384; effective = 31_616.
         assert_eq!(effective_input_limit(64_000, Some(16_384)), 31_616);
+        // Below 64K the margin shrinks with the window: a 32K model has room for
+        // the system prompt and a conversation beside its 8K reply.
+        assert_eq!(effective_input_limit(32_000, Some(8_000)), 18_667);
+        assert_eq!(effective_input_limit(32_768, Some(8_192)), 18_987);
+        assert_eq!(effective_input_limit(25_000, Some(8_000)), 13_875);
         // Large window: 2_000_000/8 = 250_000 → clamped DOWN to 128_000.
         // reserve = 16_384 + 128_000 = 144_384; effective = 1_855_616.
         assert_eq!(effective_input_limit(2_000_000, Some(16_384)), 1_855_616);

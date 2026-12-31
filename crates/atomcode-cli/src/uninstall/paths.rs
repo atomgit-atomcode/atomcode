@@ -30,7 +30,12 @@ pub fn uninstall_manifest() -> UninstallManifest {
     UninstallManifest {
         credential_files: &[
             "auth.toml",
+            "mcp_auth.toml",
+            "grape-auth.json",
             "mcp.json",
+            "mcp_trust.json",
+            "project_trust.json",
+            "directory_trust.json",
             "config.toml",
             "ATOMCODE.md",
             "auth/ssh-keys.json",
@@ -124,7 +129,15 @@ mod tests {
     #[test]
     fn manifest_groups_credentials_correctly() {
         let m = uninstall_manifest();
-        for f in ["auth.toml", "mcp.json", "config.toml", "ATOMCODE.md"] {
+        for f in [
+            "auth.toml",
+            "mcp.json",
+            "config.toml",
+            "ATOMCODE.md",
+            "mcp_trust.json",
+            "project_trust.json",
+            "directory_trust.json",
+        ] {
             assert!(m.credential_files.contains(&f), "missing {f}");
         }
     }

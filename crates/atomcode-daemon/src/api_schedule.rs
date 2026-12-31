@@ -1,5 +1,6 @@
 //! Authenticated automation management. The browser never owns a scheduler.
 use crate::{json_error, ProjectStateStore};
+use atomcode_config::i18n::{t, Msg};
 use atomcode_schedule::service::{Mutation, Service};
 use axum::{
     extract::{Path, Query},
@@ -37,19 +38,16 @@ async fn blocking<T: serde::Serialize + Send + 'static>(
     match tokio::task::spawn_blocking(operation).await {
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) => {
-            let message = format!("{error:#}");
-            let status = if message.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else if message.contains("changed") || message.contains("already") {
+            let status = if error.is::<atomcode_schedule::Conflict>() {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_REQUEST
             };
-            json_error(status, message).into_response()
+            json_error(status, format!("{error:#}")).into_response()
         }
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Automation service failed",
+            t(Msg::WebAutomationServiceFailed),
         )
         .into_response(),
     }
@@ -87,10 +85,10 @@ fn scoped(cwd: &str, project: &std::path::Path) -> anyhow::Result<()> {
     let target = std::fs::canonicalize(cwd)?;
     let project = std::fs::canonicalize(project)?;
     if target != project {
-        anyhow::bail!("switch to the task's project before changing its automation");
+        anyhow::bail!(t(Msg::WebSwitchTaskSProjectBeforeChanging));
     }
     if !target.is_dir() {
-        anyhow::bail!("working directory is not a directory");
+        anyhow::bail!(t(Msg::WebWorkingDirectoryNotDirectory));
     }
     Ok(())
 }
@@ -170,7 +168,7 @@ async fn events(Extension(service): Extension<Service>) -> Response {
                             if tx.send(serde_json::json!({"revision":stamp}).to_string()).await.is_err(){break;}
                         }
                         Ok(Ok(_))=>{},
-                        _=>{ if tx.send(serde_json::json!({"error":"Automation change detection failed"}).to_string()).await.is_err(){break;} }
+                        _=>{ if tx.send(serde_json::json!({"error":t(Msg::WebAutomationChangeDetectionFailed)}).to_string()).await.is_err(){break;} }
                     }
                 }
             }

@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::sync::Arc;
 
 use atomcode_capabilities::provider::{
@@ -24,7 +25,10 @@ impl std::fmt::Display for ProviderBuildError {
             Self::Adapter(message) | Self::Authentication(message) => f.write_str(message),
             Self::SourceBuildGatewayUnsupported { base_url } => write!(
                 f,
-                "gateway authentication is unavailable in this build: {base_url}"
+                "{}",
+                t(Msg::RunGatewayAuthenticationUnavailableBuild {
+                    base_url: &base_url.to_string()
+                })
             ),
         }
     }
@@ -119,6 +123,9 @@ impl LlmProvider for ModelDefaultsProvider {
     }
     fn context_window(&self) -> u32 {
         self.inner.context_window()
+    }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.inner.default_max_output_tokens()
     }
     fn compaction_window(&self) -> u32 {
         self.compaction_window
@@ -292,7 +299,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                     pc.request_signer = authenticator.request_signer(&cfg.base_url, &cfg.dirs)?;
                     if pc.request_signer.is_some() && !pc.headers.is_empty() {
                         return Err(ProviderBuildError::Authentication(
-                            "Managed signed accounts do not support custom HTTP headers".into(),
+                            t(Msg::RunManagedSignedAccountsSupportCustomHttp).into(),
                         ));
                     }
                 }
@@ -328,7 +335,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                     pc.request_signer = authenticator.request_signer(&cfg.base_url, &cfg.dirs)?;
                     if pc.request_signer.is_some() && !pc.headers.is_empty() {
                         return Err(ProviderBuildError::Authentication(
-                            "Managed signed accounts do not support custom HTTP headers".into(),
+                            t(Msg::RunManagedSignedAccountsSupportCustomHttp).into(),
                         ));
                     }
                 }
@@ -391,7 +398,7 @@ fn retry_policy_for(max_attempts: Option<u32>) -> Result<RetryPolicy, ProviderBu
     match max_attempts {
         None => Ok(RetryPolicy::default_policy()),
         Some(0) => Err(ProviderBuildError::Adapter(
-            "invalid retry_max_attempts: expected at least 1 (1 disables automatic retries)".into(),
+            t(Msg::RunInvalidRetryMaxAttemptsExpectedLeast).into(),
         )),
         Some(n) => Ok(RetryPolicy {
             max_attempts: n,
@@ -977,6 +984,12 @@ mod tests {
                     let provider = DefaultCodingProviderFactory::new("test")
                         .build(&cfg, None)
                         .unwrap();
+                    // What a request without a cap reserves is what is sent for it.
+                    assert_eq!(
+                        provider.default_max_output_tokens(),
+                        Some(budget.unwrap_or(32768)),
+                        "{protocol}, {budget:?}"
+                    );
                     let result = provider
                         .chat_stream(
                             &[atomcode_kernel::message::Message::user("hi")],

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import * as http from 'node:http';
-import { DaemonClient, classifyDaemonStreamError, formatDaemonHttpError, sessionInUseId } from '../../src/daemon/client';
+import { DaemonClient, REQUEST_BODY_TOO_LARGE_MESSAGE, classifyDaemonStreamError, formatDaemonHttpError, sessionInUseId } from '../../src/daemon/client';
 
 function testSessionInUseIsRecognised() {
   // What a runtime says when the terminal (or the other IDE) holds the lease.
@@ -11,6 +11,9 @@ function testSessionInUseIsRecognised() {
     sessionInUseId('session s1 is already in use by another runtime'),
     's1',
   );
+  assert.equal(sessionInUseId('准备运行环境失败：会话 s1 已被另一个运行环境使用'), 's1');
+  assert.equal(sessionInUseId('没能启动会话：会话 s1 已在另一个窗口或编辑器中打开，请先在那边关闭它'), 's1');
+  assert.equal(sessionInUseId('session s1 is already in use in another window or editor; close it there first'), 's1');
 }
 
 function testOrdinaryErrorsAreNotMistakenForLeaseConflicts() {
@@ -22,14 +25,14 @@ function testOrdinaryErrorsAreNotMistakenForLeaseConflicts() {
 function testBodyLimitErrorIsReadable() {
   assert.equal(
     formatDaemonHttpError(413, 'Failed to buffer the request body: length limit exceeded'),
-    '消息内容过大，发送失败。请压缩图片、减少附件数量，或缩短消息后重试。',
+    REQUEST_BODY_TOO_LARGE_MESSAGE,
   );
 }
 
 function testJsonWrappedBodyLimitErrorIsReadable() {
   assert.equal(
     formatDaemonHttpError(413, JSON.stringify({ message: 'Failed to buffer the request body: length limit exceeded' })),
-    '消息内容过大，发送失败。请压缩图片、减少附件数量，或缩短消息后重试。',
+    REQUEST_BODY_TOO_LARGE_MESSAGE,
   );
 }
 
@@ -79,6 +82,7 @@ function testPermissionRequestSseIsForwardedToCallback() {
       call_id: 'call-1',
       approval_id: 'approval-1',
       arguments: '{"path":"README.md"}',
+      once: true,
     }), callbacks);
 
   assert.deepEqual(received, {
@@ -88,6 +92,7 @@ function testPermissionRequestSseIsForwardedToCallback() {
     callId: 'call-1',
     approvalId: 'approval-1',
     args: '{"path":"README.md"}',
+    once: true,
   });
 }
 
@@ -147,17 +152,20 @@ function testRateLimitedSseIsForwardedToCallback() {
   (client as unknown as { handleSSEData: (data: string, callbacks: unknown) => void })
     .handleSSEData(JSON.stringify({
       type: 'rate_limited',
-      message: 'Rate limit reached',
-      retry_after_seconds: 2,
-      attempt: 3,
-      max_attempts: 5,
+      // Field for field what the daemon's `ChatEvent::RateLimited` serializes to.
+      reset_at_display: '18:09',
+      reset_label: '5h',
+      secs_until_reset: 7200,
+      auto_resuming: false,
+      server_message: null,
     }), callbacks);
 
   assert.deepEqual(received, {
-    message: 'Rate limit reached',
-    retryAfterSeconds: 2,
-    attempt: 3,
-    maxAttempts: 5,
+    resetAtDisplay: '18:09',
+    resetLabel: '5h',
+    secsUntilReset: 7200,
+    autoResuming: false,
+    serverMessage: undefined,
   });
 }
 

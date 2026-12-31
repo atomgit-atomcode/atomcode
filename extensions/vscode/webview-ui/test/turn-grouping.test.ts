@@ -180,3 +180,38 @@ test('hidden todo actions still separate progress from the live answer', () => {
   assert.deepEqual(grouped.answerTextParts, ['已完成']);
   assert.deepEqual(grouped.processBlocks.map(item => item.block.id), ['progress', 'last']);
 });
+
+test('late reasoning with an explicit round never folds the final answer', () => {
+  const message = assistant('live', '');
+  // Same shape as a legacy live stream where late reasoning landed at the
+  // tail after the answer, but every block carries its real round.
+  message.blocks = [
+    { id: 'r0', round: 0, type: 'reasoning', content: '先查文件' },
+    { id: 't0', round: 0, type: 'text', content: '过程说明' },
+    { id: 'tool0', round: 0, type: 'tool', tool: tool('t0') },
+    { id: 'r1', round: 1, type: 'reasoning', content: '再确认' },
+    { id: 't1', round: 1, type: 'text', content: '最终答案' },
+    { id: 'late', round: 1, type: 'reasoning', content: '迟到推理' },
+  ];
+  const grouped = groupTurnBlocks([message]);
+  assert.deepEqual(grouped.answerTextParts, ['最终答案']);
+  assert.deepEqual(grouped.answerItems.map(item => item.block.id), ['t1']);
+  assert.deepEqual(
+    grouped.processBlocks.map(item => item.block.id),
+    ['r0', 't0', 'tool0', 'r1', 'late'],
+  );
+});
+
+test('derived rounds still choose the last text round when blocks lack round ids', () => {
+  const message = assistant('live', '');
+  message.blocks = [
+    { id: 'r0', type: 'reasoning', content: '先查' },
+    { id: 't0', type: 'text', content: '过程说明' },
+    { id: 'tool0', type: 'tool', tool: tool('t0') },
+    { id: 'r1', type: 'reasoning', content: '再确认' },
+    { id: 't1', type: 'text', content: '最终答案' },
+  ];
+  const grouped = groupTurnBlocks([message]);
+  assert.deepEqual(grouped.answerTextParts, ['最终答案']);
+  assert.deepEqual(grouped.processBlocks.map(item => item.block.id), ['r0', 't0', 'tool0', 'r1']);
+});

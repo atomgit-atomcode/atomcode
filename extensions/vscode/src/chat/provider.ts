@@ -3,7 +3,7 @@ import { parseOpenFileSelection } from './filePosition';
 import * as path from 'path';
 import * as fs from 'fs';
 import { classifyAuthDisplayState } from '../auth/status';
-import { DaemonClient, DaemonHttpError, sessionInUseId } from '../daemon/client';
+import { DaemonClient, DaemonHttpError, REQUEST_BODY_TOO_LARGE_MESSAGE, sessionInUseId } from '../daemon/client';
 import {
   AuthStatusResponse,
   ChatRequest,
@@ -22,6 +22,7 @@ import {
 import { getQuickActionPrompt } from './quickActions';
 import { isBinaryBuffer, savePastedAttachment } from './attachments';
 import { matchClipboardPaths, readClipboardFilePaths } from './clipboardFiles';
+import { createRoundTracker, lateReasoningFlags, reasoningRounds } from './streamBuffer';
 import {
   ApprovalMode,
   ApprovalModeState,
@@ -203,6 +204,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private _loginStartedFromCommand = false;
   private _workspacePathCache?: { root: string; builtAt: number; items: WorkspacePathItem[] };
   private _approvalModeState: ApprovalModeState = initApprovalModeState('build');
+  /** A mode picked in this window holds for its other panels too. */
+  private _approvalModeChosen = false;
   public onModelSelected?: (model: string) => void;
 
   private _settingsWatcher?: vscode.Disposable;
@@ -859,6 +862,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'copyCode':
           vscode.env.clipboard.writeText(msg.code);
           break;
+        case 'readClipboardText': {
+          let text: string;
+          try {
+            text = await vscode.env.clipboard.readText();
+          } catch (e) {
+            vscode.window.showErrorMessage(
+              vscode.l10n.t('Unable to read the clipboard: {message}', { message: this._messageFromError(e) }),
+            );
+            break;
+          }
+          if (text) this._postMessage({ type: 'insertText', text }, webview);
+          break;
+        }
         case 'quickAction': {
           const targetSessionId = mode === 'tab'
             ? (this._sessionIdForWebview(webview) ?? await this._ensureSessionForWebview(webview))
@@ -1279,6 +1295,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       current.recoveryLocked = false;
       this._postTerminalForSession(sid, { type: 'generationStopped' }, stopGeneration);
       this._postTerminalForSession(sid, { type: 'recoveryCleared' }, stopGeneration);
+      // What was sent while the turn was stopping, an editor command for one.
+      void this._sendNextQueuedMessage(sid);
     }).catch((error) => {
       const current = this._sessionRuntimes.get(sid);
       if (!current || current.streamGeneration !== stopGeneration) return;
@@ -1286,7 +1304,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       current.terminal = {
         type: 'error',
         generation: stopGeneration,
-        message: `Unable to confirm the turn stopped: ${this._messageFromError(error)}`,
+        message: vscode.l10n.t('Unable to confirm the turn stopped: {message}', { message: this._messageFromError(error) }),
       };
       this._postTerminalForSession(sid, this._terminalForWebview(current.terminal), stopGeneration);
       this._postTerminalForSession(sid, { type: 'recoveryRequired' }, stopGeneration);
@@ -1521,6 +1539,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         : undefined;
     };
 
+    const track = createRoundTracker();
+    const record = (runtime: SessionRuntime, event: SessionRuntime['eventBuffer'][number]) => {
+      runtime.eventBuffer.push(event);
+      return track(event);
+    };
     rt.abortController = this._client.streamChat(request, {
       onRuntimeInfo: (provider, model) => {
         if (!runtimeForStream()) return;
@@ -1537,37 +1560,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       onText: (content) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'text', data: { content } });
+        record(srt, { type: 'text', data: { content } });
         this._postStreamEventIfReady(streamSessionId, { type: 'text', content });
       },
       onReasoning: (content) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'reasoning', data: { content } });
-        this._postStreamEventIfReady(streamSessionId, { type: 'reasoning', content });
+        const { late } = record(srt, { type: 'reasoning', data: { content } });
+        // Late reasoning after visible output is kept for history restoration
+        // but never posted live behind the answer (old daemon defense).
+        if (!late) {
+          this._postStreamEventIfReady(streamSessionId, { type: 'reasoning', content });
+        }
       },
       onToolBatch: (calls) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'toolBatchStart' as const, data: { calls } });
+        record(srt, { type: 'toolBatchStart' as const, data: { calls } });
         this._postStreamEventIfReady(streamSessionId, { type: 'toolBatchStart', calls });
       },
       onToolStart: (id, name, args) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'toolStart', data: { id, name, args } });
+        record(srt, { type: 'toolStart', data: { id, name, args } });
         this._postStreamEventIfReady(streamSessionId, { type: 'toolStart', id, name, args });
       },
       onToolProgress: (id, progress) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'toolProgress', data: { id, progress } });
+        record(srt, { type: 'toolProgress', data: { id, progress } });
         this._postStreamEventIfReady(streamSessionId, { type: 'toolProgress', id, progress });
       },
       onToolResult: (id, name, output, success, durationMs) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'toolResult', data: { id, name, output, success, durationMs } });
+        record(srt, { type: 'toolResult', data: { id, name, output, success, durationMs } });
         this._postStreamEventIfReady(streamSessionId, { type: 'toolResult', id, name, output, success, durationMs });
       },
       onPermissionRequest: (request) => {
@@ -1581,14 +1608,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           reason: request.reason,
           args: request.args,
           isDestructive: isDestructivePermissionTool(request.toolName),
+          ...(request.once ? { once: true } : {}),
         };
-        srt.eventBuffer.push({ type: 'permissionRequest', data: msg });
+        record(srt, { type: 'permissionRequest', data: msg });
         this._postStreamEventIfReady(streamSessionId, { type: 'permissionRequest', ...msg });
       },
       onPermissionResolved: (id, approvalId) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'permissionResolved', data: { id, approvalId } });
+        record(srt, { type: 'permissionResolved', data: { id, approvalId } });
         this._postStreamEventIfReady(streamSessionId, { type: 'permissionResolved', id, approvalId });
       },
       onUserInputRequest: (request) => {
@@ -1599,61 +1627,58 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           requestId: request.requestId,
           payload: request.payload,
         };
-        srt.eventBuffer.push({ type: 'userInputRequest', data: msg });
+        record(srt, { type: 'userInputRequest', data: msg });
         this._postStreamEventIfReady(streamSessionId, { type: 'userInputRequest', ...msg });
       },
       onUserInputResolved: (requestId) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'userInputResolved', data: { requestId } });
+        record(srt, { type: 'userInputResolved', data: { requestId } });
         this._postStreamEventIfReady(streamSessionId, { type: 'userInputResolved', requestId });
       },
       onTokens: (prompt, completion, total) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'tokens', data: { prompt, completion, total } });
+        record(srt, { type: 'tokens', data: { prompt, completion, total } });
         this._postStreamEventIfReady(streamSessionId, { type: 'tokens', prompt, completion, total });
       },
       onArtifactStart: (id, artifactType, language, title) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'artifactStart', data: { id, artifactType, language, title } });
+        record(srt, { type: 'artifactStart', data: { id, artifactType, language, title } });
         this._postStreamEventIfReady(streamSessionId, { type: 'artifactStart', id, artifactType, language, title });
       },
       onArtifactContent: (id, content) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'artifactContent', data: { id, content } });
+        record(srt, { type: 'artifactContent', data: { id, content } });
         this._postStreamEventIfReady(streamSessionId, { type: 'artifactContent', id, content });
       },
       onArtifactEnd: (id) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'artifactEnd', data: { id } });
+        record(srt, { type: 'artifactEnd', data: { id } });
         this._postStreamEventIfReady(streamSessionId, { type: 'artifactEnd', id });
       },
       onWarning: (message) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'warning', data: { message } });
+        record(srt, { type: 'warning', data: { message } });
         this._postStreamEventIfReady(streamSessionId, { type: 'warning', message });
       },
       onPersistenceWarning: (message) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'persistenceWarning', data: { message } });
+        record(srt, { type: 'persistenceWarning', data: { message } });
         this._postStreamEventIfReady(streamSessionId, { type: 'persistenceWarning', message });
       },
       onRateLimited: (event) => {
         const srt = runtimeForStream();
         if (!srt) return;
-        srt.eventBuffer.push({ type: 'rateLimited', data: event });
+        record(srt, { type: 'rateLimited', data: event });
         this._postStreamEventIfReady(streamSessionId, {
           type: 'rateLimited',
-          message: event.message,
-          retryAfterSeconds: event.retryAfterSeconds,
-          attempt: event.attempt,
-          maxAttempts: event.maxAttempts,
+          notice: event,
         });
       },
       onDone: (tokens, toolCalls, sessionId, stopReason, message) => {
@@ -2020,16 +2045,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         });
       }
       rt.messages = messages;
-      // Reasoning and structured-question events never become part of the
-      // persisted history the daemon returns, so a plain reload would wipe
-      // those blocks. Reasoning placement is computed from the buffer and
-      // delivered inside the reload payload: replaying it as live events
-      // would append to the tail of the last message (after the answer) and
-      // re-mark the stream as active after the turn already ended.
-      // Reasoning is delivered inside the reload payload below, so it must not
-      // stay in the buffer: a later panel re-init replays the buffer through
-      // the live path, which would rebuild the reasoning as a NEW trailing
-      // message after the answer instead of placing it with its round.
+      // Keep structured questions for replay. Older daemons supply reasoning
+      // only via the stream, so retain its placements for subsequent reloads.
       const fullBuffer = rt.eventBuffer;
       const unpersisted = fullBuffer.filter((evt) =>
         evt.type === 'userInputRequest'
@@ -2038,18 +2055,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Stream rounds map 1:1 onto persisted assistant messages: a round ends
       // at its tool results, so each reasoning chunk belongs to the round it
       // arrived in — not to whichever message happens to be last.
-      const rounds: string[][] = [[]];
-      let afterToolResult = false;
-      for (const evt of fullBuffer) {
-        if (evt.type === 'reasoning') {
-          if (afterToolResult) { rounds.push([]); afterToolResult = false; }
-          rounds[rounds.length - 1].push(evt.data.content ?? '');
-        } else if (evt.type === 'toolResult') {
-          afterToolResult = true;
-        } else if (evt.type === 'text' || evt.type === 'toolStart' || evt.type === 'toolBatchStart') {
-          afterToolResult = false;
-        }
-      }
+      const rounds = reasoningRounds(fullBuffer);
       const assistantIndexes: number[] = [];
       let turnStarted = false;
       messages.forEach((m, i) => {
@@ -2059,22 +2065,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (rounds.length === assistantIndexes.length) {
         rounds.forEach((chunks, i) => {
           const content = chunks.join('');
-          if (content) restoredReasoning.push({ index: assistantIndexes[i], content });
+          const index = assistantIndexes[i];
+          if (content && messages[index].reasoning == null) restoredReasoning.push({ index, content });
         });
-      } else if (assistantIndexes.length > 0) {
-        // The persisted segmentation differs from the stream's rounds; the
-        // last assistant message owns all buffered reasoning.
-        const content = rounds.flat().join('');
-        if (content) restoredReasoning.push({ index: assistantIndexes[assistantIndexes.length - 1], content });
       }
-      // Reasoning is never persisted, so accumulate placements across turns:
-      // a reload after a later turn must keep earlier turns' reasoning blocks.
-      // Entries carry a fingerprint of the assistant message they belong to;
-      // compacted history can shift under index keys after compaction.
+      // If compaction changed segmentation, never guess which answer owns
+      // the buffered reasoning. Native history already carries its own text.
       const mergedRestores = new Map<number, { content: string; anchor: string }>();
       for (const entry of rt.reasoningRestores ?? []) {
         const message = messages[entry.index];
-        if (!message || message.role !== 'assistant') continue;
+        if (!message || message.role !== 'assistant' || message.reasoning != null) continue;
         if (reasoningAnchor(message) !== entry.anchor) continue;
         mergedRestores.set(entry.index, { content: entry.content, anchor: entry.anchor });
       }
@@ -2189,17 +2189,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch {}
 
     try {
-      const modeResp = await this._client.getApprovalMode();
-      if (!this._approvalModeState.pendingMode) {
-        this._approvalModeState = initApprovalModeState(modeResp.mode);
-        this._postMessage({ type: 'approvalMode', mode: modeResp.mode, pending: false }, webview);
-      } else {
-        this._postMessage({
-          type: 'approvalMode',
-          mode: this._approvalModeState.displayMode,
-          pending: true,
-        }, webview);
+      if (!this._approvalModeChosen) {
+        const modeResp = await this._client.getApprovalMode();
+        if (!this._approvalModeChosen && !this._approvalModeState.pendingMode) {
+          this._approvalModeState = initApprovalModeState(modeResp.mode);
+        }
       }
+      this._postMessage({
+        type: 'approvalMode',
+        mode: this._approvalModeState.displayMode,
+        pending: Boolean(this._approvalModeState.pendingMode),
+      }, webview);
     } catch {}
 
     this._sendEditorContext(webview);
@@ -2646,6 +2646,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const running = [...this._sessionRuntimes].filter(([, rt]) => rt.isGenerating).map(([id]) => id);
       const resp = await this._client.setApprovalMode(mode, running);
       this._approvalModeState = completeApprovalModeSwitch(this._approvalModeState, resp.mode);
+      this._approvalModeChosen = true;
       this._broadcastMessage({
         type: 'approvalMode',
         mode: this._approvalModeState.displayMode,
@@ -2725,7 +2726,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         } catch (e) {
           if (this._panels.get(sessionId) !== existing) return;
           if (this._panelSessions.get(sessionId)?.projectHash !== hash) return;
-          vscode.window.showErrorMessage(`Unable to load session: ${this._messageFromError(e)}`);
+          vscode.window.showErrorMessage(vscode.l10n.t('Unable to load session: {message}', { message: this._messageFromError(e) }));
           return;
         }
       }
@@ -2749,7 +2750,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const detail = await this._client.getSession(hash, sessionId);
       messages = detail?.messages;
     } catch (e) {
-      vscode.window.showErrorMessage(`Unable to load session: ${this._messageFromError(e)}`);
+      vscode.window.showErrorMessage(vscode.l10n.t('Unable to load session: {message}', { message: this._messageFromError(e) }));
       return;
     }
 
@@ -2781,6 +2782,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const replayedEvents = rt.eventBuffer.length;
     const snapshot = rt.eventBuffer.slice(fromIndex, replayedEvents);
+    const lateReasoning = lateReasoningFlags(rt.eventBuffer);
 
     if (fromIndex === 0) {
       for (const evt of snapshot) {
@@ -2791,13 +2793,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       post({ type: 'resumeStreaming' });
     }
 
+    let bufferIndex = fromIndex;
     for (const evt of snapshot) {
+      const lateReasoningEvent = evt.type === 'reasoning' && lateReasoning[bufferIndex] === true;
+      bufferIndex += 1;
       switch (evt.type) {
         case 'text':
           post({ type: 'text', content: evt.data.content });
           break;
         case 'reasoning':
-          post({ type: 'reasoning', content: evt.data.content });
+          // Late reasoning stays buffered for history restoration but is not
+          // replayed behind the answer; live forwarding already dropped it.
+          if (!lateReasoningEvent) {
+            post({ type: 'reasoning', content: evt.data.content });
+          }
           break;
         case 'toolBatchStart':
           post({ type: 'toolBatchStart', calls: evt.data.calls });
@@ -2841,10 +2850,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'rateLimited':
           post({
             type: 'rateLimited',
-            message: evt.data.message,
-            retryAfterSeconds: evt.data.retryAfterSeconds,
-            attempt: evt.data.attempt,
-            maxAttempts: evt.data.maxAttempts,
+            notice: evt.data,
           });
           break;
         case 'tokens':
@@ -3538,7 +3544,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    */
   private _friendlyError(message: string): string {
     const sessionId = sessionInUseId(message);
-    if (!sessionId) return message;
+    if (!sessionId) {
+      // What the daemon client says itself, word for word; anything else is the server's.
+      switch (message) {
+        case REQUEST_BODY_TOO_LARGE_MESSAGE:
+          return vscode.l10n.t('The message is too large to send. Compress the images, attach fewer files or shorten the message, then try again.');
+        case 'Request timed out':
+          return vscode.l10n.t('Request timed out');
+        case 'Daemon not running':
+          return vscode.l10n.t('Daemon not running');
+        case 'Login timed out; start a new login.':
+          return vscode.l10n.t('Login timed out; start a new login.');
+        default:
+          return message;
+      }
+    }
     return vscode.l10n.t(
       'This session is in use by another client (the terminal or another IDE). Close it there or switch to a different session, then open it here. (session {0})',
       sessionId.slice(0, 8),

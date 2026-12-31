@@ -24,7 +24,7 @@
 //!     `(system, messages, tools)` always serialize identically.
 
 use super::retry::{self, RetryPolicy};
-use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
+use super::{tool_args_too_large_message, MAX_RESPONSE_TOOL_ARG_BYTES};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -95,7 +95,7 @@ pub struct AnthropicConfig {
     /// Coding assembly fills it from config, reported via
     /// [`LlmProvider::effort_levels`].
     pub effort_levels: Vec<String>,
-    /// Where `ATOMCODE_WIRE_DUMP=1` writes the exact request bodies (the host
+    /// Where `ATOMCODE_WIRE_DUMP=1` writes sensitive request diagnostics (the host
     /// passes `<user tree>/wire-dump`). `None` ⇒ no dump even with the switch on.
     pub wire_dump_dir: Option<std::path::PathBuf>,
 }
@@ -198,6 +198,10 @@ impl LlmProvider for AnthropicProvider {
 
     fn context_window(&self) -> u32 {
         self.cfg.context_window
+    }
+
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        Some(self.cfg.max_tokens)
     }
 
     /// The same flag `format_user_message` degrades on.
@@ -597,10 +601,7 @@ async fn open_stream_attempts(
                 }
                 return Err(ProviderError {
                     retryable: true,
-                    message: format!(
-                        "open failed: 等待模型服务响应头超过 {}",
-                        retry::format_wait(open_timeout)
-                    ),
+                    message: retry::headers_late_message(open_timeout),
                     code: Some(atomcode_kernel::stream::OPEN_TIMEOUT_CODE.to_string()),
                     ..Default::default()
                 });
@@ -700,24 +701,19 @@ fn build_request_body(
     } else {
         "anthropic".to_owned()
     };
-    // Mandatory-thinking models reject disabled. Omit the switch and
-    // retain the lowest advertised effort and signed history on these routes.
-    let mandatory = options.prefer_no_thinking && !cfg.deepseek_messages && {
-        let name = model.to_ascii_lowercase().replace('.', "-");
-        [
-            "claude-mythos",
-            "claude-fable",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-        ]
-        .iter()
-        .any(|family| name.contains(family))
+    let rules = if cfg.deepseek_messages {
+        ClaudeRules::default()
+    } else {
+        ClaudeRules::of(model)
     };
+    // Mandatory-thinking models reject disabled. Omit the switch and
+    // retain the lowest advertised effort on these routes.
+    let mandatory = options.prefer_no_thinking && rules.always_thinks;
     let disable = options.prefer_no_thinking && !mandatory;
     let thinking = cfg.thinking && !disable;
     let (system, msgs) = format_messages_with_cache_boundaries(
         messages,
-        thinking,
+        thinking && !rules.binds_thinking,
         cfg.supports_vision,
         &source,
         cfg.deepseek_messages,
@@ -735,12 +731,16 @@ fn build_request_body(
             body.insert("temperature".into(), json!(t));
         }
     }
-    let forces_tool_use = matches!(
-        &options.tool_choice,
-        ToolChoice::Required | ToolChoice::Specific(_)
-    );
+    let forces_tool_use = !rules.refuses_forced_tools
+        && matches!(
+            &options.tool_choice,
+            ToolChoice::Required | ToolChoice::Specific(_)
+        );
     match &options.tool_choice {
         ToolChoice::Auto => {} // omit → byte-identical to "no opinion"
+        // The model answers a forced call with a 400. Whoever wants the call says so
+        // in the conversation as well, and that is what is left to go by.
+        ToolChoice::Required | ToolChoice::Specific(_) if !forces_tool_use => {}
         ToolChoice::Required => {
             body.insert("tool_choice".into(), json!({ "type": "any" }));
         }
@@ -799,11 +799,61 @@ fn build_request_body(
         if thinking && options.reasoning_effort.is_none() {
             body["output_config"] = json!({"effort": "high"});
         }
-        if let Some(messages) = body["messages"].as_array_mut() {
-            messages.retain(|m| !(m["role"] == "assistant" && m["content"] == ""));
-        }
     }
     body
+}
+
+/// What a Claude model refuses with a 400 that the ones before it accepted.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ClaudeRules {
+    /// `thinking: {type: "disabled"}` is refused: it always thinks.
+    always_thinks: bool,
+    /// `tool_choice` `any` / `tool` is refused.
+    refuses_forced_tools: bool,
+    /// A thinking block is accepted back only while everything sent before it is
+    /// unchanged. The reminders at the end of a request are gone from the next one, so
+    /// that never holds here, and the blocks are left out: taking all of them out is
+    /// always allowed, sending one that no longer fits ends the turn.
+    binds_thinking: bool,
+}
+
+impl ClaudeRules {
+    fn of(model: &str) -> Self {
+        let Some((family, version)) = claude_version(model) else {
+            return Self::default();
+        };
+        let top = matches!(family, "fable" | "mythos");
+        let from_5_5 = version >= (5, 5);
+        let stricter = if top { version >= (5, 1) } else { from_5_5 };
+        Self {
+            always_thinks: top || (from_5_5 && family != "haiku"),
+            refuses_forced_tools: stricter && family != "haiku",
+            binds_thinking: stricter,
+        }
+    }
+}
+
+/// The family and version in a Claude model id, wherever a gateway put its own prefix
+/// and however it wrote the version: `anthropic/claude-opus-5.6` is `("opus", (5, 6))`.
+/// A date is not a version: `claude-opus-4-20250514` is 4.0. Ids from before the family
+/// came first (`claude-3-7-sonnet`) have none of the rules this is asked for.
+fn claude_version(model: &str) -> Option<(&'static str, (u32, u32))> {
+    let name = model.to_ascii_lowercase().replace(['.', '_', '@'], "-");
+    let (_, rest) = name.split_once("claude-")?;
+    let mut parts = rest.split('-');
+    let first = parts.next()?;
+    let family = ["opus", "sonnet", "haiku", "fable", "mythos"]
+        .into_iter()
+        .find(|family| *family == first)?;
+    let mut number = || {
+        parts
+            .next()
+            .filter(|part| part.len() <= 2)
+            .and_then(|part| part.parse::<u32>().ok())
+    };
+    let major = number().unwrap_or(0);
+    let minor = if major == 0 { None } else { number() };
+    Some((family, (major, minor.unwrap_or(0))))
 }
 
 /// Tools and system reserve two stable prefixes. Conversation markers are selected
@@ -925,6 +975,7 @@ fn format_messages_with_cache_boundaries(
         Some(system_text)
     };
 
+    let mut ids = WireToolIds::default();
     let mut out: Vec<(Value, Option<usize>)> = Vec::with_capacity(messages.len());
     let mut i = 0;
     while i < messages.len() {
@@ -939,10 +990,22 @@ fn format_messages_with_cache_boundaries(
                 continue;
             }
             Role::Assistant => {
-                let wire = format_assistant_message(m, echo_thinking, reasoning_source, deepseek);
+                let wire = format_assistant_message(
+                    m,
+                    echo_thinking,
+                    reasoning_source,
+                    deepseek,
+                    &mut ids,
+                );
+                i += 1;
+                // An answer that was only thinking has nothing left to say once that
+                // is left out, and an empty message is refused with every request the
+                // conversation makes from then on.
+                if says_nothing(&wire["content"], deepseek) {
+                    continue;
+                }
                 let boundary = (!m.synthetic).then(|| cache_boundary(&wire)).flatten();
                 out.push((wire, boundary));
-                i += 1;
                 continue;
             }
             Role::Tool => {
@@ -958,7 +1021,7 @@ fn format_messages_with_cache_boundaries(
                         }
                         blocks.push(json!({
                             "type": "tool_result",
-                            "tool_use_id": id,
+                            "tool_use_id": ids.result(id),
                             "content": tr.text,
                             "is_error": tr.is_error,
                         }));
@@ -993,6 +1056,72 @@ fn format_messages_with_cache_boundaries(
     }
     let out = merge_consecutive_user(out.into_iter().map(|(wire, _)| wire).collect());
     (system, out)
+}
+
+/// Whether an answer is empty, only blanks, or only thinking: Claude refuses a message
+/// that ends in a thinking block, DeepSeek takes one.
+fn says_nothing(content: &Value, deepseek: bool) -> bool {
+    match content {
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(blocks) => blocks.iter().all(|block| {
+            !deepseek
+                && matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+        }),
+        _ => false,
+    }
+}
+
+/// Tool-call ids as the Messages API takes them: only `[a-zA-Z0-9_-]`, and never the
+/// same one twice in a conversation. Other services write `functions.bash:0`, or start
+/// again at `ollama_call_0` with every answer, and a conversation that came here from
+/// one of them was refused on every request. An id that already fits is sent as it is.
+#[derive(Default)]
+struct WireToolIds<'a> {
+    /// The ids sent so far.
+    used: std::collections::HashSet<String>,
+    /// How often each id was asked for, which numbers its repeats.
+    asked: std::collections::HashMap<String, u32>,
+    /// The calls of the latest answer still without a result: the id each has in the
+    /// conversation, and the one it was sent under.
+    open: Vec<(&'a str, String)>,
+}
+
+impl<'a> WireToolIds<'a> {
+    fn call(&mut self, id: &'a str) -> String {
+        let plain = Self::plain(id);
+        let asked = self.asked.entry(plain.clone()).or_default();
+        let wire = loop {
+            *asked += 1;
+            let wire = match *asked {
+                1 => plain.clone(),
+                n => format!("{plain}-{n}"),
+            };
+            if self.used.insert(wire.clone()) {
+                break wire;
+            }
+        };
+        self.open.push((id, wire.clone()));
+        wire
+    }
+
+    fn result(&mut self, id: &str) -> String {
+        match self.open.iter().position(|(own, _)| *own == id) {
+            Some(at) => self.open.remove(at).1,
+            None => Self::plain(id),
+        }
+    }
+
+    fn plain(id: &str) -> String {
+        id.chars()
+            .map(|c| match c {
+                'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
+                _ => '_',
+            })
+            .collect()
+    }
 }
 
 /// Merge consecutive `role:"user"` wire entries into ONE. Text-only neighbors join into a
@@ -1079,19 +1208,28 @@ fn format_user_message(m: &Message, supports_vision: bool) -> Value {
 /// An `assistant` message. Plain text (no tool calls, no echoed thinking) → `content`
 /// STRING. Otherwise an ARRAY in Anthropic's required order: signed thinking blocks
 /// (only when `echo_thinking`), then the text block, then `tool_use` blocks.
-fn format_assistant_message(
-    m: &Message,
+fn format_assistant_message<'a>(
+    m: &'a Message,
     echo_thinking: bool,
     reasoning_source: &str,
     deepseek: bool,
+    ids: &mut WireToolIds<'a>,
 ) -> Value {
+    // A result belongs to the answer right before it.
+    ids.open.clear();
     // Echo a signed thinking block back ONLY if THIS provider produced it. An opaque
     // token is PROVIDER-BOUND — replaying another vendor's `signature`/`data` to
     // Anthropic fails hard (400) — so we filter on `provider`, honoring the
     // [`ReasoningBlock`](atomcode_kernel::message::ReasoningBlock) INVARIANT. A `None`
     // provider is treated as foreign (never echoed).
+    let redacted = |b: &atomcode_kernel::message::ReasoningBlock| {
+        !deepseek && b.provider.as_deref() == Some(REDACTED_SOURCE)
+    };
     let echoable = |b: &atomcode_kernel::message::ReasoningBlock| {
-        echo_thinking && b.provider.as_deref() == Some(reasoning_source)
+        echo_thinking
+            && (redacted(b) || b.provider.as_deref() == Some(reasoning_source))
+            // Neither text nor signature: nothing to hand back.
+            && (deepseek || !b.text.is_empty() || b.opaque.as_deref().is_some_and(|o| !o.is_empty()))
     };
     let has_echo = m.reasoning_blocks.iter().any(|b| echoable(b));
     if m.tool_calls.is_empty() && !has_echo {
@@ -1101,8 +1239,10 @@ fn format_assistant_message(
     let mut parts: Vec<Value> = Vec::new();
     for b in m.reasoning_blocks.iter().filter(|b| echoable(b)) {
         let opaque = b.opaque.as_deref().unwrap_or_default();
-        // Empty text ⇒ a REDACTED block (carries `data`, not a `signature`); a normal
-        // thinking block carries readable text + its `signature`.
+        // A REDACTED block carries `data`, not a `signature`. A thinking block carries
+        // its `signature` and the text that came with it, which is empty wherever the
+        // model keeps its thinking to itself (`display: "omitted"`, the default since
+        // Opus 4.7): the signature is the thinking then, and goes back all the same.
         if deepseek {
             // DeepSeek has thinking blocks with optional signatures; an empty
             // thinking text is not Anthropic's redacted_thinking/data variant.
@@ -1111,13 +1251,14 @@ fn format_assistant_message(
                 block["signature"] = json!(opaque);
             }
             parts.push(block);
-        } else if b.text.is_empty() {
+        } else if redacted(b) {
             parts.push(json!({ "type": "redacted_thinking", "data": opaque }));
         } else {
             parts.push(json!({ "type": "thinking", "thinking": b.text, "signature": opaque }));
         }
     }
-    if !m.text.is_empty() {
+    // A text block of nothing but blanks is refused.
+    if !m.text.trim().is_empty() {
         parts.push(json!({ "type": "text", "text": m.text }));
     }
     for tc in &m.tool_calls {
@@ -1127,7 +1268,9 @@ fn format_assistant_message(
             .ok()
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
-        parts.push(json!({ "type": "tool_use", "id": tc.id, "name": tc.name, "input": input }));
+        parts.push(
+            json!({ "type": "tool_use", "id": ids.call(&tc.id), "name": tc.name, "input": input }),
+        );
     }
     json!({ "role": "assistant", "content": parts })
 }
@@ -1191,6 +1334,19 @@ fn error_type(err: &serde_json::Value) -> Option<String> {
         .map(String::from)
 }
 
+/// The status the API answers with when the same error comes before the stream opens.
+/// Inside one there is only the name, and without its status an overload ended the
+/// turn that a moment earlier would have been retried.
+fn error_type_status(error_type: &str) -> Option<u16> {
+    Some(match error_type {
+        "rate_limit_error" => 429,
+        "api_error" => 500,
+        "timeout_error" => 504,
+        "overloaded_error" => 529,
+        _ => return None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // SSE decoding (unit-testable, no network)
 // ---------------------------------------------------------------------------
@@ -1207,6 +1363,11 @@ const MAX_BLOCKS: usize = 256;
 /// endpoint that never sends `\n` must not grow [`AnthropicSseDecoder::buf`]
 /// until the process is OOM-killed.
 const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The `provider` a redacted thinking block is kept under. Its opaque part goes back as
+/// `data`; a thinking block's goes back as `signature`, and with its text left out by
+/// the service the two could not be told apart.
+const REDACTED_SOURCE: &str = "anthropic:redacted";
 
 /// In-flight state for one content block (by index).
 #[derive(Default)]
@@ -1235,6 +1396,8 @@ struct AnthropicSseDecoder {
     cache_creation: u32,
     output_tokens: u32,
     truncated: bool,
+    /// The model declined to answer, and what the service said about it.
+    refusal: Option<String>,
     done: bool,
     /// True once a `message_delta` carried a `stop_reason` — the model's own
     /// "message complete" signal, which arrives before the terminal
@@ -1262,6 +1425,7 @@ impl AnthropicSseDecoder {
             cache_creation: 0,
             output_tokens: 0,
             truncated: false,
+            refusal: None,
             done: false,
             seen_stop: false,
             response_id_seen: false,
@@ -1385,7 +1549,7 @@ impl AnthropicSseDecoder {
         }
         out.push(StreamEvent::Error(ProviderError {
             retryable: false,
-            message: TOOL_ARGS_TOO_LARGE_MESSAGE.into(),
+            message: tool_args_too_large_message(),
             http_status: None,
             code: Some("tool_call_arguments_too_large".into()),
             retry_after_secs: None,
@@ -1414,7 +1578,9 @@ impl AnthropicSseDecoder {
         self.seen_stop
     }
 
-    /// Stream ended WITHOUT a `message_stop`: flush a final usage (if any) + `Done`.
+    /// Stream ended WITHOUT a `message_stop`. After a `stop_reason` the reply is whole;
+    /// a stream that opened nothing is an empty reply, which has its own recovery.
+    /// Anything else was cut: a half-said answer, or a tool call without its end.
     fn finish(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if self.done {
@@ -1425,10 +1591,14 @@ impl AnthropicSseDecoder {
         if self.has_usage() {
             out.push(StreamEvent::Usage(self.usage()));
         }
-        out.push(StreamEvent::Done {
-            truncated: self.truncated,
-        });
         self.done = true;
+        out.push(if self.seen_stop || self.blocks.is_empty() {
+            StreamEvent::Done {
+                truncated: self.truncated,
+            }
+        } else {
+            StreamEvent::Error(retry::ended_unfinished("message_stop"))
+        });
         out
     }
 
@@ -1673,7 +1843,11 @@ impl AnthropicSseDecoder {
                     "redacted_thinking" => {
                         out.push(StreamEvent::ReasoningSignature {
                             opaque: b.redacted_data,
-                            provider: self.reasoning_provider.clone(),
+                            provider: if self.reasoning_provider == "anthropic" {
+                                REDACTED_SOURCE.into()
+                            } else {
+                                self.reasoning_provider.clone()
+                            },
                         });
                     }
                     _ => {}
@@ -1688,8 +1862,24 @@ impl AnthropicSseDecoder {
                     // Any stop_reason marks the message logically complete (Anthropic
                     // sends it once, on the final delta — no empty-string quirk).
                     self.seen_stop = true;
-                    if sr == "max_tokens" {
-                        self.truncated = true;
+                    match sr {
+                        // Out of output tokens, or out of room for them.
+                        "max_tokens" | "model_context_window_exceeded" => self.truncated = true,
+                        "refusal" => {
+                            let said = |key: &str| {
+                                v.pointer("/delta/stop_details")
+                                    .and_then(|details| details.get(key))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                            };
+                            let category = match said("category") {
+                                "" => String::new(),
+                                category => format!("/{category}"),
+                            };
+                            self.refusal =
+                                Some(format!("[refusal{category}] {}", said("explanation")));
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(u) = v.get("usage") {
@@ -1706,6 +1896,21 @@ impl AnthropicSseDecoder {
                         }
                     }
                 }
+                // Declined, not finished: ended as an answer it was an empty reply, or
+                // half of one, with nothing saying why.
+                if let Some(detail) = self.refusal.take() {
+                    self.done = true;
+                    if self.has_usage() {
+                        out.push(StreamEvent::Usage(self.usage()));
+                    }
+                    out.push(StreamEvent::Error(ProviderError {
+                        retryable: false,
+                        message: super::blocked_text(None, &detail),
+                        http_status: None,
+                        code: Some("refusal".into()),
+                        retry_after_secs: None,
+                    }));
+                }
             }
             "message_stop" => {
                 out.push(StreamEvent::Usage(self.usage()));
@@ -1719,11 +1924,13 @@ impl AnthropicSseDecoder {
                 let detail = err
                     .map(parse_error_obj)
                     .unwrap_or_else(|| "unknown error".to_string());
+                let code = err.and_then(error_type);
+                let http_status = code.as_deref().and_then(error_type_status);
                 out.push(StreamEvent::Error(ProviderError {
-                    retryable: false,
+                    retryable: http_status.is_some_and(retry::is_retryable_status),
                     message: format!("provider error: {detail}"),
-                    http_status: None,
-                    code: err.and_then(error_type),
+                    http_status,
+                    code,
                     retry_after_secs: None, // mid-stream error: no response headers
                 }));
                 self.done = true;
@@ -1762,13 +1969,203 @@ mod tests {
         for model in [
             "claude-opus-5-5",
             "claude-sonnet-5-5",
+            "claude-opus-5-6",
+            "anthropic/claude-sonnet-5.6",
             "claude-fable-5",
             "claude-mythos-preview",
         ] {
             let b = build_request_body(model, &[], &[], &opts, &c);
-            assert!(b.get("thinking").is_none());
-            assert_eq!(b["output_config"]["effort"], "low");
+            assert!(b.get("thinking").is_none(), "{model}");
+            assert_eq!(b["output_config"]["effort"], "low", "{model}");
         }
+        for model in ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"] {
+            let b = build_request_body(model, &[], &[], &opts, &c);
+            assert_eq!(b["thinking"]["type"], "disabled", "{model}");
+        }
+    }
+
+    #[test]
+    fn a_claude_models_version_is_read_however_it_is_written() {
+        for (model, expected) in [
+            ("claude-opus-5-6", Some(("opus", (5, 6)))),
+            ("anthropic/claude-opus-5.6", Some(("opus", (5, 6)))),
+            ("us.anthropic.claude-opus-4-6-v1:0", Some(("opus", (4, 6)))),
+            ("claude-opus-4-20250514", Some(("opus", (4, 0)))),
+            ("claude-opus-4-5@20251101", Some(("opus", (4, 5)))),
+            ("claude-fable-5", Some(("fable", (5, 0)))),
+            ("claude-mythos-preview", Some(("mythos", (0, 0)))),
+            ("claude-3-7-sonnet-20250219", None),
+            ("glm-5.1", None),
+        ] {
+            assert_eq!(claude_version(model), expected, "{model}");
+        }
+    }
+
+    /// These models answer a forced tool call with a 400, which ended the turn.
+    #[test]
+    fn a_forced_tool_is_only_asked_of_models_that_take_it() {
+        let mut c = cfg();
+        c.thinking = true;
+        for choice in [
+            ToolChoice::Required,
+            ToolChoice::Specific("todowrite".into()),
+        ] {
+            let opts = ChatOptions {
+                tool_choice: choice,
+                ..Default::default()
+            };
+            for model in ["claude-opus-5-6", "claude-sonnet-5-5", "claude-fable-5-1"] {
+                let b = build_request_body(model, &[], &[], &opts, &c);
+                assert!(b.get("tool_choice").is_none(), "{model}");
+                assert_eq!(b["thinking"]["type"], "adaptive", "{model}");
+            }
+            for model in ["claude-opus-5", "claude-fable-5", "claude-haiku-5-5"] {
+                let b = build_request_body(model, &[], &[], &opts, &c);
+                assert!(b.get("tool_choice").is_some(), "{model}");
+            }
+        }
+    }
+
+    /// Since 5.1 / 5.5 a thinking block is only taken back while everything before it is
+    /// unchanged, and the reminders at a request's end never are.
+    #[test]
+    fn thinking_goes_back_only_to_models_that_do_not_bind_it_to_the_history() {
+        let mut c = cfg();
+        c.thinking = true;
+        let mut answer = Message::assistant("answer", vec![]);
+        answer.reasoning_blocks = vec![ReasoningBlock {
+            text: String::new(),
+            opaque: Some("sig".into()),
+            provider: Some("anthropic".into()),
+        }];
+        let messages = [Message::user("go"), answer, Message::user("on")];
+        let sent = |model: &str| {
+            let b = build_request_body(model, &messages, &[], &ChatOptions::default(), &c);
+            assert_eq!(b["thinking"]["type"], "adaptive", "{model}");
+            b["messages"][1]["content"].clone()
+        };
+        for model in ["claude-opus-4-8", "claude-opus-5", "claude-fable-5"] {
+            assert_eq!(
+                sent(model)[0],
+                // The text is left out by the service; the signature is what counts.
+                json!({"type":"thinking","thinking":"","signature":"sig"}),
+                "{model}"
+            );
+        }
+        for model in ["claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2"] {
+            assert!(!sent(model).to_string().contains("thinking"), "{model}");
+        }
+    }
+
+    /// An answer with nothing left to send made every later request a 400.
+    #[test]
+    fn an_answer_that_says_nothing_is_left_out() {
+        let mut only_thinking = Message::assistant("", vec![]);
+        only_thinking.reasoning_blocks = vec![ReasoningBlock {
+            text: "hm".into(),
+            opaque: Some("sig".into()),
+            provider: Some("anthropic".into()),
+        }];
+        for (silent, thinking) in [
+            (Message::assistant("", vec![]), false),
+            (Message::assistant("\n\n", vec![]), false),
+            (only_thinking.clone(), false),
+            (only_thinking, true),
+        ] {
+            let (_, out) = format_messages(
+                &[Message::user("one"), silent, Message::user("two")],
+                thinking,
+            );
+            assert_eq!(out, [json!({"role":"user","content":"one\n\ntwo"})]);
+        }
+    }
+
+    /// A conversation that began with another provider: its ids may hold characters
+    /// Claude refuses, and start again with every answer.
+    #[test]
+    fn tool_ids_from_elsewhere_are_made_valid_and_unique() {
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        };
+        let messages = [
+            Message::user("go"),
+            Message::assistant("", vec![call("functions.bash:0"), call("ollama_call_0")]),
+            Message::tool_result("ollama_call_0", "b", false),
+            Message::tool_result("functions.bash:0", "a", false),
+            Message::assistant("", vec![call("ollama_call_0")]),
+            Message::tool_result("ollama_call_0", "c", false),
+            Message::assistant("", vec![call("ollama_call_0"), call("toolu_01")]),
+            Message::tool_result("ollama_call_0", "d", false),
+            Message::tool_result("toolu_01", "e", false),
+        ];
+        let (_, out) = format_messages(&messages, false);
+        let ids = |message: &Value, key: &str| -> Vec<String> {
+            message["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b[key].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(&out[1], "id"), ["functions_bash_0", "ollama_call_0"]);
+        assert_eq!(
+            ids(&out[2], "tool_use_id"),
+            ["ollama_call_0", "functions_bash_0"]
+        );
+        assert_eq!(ids(&out[3], "id"), ["ollama_call_0-2"]);
+        assert_eq!(ids(&out[4], "tool_use_id"), ["ollama_call_0-2"]);
+        assert_eq!(ids(&out[5], "id"), ["ollama_call_0-3", "toolu_01"]);
+        assert_eq!(ids(&out[6], "tool_use_id"), ["ollama_call_0-3", "toolu_01"]);
+        // What was sent before is sent the same again, or the cache is lost.
+        let (_, shorter) = format_messages(&messages[..4], false);
+        assert_eq!(out[..3], shorter[..]);
+    }
+
+    /// A refusal arrives as an ordinary end of the message. Taken as one it was an
+    /// empty reply, asked again and again.
+    #[test]
+    fn a_refusal_is_said_and_not_retried() {
+        let mut d = AnthropicSseDecoder::new();
+        let ev = d.feed(
+            line(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{
+                    "type":"refusal","category":"cyber","explanation":"not this one"}},
+                    "usage":{"output_tokens":7}}),
+            )
+            .as_bytes(),
+        );
+        assert!(matches!(&ev[0], StreamEvent::Usage(u) if u.completion == 7));
+        let StreamEvent::Error(error) = &ev[1] else {
+            panic!("{ev:?}");
+        };
+        assert!(!error.retryable);
+        assert_eq!(error.code.as_deref(), Some("refusal"));
+        assert!(
+            error.message.ends_with("[refusal/cyber] not this one"),
+            "{}",
+            error.message
+        );
+        assert!(d.finish().is_empty());
+    }
+
+    #[test]
+    fn running_out_of_context_window_is_a_cut_off_answer() {
+        let mut d = AnthropicSseDecoder::new();
+        let mut ev = d.feed(
+            line(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"}}),
+            )
+            .as_bytes(),
+        );
+        ev.extend(d.feed(line("message_stop", json!({"type":"message_stop"})).as_bytes()));
+        assert!(matches!(
+            ev.last(),
+            Some(StreamEvent::Done { truncated: true })
+        ));
     }
 
     #[test]
@@ -2600,7 +2997,7 @@ mod tests {
             ReasoningBlock {
                 text: String::new(),
                 opaque: Some("redacted-data".into()),
-                provider: Some("anthropic".into()),
+                provider: Some(REDACTED_SOURCE.into()),
             },
         ];
         let (_s, out) = format_messages(&[Message::user("hi"), a], true);
@@ -3146,7 +3543,8 @@ mod tests {
         );
         assert_eq!(kinds(&ev), vec!["reasonsig"]);
         assert!(
-            matches!(&ev[0], StreamEvent::ReasoningSignature { opaque, .. } if opaque == "enc-data")
+            matches!(&ev[0], StreamEvent::ReasoningSignature { opaque, provider }
+                if opaque == "enc-data" && provider == REDACTED_SOURCE)
         );
     }
 
@@ -3187,7 +3585,21 @@ mod tests {
         assert!(e.message.contains("overloaded_error"));
         assert!(e.message.contains("overloaded"));
         assert_eq!(e.code.as_deref(), Some("overloaded_error"));
-        assert!(!e.retryable, "mid-stream errors are non-retryable");
+        assert_eq!((e.http_status, e.retryable), (Some(529), true));
+
+        // What asking again cannot change stays as it is.
+        let mut d = AnthropicSseDecoder::new();
+        let ev = d.feed(
+            line(
+                "error",
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"no"}}),
+            )
+            .as_bytes(),
+        );
+        assert!(matches!(
+            ev.last(),
+            Some(StreamEvent::Error(e)) if !e.retryable && e.http_status.is_none()
+        ));
     }
 
     #[test]
@@ -3276,13 +3688,35 @@ mod tests {
     }
 
     #[test]
-    fn sse_finish_without_message_stop_flushes_done() {
+    fn a_reply_cut_before_its_stop_reason_is_not_a_finished_one() {
         let mut d = AnthropicSseDecoder::new();
         let mut ev = d.feed(line("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})).as_bytes());
         ev.extend(d.feed(line("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}})).as_bytes()));
-        // stream EOF without message_stop → finish() flushes a Done.
         ev.extend(d.finish());
-        assert!(matches!(ev.last().unwrap(), StreamEvent::Done { .. }));
+        assert!(
+            matches!(
+                ev.last(),
+                Some(StreamEvent::Error(e))
+                    if e.code.as_deref()
+                        == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE)
+            ),
+            "{ev:?}"
+        );
+        assert!(!ev.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+
+        // Said to be complete, or nothing at all: a missing `message_stop` is no loss.
+        let mut d = AnthropicSseDecoder::new();
+        d.feed(line("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})).as_bytes());
+        d.feed(
+            line(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            )
+            .as_bytes(),
+        );
+        assert!(matches!(d.finish().last(), Some(StreamEvent::Done { .. })));
+        let mut d = AnthropicSseDecoder::new();
+        assert!(matches!(d.finish().last(), Some(StreamEvent::Done { .. })));
     }
 
     // ---- line cap (untrusted provider input) ----

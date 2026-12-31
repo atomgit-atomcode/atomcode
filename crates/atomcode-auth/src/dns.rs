@@ -3,6 +3,7 @@
 //! Google's public 8.8.8.8/8.8.4.4 until the user edits it, so on networks
 //! where those are unreliable lookups fail intermittently. A musl binary cannot
 //! reach Android's own resolver; see docs/troubleshooting/termux-dns.md.
+use atomcode_config::i18n::{t, Msg};
 use reqwest::dns::Resolve;
 use std::sync::Arc;
 
@@ -84,9 +85,9 @@ mod implementation {
             proto::rr::Name,
         };
         let parsed = resolv_conf::Config::parse(bytes)
-            .map_err(|_| io::Error::other("Invalid Termux DNS configuration"))?;
+            .map_err(|_| io::Error::other(t(Msg::AuthInvalidTermuxDnsConfiguration)))?;
         if parsed.nameservers.is_empty() {
-            return Err(io::Error::other("No Termux DNS nameservers"));
+            return Err(io::Error::other(t(Msg::AuthTermuxDnsNameservers)));
         }
         let servers = parsed
             .nameservers
@@ -97,7 +98,7 @@ mod implementation {
             .get_last_search_or_domain()
             .map(Name::from_str_relaxed)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| io::Error::other("Invalid Termux DNS search domain"))?;
+            .map_err(|_| io::Error::other(t(Msg::AuthInvalidTermuxDnsSearchDomain)))?;
         let mut options = ResolverOpts::default();
         options.ndots = parsed.ndots as usize;
         options.edns0 = parsed.edns0;
@@ -122,15 +123,15 @@ mod implementation {
                 std::fs::File::open(&path)
                     .and_then(|file| file.take(64 * 1024 + 1).read_to_end(&mut bytes))
                     .map_err(|_| {
-                        io::Error::other(
-                            "Termux DNS configuration is unreadable; check PREFIX/etc/resolv.conf",
-                        )
+                        io::Error::other(t(Msg::AuthTermuxDnsConfigurationUnreadableCheckPrefix))
                     })?;
                 if bytes.len() > 64 * 1024 {
-                    return Err(io::Error::other("Termux DNS configuration exceeds 64 KiB").into());
+                    return Err(
+                        io::Error::other(t(Msg::AuthTermuxDnsConfigurationExceedsKib)).into(),
+                    );
                 }
                 let (config, mut options) = parse_config(&bytes).map_err(|_| {
-                    io::Error::other("Termux DNS configuration has no valid nameservers")
+                    io::Error::other(t(Msg::AuthTermuxDnsConfigurationNoValidNameservers))
                 })?;
                 #[cfg(test)]
                 let config = if let Some(port) = port {

@@ -17,12 +17,12 @@
 //! positives. Large diffs use bounded batches with immutable on-demand evidence.
 
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_kernel::agent::{AutoRespond, ToolLoopPolicy};
 use atomcode_kernel::event::StopReason;
 use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
@@ -41,9 +41,10 @@ use crate::fanout::{
     run_deep_review, run_verify, verify_reconfirms, DimensionOutcome, REVIEW_DIMENSIONS,
     VERIFY_CONCURRENCY, VERIFY_LENS,
 };
+use crate::git::{git_diff, ReviewScope};
 use crate::impact_plan::render_review_impact_plan;
 use crate::review_batches::{self, Batch, ReviewPatch};
-use crate::rules::{changed_files_from_diff, render_rules_section};
+use crate::rules::render_rules_section;
 use crate::timing::ReviewTiming;
 use crate::Finding;
 
@@ -96,7 +97,9 @@ impl ReviewProgressHook {
 #[async_trait]
 impl LifecycleHooks for ReviewProgressHook {
     async fn pre_request(&self, _messages: &mut Vec<Message>, _ctx: &TurnCtx) {
-        self.emit("thinking");
+        self.emit(&atomcode_i18n::screen::t(
+            atomcode_i18n::screen::Msg::LiveThinking,
+        ));
     }
 
     async fn on_model_response(&self, response: &mut Message) {
@@ -114,7 +117,7 @@ impl LifecycleHooks for ReviewProgressHook {
             return;
         };
         let tail = if call.name == "report_finding" {
-            "reporting finding".to_string()
+            t(Msg::ReviewActivityReporting).into_owned()
         } else {
             summarize_review_tool_call(&call.name, &call.arguments)
         };
@@ -130,20 +133,32 @@ impl LifecycleHooks for ReviewProgressHook {
 /// separator. The round/round-cap is intentionally NOT shown.
 fn review_activity_line(label: Option<&str>, findings: u32, tail: &str) -> String {
     let head = match label.filter(|l| !l.is_empty()) {
-        Some(label) => format!("review [{label}]"),
-        None => "review".to_string(),
+        Some(label) => format!("{} [{label}]", t(Msg::ReviewActivity)),
+        None => t(Msg::ReviewActivity).into_owned(),
     };
     let mut segments = vec![head];
     if findings > 0 {
-        segments.push(format!(
-            "{findings} finding{}",
-            if findings == 1 { "" } else { "s" }
-        ));
+        segments.push(if findings == 1 {
+            t(Msg::ReviewActivityFindingOne).into_owned()
+        } else {
+            t(Msg::ReviewActivityFindings {
+                findings: &findings.to_string(),
+            })
+            .into_owned()
+        });
     }
     if !tail.is_empty() {
         segments.push(tail.to_string());
     }
     segments.join(" · ")
+}
+
+/// A progress line about the review as a whole: the marker, and what it is doing.
+fn review_step(doing: &str) -> String {
+    format!(
+        "{REVIEW_ACTIVITY_MARKER}{}",
+        review_activity_line(None, 0, doing)
+    )
 }
 
 fn summarize_review_tool_call(name: &str, arguments: &str) -> String {
@@ -323,7 +338,7 @@ fn resolve_embedded_review_limits(
 #[derive(Deserialize, Default)]
 struct Args {
     /// Review committed changes since this ref (`git diff <base>`). Omit ⇒ working-tree
-    /// changes (`git diff HEAD`).
+    /// changes, new files included.
     #[serde(default)]
     base: Option<String>,
     /// Review only STAGED changes (`git diff --cached`). Ignored when `base` is set.
@@ -396,14 +411,6 @@ where
 
 fn default_head() -> String {
     "HEAD".to_string()
-}
-
-enum ReviewScope {
-    WorkingTree,
-    Staged,
-    Range { base: String, head: String },
-    Commit { rev: String },
-    LegacyBase { base: String },
 }
 
 impl ReviewScope {
@@ -569,7 +576,7 @@ impl Tool for ReviewTool {
                         "kind": {
                             "type": "string",
                             "enum": ["working_tree", "staged", "range", "commit"],
-                            "description": "Which changes to review: `working_tree` (uncommitted, default), `staged`, `range` (needs `base`), or `commit` (uses `rev`)."
+                            "description": "Which changes to review: `working_tree` (uncommitted, new files included; default), `staged`, `range` (what `head` added since it left `base`), or `commit` (uses `rev`; a merge shows what it brought in)."
                         },
                         "base": { "type": "string", "description": "Base ref — REQUIRED when kind=range." },
                         "head": { "type": "string", "description": "Head ref for kind=range (default HEAD)." },
@@ -579,7 +586,7 @@ impl Tool for ReviewTool {
                     "description": "Explicit review scope. Omit entirely for working-tree changes."
                 },
                 "instructions": { "type": "string", "description": "User review focus and constraints, verbatim. Include report-only/no-edit requirements and any authorized follow-up work so the background session retains them. Does not grant the read-only reviewer permission to edit." },
-                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional repo-relative path filters." },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional path filters, relative to the working directory." },
                 "confirm_scope": { "type": "string", "description": "Opaque token from a preflight. Pass only after explicit user confirmation." },
                 "depth": { "type": "string", "enum": ["single", "deep", "deep+verify"], "description": "Review depth — choose by the change's risk/scope. `single` (default, omit): routine or low-risk edits (docs, formatting, small localized fixes, config). `deep`: substantive multi-file / logic changes, refactors, or concurrency — checks correctness, security, performance, and tests; uses bounded evidence batches for large diffs. `deep+verify`: high-risk, security-sensitive, or correctness-critical changes, or when the user asks for a thorough/high-confidence review — additionally verifies findings using the available evidence. `deep`/`deep+verify` cost several× more, so escalate only when warranted." }
             }
@@ -605,17 +612,29 @@ impl Tool for ReviewTool {
         // 1. Compute the exact diff in the LIVE working dir (follows /cd), then stop before
         // launching the child when the deterministic preflight says the scope is large.
         ctx.progress
-            .emit(format!("{REVIEW_ACTIVITY_MARKER}review · preparing diff"));
+            .emit(review_step(&t(Msg::ReviewActivityPreparing)));
         let preparing = tokio::time::Instant::now();
-        let scoped = match git_diff(&ctx.working_dir, &scope, &a.paths) {
+        // Off the async worker: listing the new files walks the whole working tree.
+        let (dir, wanted, paths) = (ctx.working_dir.clone(), scope.clone(), a.paths.clone());
+        let dirs = self.dirs.clone();
+        let scoped = tokio::task::spawn_blocking(move || git_diff(&dir, &wanted, &paths, &dirs))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        let scoped = match scoped {
             Ok(d) => d,
             Err(e) => return err(format!("code_review: {e}")),
         };
         let diff = scoped.diff;
         if diff.trim().is_empty() {
-            return ok(
-                "code_review: no changes to review for the requested scope (working tree clean).",
-            );
+            let within = if a.paths.is_empty() {
+                String::new()
+            } else {
+                format!(", in {}", a.paths.join(", "))
+            };
+            return ok(format!(
+                "code_review: no changes to review ({}{within}).",
+                scoped.label
+            ));
         }
         let manifest = ScopeManifest::from_diff(scoped.label, &diff, scoped.commit_count);
         let limits = ScopeLimits {
@@ -648,14 +667,15 @@ impl Tool for ReviewTool {
             }
         }
 
-        ctx.progress.emit(format!(
-            "{REVIEW_ACTIVITY_MARKER}review · analyzing {} file(s)",
-            manifest.files
-        ));
+        ctx.progress
+            .emit(review_step(&t(Msg::ReviewActivityAnalyzing {
+                files: &manifest.files.to_string(),
+            })));
 
-        let files = changed_files_from_diff(&diff);
         let instructions = review_instructions(a.instructions.as_deref());
         let annotated = annotate_diff_line_numbers(&diff);
+        // Deleted files too: a finding about what a deletion breaks is anchored there.
+        let files = review_batches::changed_files(&annotated);
 
         // 3. Reuse the host's provider (set at assembly) so a signing gateway still works.
         let provider = match self.provider.read().ok().and_then(|g| g.clone()) {
@@ -775,11 +795,18 @@ impl Tool for ReviewTool {
                 let (stop, run_error, report, _) =
                     run_review_pass(&cfg, provider, &deadline, &cancel, &pass, task, None).await;
                 let completed = stop == StopReason::Stopped && run_error.is_none();
-                let status = if completed { "finished" } else { "incomplete" };
-                let elapsed = dimension_started.elapsed().as_secs_f64();
+                let seconds = format!("{:.1}", dimension_started.elapsed().as_secs_f64());
                 progress.emit(format!(
-                    "{REVIEW_ACTIVITY_MARKER}review [{}] · {status} in {elapsed:.1}s",
-                    dim.id
+                    "{REVIEW_ACTIVITY_MARKER}{}",
+                    review_activity_line(
+                        Some(dim.id),
+                        0,
+                        &t(if completed {
+                            Msg::ReviewActivityFinished { seconds: &seconds }
+                        } else {
+                            Msg::ReviewActivityIncomplete { seconds: &seconds }
+                        }),
+                    )
                 ));
                 DimensionOutcome {
                     dimension: dim.id,
@@ -797,10 +824,10 @@ impl Tool for ReviewTool {
         let mut verify_dropped = None;
         let mut verify_incomplete = 0;
         if a.wants_verify() && !merged.is_empty() {
-            ctx.progress.emit(format!(
-                "{REVIEW_ACTIVITY_MARKER}review · verifying {} finding(s)",
-                merged.len()
-            ));
+            ctx.progress
+                .emit(review_step(&t(Msg::ReviewActivityVerifying {
+                    findings: &merged.len().to_string(),
+                })));
             let candidates: Vec<Finding> = merged.iter().map(|m| m.finding.clone()).collect();
             let verification_diffs = VerificationDiffs::new(&annotated);
             let full: Arc<str> = Arc::from(annotated.as_str());
@@ -944,8 +971,27 @@ fn classify_review_error(content: String, open_timeout: bool) -> ToolResult {
 struct BatchOutcome {
     findings: Vec<Finding>,
     error: Option<String>,
-    unverified: usize,
+    // Keep verification status with each finding until retries are deduplicated.
+    unverified: Vec<Finding>,
     retry_smaller: bool,
+}
+
+/// All batches, retry parts and verification passes share this one deadline.
+/// The hook also sees only the time remaining when each pass actually starts.
+struct BatchBudget {
+    started: tokio::time::Instant,
+    duration: Duration,
+    deadline: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl BatchBudget {
+    fn stopped(&self, ctx: &ToolContext) -> bool {
+        ctx.cancel.is_cancelled() || self.deadline.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+
+    fn remaining(&self) -> Duration {
+        self.duration.saturating_sub(self.started.elapsed())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,20 +1013,27 @@ async fn run_batched_review(
     let (batches, omitted) = review_batches::plan(annotated, patch_limit);
     let total = batches.len();
     let duration = duration.unwrap_or(review_batches::TOTAL_TIMEOUT);
-    let deadline = crate::shared_review_deadline(Some(duration));
+    let budget = BatchBudget {
+        started: tokio::time::Instant::now(),
+        duration,
+        deadline: crate::shared_review_deadline(Some(duration)),
+    };
     let timing = timing.clone().bounded();
     let mut outcomes = stream::iter(batches.into_iter().enumerate())
         .map(|(index, batch)| {
             let provider = provider.clone();
             let timing = &timing;
-            let deadline = &deadline;
+            let budget = &budget;
             async move {
                 let label = format!("batch {}/{}", index + 1, total);
                 let scope_files = batch.describe();
-                ctx.progress
-                    .emit(format!("{REVIEW_ACTIVITY_MARKER}review · {label}"));
-                if ctx.cancel.is_cancelled() || deadline.as_ref().is_some_and(|t| t.is_cancelled())
-                {
+                // The label itself goes to the reviewer; the person reads this.
+                let shown = t(Msg::ReviewActivityBatch {
+                    at: &(index + 1).to_string(),
+                    of: &total.to_string(),
+                });
+                ctx.progress.emit(review_step(&shown));
+                if budget.stopped(ctx) {
                     return (
                         index,
                         scope_files,
@@ -989,7 +1042,7 @@ async fn run_batched_review(
                             error: Some(
                                 "not started before cancellation or review deadline".into(),
                             ),
-                            unverified: 0,
+                            unverified: vec![],
                             retry_smaller: false,
                         },
                     );
@@ -1003,24 +1056,34 @@ async fn run_batched_review(
                     rules_dir,
                     provider.clone(),
                     timing,
-                    deadline,
+                    budget,
                     ctx,
                     verify,
                     deep,
-                    duration,
                 )
                 .await;
                 // Retry a failed batch once with smaller evidence, sharing
                 // the original concurrency slot and the review deadline.
-                if outcome.retry_smaller && batch.patch.len() > 1024 {
-                    let (parts, skipped) =
-                        review_batches::plan(&batch.patch, batch.patch.len() / 2);
-                    if parts.len() > 1 && skipped == 0 {
+                if outcome.retry_smaller && !budget.stopped(ctx) {
+                    if let Some(parts) = batch.retry_parts() {
                         let mut errors = Vec::new();
                         let mut all_timed_out = true;
                         for (part_index, part) in parts.iter().enumerate() {
                             let part_label =
                                 format!("{label}, retry part {}/{}", part_index + 1, parts.len());
+                            if budget.stopped(ctx) {
+                                all_timed_out = false;
+                                errors.push(format!(
+                                    "{part_label} and remaining parts not reviewed before cancellation or deadline"
+                                ));
+                                break;
+                            }
+                            ctx.progress
+                                .emit(review_step(&t(Msg::ReviewActivityRetryPart {
+                                    batch: &shown,
+                                    at: &(part_index + 1).to_string(),
+                                    of: &parts.len().to_string(),
+                                })));
                             let retried = review_batch(
                                 part,
                                 &part_label,
@@ -1030,15 +1093,14 @@ async fn run_batched_review(
                                 rules_dir,
                                 provider.clone(),
                                 timing,
-                                deadline,
+                                budget,
                                 ctx,
                                 verify,
                                 deep,
-                                duration,
                             )
                             .await;
                             outcome.findings.extend(retried.findings);
-                            outcome.unverified += retried.unverified;
+                            outcome.unverified.extend(retried.unverified);
                             if let Some(error) = retried.error {
                                 all_timed_out &= is_review_open_timeout(&error);
                                 errors.push(format!(
@@ -1075,24 +1137,41 @@ async fn run_batched_review(
         .iter()
         .filter(|(_, _, outcome)| outcome.error.is_none())
         .count();
-    let timed_out = outcomes
-        .iter()
-        .any(|(_, _, outcome)| outcome.error.as_deref().is_some_and(is_review_open_timeout));
-    let unverified: usize = outcomes
-        .iter()
-        .map(|(_, _, outcome)| outcome.unverified)
-        .sum();
+    // The handoff turns this marker into a provider timeout. A round cap
+    // or omitted evidence must remain visible as incomplete review coverage.
+    let open_timeout = omitted == 0
+        && !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .all(|(_, _, outcome)| outcome.error.as_deref().is_some_and(is_review_open_timeout));
+    // A retry can rediscover an issue from its parent. Reuse the same
+    // matching and priority rules for both the report and verification count.
     let merged = crate::fanout::merge_findings(
         outcomes
             .iter_mut()
-            .map(|(_, _, outcome)| ("batch", std::mem::take(&mut outcome.findings)))
+            .flat_map(|(_, _, outcome)| {
+                [
+                    ("batch", std::mem::take(&mut outcome.findings)),
+                    ("unverified", std::mem::take(&mut outcome.unverified)),
+                ]
+            })
             .collect(),
     );
+    let unverified = merged
+        .iter()
+        .filter(|item| !item.dimensions.contains(&"batch"))
+        .count();
     let mut findings: Vec<_> = merged.into_iter().map(|item| item.finding).collect();
     sort_findings(&mut findings);
-    let incomplete = completed != total || omitted > 0;
-    let deadline_exhausted = !ctx.cancel.is_cancelled()
-        && deadline.as_ref().is_some_and(|token| token.is_cancelled())
+    // The last verification can be cancelled after all patches were read.
+    // Patch coverage alone cannot establish a successful review.
+    let cancelled = ctx.cancel.is_cancelled();
+    let incomplete = cancelled || completed != total || omitted > 0;
+    let deadline_exhausted = !cancelled
+        && budget
+            .deadline
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
         && (completed != total || unverified > 0);
     let mut content = if incomplete || deadline_exhausted {
         let mut text = format!("Code review incomplete — {completed}/{total} batches completed. {} finding(s) from the evidence reviewed.\n", findings.len());
@@ -1123,13 +1202,16 @@ async fn run_batched_review(
     if unverified > 0 {
         content.push_str(&format!("{unverified} candidate(s) could not be reconfirmed using their assigned evidence and were retained.\n"));
     }
-    if deadline_exhausted {
+    if cancelled {
+        content.push_str("Review cancelled by user.\n");
+        err(content)
+    } else if deadline_exhausted {
         err(format!(
             "{REVIEW_DEADLINE}Review wall-clock budget ({}s) exhausted.\n{content}",
             duration.as_secs()
         ))
     } else if incomplete {
-        classify_review_error(content, timed_out && completed == 0)
+        classify_review_error(content, open_timeout)
     } else {
         ok(content)
     }
@@ -1145,21 +1227,17 @@ async fn review_batch(
     rules_dir: Option<&Path>,
     provider: Arc<dyn LlmProvider>,
     timing: &ReviewTiming,
-    deadline: &Option<tokio_util::sync::CancellationToken>,
+    budget: &BatchBudget,
     ctx: &ToolContext,
     verify: bool,
     deep: bool,
-    duration: Duration,
 ) -> BatchOutcome {
     let rules = render_rules_section(&batch.files, rules_dir);
     let files = batch.files.join("\n");
     let mut cfg = cfg.clone();
     cfg.review_paths = batch.files.clone();
-    cfg.max_rounds = Some(
-        cfg.max_rounds
-            .unwrap_or(review_batches::MAX_ROUNDS)
-            .min(review_batches::MAX_ROUNDS),
-    );
+    cfg.max_rounds = Some(batch.round_limit(deep, cfg.max_rounds));
+    cfg.max_turn_duration = Some(budget.remaining());
     cfg.progress_label = Some(label.into());
     if deep {
         cfg = cfg.with_persona_append("\n\nCheck correctness, security, performance, tests and public contracts for the assigned changes.");
@@ -1171,20 +1249,23 @@ async fn review_batch(
     let (stop, error, report, code) = run_review_pass(
         &cfg,
         provider.clone(),
-        deadline,
+        &budget.deadline,
         &ctx.cancel,
         &timing.pass("batch", None),
         task,
         Some(patch.clone()),
     )
     .await;
-    let retry_smaller = matches!(
-        code.as_deref(),
-        Some(review_batches::INPUT_BUDGET_CODE | atomcode_kernel::stream::OPEN_TIMEOUT_CODE)
-    );
-    let error = review_failure_reason(&stop, error, deadline, Some(duration))
+    // MaxRounds has a structured stop reason but no provider error code.
+    // Reading the patch and completing requires at least two rounds.
+    let retry_smaller = (stop == StopReason::MaxRounds && cfg.max_rounds != Some(1))
+        || matches!(
+            code.as_deref(),
+            Some(review_batches::INPUT_BUDGET_CODE | atomcode_kernel::stream::OPEN_TIMEOUT_CODE)
+        );
+    let error = review_failure_reason(&stop, error, &budget.deadline, Some(budget.duration))
         .or_else(|| (!patch.was_read()).then(|| "reviewer did not read the assigned diff".into()));
-    let findings: Vec<_> = report
+    let mut findings: Vec<_> = report
         .findings()
         .into_iter()
         .filter(|finding| {
@@ -1195,22 +1276,25 @@ async fn review_batch(
         })
         .collect();
 
-    let mut unverified = 0;
+    let mut unverified = Vec::new();
     if verify {
-        for candidate in &findings {
-            if ctx.cancel.is_cancelled() || deadline.as_ref().is_some_and(|t| t.is_cancelled()) {
-                unverified += 1;
+        // Verification tests one candidate, not the entire complex batch.
+        cfg.max_rounds = cfg.max_rounds.map(|n| n.min(review_batches::BASE_ROUNDS));
+        for candidate in std::mem::take(&mut findings) {
+            if budget.stopped(ctx) {
+                unverified.push(candidate);
                 continue;
             }
+            cfg.max_turn_duration = Some(budget.remaining());
             let evidence = Arc::new(ReviewPatch::new(batch.patch.clone()));
             let task = format!(
                 "{instructions}\n\nCall read_review_patch to read the candidate's assigned batch.                  Re-report only if the available evidence confirms it.\n\n{}",
-                render_verify_task(candidate, &rules, ""),
+                render_verify_task(&candidate, &rules, ""),
             );
             let (stop, error, report, _) = run_review_pass(
                 &cfg,
                 provider.clone(),
-                deadline,
+                &budget.deadline,
                 &ctx.cancel,
                 &timing.pass("verify_batch", None),
                 task,
@@ -1220,9 +1304,11 @@ async fn review_batch(
             if stop != StopReason::Stopped
                 || error.is_some()
                 || !evidence.was_read()
-                || !verify_reconfirms(candidate, &report.findings())
+                || !verify_reconfirms(&candidate, &report.findings())
             {
-                unverified += 1;
+                unverified.push(candidate);
+            } else {
+                findings.push(candidate);
             }
         }
     }
@@ -1307,18 +1393,26 @@ fn delegated_task(args: &str, instructions: Option<&str>) -> String {
         args => args,
     };
     let options = serde_json::from_str::<serde_json::Value>(args).unwrap_or_default();
-    let depth = options["depth"].as_str().unwrap_or("默认");
+    let fallback_depth = t(Msg::ReviewDepthDefault);
+    let depth = options["depth"].as_str().unwrap_or(&fallback_depth);
     let kind = options["scope"]["kind"]
         .as_str()
         .or_else(|| options["scope"].as_str());
     let scope = match kind {
-        Some("staged") => "暂存区",
-        Some("range") => options["scope"]["base"].as_str().unwrap_or("提交范围"),
-        _ => "工作区改动",
+        Some("staged") => t(Msg::ReviewScopeStaged),
+        Some("range") => match options["scope"]["base"].as_str() {
+            Some(base) => base.to_owned().into(),
+            None => t(Msg::ReviewScopeRange),
+        },
+        _ => t(Msg::ReviewScopeWorktree),
     };
+    let title = t(Msg::ReviewTitle {
+        scope: &scope,
+        depth,
+    });
     let instructions = review_instructions(instructions);
     format!(
-        "代码审查 · {scope} · {depth}\nReview the requested changes: call the `code_review` tool with {args}, then give me a \
+        "{title}\nReview the requested changes: call the `code_review` tool with {args}, then give me a \
          concise summary of its findings. Preserve the user's instructions in the tool call and \
          in your summary. Call code_review exactly once for this delegated task. If it fails, \
          times out, or reports partial coverage, return that outcome and any collected findings \
@@ -1365,12 +1459,6 @@ fn err(content: impl Into<String>) -> ToolResult {
     }
 }
 
-struct ScopedDiff {
-    diff: String,
-    label: String,
-    commit_count: Option<usize>,
-}
-
 /// Borrow whole file sections from the authoritative diff. If Git's headers
 /// cannot identify a unique section, use the full diff for that finding.
 struct VerificationDiffs<'a> {
@@ -1414,98 +1502,6 @@ impl<'a> VerificationDiffs<'a> {
         let (_, section) = matches.next()?;
         matches.next().is_none().then(|| section.clone())
     }
-}
-
-fn git_diff(dir: &Path, scope: &ReviewScope, paths: &[String]) -> Result<ScopedDiff, String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        .args(["diff", "--no-color", "--full-index"]);
-    let (label, commit_count) = match scope {
-        ReviewScope::WorkingTree => {
-            cmd.arg("HEAD");
-            ("working tree vs HEAD".to_string(), None)
-        }
-        ReviewScope::Staged => {
-            cmd.arg("--cached");
-            ("staged changes".to_string(), None)
-        }
-        ReviewScope::Range { base, head } => {
-            let base_oid = resolve_commit(dir, base)?;
-            let head_oid = resolve_commit(dir, head)?;
-            cmd.arg(&base_oid).arg(&head_oid);
-            let count = rev_count(dir, &base_oid, &head_oid)?;
-            (format!("{base}..{head}"), Some(count))
-        }
-        ReviewScope::Commit { rev } => {
-            let oid = resolve_commit(dir, rev)?;
-            cmd.arg(format!("{oid}^!"));
-            (format!("commit {rev}"), Some(1))
-        }
-        ReviewScope::LegacyBase { base } => {
-            let base_oid = resolve_commit(dir, base)?;
-            let head_oid = resolve_commit(dir, "HEAD")?;
-            cmd.arg(&base_oid);
-            let count = rev_count(dir, &base_oid, &head_oid)?;
-            (format!("{base}..working tree"), Some(count))
-        }
-    };
-    if !paths.is_empty() {
-        cmd.arg("--").args(paths);
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git diff failed: {}", stderr.trim()));
-    }
-    Ok(ScopedDiff {
-        diff: String::from_utf8_lossy(&out.stdout).to_string(),
-        label,
-        commit_count,
-    })
-}
-
-fn resolve_commit(dir: &Path, rev: &str) -> Result<String, String> {
-    let rev = rev.trim();
-    if rev.is_empty() {
-        return Err("git ref cannot be empty".into());
-    }
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{rev}^{{commit}}"),
-        ])
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "invalid git ref `{rev}`: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn rev_count(dir: &Path, base: &str, head: &str) -> Result<usize, String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-list", "--count", &format!("{base}..{head}")])
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git rev-list failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid git rev-list count: {e}"))
 }
 
 fn changed_line_counts(diff: &str) -> (usize, usize) {
@@ -1643,6 +1639,7 @@ mod tests {
     use atomcode_kernel::tool::{ToolCall, ToolDef};
     use futures::stream::{self, BoxStream};
     use futures::StreamExt;
+    use std::process::Command;
     use std::sync::Mutex;
 
     #[test]
@@ -1829,7 +1826,12 @@ mod tests {
         assert!(serde_json::from_str::<Args>(r#"{"scope":"range"}"#).is_err());
         assert!(serde_json::from_str::<Args>(r#"{"scope":"everything"}"#).is_err());
         // The background task's title names the same scope.
-        assert!(delegated_task(r#"{"scope":"staged"}"#, None).starts_with("代码审查 · 暂存区"));
+        assert!(
+            delegated_task(r#"{"scope":"staged"}"#, None).starts_with(&*t(Msg::ReviewTitle {
+                scope: &t(Msg::ReviewScopeStaged),
+                depth: &t(Msg::ReviewDepthDefault),
+            }))
+        );
     }
 
     #[test]
@@ -2124,6 +2126,225 @@ mod tests {
         }
     }
 
+    /// One patch read, a configurable number of distinct findings, then a
+    /// text-only stop. The real kernel (not the provider) trips MaxRounds.
+    #[derive(Default)]
+    struct RoundBatchProvider {
+        original_findings: usize,
+        retry_findings: usize,
+        originals: AtomicU32,
+        retries: AtomicU32,
+        stall_retry: bool,
+        cancel_followup: Option<tokio_util::sync::CancellationToken>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for RoundBatchProvider {
+        fn model_name(&self) -> &str {
+            "round-batch-fixture"
+        }
+
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _: &[ToolDef],
+            _: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let retry = messages.iter().any(|m| m.text.contains(", retry part "));
+            let verify = messages
+                .iter()
+                .any(|m| m.text.contains("candidate's assigned batch"));
+            let step = messages.iter().filter(|m| m.role == Role::Tool).count();
+            let count = if !messages
+                .iter()
+                .any(|m| m.role == Role::Tool && m.text.contains("diff --git a/a.rs "))
+            {
+                0
+            } else if retry {
+                self.retry_findings
+            } else {
+                self.original_findings
+            };
+            let event = if step == 0 {
+                if retry {
+                    self.retries.fetch_add(1, Ordering::SeqCst);
+                } else if !verify {
+                    self.originals.fetch_add(1, Ordering::SeqCst);
+                }
+                if verify || retry {
+                    if let Some(cancel) = &self.cancel_followup {
+                        cancel.cancel();
+                        std::future::pending::<()>().await;
+                    }
+                    if self.stall_retry {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                StreamEvent::ToolCall(ToolCall {
+                    id: "evidence".into(),
+                    name: "read_review_patch".into(),
+                    arguments: "{}".into(),
+                })
+            } else if !verify && step <= count {
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("issue-{step}"),
+                    name: "report_finding".into(),
+                    arguments: json!({
+                        "title": format!("fixture issue {step}"),
+                        "body": "changed code",
+                        "priority": "P1", "confidence": 0.9,
+                        "file_path": "a.rs", "line_start": step, "line_end": step,
+                    })
+                    .to_string(),
+                })
+            } else {
+                StreamEvent::TextDelta("Finished.".into())
+            };
+            Ok(stream::iter([event, StreamEvent::Done { truncated: false }]).boxed())
+        }
+    }
+
+    fn round_fixture() -> String {
+        let changes = (1..=80)
+            .map(|n| format!("+let row_{n} = {n};\n"))
+            .collect::<String>();
+        annotate_diff_line_numbers(&format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,80 @@\n{changes}"
+        ))
+    }
+
+    async fn run_round_fixture(
+        provider: Arc<RoundBatchProvider>,
+        cap: u32,
+        verify: bool,
+    ) -> ToolResult {
+        let mut cfg = ReviewAgentConfig::new("", "", "round-batch-fixture", ".", test_dirs());
+        cfg.max_rounds = Some(cap);
+        let mut ctx = ctx_in(Path::new("."));
+        if let Some(token) = &provider.cancel_followup {
+            ctx.cancel = token.clone();
+        }
+        // Reproduce the original 3/4 coverage failure: only a.rs needs
+        // several rounds. The first three batches must never be replayed.
+        let patch = round_fixture();
+        let diff = ["b.rs", "c.rs", "d.rs", "a.rs"]
+            .map(|file| patch.replace("a.rs", file))
+            .concat();
+        run_batched_review(
+            &diff,
+            patch.len(),
+            "round fixture",
+            4,
+            "",
+            &cfg,
+            None,
+            provider,
+            &ReviewTiming::new(None),
+            &ctx,
+            verify,
+            true,
+            Some(Duration::from_secs(1)),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_progressing_deep_batch_can_finish_after_twelve_rounds_without_restarting() {
+        let provider = Arc::new(RoundBatchProvider {
+            original_findings: 12,
+            ..Default::default()
+        });
+        let result = run_round_fixture(provider.clone(), 200, false).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("12 finding(s)"),
+            "{}",
+            result.content
+        );
+        assert_eq!(provider.retries.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_round_limited_batch_recovers_once_and_keeps_distinct_unverified_findings() {
+        let provider = Arc::new(RoundBatchProvider {
+            original_findings: 2,
+            retry_findings: 1,
+            ..Default::default()
+        });
+        let result = run_round_fixture(provider.clone(), 3, true).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("Batch coverage: 4/4 complete."));
+        assert_eq!(provider.originals.load(Ordering::SeqCst), 4);
+        assert_eq!(result.content.matches("fixture issue 1").count(), 1);
+        assert_eq!(result.content.matches("fixture issue 2").count(), 1);
+        assert!(
+            result
+                .content
+                .contains("2 candidate(s) could not be reconfirmed"),
+            "{}",
+            result.content
+        );
+        assert_eq!(provider.retries.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn retries_that_hit_the_round_limit_remain_incomplete_and_do_not_recurse() {
+        let provider = Arc::new(RoundBatchProvider {
+            original_findings: 2,
+            retry_findings: 2,
+            ..Default::default()
+        });
+        let result = run_round_fixture(provider.clone(), 3, false).await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("3/4 batches completed"));
+        assert!(result.content.contains("max rounds (3) reached"));
+        assert_eq!(result.content.matches("fixture issue 1").count(), 1);
+        let attempts = provider.retries.load(Ordering::SeqCst);
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            result.content.matches("retry part ").count(),
+            attempts as usize
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancellation_and_the_shared_deadline_prevent_further_retry_parts() {
+        for cancel in [false, true] {
+            let provider = Arc::new(RoundBatchProvider {
+                original_findings: 2,
+                stall_retry: true,
+                cancel_followup: cancel.then(tokio_util::sync::CancellationToken::new),
+                ..Default::default()
+            });
+            let result = run_round_fixture(provider.clone(), 3, false).await;
+            assert!(result.is_error, "{}", result.content);
+            assert_eq!(provider.retries.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                review_deadline_detail(&result.content).is_some(),
+                !cancel,
+                "{}",
+                result.content
+            );
+            assert!(result.content.contains("fixture issue 2"));
+            assert!(result.content.contains("3/4 batches completed"));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelling_verification_does_not_report_success_when_all_patches_were_read() {
+        let provider = Arc::new(RoundBatchProvider {
+            original_findings: 1,
+            cancel_followup: Some(tokio_util::sync::CancellationToken::new()),
+            ..Default::default()
+        });
+        let result = run_round_fixture(provider, 3, true).await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("cancelled by user"));
+        assert!(result.content.contains("fixture issue 1"));
+        assert!(result.content.contains("4/4 batches completed"));
+        assert!(review_deadline_detail(&result.content).is_none());
+    }
+
     #[derive(Default)]
     struct BoundedBatchProvider {
         active: AtomicU32,
@@ -2283,7 +2504,7 @@ mod tests {
                 base: "dd97065f7be6".into(),
                 head: head.into(),
             };
-            let scoped = git_diff(&repo, &scope, &[]).unwrap();
+            let scoped = git_diff(&repo, &scope, &[], &test_dirs()).unwrap();
             let manifest =
                 ScopeManifest::from_diff(scoped.label, &scoped.diff, scoped.commit_count);
             assert_eq!(manifest.files, file_count);
@@ -2350,6 +2571,53 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn mixed_round_and_header_failures_are_not_a_provider_timeout() {
+        let patch = annotate_diff_line_numbers(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let diff = format!("{patch}{}", patch.replace("a.rs", "b.rs"));
+        let mut cfg = ReviewAgentConfig::new("", "", "bounded-review-fixture", ".", test_dirs());
+        cfg.max_rounds = Some(1);
+        let result = run_batched_review(
+            &diff,
+            patch.len(),
+            "mixed failures",
+            2,
+            "",
+            &cfg,
+            None,
+            Arc::new(BoundedBatchProvider {
+                stall_batch: Some("Assigned batch 2/2."),
+                ..Default::default()
+            }),
+            &ReviewTiming::new(None),
+            &ctx_in(Path::new(".")),
+            false,
+            true,
+            None,
+        )
+        .await;
+        assert!(result.is_error);
+        assert!(
+            result.content.contains("max rounds (1) reached"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result
+                .content
+                .contains("waiting for model response headers"),
+            "{}",
+            result.content
+        );
+        assert!(
+            review_open_timeout_detail(&result.content).is_none(),
+            "{}",
+            result.content
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn batched_review_keeps_findings_on_git_quoted_chinese_paths() {
         let root = tempfile::tempdir().unwrap();
         git(root.path(), &["init", "-q"]);
@@ -2357,9 +2625,12 @@ mod tests {
         let path = "中文 文件.rs";
         std::fs::write(root.path().join(path), "fn fixture() {}\n").unwrap();
         git(root.path(), &["add", "--", path]);
-        let raw = git_diff(root.path(), &ReviewScope::Staged, &[])
-            .unwrap()
-            .diff;
+        let quoted = Command::new("git")
+            .current_dir(root.path())
+            .args(["diff", "--cached"])
+            .output()
+            .unwrap();
+        let raw = String::from_utf8(quoted.stdout).unwrap();
         assert!(!raw.contains(path), "{raw}");
         let provider = Arc::new(BoundedBatchProvider {
             finding_path: Some(path),
@@ -2748,6 +3019,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_new_file_is_a_change_and_a_clean_tree_is_not() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = repo_with_working_tree_change();
+        git(dir.path(), &["checkout", "-q", "--", "a.rs"]);
+        let tool = ReviewTool::new(
+            Arc::new(RwLock::new(None)),
+            ReviewToolConfig::default(),
+            test_dirs(),
+        );
+        let clean = tool.execute("{}", &ctx_in(dir.path())).await;
+        assert!(!clean.is_error, "{}", clean.content);
+        assert!(
+            clean.content.contains("no changes to review"),
+            "{}",
+            clean.content
+        );
+        std::fs::write(dir.path().join("new.rs"), "fn new() {}\n").unwrap();
+        // It gets as far as asking for the model, which this tool was not given.
+        let review = tool.execute("{}", &ctx_in(dir.path())).await;
+        assert!(review.content.contains("not wired"), "{}", review.content);
+    }
+
     #[test]
     fn legacy_base_scope_keeps_working_tree_changes() {
         if Command::new("git").arg("--version").output().is_err() {
@@ -2757,7 +3053,7 @@ mod tests {
         let args: Args = serde_json::from_str(r#"{"base":"HEAD"}"#).unwrap();
         let scope = args.review_scope().unwrap();
 
-        let scoped = git_diff(dir.path(), &scope, &[]).unwrap();
+        let scoped = git_diff(dir.path(), &scope, &[], &test_dirs()).unwrap();
 
         assert!(
             !scoped.diff.trim().is_empty(),
@@ -2773,7 +3069,7 @@ mod tests {
         let dir = repo_with_working_tree_change();
         let scope = ReviewScope::Commit { rev: "HEAD".into() };
 
-        let scoped = git_diff(dir.path(), &scope, &[]).unwrap();
+        let scoped = git_diff(dir.path(), &scope, &[], &test_dirs()).unwrap();
 
         assert!(
             scoped.diff.contains("a.rs"),
@@ -3054,7 +3350,9 @@ mod tests {
         std::fs::write(root.join("different.rs"), "fn different() {}\n").unwrap();
         git(root, &["add", "mirror.rs", "different.rs"]);
 
-        let diff = git_diff(root, &ReviewScope::WorkingTree, &[]).unwrap().diff;
+        let diff = git_diff(root, &ReviewScope::WorkingTree, &[], &test_dirs())
+            .unwrap()
+            .diff;
         let plan = render_review_impact_plan(&diff);
         let evidence = plan
             .lines()
@@ -3088,6 +3386,9 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
+        // With one subscriber alive, `tracing` asks only the thread that reaches a call site
+        // first, and another test's thread, which has none, would switch it off for good.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _guard = tracing::subscriber::set_default(subscriber);
         let dir = repo_with_working_tree_change();
         let provider: SharedReviewProvider =

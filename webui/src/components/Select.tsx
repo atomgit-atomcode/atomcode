@@ -12,12 +12,15 @@ export function Select<T extends string>({
   onChange,
   class: className,
   disabled,
+  label,
 }: {
   value: T;
   options: SelectOption<T>[];
   onChange: (v: T) => void;
   class?: string;
   disabled?: boolean;
+  /** What is being chosen, for screen readers. */
+  label: string;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -36,11 +39,19 @@ export function Select<T extends string>({
   }, [open]);
 
   return (
-    <div ref={ref} class={'custom-select' + (className ? ' ' + className : '')}>
+    <div ref={ref} class={'custom-select' + (className ? ' ' + className : '')} onKeyDown={(e) => {
+      if (!open || e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      ref.current?.querySelector<HTMLButtonElement>('.custom-select-trigger')?.focus();
+    }}>
       <button
         type="button"
         class={'custom-select-trigger' + (open ? ' open' : '')}
         disabled={disabled}
+        aria-label={`${label}: ${selected && typeof selected.label === 'string' ? selected.label : value}`}
+        aria-expanded={open}
         onClick={() => !disabled && setOpen(!open)}
       >
         <span class="custom-select-value">{selected?.label ?? value}</span>
@@ -52,7 +63,9 @@ export function Select<T extends string>({
       {open && (
         <div class="custom-select-dropdown">
           {options.map((o) => (
-            <div
+            <button
+              type="button"
+              aria-pressed={o.value === value}
               key={o.value}
               class={'custom-select-option' + (o.value === value ? ' selected' : '')}
               onClick={() => {
@@ -67,7 +80,7 @@ export function Select<T extends string>({
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
               )}
-            </div>
+            </button>
           ))}
         </div>
       )}

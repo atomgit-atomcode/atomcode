@@ -126,6 +126,9 @@ impl LlmProvider for TimedProvider {
     fn context_window(&self) -> u32 {
         self.inner.context_window()
     }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.inner.default_max_output_tokens()
+    }
 
     fn compaction_window(&self) -> u32 {
         self.inner.compaction_window()
@@ -279,6 +282,10 @@ impl Tool for TimedTool {
 
     fn always_grant_scope(&self, args: &str) -> String {
         self.inner.always_grant_scope(args)
+    }
+
+    fn grant_identity(&self) -> String {
+        self.inner.grant_identity()
     }
 
     fn allow_all_group(&self, args: &str) -> Option<String> {

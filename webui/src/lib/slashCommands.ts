@@ -42,6 +42,7 @@ export interface SlashHandlers {
   openSessionSidebar(): void;
   reloadConfig(): void | Promise<void>;
   openSlashSkillsMenu(query?: string): void;
+  openPage?(page: 'skills' | 'mcp'): void;
   notice(text: string): void;
   submitPrompt?(text: string): void | Promise<void>;
   execServerCommand(command: string, arg: string): void | Promise<void>;
@@ -54,6 +55,8 @@ export interface SlashCommandDef {
   /** i18n key，用于菜单描述与 /help。 */
   descKey: string;
   argHint?: string;
+  /** Opens a page as soon as it is picked: there is nothing to add to it. */
+  page?: 'skills' | 'mcp';
   run(arg: string, h: SlashHandlers): void | Promise<void>;
 }
 
@@ -78,7 +81,8 @@ export const FRONTEND_COMMANDS: SlashCommandDef[] = [
   { name: 'fork', descKey: 'cmd.fork.desc', run: (a, h) => h.execServerCommand('fork', a) },
   { name: 'resume', descKey: 'cmd.resume.desc', run: (_a, h) => h.openSessionSidebar() },
   { name: 'reload', descKey: 'cmd.reload.desc', run: (_a, h) => h.reloadConfig() },
-  { name: 'skills', descKey: 'cmd.skills.desc', run: (a, h) => h.openSlashSkillsMenu(a) },
+  { name: 'skills', descKey: 'cmd.skills.desc', page: 'skills', run: (a, h) => (a || !h.openPage ? h.openSlashSkillsMenu(a) : h.openPage('skills')) },
+  { name: 'mcp', descKey: 'cmd.mcp.desc', page: 'mcp', run: (_a, h) => h.openPage?.('mcp') },
   { name: 'help', descKey: 'cmd.help.desc', run: (_a, h) => h.notice(buildHelpText(h.t)) },
   {
     name: 'review',
@@ -113,6 +117,10 @@ export const FRONTEND_COMMANDS: SlashCommandDef[] = [
   { name: 'cost', descKey: 'cmd.cost.desc', run: (a, h) => h.execServerCommand('cost', a) },
   { name: 'todo', descKey: 'cmd.todo.desc', run: (a, h) => h.execServerCommand('todo', a) },
 ];
+
+/** What a bare `/` offers, most used first, each with a title of its own
+ *  (`cmd.<name>.title`). The rest, and the skills, appear once something is typed. */
+export const COMMON_COMMANDS = ['review', 'compact', 'plan', 'build', 'goal', 'diff', 'undo', 'fork', 'context', 'memory', 'skills', 'mcp'];
 
 export function reviewPrompt(arg: string): string {
   const scope = arg.trim();
@@ -169,6 +177,9 @@ export interface SlashMenuItem {
   name: string;
   description: string;
   kind: 'command' | 'skill';
+  /** What a common command is called, next to its `/name`. */
+  title?: string;
+  page?: 'skills' | 'mcp';
   usage?: string;
   display_name?: string;
 }
@@ -195,9 +206,12 @@ export function buildSlashMenuItems(
     }
   }
   if (!skillsOnly) {
-    for (const command of commands) {
-      add({ name: command.name, description: t(command.descKey), kind: 'command' },
-        [command.name, ...(command.aliases ?? [])]);
+    const rank = (command: SlashCommandDef) => (COMMON_COMMANDS.indexOf(command.name) + 1) || COMMON_COMMANDS.length + 1;
+    for (const command of [...commands].sort((a, b) => rank(a) - rank(b))) {
+      const title = COMMON_COMMANDS.includes(command.name) ? t(`cmd.${command.name}.title`) : undefined;
+      if (!q && !title) continue;
+      add({ name: command.name, title, page: command.page, description: t(command.descKey), kind: 'command' },
+        [command.name, ...(title ? [title] : []), ...(command.aliases ?? [])]);
     }
   }
   if (!skillsOnly && plugins.length) {
@@ -206,6 +220,7 @@ export function buildSlashMenuItems(
       if (!reserved.has(plugin.name)) add({ ...plugin, kind: 'command' }, [plugin.name]);
     }
   }
+  if (!q && !skillsOnly) return nameMatches;
   for (const skill of [...skills].sort((a, b) => a.name.localeCompare(b.name))) {
     add({ name: skill.name, display_name: skill.display_name, description: skill.description ?? '', kind: 'skill' },
       [skill.name, ...(skill.display_name ? [skill.display_name] : [])]);

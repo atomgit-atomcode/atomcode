@@ -2,6 +2,7 @@
 //! facts; this map only routes live requests and never owns another agent.
 use super::*;
 use atomcode_capabilities::tools::request_user_input::PendingUserQuestion;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::message::Role;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -162,7 +163,6 @@ impl GoalQuestions {
                 id: *id,
                 kind: REQUEST_USER_INPUT_KIND.into(),
                 payload: Self::payload(q),
-                snapshot: None,
             })
             .collect()
     }
@@ -297,7 +297,7 @@ impl GoalQuestions {
             .enumerate()
             .map(|(index, answer)| {
                 let text = if answer.declined {
-                    "No answer (declined).".to_string()
+                    t(Msg::RunAnswerDeclined).into_owned()
                 } else {
                     let mut parts = answer.selected;
                     if let Some(text) = answer.text.filter(|text| !text.trim().is_empty()) {
@@ -822,7 +822,10 @@ mod pause_tests {
             match output.recv().await {
                 Some(CodingRuntimeEvent::GoalChanged(p)) if !p.active => {
                     paused = true;
-                    assert!(p.last_reason.unwrap_or_default().contains("待答问题"));
+                    assert!(p
+                        .last_reason
+                        .unwrap_or_default()
+                        .contains("/goal questions"));
                 }
                 Some(CodingRuntimeEvent::TurnFinished(_)) => break,
                 Some(_) => {}

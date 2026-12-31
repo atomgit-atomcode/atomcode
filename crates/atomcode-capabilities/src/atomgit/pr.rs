@@ -4,7 +4,8 @@
 
 use serde_json::json;
 
-use super::client::AtomgitClient;
+use super::client::{AtomgitClient, Listed};
+use super::comments::{CommentQuery, CommentWrite};
 use super::models::{Comment, CreatedComment, PullRequest};
 
 /// Optional filters for [`AtomgitClient::user_pulls`] (`GET /user/pulls`). Every
@@ -60,61 +61,56 @@ impl PrUpdate {
 
 impl AtomgitClient {
     /// `GET /user/pulls` — the authenticated user's pull requests across repos,
-    /// filtered by [`UserPullsQuery`]. `limit` is a client-side context-safety cap;
-    /// an explicit `per_page` raises it (a caller that asked the server for a page of
+    /// filtered by [`UserPullsQuery`]. Without an explicit `page` or `per_page`, as many
+    /// pages as `limit` takes; with one, that page alone. There, `limit` is a
+    /// client-side context-safety cap, and an explicit `per_page` raises it (a caller that asked the server for a page of
     /// N must not have it silently truncated below N), so the effective cap is
-    /// `max(limit, per_page)`.
+    /// `max(limit, per_page)`. A `page` alone is one of as many rows as `limit` shows: of
+    /// the server's own, longer ones the rest would be on no page at all.
     pub async fn user_pulls(
         &self,
         q: &UserPullsQuery,
         limit: usize,
-    ) -> Result<Vec<PullRequest>, String> {
-        let mut query: Vec<(&str, String)> = Vec::new();
-        for (k, v) in [
-            ("state", &q.state),
-            ("sort", &q.sort),
-            ("direction", &q.direction),
-            ("labels", &q.labels),
-            ("scope", &q.scope),
-            ("source_branch", &q.source_branch),
-            ("target_branch", &q.target_branch),
-            ("created_after", &q.created_after),
-            ("created_before", &q.created_before),
-            ("updated_after", &q.updated_after),
-            ("updated_before", &q.updated_before),
-        ] {
-            if let Some(val) = v {
-                query.push((k, val.clone()));
-            }
+    ) -> Result<Listed<PullRequest>, String> {
+        let mut query = super::given(&[
+            ("state", q.state.clone()),
+            ("sort", q.sort.clone()),
+            ("direction", q.direction.clone()),
+            ("labels", q.labels.clone()),
+            ("scope", q.scope.clone()),
+            ("source_branch", q.source_branch.clone()),
+            ("target_branch", q.target_branch.clone()),
+            ("created_after", q.created_after.clone()),
+            ("created_before", q.created_before.clone()),
+            ("updated_after", q.updated_after.clone()),
+            ("updated_before", q.updated_before.clone()),
+        ]);
+        if q.page.is_none() && q.per_page.is_none() {
+            return self.get_list("/user/pulls", &query, limit).await;
         }
-        if let Some(p) = q.per_page {
-            query.push(("per_page", p.to_string()));
-        }
+        let per_page = q.per_page.unwrap_or(limit.clamp(1, 100) as u32);
+        query.push(("per_page", per_page.to_string()));
         if let Some(p) = q.page {
             query.push(("page", p.to_string()));
         }
-        let mut prs: Vec<PullRequest> = self.get_json("/user/pulls", &query).await?;
+        let (mut rows, total) = self
+            .get_page::<Vec<PullRequest>>("/user/pulls", &query)
+            .await?;
         let cap = limit.max(q.per_page.map(|p| p as usize).unwrap_or(0));
-        prs.truncate(cap);
-        Ok(prs)
+        rows.truncate(cap);
+        Ok(Listed { rows, total })
     }
 
-    /// `GET /repos/{o}/{r}/pulls?state={state}` (state default "open" is the caller's).
+    /// `GET /repos/{o}/{r}/pulls` with the filters that are given a value.
     pub async fn pr_list(
         &self,
         owner: &str,
         repo: &str,
-        state: &str,
+        filters: &[(&str, Option<String>)],
         limit: usize,
-    ) -> Result<Vec<PullRequest>, String> {
-        let mut prs: Vec<PullRequest> = self
-            .get_json(
-                &format!("/repos/{owner}/{repo}/pulls"),
-                &[("state", state.to_string())],
-            )
-            .await?;
-        prs.truncate(limit);
-        Ok(prs)
+    ) -> Result<Listed<PullRequest>, String> {
+        let path = format!("/repos/{owner}/{repo}/pulls");
+        self.get_list(&path, &super::given(filters), limit).await
     }
 
     /// `GET /repos/{o}/{r}/pulls/{number}`.
@@ -207,11 +203,18 @@ impl AtomgitClient {
         number: u64,
         body: &str,
     ) -> Result<CreatedComment, String> {
-        self.post_json(
-            &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
-            &json!({ "body": body }),
-        )
-        .await
+        let comment = self
+            .write_comment(
+                &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
+                body,
+                CommentWrite::Create,
+            )
+            .await?;
+        Ok(CreatedComment {
+            id: comment.id,
+            html_url: comment.html_url,
+            id_known: comment.id_known,
+        })
     }
 
     /// `GET /repos/{o}/{r}/pulls/{number}/comments`.
@@ -221,9 +224,20 @@ impl AtomgitClient {
         repo: &str,
         number: u64,
     ) -> Result<Vec<Comment>, String> {
+        self.pr_comment_page(owner, repo, number, &CommentQuery::default())
+            .await
+    }
+
+    pub(crate) async fn pr_comment_page(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        query: &CommentQuery,
+    ) -> Result<Vec<Comment>, String> {
         self.get_json(
             &format!("/repos/{owner}/{repo}/pulls/{number}/comments"),
-            &[],
+            &query.params("direction")?,
         )
         .await
     }
@@ -236,9 +250,10 @@ impl AtomgitClient {
         comment_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        self.patch_json(
+        self.write_comment(
             &format!("/repos/{owner}/{repo}/pulls/comments/{comment_id}"),
-            &json!({ "body": body }),
+            body,
+            CommentWrite::Edit(comment_id),
         )
         .await
     }
@@ -250,6 +265,9 @@ impl AtomgitClient {
         repo: &str,
         comment_id: u64,
     ) -> Result<(), String> {
+        if comment_id == 0 {
+            return Err("comment_id must be positive".into());
+        }
         self.delete(&format!(
             "/repos/{owner}/{repo}/pulls/comments/{comment_id}"
         ))
@@ -265,9 +283,31 @@ impl AtomgitClient {
         parent_id: u64,
         body: &str,
     ) -> Result<Comment, String> {
-        self.post_json(
-            &format!("/repos/{owner}/{repo}/pulls/{number}/discussions/{parent_id}/comments"),
-            &json!({ "body": body }),
+        self.pr_discussion_reply(owner, repo, number, &parent_id.to_string(), body)
+            .await
+    }
+
+    /// The platform supplies an opaque discussion ID in the PR comments list.
+    pub(crate) async fn pr_discussion_reply(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        discussion_id: &str,
+        body: &str,
+    ) -> Result<Comment, String> {
+        if discussion_id.is_empty()
+            || discussion_id == "0"
+            || !discussion_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err("Invalid discussion_id. Use the discussion_id from comment_view.".into());
+        }
+        self.write_comment(
+            &format!("/repos/{owner}/{repo}/pulls/{number}/discussions/{discussion_id}/comments"),
+            body,
+            CommentWrite::Reply(discussion_id),
         )
         .await
     }
@@ -334,11 +374,47 @@ mod tests {
             .mount(&server)
             .await;
         let prs = client(&server)
-            .pr_list("o", "r", "closed", 1)
+            .pr_list("o", "r", &[("state", Some("closed".into()))], 1)
             .await
             .unwrap();
-        assert_eq!(prs.len(), 1);
-        assert_eq!(prs[0].number, 1);
+        assert_eq!(prs.rows.len(), 1);
+        assert_eq!(prs.rows[0].number, 1);
+    }
+
+    /// The platform's own page is 20 rows here, whatever `limit` said.
+    #[tokio::test]
+    async fn a_list_takes_as_many_pages_as_the_limit_asks_for() {
+        let server = MockServer::start().await;
+        for (page, first, rows) in [(1, 1, 100), (2, 101, 100), (3, 201, 7)] {
+            let rows: Vec<_> = (first..first + rows)
+                .map(|n| json!({"number": n, "state": "open"}))
+                .collect();
+            Mock::given(method("GET"))
+                .and(path("/api/v5/repos/o/r/pulls"))
+                .and(query_param("per_page", "100"))
+                .and(query_param("page", page.to_string()))
+                .and(query_param("search", "a b"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("total_count", "207")
+                        .set_body_json(rows),
+                )
+                .mount(&server)
+                .await;
+        }
+        let list = |limit| {
+            let client = client(&server);
+            async move {
+                let filters = [("search", Some("a b".into())), ("labels", None)];
+                client.pr_list("o", "r", &filters, limit).await.unwrap()
+            }
+        };
+        let some = list(150).await;
+        assert_eq!((some.rows.len(), some.total), (150, Some(207)));
+        assert_eq!(some.rows[149].number, 150);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        let all = list(400).await;
+        assert_eq!(all.rows.len(), 207);
     }
 
     #[tokio::test]
@@ -398,8 +474,8 @@ mod tests {
         };
         // No per_page → limit is the cap.
         let prs = client(&server).user_pulls(&q, 2).await.unwrap();
-        assert_eq!(prs.len(), 2);
-        assert_eq!(prs[0].number, 1);
+        assert_eq!(prs.rows.len(), 2);
+        assert_eq!(prs.rows[0].number, 1);
     }
 
     #[tokio::test]
@@ -421,7 +497,28 @@ mod tests {
         };
         // per_page=50 > limit=2 → the server page is kept, not truncated to 2.
         let prs = client(&server).user_pulls(&q, 2).await.unwrap();
-        assert_eq!(prs.len(), 3);
+        assert_eq!(prs.rows.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_page_of_user_pulls_has_as_many_rows_as_are_shown() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v5/user/pulls"))
+            .and(query_param("page", "2"))
+            .and(query_param("per_page", "30"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([{"number":31,"title":"a","state":"open"}])),
+            )
+            .mount(&server)
+            .await;
+        let q = UserPullsQuery {
+            page: Some(2),
+            ..Default::default()
+        };
+        let prs = client(&server).user_pulls(&q, 30).await.unwrap();
+        assert_eq!(prs.rows[0].number, 31);
     }
 
     #[tokio::test]

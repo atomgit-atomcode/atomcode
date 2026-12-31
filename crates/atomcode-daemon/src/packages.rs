@@ -25,6 +25,7 @@
 //! A package is uploaded/fetched as a `.tar.gz` whose root holds `package.json`.
 //! One file to fetch and one hash to verify beats a directory walk.
 
+use atomcode_config::i18n::{t, Msg};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -357,11 +358,7 @@ fn required_digest(req: &InstallRequest) -> Result<&str, String> {
         .as_deref()
         .map(str::trim)
         .filter(|digest| !digest.is_empty())
-        .ok_or_else(|| {
-            "a bundle needs its sha256: a package is dlopen'd into the host process, \
-             so an unverified bundle is unverified code"
-                .to_string()
-        })
+        .ok_or_else(|| t(Msg::WebBundleNeedsSha256PackageDlopenD).into_owned())
 }
 
 /// POST /packages/install
@@ -392,7 +389,10 @@ pub(crate) async fn install_package(
         Ok(Err(error)) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("install task failed: {error}"),
+            t(Msg::WebInstallTaskFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
         )
         .into_response(),
     }
@@ -478,12 +478,27 @@ fn write_data_dirs_registry(
 ) -> Result<(), String> {
     let path = registry_path();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            t(Msg::WebCannotCreate2 {
+                parent: &parent.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     }
-    let text = serde_json::to_string_pretty(registry)
-        .map_err(|error| format!("cannot encode data-dir registry: {error}"))?;
-    std::fs::write(&path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    let text = serde_json::to_string_pretty(registry).map_err(|error| {
+        t(Msg::WebCannotEncodeDataDirRegistry {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
+    std::fs::write(&path, text).map_err(|error| {
+        t(Msg::WebCannotWrite {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })
 }
 
 /// Remember which directories this package owns outside its own tree.
@@ -578,34 +593,44 @@ fn transcription_package_under(root: &std::path::Path) -> Option<String> {
 /// or does not.
 pub fn transcribe_audio(package: &str, wav: &std::path::Path) -> Result<String, String> {
     if !is_package_name(package) {
-        return Err(format!("invalid package name: {package:?}"));
+        return Err(t(Msg::WebInvalidPackageName {
+            package: &format!("{:?}", package),
+        })
+        .into_owned());
     }
     let command = bin_dir().join(package);
     if !command.exists() {
-        return Err(format!(
-            "`{package}` has no command in this build (is pluginhost installed?)"
-        ));
+        return Err(t(Msg::WebNoCommandBuildPluginhostInstalled {
+            package: &package.to_string(),
+        })
+        .into_owned());
     }
     // The package's own libraries may sit in a `.libs` directory the loader
     // path must carry (numpy's libopenblas); the child-process table is
     // applied at spawn, like every other spawner here.
     let mut run = std::process::Command::new(&command);
     atomcode_capabilities::process_env::apply_sync(&mut run);
-    let output = run
-        .arg(wav)
-        .output()
-        .map_err(|error| format!("cannot run `{package}`: {error}"))?;
+    let output = run.arg(wav).output().map_err(|error| {
+        t(Msg::WebCannotRun {
+            package: &package.to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if output.status.success() {
         return if text.is_empty() {
-            Err("it printed no transcript".to_string())
+            Err(t(Msg::WebPrintedNoTranscript).into_owned())
         } else {
             Ok(text)
         };
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(if stderr.is_empty() {
-        format!("it exited with {}", output.status)
+        t(Msg::WebExited {
+            status: &output.status.to_string(),
+        })
+        .into_owned()
     } else {
         stderr
     })
@@ -692,7 +717,11 @@ pub(crate) async fn clean_leftovers() -> impl IntoResponse {
         if let Err(error) = std::fs::remove_dir_all(&leftover.path) {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("cannot remove `{}`: {error}", leftover.name),
+                t(Msg::WebCannotRemove {
+                    name: &leftover.name.to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned(),
             )
             .into_response();
         }
@@ -724,7 +753,7 @@ pub(crate) async fn packages_health() -> impl IntoResponse {
             report.push(HealthEntry {
                 name: record.name,
                 ok: true,
-                detail: "data-only package".to_string(),
+                detail: t(Msg::WebDataPackage).into_owned(),
             });
             continue;
         }
@@ -739,8 +768,14 @@ pub(crate) async fn packages_health() -> impl IntoResponse {
         let (ok, detail) = match probed {
             Ok(Ok(Ok(detail))) => (true, detail),
             Ok(Ok(Err(detail))) => (false, detail),
-            Ok(Err(error)) => (false, format!("probe task failed: {error}")),
-            Err(_) => (false, "probe timed out".to_string()),
+            Ok(Err(error)) => (
+                false,
+                t(Msg::WebProbeTaskFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned(),
+            ),
+            Err(_) => (false, t(Msg::WebProbeTimedOut).into_owned()),
         };
         report.push(HealthEntry {
             name: record.name,
@@ -769,17 +804,18 @@ struct HealthEntry {
 fn probe_package(name: &str) -> Result<String, String> {
     let launcher = bin_dir().join("pluginhost");
     if !launcher.exists() {
-        return Err("pluginhost is not installed in this build".to_string());
+        return Err(t(Msg::WebPluginhostNotInstalledBuild).into_owned());
     }
     // Same loader-path table as a real run: the probe must measure what the
     // package will actually load.
     let mut probe = std::process::Command::new(&launcher);
     atomcode_capabilities::process_env::apply_sync(&mut probe);
-    let output = probe
-        .arg("--check")
-        .arg(name)
-        .output()
-        .map_err(|error| format!("cannot run pluginhost: {error}"))?;
+    let output = probe.arg("--check").arg(name).output().map_err(|error| {
+        t(Msg::WebCannotRunPluginhost {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.success() {
@@ -790,7 +826,10 @@ fn probe_package(name: &str) -> Result<String, String> {
             .map(str::to_string)
             .unwrap_or(stdout))
     } else if stderr.is_empty() {
-        Err(format!("pluginhost exited with {}", output.status))
+        Err(t(Msg::WebPluginhostExited {
+            status: &output.status.to_string(),
+        })
+        .into_owned())
     } else {
         Err(stderr)
     }
@@ -806,7 +845,10 @@ fn probe_package(name: &str) -> Result<String, String> {
 /// rollback is itself undoable by rolling back again.
 pub fn rollback(name: &str) -> Result<PackageRecord, String> {
     if !is_package_name(name) {
-        return Err(format!("invalid package name: {name:?}"));
+        return Err(t(Msg::WebInvalidPackageName2 {
+            name: &format!("{:?}", name),
+        })
+        .into_owned());
     }
     // Same lock as install and remove: a rollback moves `current` and `previous`
     // through a third name, which an install running at the same time would see
@@ -816,27 +858,44 @@ pub fn rollback(name: &str) -> Result<PackageRecord, String> {
     let current = root.join(name);
     let previous = root.join(format!(".previous-{name}"));
     if !current.is_dir() {
-        return Err(format!("`{name}` is not installed"));
+        return Err(t(Msg::WebNotInstalled {
+            name: &name.to_string(),
+        })
+        .into_owned());
     }
     if !previous.is_dir() {
-        return Err(format!("`{name}` has no previous version to roll back to"));
+        return Err(t(Msg::WebNoPreviousVersionRollBack {
+            name: &name.to_string(),
+        })
+        .into_owned());
     }
     let current_manifest = read_manifest(&current)?;
     let previous_manifest = read_manifest(&previous)?;
 
     // Swap through a third name so a failure at any step can be undone.
     let swap = root.join(format!(".swapping-{}", uuid::Uuid::new_v4()));
-    std::fs::rename(&current, &swap)
-        .map_err(|error| format!("cannot move {} aside: {error}", current.display()))?;
+    std::fs::rename(&current, &swap).map_err(|error| {
+        t(Msg::WebCannotMoveAside {
+            current: &current.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if let Err(error) = std::fs::rename(&previous, &current) {
         let _ = std::fs::rename(&swap, &current);
-        return Err(format!("cannot restore the previous version: {error}"));
+        return Err(t(Msg::WebCannotRestorePreviousVersion {
+            error: &error.to_string(),
+        })
+        .into_owned());
     }
     if let Err(error) = std::fs::rename(&swap, &previous) {
         // Undo the first half: nothing has moved as far as the caller can tell.
         let _ = std::fs::rename(&current, &previous);
         let _ = std::fs::rename(&swap, &current);
-        return Err(format!("cannot keep the current version: {error}"));
+        return Err(t(Msg::WebCannotKeepCurrentVersion {
+            error: &error.to_string(),
+        })
+        .into_owned());
     }
 
     // Versions may claim different command names, so drop the outgoing set
@@ -866,7 +925,10 @@ pub(crate) async fn rollback_package(UrlPath(name): UrlPath<String>) -> impl Int
         Ok(Err(error)) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("rollback task failed: {error}"),
+            t(Msg::WebRollbackTaskFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
         )
         .into_response(),
     }
@@ -885,7 +947,10 @@ pub(crate) async fn remove_package(UrlPath(name): UrlPath<String>) -> impl IntoR
         Ok(Err(error)) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("remove task failed: {error}"),
+            t(Msg::WebRemoveTaskFailed {
+                error: &error.to_string(),
+            })
+            .into_owned(),
         )
         .into_response(),
     }
@@ -913,16 +978,27 @@ fn read_bundle_file(path: &str) -> Result<Vec<u8>, String> {
     // The size check above is a point-in-time answer: the same inode can grow
     // before or during the read. Bound the read itself — the streaming local
     // path does exactly this — instead of trusting the check.
-    let mut file = std::fs::File::open(&target)
-        .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+    let mut file = std::fs::File::open(&target).map_err(|error| {
+        t(Msg::WebCannotReadBundle {
+            path: &path.to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(
         &mut std::io::Read::take(&mut file, MAX_BUNDLE_BYTES + 1),
         &mut bytes,
     )
-    .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+    .map_err(|error| {
+        t(Msg::WebCannotReadBundle {
+            path: &path.to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if bytes.len() as u64 > MAX_BUNDLE_BYTES {
-        return Err("bundle over the size limit".to_string());
+        return Err(t(Msg::WebBundleOverSizeLimit).into_owned());
     }
     Ok(bytes)
 }
@@ -931,22 +1007,31 @@ fn read_bundle_file(path: &str) -> Result<Vec<u8>, String> {
 /// not a link, and it fits the byte budget.
 fn checked_bundle_file(path: &str) -> Result<(std::path::PathBuf, u64), String> {
     let target = std::path::Path::new(path);
-    let metadata = std::fs::symlink_metadata(target)
-        .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+    let metadata = std::fs::symlink_metadata(target).map_err(|error| {
+        t(Msg::WebCannotReadBundle {
+            path: &path.to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if metadata.file_type().is_symlink() {
-        return Err(format!(
-            "bundle path {path} is a link: name the file it points at, so the digest and \
-             the installed bytes cannot be two different things"
-        ));
+        return Err(t(Msg::WebBundlePathLinkNameFilePoints {
+            path: &path.to_string(),
+        })
+        .into_owned());
     }
     if !metadata.is_file() {
-        return Err(format!("bundle path {path} is not a regular file"));
+        return Err(t(Msg::WebBundlePathNotRegularFile {
+            path: &path.to_string(),
+        })
+        .into_owned());
     }
     if metadata.len() > MAX_BUNDLE_BYTES {
-        return Err(format!(
-            "bundle is {} bytes, over the {MAX_BUNDLE_BYTES} byte limit",
-            metadata.len()
-        ));
+        return Err(t(Msg::WebBundleBytesOverByteLimit {
+            size: &metadata.len().to_string(),
+            max_bundle_bytes: &MAX_BUNDLE_BYTES.to_string(),
+        })
+        .into_owned());
     }
     Ok((target.to_path_buf(), metadata.len()))
 }
@@ -964,12 +1049,15 @@ fn checked_bundle_url(url: &str, allow_http: bool) -> Result<(), String> {
         if allow_http {
             return Ok(());
         }
-        return Err(format!(
-            "bundle URL must be https: {url} (its digest travels with it, so plaintext is only \
-             allowed by an operator decision: `[market] allow_http = true` in config.toml)"
-        ));
+        return Err(t(Msg::WebBundleUrlHttpsDigestTravelsPlaintext {
+            url: &url.to_string(),
+        })
+        .into_owned());
     }
-    Err(format!("bundle URL must be https: {url}"))
+    Err(t(Msg::WebBundleUrlHttps {
+        url: &url.to_string(),
+    })
+    .into_owned())
 }
 
 /// Whether this install may use a plaintext `http` transport.
@@ -988,7 +1076,7 @@ async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
         return read_bundle_file(path);
     }
     let Some(url) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
-        return Err("either `url` or `path` is required".to_string());
+        return Err(t(Msg::WebEitherUrlPathRequired).into_owned());
     };
     // Only the operator's decision counts: `[market] allow_http` in config.toml.
     let plaintext = plaintext_for_install(req, crate::market::plaintext_installs_allowed());
@@ -999,17 +1087,25 @@ async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
             "installing a bundle over plaintext http (operator enabled [market] allow_http)"
         );
     }
-    let response = reqwest::get(url)
-        .await
-        .map_err(|error| format!("download failed: {error}"))?;
+    let response = reqwest::get(url).await.map_err(|error| {
+        t(Msg::WebDownloadFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if !response.status().is_success() {
-        return Err(format!("download failed: HTTP {}", response.status()));
+        return Err(t(Msg::WebDownloadFailedHttp {
+            status: &response.status().to_string(),
+        })
+        .into_owned());
     }
     if let Some(length) = response.content_length() {
         if length > MAX_BUNDLE_BYTES {
-            return Err(format!(
-                "bundle is {length} bytes, over the {MAX_BUNDLE_BYTES} byte limit"
-            ));
+            return Err(t(Msg::WebBundleBytesOverByteLimit2 {
+                length: &length.to_string(),
+                max_bundle_bytes: &MAX_BUNDLE_BYTES.to_string(),
+            })
+            .into_owned());
         }
     }
     // Bounded while in flight, not only at the declared length: a chunked
@@ -1020,10 +1116,15 @@ async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
     let mut bytes: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("download failed: {error}"))?;
+        let chunk = chunk.map_err(|error| {
+            t(Msg::WebDownloadFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         bytes.extend_from_slice(&chunk);
         if bytes.len() as u64 > MAX_BUNDLE_BYTES {
-            return Err("bundle over the size limit".to_string());
+            return Err(t(Msg::WebBundleOverSizeLimit).into_owned());
         }
     }
     Ok(bytes)
@@ -1038,9 +1139,11 @@ fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
     if actual == expected {
         Ok(())
     } else {
-        Err(format!(
-            "sha256 mismatch: expected {expected}, got {actual}"
-        ))
+        Err(t(Msg::WebSha256MismatchExpectedGot {
+            expected: &expected.to_string(),
+            actual: &actual.to_string(),
+        })
+        .into_owned())
     }
 }
 
@@ -1086,14 +1189,23 @@ pub fn install_bytes_with(
     // blocking thread, so no lock is held across an await.
     let _serialized = install_guard();
     let root = packages_root();
-    std::fs::create_dir_all(&root)
-        .map_err(|error| format!("cannot create {}: {error}", root.display()))?;
+    std::fs::create_dir_all(&root).map_err(|error| {
+        t(Msg::WebCannotCreate3 {
+            root: &root.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
 
     // Unpack into a staging directory first: a bundle that fails validation
     // must leave no half-installed package behind.
     let staging = root.join(format!(".staging-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&staging)
-        .map_err(|error| format!("cannot create staging dir: {error}"))?;
+    std::fs::create_dir_all(&staging).map_err(|error| {
+        t(Msg::WebCannotCreateStagingDir {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
 
     let unpacked = unpack_tar_gz(bundle, &staging, on_stage).and_then(|()| {
         let mut manifest = read_manifest(&staging)?;
@@ -1116,12 +1228,12 @@ pub fn install_bytes_with(
         // lookup. Refusing here names what to install first.
         let missing = missing_requirements(&manifest);
         if !missing.is_empty() {
-            return Err(format!(
-                "{} requires {} — install {} before this package",
-                manifest.name,
-                missing.join(", "),
-                if missing.len() == 1 { "it" } else { "them" }
-            ));
+            return Err(t(Msg::WebRequiresInstallBeforePackage {
+                name: &manifest.name.to_string(),
+                missing: &missing.join(", ").to_string(),
+                which: &(if missing.len() == 1 { "it" } else { "them" }).to_string(),
+            })
+            .into_owned());
         }
         Ok(manifest)
     });
@@ -1158,7 +1270,11 @@ pub fn install_bytes_with(
         let _ = std::fs::remove_dir_all(&previous);
         if let Err(error) = std::fs::rename(&destination, &previous) {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(format!("cannot replace {}: {error}", destination.display()));
+            return Err(t(Msg::WebCannotReplace {
+                destination: &destination.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned());
         }
     }
     if let Err(error) = std::fs::rename(&staging, &destination) {
@@ -1167,10 +1283,11 @@ pub fn install_bytes_with(
             let _ = std::fs::rename(&previous, &destination);
         }
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!(
-            "cannot install into {}: {error}",
-            destination.display()
-        ));
+        return Err(t(Msg::WebCannotInstall {
+            destination: &destination.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned());
     }
 
     // Now make it callable. If the links cannot be written the package is
@@ -1292,12 +1409,27 @@ fn read_python_links() -> std::collections::BTreeMap<String, String> {
 fn write_python_links(registry: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
     let path = python_links_path();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            t(Msg::WebCannotCreate2 {
+                parent: &parent.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     }
-    let text = serde_json::to_string_pretty(registry)
-        .map_err(|error| format!("cannot encode python link registry: {error}"))?;
-    std::fs::write(&path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    let text = serde_json::to_string_pretty(registry).map_err(|error| {
+        t(Msg::WebCannotEncodePythonLinkRegistry {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
+    std::fs::write(&path, text).map_err(|error| {
+        t(Msg::WebCannotWrite {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })
 }
 
 /// Expose a wheel payload to Python without duplicating it.
@@ -1312,14 +1444,19 @@ fn install_python_links(manifest: &Manifest, package_dir: &Path) -> Result<(), S
     }
     let source = package_dir.join(&manifest.python_packages);
     if !source.is_dir() {
-        return Err(format!(
-            "python_packages directory is missing in the bundle: {}",
-            manifest.python_packages
-        ));
+        return Err(t(Msg::WebPythonPackagesDirectoryMissingBundle {
+            python_packages: &manifest.python_packages.to_string(),
+        })
+        .into_owned());
     }
     let target_root = python_packages_dir();
-    std::fs::create_dir_all(&target_root)
-        .map_err(|error| format!("cannot create {}: {error}", target_root.display()))?;
+    std::fs::create_dir_all(&target_root).map_err(|error| {
+        t(Msg::WebCannotCreate4 {
+            target_root: &target_root.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let mut registry = read_python_links();
     let mut created: Vec<String> = Vec::new();
 
@@ -1329,8 +1466,13 @@ fn install_python_links(manifest: &Manifest, package_dir: &Path) -> Result<(), S
         }
     };
 
-    let entries = std::fs::read_dir(&source)
-        .map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+    let entries = std::fs::read_dir(&source).map_err(|error| {
+        t(Msg::WebCannotRead4 {
+            source: &source.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.is_empty() {
@@ -1339,7 +1481,11 @@ fn install_python_links(manifest: &Manifest, package_dir: &Path) -> Result<(), S
         if let Some(owner) = registry.get(&name) {
             if owner != &manifest.name {
                 drop_created(&created, &target_root);
-                return Err(format!("`{name}` is already provided by package `{owner}`"));
+                return Err(t(Msg::WebAlreadyProvidedPackage {
+                    name: &name.to_string(),
+                    owner: &owner.to_string(),
+                })
+                .into_owned());
             }
         }
         let link = target_root.join(&name);
@@ -1347,12 +1493,19 @@ fn install_python_links(manifest: &Manifest, package_dir: &Path) -> Result<(), S
         // overwrite something the person put there.
         if registry.get(&name).is_none() && link.symlink_metadata().is_ok() {
             drop_created(&created, &target_root);
-            return Err(format!("`{name}` already exists in python-packages"));
+            return Err(t(Msg::WebAlreadyExistsPythonPackages {
+                name: &name.to_string(),
+            })
+            .into_owned());
         }
         let _ = std::fs::remove_file(&link);
         if let Err(error) = write_symlink(&entry.path(), &link) {
             drop_created(&created, &target_root);
-            return Err(format!("cannot link `{name}`: {error}"));
+            return Err(t(Msg::WebCannotLink {
+                name: &name.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned());
         }
         registry.insert(name.clone(), manifest.name.clone());
         created.push(name);
@@ -1480,12 +1633,27 @@ fn read_data_links() -> std::collections::BTreeMap<String, String> {
 fn write_data_links(registry: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
     let path = data_links_path();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            t(Msg::WebCannotCreate2 {
+                parent: &parent.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     }
-    let text = serde_json::to_string_pretty(registry)
-        .map_err(|error| format!("cannot encode data link registry: {error}"))?;
-    std::fs::write(&path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    let text = serde_json::to_string_pretty(registry).map_err(|error| {
+        t(Msg::WebCannotEncodeDataLinkRegistry {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
+    std::fs::write(&path, text).map_err(|error| {
+        t(Msg::WebCannotWrite {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })
 }
 
 /// 建立清单里声明的那几条产品目录链接（`{"zig": "lib"}` → `<product>/zig`）。
@@ -1499,32 +1667,50 @@ fn install_data_links(manifest: &Manifest, package_dir: &Path) -> Result<(), Str
     let product = packages_root()
         .parent()
         .map(Path::to_path_buf)
-        .ok_or_else(|| "packages root has no parent".to_string())?;
+        .ok_or_else(|| t(Msg::WebPackagesRootNoParent).into_owned())?;
     let mut registry = read_data_links();
     let mut created: Vec<String> = Vec::new();
 
     for (name, relative) in &manifest.links {
         if name.is_empty() || name.contains('/') || name.contains('\\') || name == ".." {
-            return Err(format!("invalid link name: {name:?}"));
+            return Err(t(Msg::WebInvalidLinkName {
+                name: &format!("{:?}", name),
+            })
+            .into_owned());
         }
         let source = package_dir.join(relative);
         if !source.is_dir() {
-            return Err(format!(
-                "link target is missing in the bundle: {relative} (for `{name}`)"
-            ));
+            return Err(t(Msg::WebLinkTargetMissingBundle {
+                relative: &relative.to_string(),
+                name: &name.to_string(),
+            })
+            .into_owned());
         }
         if let Some(owner) = registry.get(name) {
             if owner != &manifest.name {
-                return Err(format!("`{name}` is already linked by package `{owner}`"));
+                return Err(t(Msg::WebAlreadyLinkedPackage {
+                    name: &name.to_string(),
+                    owner: &owner.to_string(),
+                })
+                .into_owned());
             }
         }
         let link = product.join(name);
         // 真实文件/目录（不是链接）说明有人真放了东西在那儿：拒绝，别覆盖。
         if registry.get(name).is_none() && link.symlink_metadata().is_ok() {
-            return Err(format!("`{name}` already exists in the product directory"));
+            return Err(t(Msg::WebAlreadyExistsProductDirectory {
+                name: &name.to_string(),
+            })
+            .into_owned());
         }
         let _ = std::fs::remove_file(&link);
-        write_symlink(&source, &link).map_err(|error| format!("cannot link `{name}`: {error}"))?;
+        write_symlink(&source, &link).map_err(|error| {
+            t(Msg::WebCannotLink {
+                name: &name.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         registry.insert(name.clone(), manifest.name.clone());
         created.push(name.clone());
     }
@@ -1563,7 +1749,7 @@ fn remove_data_links(manifest: &Manifest) {
     let Ok(product) = packages_root()
         .parent()
         .map(Path::to_path_buf)
-        .ok_or_else(|| "packages root has no parent".to_string())
+        .ok_or_else(|| t(Msg::WebPackagesRootNoParent).into_owned())
     else {
         return;
     };
@@ -1597,8 +1783,13 @@ pub fn read_path_streaming(
     // Same admission as the one-shot reader: this streams a file the *request*
     // named, so it must not follow a link or read a device.
     let (target, declared) = checked_bundle_file(path)?;
-    let mut file = std::fs::File::open(&target)
-        .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+    let mut file = std::fs::File::open(&target).map_err(|error| {
+        t(Msg::WebCannotReadBundle {
+            path: &path.to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let total = file
         .metadata()
         .ok()
@@ -1606,18 +1797,24 @@ pub fn read_path_streaming(
         .or(Some(declared));
     if let Some(total) = total {
         if total > MAX_BUNDLE_BYTES {
-            return Err(format!(
-                "bundle is {total} bytes, over the {MAX_BUNDLE_BYTES} byte limit"
-            ));
+            return Err(t(Msg::WebBundleBytesOverByteLimit3 {
+                total: &total.to_string(),
+                max_bundle_bytes: &MAX_BUNDLE_BYTES.to_string(),
+            })
+            .into_owned());
         }
     }
     let mut out = Vec::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut next_report = PROGRESS_STEP;
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+        let read = file.read(&mut buffer).map_err(|error| {
+            t(Msg::WebCannotReadBundle {
+                path: &path.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         if read == 0 {
             break;
         }
@@ -1629,12 +1826,12 @@ pub fn read_path_streaming(
                 .send(WireProgress::transfer("download", out.len() as u64, total))
                 .is_err()
             {
-                return Err(CANCELLED.to_string());
+                return Err(cancelled());
             }
             next_report = out.len() as u64 + PROGRESS_STEP;
         }
         if out.len() as u64 > MAX_BUNDLE_BYTES {
-            return Err("bundle over the size limit".to_string());
+            return Err(t(Msg::WebBundleOverSizeLimit).into_owned());
         }
     }
     let _ = tx.send(WireProgress::transfer("download", out.len() as u64, total));
@@ -1649,25 +1846,38 @@ pub async fn download_streaming(
 ) -> Result<Vec<u8>, String> {
     use futures::StreamExt;
     checked_bundle_url(url, allow_http)?;
-    let response = reqwest::get(url)
-        .await
-        .map_err(|error| format!("download failed: {error}"))?;
+    let response = reqwest::get(url).await.map_err(|error| {
+        t(Msg::WebDownloadFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     if !response.status().is_success() {
-        return Err(format!("download failed: HTTP {}", response.status()));
+        return Err(t(Msg::WebDownloadFailedHttp {
+            status: &response.status().to_string(),
+        })
+        .into_owned());
     }
     let total = response.content_length();
     if let Some(total) = total {
         if total > MAX_BUNDLE_BYTES {
-            return Err(format!(
-                "bundle is {total} bytes, over the {MAX_BUNDLE_BYTES} byte limit"
-            ));
+            return Err(t(Msg::WebBundleBytesOverByteLimit3 {
+                total: &total.to_string(),
+                max_bundle_bytes: &MAX_BUNDLE_BYTES.to_string(),
+            })
+            .into_owned());
         }
     }
     let mut out = Vec::new();
     let mut stream = response.bytes_stream();
     let mut next_report = PROGRESS_STEP;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("download failed: {error}"))?;
+        let chunk = chunk.map_err(|error| {
+            t(Msg::WebDownloadFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         out.extend_from_slice(&chunk);
         if out.len() as u64 >= next_report {
             // Same as the local read: a failed send is the client leaving.
@@ -1675,12 +1885,12 @@ pub async fn download_streaming(
                 .send(WireProgress::transfer("download", out.len() as u64, total))
                 .is_err()
             {
-                return Err(CANCELLED.to_string());
+                return Err(cancelled());
             }
             next_report = out.len() as u64 + PROGRESS_STEP;
         }
         if out.len() as u64 > MAX_BUNDLE_BYTES {
-            return Err("bundle over the size limit".to_string());
+            return Err(t(Msg::WebBundleOverSizeLimit).into_owned());
         }
     }
     let _ = tx.send(WireProgress::transfer("download", out.len() as u64, total));
@@ -1708,10 +1918,15 @@ async fn run_streaming(
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || read_path_streaming(&path, &tx))
             .await
-            .map_err(|error| format!("read task failed: {error}"))??
+            .map_err(|error| {
+                t(Msg::WebReadTaskFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })??
     } else {
         let Some(url) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
-            return Err("either `url` or `path` is required".to_string());
+            return Err(t(Msg::WebEitherUrlPathRequired).into_owned());
         };
         download_streaming(
             url,
@@ -1741,7 +1956,12 @@ async fn run_streaming(
         })
     })
     .await
-    .map_err(|error| format!("install task failed: {error}"))?
+    .map_err(|error| {
+        t(Msg::WebInstallTaskFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?
 }
 
 fn unpack_tar_gz(
@@ -1761,27 +1981,41 @@ fn unpack_tar_gz(
     let total = bundle.len() as u64;
     let decoder = flate2::read::GzDecoder::new(reader);
     let mut archive = tar::Archive::new(decoder);
-    let entries = archive
-        .entries()
-        .map_err(|error| format!("bundle is not a valid .tar.gz: {error}"))?;
+    let entries = archive.entries().map_err(|error| {
+        t(Msg::WebBundleNotValidTarGz {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let mut files = 0u64;
     let mut unpacked = 0u64;
     let mut entries_seen = 0u64;
     let mut deferred_links: Vec<DeferredLink> = Vec::new();
     let mut next_report = UNPACK_STEP;
     for entry in entries {
-        let mut entry = entry.map_err(|error| format!("corrupt bundle entry: {error}"))?;
+        let mut entry = entry.map_err(|error| {
+            t(Msg::WebCorruptBundleEntry {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         // Every entry is one inode on disk, whatever its size, so the count is
         // capped independently of the byte budget above.
         entries_seen += 1;
         if entries_seen > MAX_ENTRIES {
-            return Err(format!(
-                "bundle has more than {MAX_ENTRIES} entries, over the limit"
-            ));
+            return Err(t(Msg::WebBundleMoreEntriesOverLimit {
+                max_entries: &MAX_ENTRIES.to_string(),
+            })
+            .into_owned());
         }
         let path = entry
             .path()
-            .map_err(|error| format!("corrupt bundle path: {error}"))?
+            .map_err(|error| {
+                t(Msg::WebCorruptBundlePath {
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })?
             .into_owned();
         // Refuse anything that could escape the package directory. tar itself
         // warns about `..`, but a crafted bundle can still try. An entry for the
@@ -1791,22 +2025,32 @@ fn unpack_tar_gz(
             Relative::Inside(relative) => relative,
             Relative::RootDir => continue,
             Relative::Escape => {
-                return Err(format!(
-                    "bundle entry escapes the package root: {}",
-                    path.display()
-                ))
+                return Err(t(Msg::WebBundleEntryEscapesPackageRoot {
+                    path: &path.display().to_string(),
+                })
+                .into_owned())
             }
         };
         let target = destination.join(&relative);
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
-            std::fs::create_dir_all(&target)
-                .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+            std::fs::create_dir_all(&target).map_err(|error| {
+                t(Msg::WebCannotCreate5 {
+                    target: &target.display().to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })?;
             continue;
         }
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            std::fs::create_dir_all(parent).map_err(|error| {
+                t(Msg::WebCannotCreate2 {
+                    parent: &parent.display().to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })?;
         }
         // Links are **deferred** until every regular file is on disk: a link
         // entry may come before its target (tar does not require the target to
@@ -1816,8 +2060,18 @@ fn unpack_tar_gz(
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             let link = entry
                 .link_name()
-                .map_err(|error| format!("corrupt bundle link: {error}"))?
-                .ok_or_else(|| format!("bundle link {} has no target", path.display()))?
+                .map_err(|error| {
+                    t(Msg::WebCorruptBundleLink {
+                        error: &error.to_string(),
+                    })
+                    .into_owned()
+                })?
+                .ok_or_else(|| {
+                    t(Msg::WebBundleLinkNoTarget {
+                        path: &path.display().to_string(),
+                    })
+                    .into_owned()
+                })?
                 .into_owned();
             deferred_links.push(DeferredLink {
                 relative: relative.clone(),
@@ -1828,10 +2082,10 @@ fn unpack_tar_gz(
             continue;
         }
         if !entry_type.is_file() {
-            return Err(format!(
-                "bundle entry {} is not a regular file, directory, symlink or hard link",
-                path.display()
-            ));
+            return Err(t(Msg::WebBundleEntryRegularFileDirectorySymlink {
+                path: &path.display().to_string(),
+            })
+            .into_owned());
         }
         // Bound the single entry and the running total: the compressed bundle is
         // capped, but gzip expands, so that cap alone does not bound the disk.
@@ -1839,16 +2093,19 @@ fn unpack_tar_gz(
         // `take` below, which holds even when the header understates it.
         let declared = entry.size();
         if declared > MAX_ENTRY_BYTES {
-            return Err(format!(
-                "bundle entry {} is {declared} bytes, over the {MAX_ENTRY_BYTES} byte limit",
-                path.display()
-            ));
+            return Err(t(Msg::WebBundleEntryBytesOverByteLimit {
+                path: &path.display().to_string(),
+                declared: &declared.to_string(),
+                max_entry_bytes: &MAX_ENTRY_BYTES.to_string(),
+            })
+            .into_owned());
         }
         let remaining = MAX_UNPACKED_BYTES.saturating_sub(unpacked);
         if declared > remaining {
-            return Err(format!(
-                "bundle unpacks to more than {MAX_UNPACKED_BYTES} bytes"
-            ));
+            return Err(t(Msg::WebBundleUnpacksMoreBytes {
+                max_unpacked_bytes: &MAX_UNPACKED_BYTES.to_string(),
+            })
+            .into_owned());
         }
         let cap = MAX_ENTRY_BYTES.min(remaining);
         // Keep the executable bit: a bundle's scripts lose `+x` otherwise.
@@ -1859,16 +2116,27 @@ fn unpack_tar_gz(
             .by_ref()
             .take(cap + 1)
             .read_to_end(&mut body)
-            .map_err(|error| format!("cannot read bundle entry: {error}"))?;
+            .map_err(|error| {
+                t(Msg::WebCannotReadBundleEntry {
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })?;
         if body.len() as u64 > cap {
-            return Err(format!(
-                "bundle entry {} unpacks past the {cap} byte limit",
-                path.display()
-            ));
+            return Err(t(Msg::WebBundleEntryUnpacksPastByteLimit {
+                path: &path.display().to_string(),
+                cap: &cap.to_string(),
+            })
+            .into_owned());
         }
         unpacked += body.len() as u64;
-        std::fs::write(&target, &body)
-            .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+        std::fs::write(&target, &body).map_err(|error| {
+            t(Msg::WebCannotWrite2 {
+                target: &target.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1891,7 +2159,7 @@ fn unpack_tar_gz(
                 total,
             };
             if !on_stage(stage) {
-                return Err(CANCELLED.to_string());
+                return Err(cancelled());
             }
         }
     }
@@ -1923,11 +2191,11 @@ fn unpack_tar_gz(
             // that will never arrive — a link pointing at another link that
             // does not exist.
             let waiting = pending[0];
-            return Err(format!(
-                "bundle link {} -> {} has no target to copy",
-                waiting.relative.display(),
-                waiting.link.display()
-            ));
+            return Err(t(Msg::WebBundleLinkNoTargetCopy {
+                relative: &waiting.relative.display().to_string(),
+                link: &waiting.link.display().to_string(),
+            })
+            .into_owned());
         }
     }
     let stage = InstallStage::Unpacking {
@@ -1936,7 +2204,7 @@ fn unpack_tar_gz(
         total,
     };
     if !on_stage(stage) {
-        return Err(CANCELLED.to_string());
+        return Err(cancelled());
     }
     Ok(())
 }
@@ -1961,26 +2229,32 @@ fn write_deferred_link(
 ) -> Result<DeferredOutcome, String> {
     let target = destination.join(&deferred.relative);
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            t(Msg::WebCannotCreate2 {
+                parent: &parent.display().to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     }
     if deferred.symlink {
         // A symlink's target is relative to the link's own directory and may
         // not leave the package; an absolute target is refused.
         let Some(resolved) = resolve_link_target(&deferred.relative, &deferred.link) else {
-            return Err(format!(
-                "bundle symlink escapes the package root: {} -> {}",
-                deferred.relative.display(),
-                deferred.link.display()
-            ));
+            return Err(t(Msg::WebBundleSymlinkEscapesPackageRoot {
+                relative: &deferred.relative.display().to_string(),
+                link: &deferred.link.display().to_string(),
+            })
+            .into_owned());
         };
         match write_symlink(&deferred.link, &target) {
             Ok(()) => return Ok(DeferredOutcome::Written),
             Err(error) if error.kind() != std::io::ErrorKind::Unsupported => {
-                return Err(format!(
-                    "cannot create symlink {}: {error}",
-                    target.display()
-                ))
+                return Err(t(Msg::WebCannotCreateSymlink {
+                    target: &target.display().to_string(),
+                    error: &error.to_string(),
+                })
+                .into_owned())
             }
             Err(_) => {}
         }
@@ -1996,27 +2270,29 @@ fn write_deferred_link(
             // The source is not there yet. It may be another link that has not
             // been written — the caller retries once it is.
             if source.exists() {
-                return Err(format!(
-                    "cannot resolve symlink {} -> {} without symlink support",
-                    deferred.relative.display(),
-                    deferred.link.display()
-                ));
+                return Err(t(Msg::WebCannotResolveSymlinkWithoutSymlinkSupport {
+                    relative: &deferred.relative.display().to_string(),
+                    link: &deferred.link.display().to_string(),
+                })
+                .into_owned());
             }
             return Ok(DeferredOutcome::SourceMissing);
         };
         let copied = metadata.len();
         let remaining = MAX_UNPACKED_BYTES.saturating_sub(*unpacked);
         if copied > remaining {
-            return Err(format!(
-                "bundle unpacks to more than {MAX_UNPACKED_BYTES} bytes"
-            ));
+            return Err(t(Msg::WebBundleUnpacksMoreBytes {
+                max_unpacked_bytes: &MAX_UNPACKED_BYTES.to_string(),
+            })
+            .into_owned());
         }
         std::fs::copy(&source, &target).map_err(|copy_error| {
-            format!(
-                "cannot resolve symlink {} -> {} without symlink support: {copy_error}",
-                deferred.relative.display(),
-                deferred.link.display()
-            )
+            t(Msg::WebCannotResolveSymlinkWithoutSymlinkSupport2 {
+                relative: &deferred.relative.display().to_string(),
+                link: &deferred.link.display().to_string(),
+                copy_error: &copy_error.to_string(),
+            })
+            .into_owned()
         })?;
         *unpacked += copied;
         return Ok(DeferredOutcome::Written);
@@ -2028,17 +2304,17 @@ fn write_deferred_link(
     let source = match classify(&deferred.link) {
         Relative::Inside(inside) => destination.join(inside),
         Relative::RootDir => {
-            return Err(format!(
-                "bundle hard link {} has no source path",
-                deferred.relative.display()
-            ))
+            return Err(t(Msg::WebBundleHardLinkNoSourcePath {
+                relative: &deferred.relative.display().to_string(),
+            })
+            .into_owned())
         }
         Relative::Escape => {
-            return Err(format!(
-                "bundle hard link escapes the package root: {} -> {}",
-                deferred.relative.display(),
-                deferred.link.display()
-            ))
+            return Err(t(Msg::WebBundleHardLinkEscapesPackageRoot {
+                relative: &deferred.relative.display().to_string(),
+                link: &deferred.link.display().to_string(),
+            })
+            .into_owned())
         }
     };
     if !source.exists() {
@@ -2054,33 +2330,37 @@ fn write_deferred_link(
             let copied = std::fs::metadata(&source)
                 .map(|metadata| metadata.len())
                 .map_err(|_metadata_error| {
-                    format!(
-                        "cannot link {} to {}: {error}",
-                        target.display(),
-                        source.display()
-                    )
+                    t(Msg::WebCannotLink2 {
+                        target: &target.display().to_string(),
+                        source: &source.display().to_string(),
+                        error: &error.to_string(),
+                    })
+                    .into_owned()
                 })?;
             let remaining = MAX_UNPACKED_BYTES.saturating_sub(*unpacked);
             if copied > remaining {
-                return Err(format!(
-                    "bundle unpacks to more than {MAX_UNPACKED_BYTES} bytes"
-                ));
+                return Err(t(Msg::WebBundleUnpacksMoreBytes {
+                    max_unpacked_bytes: &MAX_UNPACKED_BYTES.to_string(),
+                })
+                .into_owned());
             }
             std::fs::copy(&source, &target).map_err(|copy_error| {
-                format!(
-                    "cannot link {} to {}: {copy_error}",
-                    target.display(),
-                    source.display()
-                )
+                t(Msg::WebCannotLink3 {
+                    target: &target.display().to_string(),
+                    source: &source.display().to_string(),
+                    copy_error: &copy_error.to_string(),
+                })
+                .into_owned()
             })?;
             *unpacked += copied;
             Ok(DeferredOutcome::Written)
         }
-        Err(error) => Err(format!(
-            "cannot link {} to {}: {error}",
-            target.display(),
-            source.display()
-        )),
+        Err(error) => Err(t(Msg::WebCannotLink2 {
+            target: &target.display().to_string(),
+            source: &source.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()),
     }
 }
 
@@ -2113,7 +2393,9 @@ impl std::io::Read for CountingReader<'_> {
 /// The error text a cancelled install produces. Callers report it as a normal
 /// failure; the streaming endpoint turns it into an `error` event, which is
 /// what a client that cancelled will simply never read.
-const CANCELLED: &str = "install cancelled";
+fn cancelled() -> String {
+    t(Msg::WebInstallCancelled).into_owned()
+}
 
 /// How an archive path classifies when it is rooted inside the package dir.
 enum Relative {
@@ -2177,9 +2459,18 @@ fn resolve_link_target(relative: &Path, link: &Path) -> Option<PathBuf> {
 
 fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     let path = dir.join("package.json");
-    let body = std::fs::read_to_string(&path)
-        .map_err(|error| format!("bundle has no readable package.json: {error}"))?;
-    serde_json::from_str(&body).map_err(|error| format!("package.json is invalid: {error}"))
+    let body = std::fs::read_to_string(&path).map_err(|error| {
+        t(Msg::WebBundleNoReadablePackageJson {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
+    serde_json::from_str(&body).map_err(|error| {
+        t(Msg::WebPackageJsonInvalid {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })
 }
 
 /// Write the manifest back into an installed package.
@@ -2189,33 +2480,43 @@ fn read_manifest(dir: &Path) -> Result<Manifest, String> {
 /// about to load against the tree they were verified in.
 fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<(), String> {
     let path = dir.join("package.json");
-    let body = serde_json::to_string_pretty(manifest)
-        .map_err(|error| format!("cannot serialize package.json: {error}"))?;
-    std::fs::write(&path, body).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    let body = serde_json::to_string_pretty(manifest).map_err(|error| {
+        t(Msg::WebCannotSerializePackageJson {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
+    std::fs::write(&path, body).map_err(|error| {
+        t(Msg::WebCannotWrite {
+            path: &path.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })
 }
 
 pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if !is_package_name(&manifest.name) {
-        return Err(format!(
-            "package name must be [A-Za-z0-9][A-Za-z0-9._-]*, not end with a dot, \
-             and not be a reserved Windows name (CON, PRN, AUX, NUL, COM1-9, LPT1-9), \
-             got {:?}",
-            manifest.name
-        ));
+        return Err(t(Msg::WebPackageNameZaZ0ZaZ0 {
+            name: &format!("{:?}", manifest.name),
+        })
+        .into_owned());
     }
     if manifest.version.trim().is_empty() {
-        return Err("package version is empty".to_string());
+        return Err(t(Msg::WebPackageVersionEmpty).into_owned());
     }
     if !is_symbol(&manifest.symbol) {
-        return Err(format!("invalid symbol name: {:?}", manifest.symbol));
+        return Err(t(Msg::WebInvalidSymbolName {
+            symbol: &format!("{:?}", manifest.symbol),
+        })
+        .into_owned());
     }
     for alias in command_names(manifest) {
         if !is_package_name(&alias) {
-            return Err(format!(
-                "alias must be [A-Za-z0-9][A-Za-z0-9._-]*, not end with a dot, \
-                 and not be a reserved Windows name (CON, PRN, AUX, NUL, COM1-9, LPT1-9), \
-                 got {alias:?}"
-            ));
+            return Err(t(Msg::WebAliasZaZ0ZaZ0End {
+                alias: &format!("{:?}", alias),
+            })
+            .into_owned());
         }
     }
     // A data dir is joined onto the product directory, so it must stay a single
@@ -2227,19 +2528,20 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
             && !directory.contains('/')
             && !directory.contains('\\');
         if !safe {
-            return Err(format!(
-                "data dir must be a single directory name, got {directory:?}"
-            ));
+            return Err(t(Msg::WebDataDirSingleDirectoryNameGot {
+                directory: &format!("{:?}", directory),
+            })
+            .into_owned());
         }
     }
     if !manifest.python_packages.is_empty() {
         match classify(Path::new(&manifest.python_packages)) {
             Relative::Inside(_) => {}
             Relative::RootDir | Relative::Escape => {
-                return Err(format!(
-                    "python_packages must be a relative path inside the package: {:?}",
-                    manifest.python_packages
-                ))
+                return Err(t(Msg::WebPythonPackagesRelativePathInsidePackage {
+                    python_packages: &format!("{:?}", manifest.python_packages),
+                })
+                .into_owned())
             }
         }
     }
@@ -2262,9 +2564,11 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         match classify(Path::new(relative)) {
             Relative::Inside(_) => {}
             Relative::RootDir | Relative::Escape => {
-                return Err(format!(
-                    "link target must be a relative path inside the package: {relative:?} (for `{name}`)"
-                ))
+                return Err(t(Msg::WebLinkTargetRelativePathInsidePackage {
+                    relative: &format!("{:?}", relative),
+                    name: &name.to_string(),
+                })
+                .into_owned())
             }
         }
     }
@@ -2272,16 +2576,25 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     // one — and a package that requires itself can never be installed.
     for required in &manifest.requires {
         if !is_package_name(required) {
-            return Err(format!("requires must be a package name, got {required:?}"));
+            return Err(t(Msg::WebRequiresPackageNameGot {
+                required: &format!("{:?}", required),
+            })
+            .into_owned());
         }
         if *required == manifest.name {
-            return Err(format!("package {:?} requires itself", manifest.name));
+            return Err(t(Msg::WebPackageRequiresItself {
+                name: &format!("{:?}", manifest.name),
+            })
+            .into_owned());
         }
     }
     let mut seen = std::collections::BTreeSet::new();
     for required in &manifest.requires {
         if !seen.insert(required) {
-            return Err(format!("requires lists {required:?} twice"));
+            return Err(t(Msg::WebRequiresListsTwice {
+                required: &format!("{:?}", required),
+            })
+            .into_owned());
         }
     }
     // A digest the publisher declared must be well-formed and must name a
@@ -2289,26 +2602,30 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     // loaded says the publisher expected something to run that will not run.
     for (path, digest) in &manifest.digests {
         if !is_hex_digest(digest) {
-            return Err(format!(
-                "digest for {path:?} must be 64 lowercase hex characters, got {digest:?}"
-            ));
+            return Err(t(Msg::WebDigestLowercaseHexCharactersGot {
+                path: &format!("{:?}", path),
+                digest: &format!("{:?}", digest),
+            })
+            .into_owned());
         }
         match classify(Path::new(path)) {
             Relative::Inside(_) => {}
             Relative::RootDir | Relative::Escape => {
-                return Err(format!(
-                    "digest path must be relative to the package: {path:?}"
-                ))
+                return Err(t(Msg::WebDigestPathRelativePackage {
+                    path: &format!("{:?}", path),
+                })
+                .into_owned())
             }
         }
         if !loaded_libraries(manifest)
             .iter()
             .any(|library| library == path)
         {
-            return Err(format!(
-                "package {:?} publishes a digest for {path:?}, which it does not load",
-                manifest.name
-            ));
+            return Err(t(Msg::WebPackagePublishesDigestWhichNotLoad {
+                name: &format!("{:?}", manifest.name),
+                path: &format!("{:?}", path),
+            })
+            .into_owned());
         }
     }
     Ok(())
@@ -2356,14 +2673,18 @@ fn validate_entry(dir: &Path, entry: &str) -> Result<(), String> {
     let relative = match classify(Path::new(entry)) {
         Relative::Inside(relative) => relative,
         Relative::RootDir | Relative::Escape => {
-            return Err(format!(
-                "entry must be a relative path inside the package: {entry}"
-            ))
+            return Err(t(Msg::WebEntryRelativePathInsidePackage {
+                entry: &entry.to_string(),
+            })
+            .into_owned())
         }
     };
     let target = dir.join(&relative);
     if !target.is_file() {
-        return Err(format!("entry does not exist in the bundle: {entry}"));
+        return Err(t(Msg::WebEntryNotExistBundle {
+            entry: &entry.to_string(),
+        })
+        .into_owned());
     }
     Ok(())
 }
@@ -2387,21 +2708,30 @@ fn resolve_library_digests(dir: &Path, manifest: &mut Manifest) -> Result<(), St
         let relative = match classify(Path::new(&library)) {
             Relative::Inside(relative) => relative,
             Relative::RootDir | Relative::Escape => {
-                return Err(format!(
-                    "library must be a relative path inside the package: {library}"
-                ))
+                return Err(t(Msg::WebLibraryRelativePathInsidePackage {
+                    library: &library.to_string(),
+                })
+                .into_owned())
             }
         };
         let target = dir.join(&relative);
-        let bytes =
-            std::fs::read(&target).map_err(|error| format!("cannot read {library}: {error}"))?;
+        let bytes = std::fs::read(&target).map_err(|error| {
+            t(Msg::WebCannotRead5 {
+                library: &library.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         let actual = sha256_hex(&bytes);
         match manifest.digests.get(&library) {
             Some(expected) => {
                 if !expected.eq_ignore_ascii_case(&actual) {
-                    return Err(format!(
-                        "{library}: digest mismatch (expected {expected}, got {actual})"
-                    ));
+                    return Err(t(Msg::WebDigestMismatchExpectedGot {
+                        library: &library.to_string(),
+                        expected: &expected.to_string(),
+                        actual: &actual.to_string(),
+                    })
+                    .into_owned());
                 }
             }
             None => {
@@ -2588,18 +2918,21 @@ fn check_aliases(manifest: &Manifest) -> Result<(), String> {
     let bin = bin_dir();
     for name in command_names(manifest) {
         if is_reserved_command(&name) {
-            return Err(format!(
-                "`{name}` is a command the host itself provides and cannot be taken over by a package"
-            ));
+            return Err(t(Msg::WebCommandHostItselfProvidesTakenOver {
+                name: &name.to_string(),
+            })
+            .into_owned());
         }
         // A name another package already took over stays theirs. Both packages
         // would otherwise point the same link at `pluginhost`, and the one that
         // was uninstalled first would take the other's command down with it.
         if let Some(holder) = holding_package(&name, &manifest.name) {
             if holder != manifest.name {
-                return Err(format!(
-                    "`{name}` is already provided by package `{holder}`"
-                ));
+                return Err(t(Msg::WebAlreadyProvidedPackage2 {
+                    name: &name.to_string(),
+                    holder: &holder.to_string(),
+                })
+                .into_owned());
             }
         }
         let link = bin.join(&name);
@@ -2607,10 +2940,11 @@ fn check_aliases(manifest: &Manifest) -> Result<(), String> {
             continue;
         };
         if !metadata.file_type().is_symlink() {
-            return Err(format!(
-                "`{name}` already exists in {} and is not a link, so it cannot be taken over",
-                bin.display()
-            ));
+            return Err(t(Msg::WebAlreadyExistsNotLinkCannotTaken {
+                name: &name.to_string(),
+                bin: &bin.display().to_string(),
+            })
+            .into_owned());
         }
     }
     Ok(())
@@ -2629,7 +2963,7 @@ fn write_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 fn write_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "symlinks are a unix feature",
+        t(Msg::WebSymlinksUnixFeature),
     ))
 }
 
@@ -2811,8 +3145,13 @@ fn install_alias_links(manifest: &Manifest) -> Result<(), String> {
         let _ = std::fs::remove_file(&link);
         // Relative target: `bin/` moves only if the whole tree does, and the
         // app's data directory is stable across updates.
-        write_symlink(Path::new("pluginhost"), &link)
-            .map_err(|error| format!("cannot link `{name}`: {error}"))?;
+        write_symlink(Path::new("pluginhost"), &link).map_err(|error| {
+            t(Msg::WebCannotLink {
+                name: &name.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     }
     Ok(())
 }
@@ -2960,7 +3299,10 @@ pub fn scan() -> Result<Vec<PackageRecord>, String> {
 
 fn remove(name: &str) -> Result<bool, String> {
     if !is_package_name(name) {
-        return Err(format!("invalid package name: {name:?}"));
+        return Err(t(Msg::WebInvalidPackageName2 {
+            name: &format!("{:?}", name),
+        })
+        .into_owned());
     }
     // An install of the same package running now would recreate the directory
     // this is about to delete, or delete the tree it just moved into place.
@@ -2986,8 +3328,13 @@ fn remove(name: &str) -> Result<bool, String> {
         remove_alias_links(&manifest);
     }
     let _ = std::fs::remove_dir_all(&previous);
-    std::fs::remove_dir_all(&dir)
-        .map_err(|error| format!("cannot remove {}: {error}", dir.display()))?;
+    std::fs::remove_dir_all(&dir).map_err(|error| {
+        t(Msg::WebCannotRemove2 {
+            dir: &dir.display().to_string(),
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(true)
 }
 

@@ -25,6 +25,8 @@
 //! on Unix (pre-existing and inherent — the foreground tool has the same limit; Windows
 //! self-reaps via the OS closing the job handle even then).
 
+mod capture;
+
 use super::{check_destructive_command, shell_always_grant_scope, LocalShell};
 use crate::tools::{err, ok};
 use crate::world::{Chunk, Exit, Process, Shell, SpawnOptions};
@@ -40,8 +42,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::instrument::WithSubscriber;
 
 /// Per-job output is bounded so a chatty long-runner can't grow the process heap without
-/// limit (cf. the grep-OOM lesson). Past this, the OLDEST bytes are dropped and the next
-/// poll that would have seen them is flagged truncated — the tail is what a poller needs.
+/// limit. Only the tail lives in memory. Hosts with an artifact store can
+/// recover earlier bytes from a bounded spool when collecting a large job.
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Upper bound on concurrent background jobs. Removal from [`STORE`] happens on the poll
@@ -51,6 +53,16 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_BACKGROUND_JOBS: usize = 64;
 /// Output a single completion notice carries.
 const NOTICE_TAIL_CHARS: usize = 2000;
+
+/// How long a finished job keeps its slot when nobody collects it and another job
+/// needs one: long enough for its completion notice to have gone out.
+const UNCOLLECTED_KEEP: Duration = Duration::from_secs(10 * 60);
+
+/// How long a command moved here by a foreground timeout may go without writing
+/// anything before it is stopped. Silence, not total runtime: a long build that
+/// keeps printing is making progress. A job somebody asked for with `bash_start`
+/// (a server, a watcher) has no such limit.
+const TIMED_OUT_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 const DEFAULT_POLL_WAIT_MS: u64 = 10_000;
 /// A long bounded wait can collect a multi-minute build in one model round.
@@ -185,6 +197,18 @@ fn tail_window_bytes(chars: usize) -> usize {
 #[derive(Clone)]
 struct OutputWindow {
     bytes: Vec<u8>,
+    /// Whether the job wrote something before them.
+    cut: bool,
+}
+
+/// Decode output of a job and take the terminal escapes out of it. `cut` as in
+/// [`OutputWindow::cut`].
+fn decode_kept(world: &dyn Shell, bytes: &[u8], cut: bool) -> String {
+    super::sanitize_terminal_output(&if cut {
+        world.decode_piece(&[], bytes)
+    } else {
+        world.decode(bytes)
+    })
 }
 
 /// Decode a window, without letting a cut leave its mark on the answer.
@@ -203,8 +227,8 @@ struct OutputWindow {
 /// They are the head, and only the head: what follows is the job's own
 /// output, and a replacement character the job really wrote stays where it
 /// was.
-fn decode_window(world: &dyn Shell, window: &[u8]) -> String {
-    let text = super::sanitize_terminal_output(&world.decode(window));
+fn decode_window(world: &dyn Shell, window: &OutputWindow) -> String {
+    let text = decode_kept(world, &window.bytes, window.cut);
     text.trim_start_matches('\u{FFFD}').to_owned()
 }
 
@@ -221,7 +245,7 @@ fn decode_window(world: &dyn Shell, window: &[u8]) -> String {
 fn tail_text(world: &dyn Shell, first: &OutputWindow, job_id: &str, chars: usize) -> String {
     let mut window = (*first).clone();
     loop {
-        let text = decode_window(world, &window.bytes);
+        let text = decode_window(world, &window);
         let tail = tail_of(&text, chars);
         if tail.chars().count() >= chars {
             return tail;
@@ -250,6 +274,7 @@ fn wider_window(job_id: &str, keep: usize) -> Option<OutputWindow> {
     let start = raw.len().saturating_sub(keep);
     Some(OutputWindow {
         bytes: raw[start..].to_vec(),
+        cut: output.total > raw.len() - start,
     })
 }
 
@@ -274,19 +299,25 @@ fn job_order(job_id: &str) -> u64 {
 /// a poll cursor keyed on the absolute offset survives front-drops. Decoding + terminal
 /// sanitizing is deferred to `poll` (reusing the foreground pipeline), and raw bytes mean a
 /// non-UTF8 (GBK/OEM) chunk is never mistaken for EOF the way a UTF-8 line reader would.
+#[derive(Default)]
 struct Buf {
+    capture: Option<capture::Capture>,
     tail: Vec<u8>,
     total: usize,
 }
 
 impl Buf {
     fn append(&mut self, bytes: &[u8]) {
-        self.tail.extend_from_slice(bytes);
-        self.total += bytes.len();
-        if self.tail.len() > MAX_OUTPUT_BYTES {
-            let drop = self.tail.len() - MAX_OUTPUT_BYTES;
-            self.tail.drain(0..drop);
+        self.total = self.total.saturating_add(bytes.len());
+        if let Some(capture) = &mut self.capture {
+            capture.append(&self.tail, self.total, bytes);
         }
+        // A single world chunk can itself be larger than the tail.
+        let keep = MAX_OUTPUT_BYTES.saturating_sub(bytes.len());
+        let discard = self.tail.len().saturating_sub(keep);
+        self.tail.drain(..discard);
+        self.tail
+            .extend_from_slice(&bytes[bytes.len().saturating_sub(MAX_OUTPUT_BYTES)..]);
     }
 
     /// Raw bytes appended since absolute offset `delivered`; returns `(bytes, new_delivered,
@@ -303,6 +334,16 @@ impl Buf {
         };
         (bytes, self.total, truncated)
     }
+
+    /// What is kept of the last bytes before `delivered`, enough to complete a
+    /// character that [`Self::since`] begins in.
+    fn before(&self, delivered: usize) -> Vec<u8> {
+        let retained_start = self.total - self.tail.len();
+        let end = delivered
+            .saturating_sub(retained_start)
+            .min(self.tail.len());
+        self.tail[end.saturating_sub(3)..end].to_vec()
+    }
 }
 
 struct Shared {
@@ -310,6 +351,8 @@ struct Shared {
     started_at: tokio::time::Instant,
     changed: tokio::sync::Notify,
     finished: std::sync::atomic::AtomicBool,
+    /// Set just before `finished`.
+    finished_at: OnceLock<tokio::time::Instant>,
     output: Mutex<Buf>,
     status: Mutex<Status>,
     /// Diagnostic facts survive incremental polling without retaining unbounded stderr.
@@ -319,6 +362,11 @@ struct Shared {
     /// The shell has exited but something it started still holds its output open. The
     /// job stays in the store — and `bash_kill` can still reach the tree — until it is gone.
     left_running: std::sync::atomic::AtomicBool,
+    /// When the job last wrote something, or started.
+    last_output: Mutex<tokio::time::Instant>,
+    /// Stopped by [`TIMED_OUT_IDLE_LIMIT`], which nobody asked for: the notice
+    /// and the poll say so, unlike a `bash_kill` the model already knows about.
+    stopped_idle: std::sync::atomic::AtomicBool,
     /// The reader is winding down: it has stopped taking kills and will not
     /// take any more.
     ///
@@ -331,8 +379,91 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(started_at: tokio::time::Instant, early: EarlyOutput) -> (Self, AuthScan) {
+        let EarlyOutput { output, auth } = early;
+        let shared = Self {
+            started_at,
+            changed: tokio::sync::Notify::new(),
+            finished: std::sync::atomic::AtomicBool::new(false),
+            finished_at: OnceLock::new(),
+            output: Mutex::new(output),
+            status: Mutex::new(Status::Running),
+            git_auth_failure: std::sync::atomic::AtomicBool::new(auth.found),
+            known_failed_exit: std::sync::atomic::AtomicBool::new(false),
+            left_running: std::sync::atomic::AtomicBool::new(false),
+            last_output: Mutex::new(tokio::time::Instant::now()),
+            stopped_idle: std::sync::atomic::AtomicBool::new(false),
+            closing: std::sync::atomic::AtomicBool::new(false),
+        };
+        (shared, auth)
+    }
+
     fn left_running(&self) -> bool {
         self.left_running.load(Ordering::Acquire)
+    }
+
+    fn stopped_idle(&self) -> bool {
+        self.stopped_idle.load(Ordering::Acquire)
+    }
+}
+
+/// Looks for a Git authentication failure on stderr. Retains only a small
+/// overlapping window for a message split across chunks; once matched, only the
+/// fact, even if later output evicts the message.
+#[derive(Default)]
+struct AuthScan {
+    stderr_tail: Vec<u8>,
+    found: bool,
+}
+
+impl AuthScan {
+    fn push(&mut self, chunk: &Chunk, world: &dyn Shell) {
+        const DIAGNOSTIC_WINDOW: usize = 8 * 1024;
+        let Chunk::Stderr(bytes) = chunk else { return };
+        if self.found {
+            return;
+        }
+        for part in bytes.chunks(DIAGNOSTIC_WINDOW / 2) {
+            self.stderr_tail.extend_from_slice(part);
+            let decoded = super::sanitize_terminal_output(&world.decode(&self.stderr_tail));
+            if super::is_git_auth_failure(&decoded) {
+                self.found = true;
+                self.stderr_tail.clear();
+                return;
+            }
+            if self.stderr_tail.len() > DIAGNOSTIC_WINDOW {
+                self.stderr_tail
+                    .drain(..self.stderr_tail.len() - DIAGNOSTIC_WINDOW);
+            }
+        }
+    }
+}
+
+/// What a command wrote while the foreground tool was still reading it, kept in
+/// arrival order so that [`adopt`] loses none of it: the output has one reader,
+/// and what the foreground read never comes back.
+#[derive(Default)]
+pub(super) struct EarlyOutput {
+    output: Buf,
+    auth: AuthScan,
+}
+
+impl EarlyOutput {
+    pub(super) fn with_store(store: Option<Arc<crate::tools::ArtifactStore>>) -> Self {
+        let mut early = Self::default();
+        early.output.capture = store.map(capture::Capture::new);
+        early
+    }
+
+    pub(super) fn push(&mut self, chunk: &Chunk, world: &dyn Shell) {
+        self.auth.push(chunk, world);
+        self.output.append(chunk.bytes());
+    }
+
+    /// The end of it, as a person would read it.
+    pub(super) fn tail(&self, world: &dyn Shell, max_chars: usize) -> String {
+        let text = super::sanitize_terminal_output(&world.decode(&self.output.tail));
+        tail_of(&text, max_chars)
     }
 }
 
@@ -366,12 +497,15 @@ fn next_id() -> String {
 
 /// The result of a `poll`: incremental (decoded + sanitized) text plus the status at read.
 pub(crate) struct PollResult {
+    range: std::ops::Range<usize>,
+    archive: Option<(capture::Snapshot, Arc<dyn Shell>)>,
     pub(crate) text: String,
     pub(crate) truncated: bool,
     pub(crate) status: Status,
     /// The shell exited but what it started is still running (see [`Shared`]).
     pub(crate) left_running: bool,
     pub(crate) exit_status_note: bool,
+    pub(crate) stopped_idle: bool,
 }
 
 /// Full job termination, after inherited output pipes have closed. Observing
@@ -381,6 +515,8 @@ pub struct BackgroundCompletion {
     pub job_id: String,
     pub exit_code: Option<i32>,
     pub killed: bool,
+    /// Killed for writing nothing for too long, not because somebody asked.
+    pub stopped_idle: bool,
 }
 
 impl BackgroundCompletion {
@@ -393,13 +529,14 @@ impl BackgroundCompletion {
     /// [`Self::notification`] with at most `tail_chars` of output, for a notice
     /// that shares one wakeup with others.
     pub fn notification_within(&self, tail_chars: usize) -> Option<String> {
-        let (world, raw) = {
+        let (world, raw, cut) = {
             let guard = store().lock().unwrap();
             let job = guard.get(&self.job_id)?;
-            let raw = job.shared.output.lock().unwrap().tail.clone();
-            (Arc::clone(&job.world), raw)
+            let output = job.shared.output.lock().unwrap();
+            let cut = output.total > output.tail.len();
+            (Arc::clone(&job.world), output.tail.clone(), cut)
         };
-        let text = super::sanitize_terminal_output(&world.decode(&raw));
+        let text = decode_kept(world.as_ref(), &raw, cut);
         let tail: String = text
             .chars()
             .rev()
@@ -408,8 +545,13 @@ impl BackgroundCompletion {
             .into_iter()
             .rev()
             .collect();
+        let idle = if self.stopped_idle {
+            format!(" {}", idle_stop_note())
+        } else {
+            String::new()
+        };
         Some(format!(
-            "Background job {} has finished (exit code: {:?}, killed: {}). Captured output tail (up to {} characters):\n{}\nUse bash_poll with job_id {:?} to collect remaining output. This is a process completion notification, not proof that the task succeeded.",
+            "Background job {} has finished (exit code: {:?}, killed: {}).{idle} Captured output tail (up to {} characters):\n{}\nUse bash_poll with job_id {:?} to collect remaining output. This is a process completion notification, not proof that the task succeeded.",
             self.job_id, self.exit_code, self.killed, tail_chars, tail, self.job_id,
         ))
     }
@@ -436,6 +578,7 @@ pub fn observe_completion(
                         _ => None,
                     },
                     killed: status == Status::Killed,
+                    stopped_idle: shared.stopped_idle(),
                 };
             }
             notified.await;
@@ -443,35 +586,123 @@ pub fn observe_completion(
     }))
 }
 
+/// Whether a job's process has ended, without consuming anything. `None` once it
+/// was collected or dropped.
+pub fn job_finished(job_id: &str) -> Option<bool> {
+    let jobs = store().lock().unwrap();
+    Some(jobs.get(job_id)?.shared.finished.load(Ordering::Acquire))
+}
+
+fn idle_stop_note() -> String {
+    format!(
+        "It was stopped because it wrote nothing for {} minutes.",
+        TIMED_OUT_IDLE_LIMIT.as_secs() / 60
+    )
+}
+
+/// The start of every receipt that hands out a job id, `bash_start`'s and a
+/// timed-out `bash`'s alike. Parsed back by [`started_job`].
+fn receipt_head(id: &str) -> String {
+    format!("Started background job {id}. Collect output with bash_poll ")
+}
+
+/// The job a tool result says is running in the background, if it says so.
+///
+/// Only the head of the text counts: what follows may be the command's own output.
+/// A `bash` result that names a job is a command that has NOT finished, whatever
+/// `is_error` says, so whoever treats a `bash` success as completion asks here first.
+pub fn started_job(output: &str) -> Option<&str> {
+    let (id, _) = output
+        .strip_prefix("Started background job ")?
+        .split_once(". Collect output with bash_poll ")?;
+    (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(id)
+}
+
+/// What a `bash_poll` result says about its job. See [`polled_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolledStatus {
+    Running,
+    Exited(i32),
+    Killed,
+}
+
+/// The status a `bash_poll` result reports, and the command's own output above
+/// it. `None` when the text carries no status line.
+///
+/// `is_error` is about the poll, not the job: a command that exited 1 is a
+/// successful poll, so whoever shows how the *command* went asks here.
+pub fn polled_status(output: &str) -> Option<(PolledStatus, &str)> {
+    // The last one: the command may have printed a line of the same shape, and
+    // an execution note may follow ours (see `exit_diagnostic`).
+    let start = output
+        .rmatch_indices("status: ")
+        .map(|(at, _)| at)
+        .find(|at| *at == 0 || output.as_bytes()[at - 1] == b'\n')?;
+    let (body, said) = output.split_at(start);
+    let said = said.lines().next()?.strip_prefix("status: ")?;
+    let status = if said.contains("still running") || said == "running" {
+        PolledStatus::Running
+    } else if said == "killed" {
+        PolledStatus::Killed
+    } else {
+        let code = said.strip_prefix("exited (code ")?.strip_suffix(')')?;
+        PolledStatus::Exited(code.parse().ok()?)
+    };
+    Some((status, body))
+}
+
+/// Make room if ended jobs hold it, then say whether another job fits.
+fn check_capacity() -> Result<(), String> {
+    let mut jobs = store().lock().unwrap();
+    if jobs.len() >= MAX_BACKGROUND_JOBS {
+        // A stopped job may never be polled after termination, so reclaim
+        // its output under pressure to make room for new work.
+        jobs.retain(|_, job| {
+            !(job.shared.finished.load(Ordering::Acquire)
+                && *job.shared.status.lock().unwrap() == Status::Killed)
+        });
+    }
+    if jobs.len() >= MAX_BACKGROUND_JOBS {
+        // Nor may one that ended by itself. The one that has waited longest goes,
+        // its output with it; the rest can still be read.
+        let oldest = jobs
+            .iter()
+            .filter(|(_, job)| job.shared.finished.load(Ordering::Acquire))
+            .filter_map(|(id, job)| Some((*job.shared.finished_at.get()?, id)))
+            .min()
+            .filter(|(at, _)| at.elapsed() >= UNCOLLECTED_KEEP)
+            .map(|(_, id)| id.clone());
+        if let Some(id) = oldest {
+            jobs.remove(&id);
+        }
+    }
+    if jobs.len() >= MAX_BACKGROUND_JOBS {
+        return Err(format!(
+            "too many background jobs (limit {MAX_BACKGROUND_JOBS}); poll or kill \
+             existing ones before starting more."
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+async fn start(world: &Arc<dyn Shell>, command: &str, ctx: &ToolContext) -> Result<String, String> {
+    start_with_store(world, command, ctx, None).await
+}
+
 /// Spawn `command` in `world`, register it, and return its job id. The world is what
 /// makes a backgrounded command behave identically to a foreground one — same shell
 /// selection, non-interactive env, UTF-8 locale and tty-detach — because it is the same
 /// `spawn`; this function just doesn't await it.
-pub(crate) async fn start(
+async fn start_with_store(
     world: &Arc<dyn Shell>,
     command: &str,
     ctx: &ToolContext,
+    artifacts: Option<Arc<crate::tools::ArtifactStore>>,
 ) -> Result<String, String> {
-    let exit_status_note = super::exit_diagnostic::may_mask_status(command);
     // Bound the store BEFORE spawning so a runaway starter can't grow it (or leak processes)
-    // without limit; count under the lock, drop it before the await-y spawn below.
-    {
-        let mut jobs = store().lock().unwrap();
-        if jobs.len() >= MAX_BACKGROUND_JOBS {
-            // A stopped job may never be polled after termination, so reclaim
-            // its output under pressure to make room for new work.
-            jobs.retain(|_, job| {
-                !(job.shared.finished.load(Ordering::Acquire)
-                    && *job.shared.status.lock().unwrap() == Status::Killed)
-            });
-        }
-    }
-    if store().lock().unwrap().len() >= MAX_BACKGROUND_JOBS {
-        return Err(format!(
-            "bash_start: too many background jobs (limit {MAX_BACKGROUND_JOBS}); poll or kill \
-             existing ones before starting more."
-        ));
-    }
+    // without limit; the lock is not held across the await-y spawn below.
+    check_capacity().map_err(|reason| format!("bash_start: {reason}"))?;
 
     let options = SpawnOptions {
         cwd: Some(ctx.working_dir.clone()),
@@ -495,28 +726,111 @@ pub(crate) async fn start(
         }
     })?;
 
-    let id = next_id();
     let started_at = tokio::time::Instant::now();
+    let id = register(
+        process,
+        world,
+        command,
+        EarlyOutput::with_store(artifacts),
+        started_at,
+        unix_millis(),
+        None,
+    );
     tracing::info!(
         pid = std::process::id(),
         job_id = id.as_str(),
         spawn_ms = (started_at - spawn_started).as_millis() as u64,
         "background_job_started"
     );
-    let shared = Arc::new(Shared {
+    Ok(id)
+}
+
+/// Keep a command the foreground tool stopped waiting for: the SAME process, now a
+/// job like any other, with what it already wrote. Returns the id and the last
+/// `tail_chars` of that output; when that is all of it, it counts as delivered and
+/// the first poll does not repeat it.
+///
+/// Synchronous on purpose: between the timeout and the job being in the store there
+/// is no point at which a cancel could land and leave the process with no owner.
+/// The caller still owns the process when this refuses.
+pub(super) fn adopt(
+    process: &Arc<dyn Process>,
+    world: &Arc<dyn Shell>,
+    command: &str,
+    early: EarlyOutput,
+    started_at: tokio::time::Instant,
+    started_at_ms: u64,
+    tail_chars: usize,
+) -> Result<(String, String), String> {
+    check_capacity()?;
+    let total = early.output.total;
+    let cut = total > early.output.tail.len();
+    let text = decode_kept(world.as_ref(), &early.output.tail, cut);
+    let tail = tail_of(&text, tail_chars);
+    let whole = total == early.output.tail.len() && tail.len() == text.len();
+    let id = register(
+        Arc::clone(process),
+        world,
+        command,
+        early,
         started_at,
-        changed: tokio::sync::Notify::new(),
-        finished: std::sync::atomic::AtomicBool::new(false),
-        output: Mutex::new(Buf {
-            tail: Vec::new(),
-            total: 0,
-        }),
-        status: Mutex::new(Status::Running),
-        git_auth_failure: std::sync::atomic::AtomicBool::new(false),
-        known_failed_exit: std::sync::atomic::AtomicBool::new(false),
-        left_running: std::sync::atomic::AtomicBool::new(false),
-        closing: std::sync::atomic::AtomicBool::new(false),
-    });
+        started_at_ms,
+        Some(TIMED_OUT_IDLE_LIMIT),
+    );
+    if whole {
+        if let Some(job) = store().lock().unwrap().get_mut(&id) {
+            job.delivered = total;
+        }
+    }
+    tracing::info!(
+        pid = std::process::id(),
+        job_id = id.as_str(),
+        foreground_ms = started_at.elapsed().as_millis() as u64,
+        "background_job_adopted_after_timeout"
+    );
+    Ok((id, tail))
+}
+
+/// The receipt for [`adopt`]. Not an error and not a completion. It opens like
+/// `bash_start`'s so one parser covers both, and says that the command is still
+/// going: a model that takes a timeout for a dead command runs it a second time.
+pub(super) fn adopted_receipt(id: &str, secs: u64, tail: &str) -> String {
+    let mut text = format!(
+        "{}{{\"job_id\":\"{id}\"}} once it has finished; wait for it the way this host's \
+         background completion policy says. This is the command you just ran: it was still \
+         running after {secs}s, so it was moved to the background, not stopped. Reaching the \
+         timeout does not mean it hung: it goes on undisturbed, and has not finished or \
+         succeeded yet. Do NOT run it again. If it is a server or watcher that never ends by \
+         itself, use it and do not wait for it to finish. Stop it with bash_kill \
+         {{\"job_id\":\"{id}\"}} only if it is no longer wanted, or polls show no progress.",
+        receipt_head(id)
+    );
+    if tail.trim().is_empty() {
+        text.push_str("\nNo output so far.");
+    } else {
+        text.push_str("\nOutput so far (its end, if long):\n");
+        text.push_str(tail);
+    }
+    text
+}
+
+pub(super) fn now_unix_millis() -> u64 {
+    unix_millis()
+}
+
+/// Put a running process in the store and give it its reader.
+fn register(
+    process: Arc<dyn Process>,
+    world: &Arc<dyn Shell>,
+    command: &str,
+    early: EarlyOutput,
+    started_at: tokio::time::Instant,
+    started_at_ms: u64,
+    idle_limit: Option<Duration>,
+) -> String {
+    let id = next_id();
+    let (shared, auth) = Shared::new(started_at, early);
+    let shared = Arc::new(shared);
     let (kill_tx, kill_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(
         reader_task(
@@ -525,6 +839,8 @@ pub(crate) async fn start(
             kill_rx,
             Arc::clone(world),
             id.clone(),
+            auth,
+            idle_limit,
         )
         .with_current_subscriber(),
     );
@@ -532,33 +848,104 @@ pub(crate) async fn start(
         id.clone(),
         Job {
             command: command.to_string(),
-            exit_status_note,
+            exit_status_note: super::exit_diagnostic::may_mask_status(command),
             shared,
             delivered: 0,
             kill: kill_tx,
             world: Arc::clone(world),
-            started_at_ms: unix_millis(),
+            started_at_ms,
         },
     );
-    Ok(id)
+    id
 }
 
-/// Return output appended since the last poll (decoded + terminal-sanitized via the same
-/// pipeline as the foreground tool) plus the current status. A FINISHED job is reaped from
-/// the store on this call (its output is fully delivered here), so a later poll of the same
-/// id reports "no such job".
-pub(crate) fn poll(job_id: &str) -> Result<PollResult, String> {
-    let mut guard = store().lock().unwrap();
-    let job = guard.get_mut(job_id).ok_or_else(|| {
+#[cfg(test)]
+fn poll(job_id: &str) -> Result<PollResult, String> {
+    let mut result = snapshot_poll(job_id, None)?;
+    assert!(result.commit(job_id));
+    Ok(result)
+}
+
+impl PollResult {
+    /// Run disk reads, terminal cleanup, hashing and publication away from
+    /// the async workers that are also responsible for draining other jobs.
+    async fn publish(
+        &mut self,
+        preview: Option<&crate::tools::ArtifactMiddleware>,
+        lines: Option<usize>,
+        status: &str,
+    ) -> Option<Result<String, &'static str>> {
+        let (snapshot, world) = self.archive.take()?;
+        let store = preview?.store.clone();
+        let increment = self.text.clone();
+        let status = status.to_owned();
+        let publish = tokio::task::spawn_blocking(move || {
+            let (bytes, scope) = snapshot.read()?;
+            let full = super::sanitize_terminal_output(&world.decode(&bytes));
+            let preview = crate::tools::ArtifactMiddleware::new(store);
+            Ok(preview.background_preview(&full, &increment, scope, lines, &status))
+        });
+        Some(
+            publish
+                .await
+                .unwrap_or(Err("could not publish the background capture")),
+        )
+    }
+
+    /// Publishing a large capture may be cancelled. Only advance the cursor
+    /// and reap a finished job once the caller has a result ready to return.
+    /// If another poll won the race, take a fresh snapshot instead of
+    /// returning an already consumed increment or rewinding the cursor.
+    fn commit(&mut self, job_id: &str) -> bool {
+        let mut guard = store().lock().unwrap();
+        let Some(job) = guard.get_mut(job_id) else {
+            return false;
+        };
+        if job.delivered != self.range.start {
+            return false;
+        }
+        job.delivered = self.range.end;
+        self.exit_status_note = std::mem::take(&mut job.exit_status_note);
+        if !matches!(self.status, Status::Running) && !self.left_running {
+            guard.remove(job_id);
+        }
+        true
+    }
+}
+
+/// Snapshot one increment. Do not hold registry/output locks across decoding,
+/// file reads, hashing, or publication.
+fn snapshot_poll(
+    job_id: &str,
+    preview: Option<&crate::tools::ArtifactMiddleware>,
+) -> Result<PollResult, String> {
+    let guard = store().lock().unwrap();
+    let job = guard.get(job_id).ok_or_else(|| {
         format!(
             "bash_poll: no background job '{job_id}' (already finished-and-collected, dropped, or never started)"
         )
     })?;
-    let (raw, new_delivered, truncated) = job.shared.output.lock().unwrap().since(job.delivered);
-    job.delivered = new_delivered;
+    // Observe termination before taking the output snapshot. Otherwise the
+    // pump could append and finish between the snapshot and job removal.
     let status = job.shared.status.lock().unwrap().clone();
     let left_running = job.shared.left_running();
-    let exit_status_note = std::mem::take(&mut job.exit_status_note);
+    let terminal = !matches!(status, Status::Running) && !left_running;
+    let output = job.shared.output.lock().unwrap();
+    let (raw, new_delivered, truncated) = output.since(job.delivered);
+    let before = output.before(job.delivered);
+    let snapshot = if terminal || truncated {
+        preview.and_then(|p| {
+            output
+                .capture
+                .as_ref()?
+                .snapshot(p, job.delivered, &output, terminal)
+        })
+    } else {
+        None
+    };
+    drop(output);
+    let range = job.delivered..new_delivered;
+    let stopped_idle = job.shared.stopped_idle() && status == Status::Killed;
     let world = Arc::clone(&job.world);
     let diagnostic_code = match status {
         Status::Exited(code)
@@ -569,22 +956,24 @@ pub(crate) fn poll(job_id: &str) -> Result<PollResult, String> {
         _ => None,
     };
     let auth_failure = job.shared.git_auth_failure.load(Ordering::Acquire);
-    if !matches!(status, Status::Running) && !left_running {
-        // Terminal status is only set AFTER the reader finalizes, and `left_running` only
-        // clears once the output has ended, so everything is delivered by the `since`
-        // above — safe to drop the entry now.
-        guard.remove(job_id);
-    }
+    drop(guard);
     // The world decodes (non-UTF8/GBK/UTF-16 is *its* code page); the ANSI/CSI strip is
     // ours, so a color- or cursor-emitting long-runner doesn't flood the model with escapes.
-    let mut text = super::sanitize_terminal_output(&world.decode(&raw));
+    let mut text = super::sanitize_terminal_output(&if range.start == 0 && !truncated {
+        world.decode(&raw)
+    } else {
+        world.decode_piece(&before, &raw)
+    });
     super::append_git_auth_hint(&mut text, diagnostic_code, auth_failure);
     Ok(PollResult {
+        range,
+        archive: snapshot.map(|snapshot| (snapshot, world)),
         text,
         truncated,
         status,
         left_running,
-        exit_status_note,
+        exit_status_note: false,
+        stopped_idle,
     })
 }
 
@@ -780,6 +1169,7 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
                     .saturating_sub(tail_window_bytes(DETAIL_TAIL_CHARS));
                 OutputWindow {
                     bytes: raw[start..].to_vec(),
+                    cut: output.total > raw.len() - start,
                 }
             },
         );
@@ -815,28 +1205,18 @@ pub async fn drop_job(job_id: &str) -> Option<DropOutcome> {
 /// Drain the process's output into `shared` until its pipes close. Arrival order across
 /// both pipes is whatever the world hands back — the same interleaving the old two-pipe
 /// `select!` produced.
-async fn pump(process: Arc<dyn Process>, shared: Arc<Shared>, world: Arc<dyn Shell>) {
-    // Retain only a small overlapping window for diagnostics split across chunks.
-    // Once matched, retain a boolean, even if subsequent output evicts the message.
-    const DIAGNOSTIC_WINDOW: usize = 8 * 1024;
-    let mut stderr_tail = Vec::new();
+async fn pump(
+    process: Arc<dyn Process>,
+    shared: Arc<Shared>,
+    world: Arc<dyn Shell>,
+    mut auth: AuthScan,
+) {
     while let Some(chunk) = process.next_chunk().await {
-        if let Chunk::Stderr(bytes) = &chunk {
-            if !shared.git_auth_failure.load(Ordering::Acquire) {
-                for part in bytes.chunks(DIAGNOSTIC_WINDOW / 2) {
-                    stderr_tail.extend_from_slice(part);
-                    let decoded = super::sanitize_terminal_output(&world.decode(&stderr_tail));
-                    if super::is_git_auth_failure(&decoded) {
-                        shared.git_auth_failure.store(true, Ordering::Release);
-                        stderr_tail.clear();
-                        break;
-                    }
-                    if stderr_tail.len() > DIAGNOSTIC_WINDOW {
-                        stderr_tail.drain(..stderr_tail.len() - DIAGNOSTIC_WINDOW);
-                    }
-                }
-            }
+        auth.push(&chunk, &*world);
+        if auth.found {
+            shared.git_auth_failure.store(true, Ordering::Release);
         }
+        *shared.last_output.lock().unwrap() = tokio::time::Instant::now();
         shared.output.lock().unwrap().append(chunk.bytes());
         shared.changed.notify_waiters();
     }
@@ -868,9 +1248,14 @@ async fn reader_task(
     mut kill_rx: UnboundedReceiver<StopRequest>,
     world: Arc<dyn Shell>,
     job_id: String,
+    auth: AuthScan,
+    idle_limit: Option<Duration>,
 ) {
-    let mut pump = tokio::spawn(pump(Arc::clone(&process), Arc::clone(&shared), world));
+    let mut pump = tokio::spawn(pump(Arc::clone(&process), Arc::clone(&shared), world, auth));
     let mut killed = false;
+    // Moves with the output: when it is reached, what matters is how long ago the
+    // last chunk came, not when this deadline was set.
+    let mut idle_deadline = idle_limit.map(|limit| tokio::time::Instant::now() + limit);
     let code = loop {
         tokio::select! {
             biased;
@@ -879,6 +1264,25 @@ async fn reader_task(
                     killed = process.signal_background(false).await;
                 }
                 request.complete(&job_id, killed);
+            }
+            _ = async { tokio::time::sleep_until(idle_deadline.expect("guarded")).await },
+                if idle_deadline.is_some() && !killed =>
+            {
+                let limit = idle_limit.expect("a deadline has a limit");
+                let quiet_until = *shared.last_output.lock().unwrap() + limit;
+                if quiet_until > tokio::time::Instant::now() {
+                    idle_deadline = Some(quiet_until);
+                    continue;
+                }
+                killed = process.signal_background(false).await;
+                shared.stopped_idle.store(killed, Ordering::Release);
+                idle_deadline = None;
+                tracing::info!(
+                    pid = std::process::id(),
+                    job_id = job_id.as_str(),
+                    signalled = killed,
+                    "background_job_stopped_idle"
+                );
             }
             exit = process.wait_for_background_exit() => {
                 shared.known_failed_exit.store(
@@ -922,16 +1326,30 @@ async fn reader_task(
                     Some(request) = kill_rx.recv() => {
                         tree_signalled = process.signal_background(true).await;
                         request.complete(&job_id, tree_signalled);
-                        if tree_signalled {
-                            if tokio::time::timeout(POST_EXIT_DRAIN_GRACE, &mut pump)
-                                .await
-                                .is_err()
-                            {
-                                pump.abort();
-                            }
-                            break;
-                        }
                     }
+                    // As silent as a command that never exited, and as little missed.
+                    _ = async { tokio::time::sleep_until(idle_deadline.expect("guarded")).await },
+                        if idle_deadline.is_some() =>
+                    {
+                        let limit = idle_limit.expect("a deadline has a limit");
+                        let quiet_until = *shared.last_output.lock().unwrap() + limit;
+                        if quiet_until > tokio::time::Instant::now() {
+                            idle_deadline = Some(quiet_until);
+                            continue;
+                        }
+                        idle_deadline = None;
+                        tree_signalled = process.signal_background(true).await;
+                        shared.stopped_idle.store(tree_signalled, Ordering::Release);
+                    }
+                }
+                if tree_signalled {
+                    if tokio::time::timeout(POST_EXIT_DRAIN_GRACE, &mut pump)
+                        .await
+                        .is_err()
+                    {
+                        pump.abort();
+                    }
+                    break;
                 }
             }
         }
@@ -951,6 +1369,7 @@ async fn reader_task(
     let _ = process.wait().await;
     set_status(&shared, killed, code);
     shared.left_running.store(false, Ordering::Release);
+    let _ = shared.finished_at.set(tokio::time::Instant::now());
     shared.finished.store(true, Ordering::Release);
     shared.changed.notify_waiters();
     let finished_at = tokio::time::Instant::now();
@@ -996,6 +1415,14 @@ struct StartArgs {
     command: String,
     #[serde(default = "default_notify_on_exit")]
     notify_on_exit: bool,
+    /// Not a parameter of this tool, see [`super::refuse_other_directory`].
+    #[serde(
+        default,
+        alias = "workdir",
+        alias = "working_dir",
+        alias = "working_directory"
+    )]
+    cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1143,26 +1570,37 @@ impl Tool for BashStartTool {
                 ))
             }
         };
-        match start(&self.world, &a.command, ctx).await {
+        if let Some(refusal) =
+            super::refuse_other_directory(self.label, a.cwd.as_deref(), &ctx.working_dir)
+        {
+            return err(refusal);
+        }
+        let artifacts = self.output_preview.as_ref().and_then(|provider| provider());
+        match start_with_store(&self.world, &a.command, ctx, artifacts).await {
             // The prefix up to "Collect output with bash_poll " is parsed back by
-            // the coding runtime (`discipline::started_job`). How to wait is the
+            // `started_job`. How to wait is the
             // host's call (its background completion policy): a concrete wait
             // command here is what a model copies, whatever the policy says.
             Ok(id) if a.notify_on_exit => ok(format!(
-                "Started background job {id}. Collect output with bash_poll {{\"job_id\":\"{id}\"}} \
+                "{}{{\"job_id\":\"{id}\"}} \
                  once it has finished; wait for it the way this host's background completion policy \
                  says. Where the host resumes you, ending your response does not end the task: the \
                  completion notice starts your next turn and you continue the remaining steps from \
-                 there. Unless the host says it resumes you, wait with bash_poll until the job ends \
-                 before answering. Stop it with bash_kill {{\"job_id\":\"{id}\"}}."
+                 there. Unless the host says it resumes you, use bash_poll to wait for required results \
+                 before answering. Stop it with bash_kill {{\"job_id\":\"{id}\"}}.",
+                receipt_head(&id)
             )),
             Ok(id) => ok(format!(
-                "Started background job {id}. Collect output with bash_poll {{\"job_id\":\"{id}\",\"wait_ms\":{}}} \
-                 to wait for exit or a status change within one bounded wait. Set \
-                 wait_until to output if you need to return early on new output. Repeat only \
-                 while the job keeps reporting running. Do not use \
-                 sleep or restart the same command while waiting. Stop it with bash_kill {{\"job_id\":\"{id}\"}}.",
-                MAX_POLL_WAIT_MS
+                "{}for the same job. \
+                 For current progress, use {{\"job_id\":\"{id}\",\"wait_ms\":0}} once. \
+                 To wait for completion, use {{\"job_id\":\"{id}\",\"wait_ms\":{MAX_POLL_WAIT_MS}}}. \
+                 To return early on new output, add wait_until=\"output\" to a positive wait. \
+                 If the job is expected to run longer than that, wait the FULL cap in one call \
+                 instead of polling with a short wait_ms repeatedly — a short wait that finds no \
+                 new output just burns a round. \
+                 Repeat a wait only while running. Do not sleep or restart the command. \
+                 Stop it with bash_kill {{\"job_id\":\"{id}\"}}.",
+                receipt_head(&id)
             )),
             Err(e) => err(e),
         }
@@ -1173,7 +1611,32 @@ impl Tool for BashStartTool {
 #[derive(Default)]
 pub struct BashPollTool;
 
+// Observation follows the execution future, never a process-wide job lookup.
+// Concurrent calls are correlated by the source id installed by the dispatcher.
+tokio::task_local! {
+    static LIVE_POLLS: std::cell::RefCell<std::collections::HashSet<String>>;
+}
+
 impl BashPollTool {
+    /// Observe live polls for one call or batch. Dropping the future also
+    /// drops its observations. Nested observers are independent.
+    pub async fn observe_pending<T>(
+        work: impl std::future::Future<Output = T>,
+    ) -> (T, std::collections::HashSet<String>) {
+        LIVE_POLLS
+            .scope(Default::default(), async {
+                let result = work.await;
+                (result, LIVE_POLLS.with(|ids| ids.take()))
+            })
+            .await
+    }
+
+    /// Report that a poll still had an active writer at the time of the read.
+    /// A single-call observer forwards this to its enclosing batch on success.
+    pub fn report_pending(call_id: &str) {
+        let _ = LIVE_POLLS.try_with(|ids| ids.borrow_mut().insert(call_id.to_owned()));
+    }
+
     /// Exact prefix for an over-limit wait, including its trailing newline.
     /// The TUI uses the same text to distinguish an idle poll from job output.
     pub fn wait_clamp_notice(requested_wait: u64) -> Option<String> {
@@ -1185,6 +1648,32 @@ impl BashPollTool {
              wait_until=output).]\n"
             )
         })
+    }
+
+    /// Exact prefix for a short wait that ended with the job still running and
+    /// nothing new from it, trailing newline included: the shape of a model that
+    /// polls every minute for a build of many. Only for a wait that was asked for
+    /// and is no more than half of the longest; `None` for the default wait and
+    /// for `wait_ms` 0, which ask how the job is and wait for nothing.
+    ///
+    /// Whether to wait again is the reader's: the host may resume it instead.
+    pub fn short_wait_notice(requested_wait: Option<u64>) -> Option<String> {
+        let wait = requested_wait.filter(|wait| (1..=MAX_POLL_WAIT_MS / 2).contains(wait))?;
+        Some(format!(
+            "[note: the job is still running, with no new output in {wait}ms. If you wait for it \
+             again, wait once with {{\"wait_ms\":{MAX_POLL_WAIT_MS}}} (it returns early when the \
+             job ends), or with wait_until=\"output\" for its next output, instead of repeating \
+             a short wait. Do not restart the job.]\n"
+        ))
+    }
+
+    /// The prefix this tool puts on the result of a poll that asked for
+    /// `requested_wait` and found the job running and quiet. A front end that
+    /// groups quiet polls takes it off before asking whether there is output.
+    pub fn idle_notice(requested_wait: Option<u64>) -> Option<String> {
+        requested_wait
+            .and_then(Self::wait_clamp_notice)
+            .or_else(|| Self::short_wait_notice(requested_wait))
     }
 
     pub fn with_output_preview(store: Arc<crate::tools::ArtifactStore>) -> impl Tool {
@@ -1230,21 +1719,20 @@ impl Tool for PreviewedPoll {
 
 fn poll_description(preview: bool) -> &'static str {
     macro_rules! base { () => {
-        "Read output produced by a background `bash_start` job since your last poll, plus \
-         whether it is still running or has exited. Read-only. Waits up to wait_ms, until exit \
-         or, with wait_until=output, new output. To wait for a build or test to finish, use \
-         one long wait instead of a stream of short polls or shell sleep. If this job has \
-         notify_on_exit enabled and the host resumes you on completion, end your response and \
-         collect once with wait_ms 0 after the notification. Otherwise wait with bash_poll and \
-         repeat while it reports running. A wait timeout leaves the job running; it does not \
-         mean failure. Do not restart a running build. While there is no new output, do not \
-         narrate each check: report meaningful output, completion, failure, or a changed plan."
+        "Read a background job's status and output since the last poll. Read-only. \
+         For current progress, call once with wait_ms=0 to return immediately. \
+         Omitting wait_ms can block. To wait for new output, use wait_until=output \
+         with a positive wait_ms. For completion, if notifications are enabled and the host \
+         resumes you, end your response and collect once with wait_ms=0 after notification. \
+         Otherwise use a long wait_ms and repeat only while running. A timeout leaves the \
+         job running. Do not restart it, use shell sleep, or narrate empty checks."
     }; }
     if preview {
         concat!(
             base!(),
             " Pass `output_tail_lines: 12` for a short tail with the job's real status, \
-             not a filter or a closing echo in the command."
+             not a filter or a closing echo in the command. For a truncated report, follow `fetch_output` \
+             pages for the omitted evidence before summarizing. Do not restart the job to recover output."
         )
     } else {
         base!()
@@ -1302,35 +1790,66 @@ async fn execute_poll(
     if let Err(e) = wait_for_poll(&a.job_id, requested_wait, a.wait_until, ctx).await {
         return err(e);
     }
-    match poll(&a.job_id) {
-        Ok(r) => {
-            let notice = if r.truncated {
-                "[earlier output dropped — buffer is capped]\n"
-            } else {
-                ""
-            };
-            let mut body = String::from(notice);
-            body.push_str(&r.text);
-            if !body.is_empty() && !body.ends_with('\n') {
-                body.push('\n');
+    loop {
+        let mut r = match snapshot_poll(&a.job_id, preview) {
+            Ok(r) => r,
+            Err(e) => return err(e),
+        };
+        let status = poll_status_line(&r);
+        let archive = r.publish(preview, preview_lines, &status).await;
+        if ctx.cancel.is_cancelled() {
+            return err("bash_poll: cancelled. The job's output remains available.");
+        }
+        if !r.commit(&a.job_id) {
+            continue;
+        }
+        if r.left_running || matches!(r.status, Status::Running) {
+            if let Some(id) = ctx.progress.source_id() {
+                BashPollTool::report_pending(id);
             }
-            let status = poll_status_line(&r);
-            body.push_str(&status);
-            let mut result = ok(body);
-            if let (Some(lines), Some(preview)) = (preview_lines, preview) {
-                preview.shell_tail(&mut result, lines, &status, true, notice);
+        }
+        let mut result = match archive {
+            Some(Ok(body)) => ok(body),
+            other => {
+                let notice = match other {
+                    Some(Err(reason)) => format!(
+                        "[Full job output unavailable: {reason}. Only retained output follows.]\n"
+                    ),
+                    _ if r.truncated => "[earlier output dropped — buffer is capped]\n".into(),
+                    _ => String::new(),
+                };
+                let mut body = notice.clone();
+                body.push_str(&r.text);
+                if !body.is_empty() && !body.ends_with('\n') {
+                    body.push('\n');
+                }
+                body.push_str(&status);
+                let mut result = ok(body);
+                if let (Some(lines), Some(preview)) = (preview_lines, preview) {
+                    preview.shell_tail(&mut result, lines, &status, true, &notice);
+                }
+                result
             }
-            // shell_tail only emits its notice when it truncates. Prefix the
-            // final preview instead, leaving the terminal status line intact.
-            if let Some(note) = BashPollTool::wait_clamp_notice(requested_wait) {
+        };
+        // shell_tail only emits its notice when it truncates. Prefix the
+        // final preview instead, leaving the terminal status line intact.
+        if let Some(note) = BashPollTool::wait_clamp_notice(requested_wait) {
+            result.content.insert_str(0, &note);
+        }
+        if r.range.is_empty() && matches!(r.status, Status::Running) && !r.left_running {
+            if let Some(note) = BashPollTool::short_wait_notice(a.wait_ms) {
                 result.content.insert_str(0, &note);
             }
-            if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
-                super::exit_diagnostic::append_note(&mut result, preview.is_some());
-            }
-            result
         }
-        Err(e) => err(e),
+        if r.stopped_idle {
+            result
+                .content
+                .insert_str(0, &format!("[{}]\n", idle_stop_note()));
+        }
+        if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
+            super::exit_diagnostic::append_note(&mut result, preview.is_some());
+        }
+        return result;
     }
 }
 
@@ -1486,6 +2005,185 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn large_job_recovers_unread_bytes_then_publishes_the_whole_job() {
+        use crate::tools::{ArtifactStore, FetchOutputTool};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(dir.path()));
+        let (id, tx, process) = poll_job_with_store("build", Some(store.clone())).await;
+        let tool = BashPollTool::with_output_preview(store.clone());
+        let ctx = ctx(dir.path());
+        let args = json!({"job_id":id,"wait_ms":0,"output_tail_lines":1}).to_string();
+        tx.send(out("first poll\n")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let first = tool.execute(&args, &ctx).await;
+        assert_eq!(first.content, "first poll\nstatus: running");
+        let output = format!(
+            "start\n{}中间证据{}\nend\n",
+            "x".repeat(140_000),
+            "y".repeat(140_000)
+        );
+        tx.send(out(&format!("\x1b[31m{output}\x1b[0m"))).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let running = tool.execute(&args, &ctx).await;
+        assert!(
+            running.content.contains("this poll only"),
+            "{}",
+            running.content
+        );
+        assert!(!running.content.contains("dropped"));
+        assert!(running.content.ends_with("end\nstatus: running"));
+        let key = crate::tools::output_artifact::artifact_id(output.as_bytes());
+        assert!(running.content.contains(&key));
+        assert_eq!(
+            store.get(&key, 0, usize::MAX).unwrap().unwrap(),
+            output.as_bytes()
+        );
+        assert_eq!(tool.execute(&args, &ctx).await.content, "status: running");
+        tx.send(Chunk::Stderr(b"final stderr\n".to_vec())).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        process.finish.cancel();
+        let done = tool.execute(&json!({"job_id":id}).to_string(), &ctx).await;
+        assert!(done.content.contains("whole job") && done.content.contains("fetch_output"));
+        assert!(done
+            .content
+            .ends_with("final stderr\nstatus: exited (code 0)"));
+        assert!(!done.content.contains("first poll"));
+        assert_eq!(job_finished(&id), None);
+        let full = format!("first poll\n{output}final stderr\n");
+        let key = crate::tools::output_artifact::artifact_id(full.as_bytes());
+        assert!(done.content.contains(&key));
+        let fetch = FetchOutputTool::new(store);
+        let mut recovered = String::new();
+        while recovered.len() < full.len() {
+            let args = json!({"artifact_id":key,"offset": recovered.len()});
+            let result = fetch.execute(&args.to_string(), &ctx).await;
+            assert!(!result.is_error, "{}", result.content);
+            let (body, hint) = result.content.rsplit_once("\n\n[showing bytes ").unwrap();
+            assert!(!body.is_empty());
+            recovered.push_str(body);
+            if recovered.len() < full.len() {
+                assert!(hint.contains(&format!("offset={}", recovered.len())));
+            }
+        }
+        assert_eq!(recovered, full);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn abandoned_and_racing_polls_do_not_consume_or_replay_the_same_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::tools::ArtifactStore::new(dir.path()));
+        let (id, tx, process) = poll_job_with_store("build", Some(store.clone())).await;
+        let preview = crate::tools::ArtifactMiddleware::new(store.clone());
+        let tool = BashPollTool::with_output_preview(store);
+        let ctx = ctx(dir.path());
+        let args = json!({"job_id":id,"wait_ms":0}).to_string();
+        tx.send(out(&"a".repeat(MAX_OUTPUT_BYTES + 1))).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // A dropped future after taking the snapshot leaves all bytes unread.
+        let abandoned = snapshot_poll(&id, Some(&preview)).unwrap();
+        assert!(abandoned.archive.is_some());
+        drop(abandoned);
+        let (first, second) = tokio::join!(tool.execute(&args, &ctx), tool.execute(&args, &ctx));
+        let replies = [first.content, second.content];
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|s| s.contains("this poll only"))
+                .count(),
+            1
+        );
+        assert!(replies.iter().any(|s| s == "status: running"));
+        process.finish.cancel();
+        let done = tool.execute(&json!({"job_id":id}).to_string(), &ctx).await;
+        assert!(done.content.contains("whole job"));
+        assert_eq!(job_finished(&id), None);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn small_polls_can_be_recovered_as_one_report_when_the_job_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::tools::ArtifactStore::new(dir.path()));
+        let (id, tx, process) = poll_job_with_store("build", Some(store.clone())).await;
+        let poll = BashPollTool::with_output_preview(store.clone());
+        let ctx = ctx(dir.path());
+        let args = json!({"job_id": id, "wait_ms": 0}).to_string();
+        let full = ["a".repeat(35_000), "b".repeat(25_000)];
+        for part in &full {
+            tx.send(out(part)).unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(
+                poll.execute(&args, &ctx).await.content,
+                format!("{part}\nstatus: running")
+            );
+        }
+        process.finish.cancel();
+        let done = poll.execute(&json!({"job_id":id}).to_string(), &ctx).await;
+        let full = full.concat();
+        let key = crate::tools::output_artifact::artifact_id(full.as_bytes());
+        assert!(done.content.contains(&key) && done.content.contains("whole job"));
+        assert!(done.content.ends_with("status: exited (code 0)"));
+        assert_eq!(
+            store.get(&key, 0, usize::MAX).unwrap().unwrap(),
+            full.as_bytes()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn timed_out_foreground_job_preserves_its_early_output_and_splits_at_utf8_boundaries() {
+        use crate::tools::output_artifact::{ArtifactStore, MAX_ARTIFACT_BYTES};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(dir.path()));
+        let (tool, tx, process) = foreground(Some(true));
+        let tool = tool.with_output_preview(store.clone());
+        let ctx = ctx(dir.path());
+        let prefix = "p".repeat(MAX_OUTPUT_BYTES + 5);
+        tx.send(out(&prefix)).unwrap();
+        let receipt = tool
+            .execute(r#"{"command":"build","timeout":5}"#, &ctx)
+            .await;
+        let id = started_job(&receipt.content).unwrap();
+        let padding = "q".repeat(MAX_ARTIFACT_BYTES - prefix.len() - 1);
+        tx.send(out(&padding)).unwrap();
+        tx.send(out("界\nfinal\n")).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        process.finish.cancel();
+        let result = BashPollTool::with_output_preview(store.clone())
+            .execute(&json!({"job_id":id}).to_string(), &ctx)
+            .await;
+        assert!(result.content.contains("Part 2"), "{}", result.content);
+        assert!(result.content.ends_with("final\nstatus: exited (code 0)"));
+        for part in [format!("{prefix}{padding}"), "界\nfinal\n".to_owned()] {
+            let key = crate::tools::output_artifact::artifact_id(part.as_bytes());
+            assert!(result.content.contains(&key));
+            assert_eq!(
+                store.get(&key, 0, usize::MAX).unwrap().unwrap(),
+                part.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_different_artifact_store_cannot_publish_a_jobs_archived_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(crate::tools::ArtifactStore::new(dir.path().join("owner")));
+        let sink = Arc::new(crate::tools::ArtifactStore::new(dir.path().join("other")));
+        let (id, tx, process) = poll_job_with_store("build", Some(source)).await;
+        tx.send(out(&format!(
+            "private prefix{}",
+            "z".repeat(MAX_OUTPUT_BYTES)
+        )))
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        process.finish.cancel();
+        let result = BashPollTool::with_output_preview(sink)
+            .execute(&json!({"job_id":id}).to_string(), &ctx(dir.path()))
+            .await;
+        assert!(result.content.contains("earlier output dropped"));
+        assert!(!result.content.contains("private prefix"));
+        assert!(!result.content.contains("whole job"));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn poll_tail_keeps_drop_notice_status_and_cursor() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(crate::tools::ArtifactStore::new(dir.path()));
@@ -1496,7 +2194,10 @@ mod tests {
         tx.send(Chunk::Stdout(bytes)).unwrap();
         tokio::task::yield_now().await;
         let args = json!({"job_id":id,"wait_ms":0,"output_tail_lines":2}).to_string();
-        let result = tool.execute(&args, &ctx(Path::new("."))).await;
+        let mut context = ctx(Path::new("."));
+        context.progress = context.progress.for_call("poll-1");
+        let (result, pending) = BashPollTool::observe_pending(tool.execute(&args, &context)).await;
+        assert!(pending.contains("poll-1"));
         assert!(
             result.content.starts_with("[earlier output dropped"),
             "{}",
@@ -1727,6 +2428,39 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_full_store_gives_up_the_job_nobody_collected_the_longest() {
+        let exit = Exit {
+            code: Some(0),
+            signal: None,
+        };
+        let mut ids = Vec::new();
+        for i in 0..MAX_BACKGROUND_JOBS {
+            let (id, process) = auth_job(Vec::new(), exit).await;
+            // Two end by themselves, one after the other; the rest keep running.
+            if i < 2 {
+                process.finish.cancel();
+                while job_finished(&id) != Some(true) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            ids.push(id);
+        }
+        assert!(
+            check_capacity().is_err(),
+            "a result that has only just arrived is not thrown away"
+        );
+        tokio::time::sleep(UNCOLLECTED_KEEP).await;
+        check_capacity().expect("the one that waited longest gives up its slot");
+        assert_eq!(job_finished(&ids[0]), None);
+        assert_eq!(job_finished(&ids[1]), Some(true), "one slot was enough");
+        poll(&ids[1]).unwrap();
+        for id in &ids[2..] {
+            kill(id).unwrap();
+            drain(id).await;
+        }
+    }
+
     struct PollProcess {
         chunks: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Chunk>>,
         finish: tokio_util::sync::CancellationToken,
@@ -1784,14 +2518,297 @@ mod tests {
         tokio::sync::mpsc::UnboundedSender<Chunk>,
         Arc<PollProcess>,
     ) {
+        poll_job_with_store(command, None).await
+    }
+
+    async fn poll_job_with_store(
+        command: &str,
+        artifacts: Option<Arc<crate::tools::ArtifactStore>>,
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedSender<Chunk>,
+        Arc<PollProcess>,
+    ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let process = Arc::new(PollProcess {
             chunks: tokio::sync::Mutex::new(rx),
             finish: tokio_util::sync::CancellationToken::new(),
         });
         let world: Arc<dyn Shell> = Arc::new(PollWorld(process.clone()));
-        let id = start(&world, command, &ctx(Path::new("."))).await.unwrap();
+        let context = ctx(Path::new("."));
+        let id = if let Some(store) = artifacts {
+            let start =
+                BashStartTool::with_world(world, crate::tools::sensitive_path::test_guard())
+                    .with_output_preview_provider(Arc::new(move || Some(store.clone())));
+            let receipt = start
+                .execute(&json!({"command":command}).to_string(), &context)
+                .await;
+            assert!(!receipt.is_error, "{}", receipt.content);
+            started_job(&receipt.content).unwrap().to_owned()
+        } else {
+            start(&world, command, &context).await.unwrap()
+        };
         (id, tx, process)
+    }
+
+    struct Keep(bool);
+    impl super::super::TimeoutPolicy for Keep {
+        fn keeps_running(&self) -> bool {
+            self.0
+        }
+    }
+
+    type Feed = tokio::sync::mpsc::UnboundedSender<Chunk>;
+
+    /// `bash` over a scripted process, whose timeout keeps the command or not.
+    fn foreground(keep: Option<bool>) -> (super::super::BashTool, Feed, Arc<PollProcess>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let process = Arc::new(PollProcess {
+            chunks: tokio::sync::Mutex::new(rx),
+            finish: tokio_util::sync::CancellationToken::new(),
+        });
+        let mut tool = super::super::BashTool::with_world(
+            Arc::new(PollWorld(process.clone())),
+            crate::tools::sensitive_path::SensitivePaths::new("/tmp/product", ".product"),
+        );
+        if let Some(keep) = keep {
+            tool = tool.with_timeout_policy(Arc::new(Keep(keep)));
+        }
+        (tool, tx, process)
+    }
+
+    fn out(text: &str) -> Chunk {
+        Chunk::Stdout(text.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_polled_status_is_read_back_as_it_was_written() {
+        for (status, left_running, want) in [
+            (Status::Running, false, PolledStatus::Running),
+            (Status::Exited(0), false, PolledStatus::Exited(0)),
+            (Status::Exited(-1), false, PolledStatus::Exited(-1)),
+            (Status::Exited(0), true, PolledStatus::Running),
+            (Status::Killed, false, PolledStatus::Killed),
+        ] {
+            let line = poll_status_line(&PollResult {
+                range: 0..0,
+                archive: None,
+                text: String::new(),
+                status,
+                truncated: false,
+                left_running,
+                stopped_idle: false,
+                exit_status_note: false,
+            });
+            let body = "status: exited (code 9)\nlast\n";
+            assert_eq!(polled_status(&line), Some((want, "")));
+            assert_eq!(polled_status(&format!("{body}{line}")), Some((want, body)));
+            let mut noted = crate::tools::ok(format!("{body}{line}"));
+            super::super::exit_diagnostic::append_note(&mut noted, true);
+            assert_eq!(polled_status(&noted.content), Some((want, body)));
+        }
+        assert_eq!(polled_status("no status: running here"), None);
+        assert_eq!(polled_status(""), None);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_timed_out_command_is_killed_unless_the_host_keeps_it() {
+        for keep in [None, Some(false), Some(true)] {
+            let (tool, _tx, process) = foreground(keep);
+            let result = tool
+                .execute(r#"{"command":"build","timeout":5}"#, &ctx(Path::new(".")))
+                .await;
+            let kept = keep == Some(true);
+            assert_eq!(process.finish.is_cancelled(), !kept, "{keep:?}");
+            assert_eq!(result.is_error, !kept, "{}", result.content);
+            assert_eq!(started_job(&result.content).is_some(), kept);
+            assert_eq!(
+                tool.parameters_schema()["properties"]["timeout"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("background job"),
+                kept,
+                "the model is told only what will happen"
+            );
+            if let Some(id) = started_job(&result.content) {
+                assert!(
+                    result.content.contains("Do NOT run it again")
+                        && result.content.contains("does not mean it hung")
+                );
+                drop_job(id).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn output_on_both_sides_of_the_timeout_arrives_once() {
+        for live in [false, true] {
+            let (tool, tx, process) = foreground(Some(true));
+            let mut ctx = ctx(Path::new("."));
+            if live {
+                ctx.progress = atomcode_kernel::tool::ProgressSink::new(Arc::new(|_| {}));
+            }
+            tx.send(out("before-1\n")).unwrap();
+            tx.send(Chunk::Stderr(b"before-2\n".to_vec())).unwrap();
+            let result = tool
+                .execute(r#"{"command":"build","timeout":5}"#, &ctx)
+                .await;
+            assert!(
+                result.content.ends_with("before-1\nbefore-2\n"),
+                "live={live}: {}",
+                result.content
+            );
+            let id = started_job(&result.content).unwrap().to_owned();
+            tx.send(out("after\n")).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            process.finish.cancel();
+            let (rest, status) = drain(&id).await;
+            assert_eq!(
+                rest, "after\n",
+                "live={live}: nothing lost, nothing repeated"
+            );
+            assert_eq!(status, Status::Exited(0));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_receipt_that_could_not_show_everything_leaves_it_all_to_the_poll() {
+        let (tool, tx, process) = foreground(Some(true));
+        let long = format!("HEAD\n{}", "x".repeat(10_000));
+        tx.send(out(&long)).unwrap();
+        let result = tool
+            .execute(r#"{"command":"build","timeout":5}"#, &ctx(Path::new(".")))
+            .await;
+        assert!(!result.content.contains("HEAD"));
+        let id = started_job(&result.content).unwrap().to_owned();
+        process.finish.cancel();
+        assert_eq!(drain(&id).await.0, long);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_cancel_before_the_timeout_leaves_no_job() {
+        let (tool, _tx, process) = foreground(Some(true));
+        let ctx = ctx(Path::new("."));
+        let cancel = ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            cancel.cancel();
+        });
+        let result = tool
+            .execute(r#"{"command":"build","timeout":5}"#, &ctx)
+            .await;
+        assert!(process.finish.is_cancelled());
+        assert_eq!(started_job(&result.content), None, "{}", result.content);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_kept_command_is_stopped_after_long_silence_only() {
+        let (tool, tx, process) = foreground(Some(true));
+        let result = tool
+            .execute(r#"{"command":"build","timeout":5}"#, &ctx(Path::new(".")))
+            .await;
+        let id = started_job(&result.content).unwrap().to_owned();
+        let (asked_for, _asked_tx, asked_process) = poll_job().await;
+        // Longer than the limit in total, but never silent for that long.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(25 * 60)).await;
+            tx.send(out("tick\n")).unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(29 * 60)).await;
+        assert!(!process.finish.is_cancelled(), "it was still printing");
+        tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+        assert!(process.finish.is_cancelled());
+        assert!(
+            !asked_process.finish.is_cancelled(),
+            "a bash_start job has no silence limit"
+        );
+        let completion = observe_completion(&id).unwrap().await;
+        assert!(completion.killed && completion.stopped_idle);
+        let notice = completion.notification_within(4000).unwrap();
+        assert!(notice.contains("wrote nothing for 30 minutes"), "{notice}");
+        let polled = BashPollTool
+            .execute(
+                &format!(r#"{{"job_id":"{id}","wait_ms":0}}"#),
+                &ctx(Path::new(".")),
+            )
+            .await;
+        assert!(
+            polled.content.contains("wrote nothing for 30 minutes")
+                && polled.content.ends_with("status: killed"),
+            "{}",
+            polled.content
+        );
+        drop_job(&asked_for).await.unwrap();
+    }
+
+    /// The shell ended and what it started still holds the pipe, as `server &` does.
+    struct LeftServer(PollProcess, tokio_util::sync::CancellationToken);
+
+    #[async_trait]
+    impl Process for LeftServer {
+        async fn next_chunk(&self) -> Option<Chunk> {
+            tokio::select! {
+                _ = self.1.cancelled() => None,
+                chunk = self.0.next_chunk() => match chunk {
+                    None => { self.1.cancelled().await; None }
+                    chunk => chunk,
+                },
+            }
+        }
+        async fn wait(&self) -> Result<Exit, String> {
+            self.0.wait().await
+        }
+        async fn kill(&self) {
+            self.1.cancel();
+        }
+        async fn signal_background(&self, _shell_exited: bool) -> bool {
+            self.1.cancel();
+            true
+        }
+    }
+
+    /// The silence limit holds for the server too: nobody else would ever stop it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_silent_server_left_by_a_kept_command_is_stopped_as_well() {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let shell_ended = tokio_util::sync::CancellationToken::new();
+        let stopped = tokio_util::sync::CancellationToken::new();
+        let process: Arc<dyn Process> = Arc::new(LeftServer(
+            PollProcess {
+                chunks: tokio::sync::Mutex::new(rx),
+                finish: shell_ended.clone(),
+            },
+            stopped.clone(),
+        ));
+        let (_, _, unused) = foreground(None);
+        let world: Arc<dyn Shell> = Arc::new(PollWorld(unused));
+        let id = register(
+            process,
+            &world,
+            "server &",
+            EarlyOutput::default(),
+            tokio::time::Instant::now(),
+            0,
+            Some(TIMED_OUT_IDLE_LIMIT),
+        );
+        shell_ended.cancel();
+        tokio::time::sleep(Duration::from_secs(29 * 60)).await;
+        assert!(!stopped.is_cancelled());
+        tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+        assert!(stopped.is_cancelled());
+        observe_completion(&id).unwrap().await;
+    }
+
+    #[test]
+    fn only_the_head_of_a_result_names_a_job() {
+        assert_eq!(started_job(&adopted_receipt("bg-7", 60, "")), Some("bg-7"));
+        for text in [
+            "Started background job bg-7.",
+            "log: Started background job bg-7. Collect output with bash_poll x",
+            "Started background job a b. Collect output with bash_poll x",
+        ] {
+            assert_eq!(started_job(text), None, "{text}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2342,7 +3359,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_manual_start_receipt_distinguishes_completion_from_new_output() {
+    async fn a_manual_start_receipt_distinguishes_progress_output_and_completion() {
         let dir = tempfile::tempdir().unwrap();
         let context = ctx(dir.path());
         let started = BashStartTool::default()
@@ -2356,11 +3373,18 @@ mod tests {
             .content
             .split_once("Collect output with bash_poll ")
             .unwrap();
-        let (args, guidance) = poll.split_once(" to wait for ").unwrap();
-        let parsed: PollArgs = serde_json::from_str(args).unwrap();
+        let (_, examples) = poll.split_once("For current progress, use ").unwrap();
+        let (now, rest) = examples
+            .split_once(" once. To wait for completion, use ")
+            .unwrap();
+        let (wait, guidance) = rest.split_once(". ").unwrap();
+        let immediate: PollArgs = serde_json::from_str(now).unwrap();
+        let parsed: PollArgs = serde_json::from_str(wait).unwrap();
+        assert_eq!(immediate.job_id, parsed.job_id);
+        assert_eq!(immediate.wait_ms, Some(0));
         assert_eq!(parsed.wait_ms, Some(MAX_POLL_WAIT_MS));
         assert!(matches!(parsed.wait_until, PollWaitUntil::Exit));
-        assert!(guidance.contains("wait_until to output"));
+        assert!(guidance.contains(r#"wait_until="output""#));
         let _ = BashKillTool
             .execute(&json!({"job_id":parsed.job_id}).to_string(), &context)
             .await;
@@ -2820,10 +3844,7 @@ mod tests {
 
     #[test]
     fn buf_since_delivers_increments_and_flags_truncation() {
-        let mut b = Buf {
-            tail: Vec::new(),
-            total: 0,
-        };
+        let mut b = Buf::default();
         b.append(b"one\n");
         let (bytes, delivered, truncated) = b.since(0);
         assert_eq!(bytes, b"one\n");
@@ -3260,6 +4281,68 @@ mod store_tests {
             detail.output_tail,
             "写".repeat(DETAIL_TAIL_CHARS),
             "and it is the tail of what landed"
+        );
+        drop_job(&id).await.unwrap();
+    }
+
+    /// A still-running job polled with an EXPLICIT short `wait_ms` that finds NO new
+    /// output is the shape of a spin; the result must point the model at the full
+    /// wait. The mirror cases stay silent: a poll that returned output, an instant
+    /// `wait_ms=0` progress check, and — critically — the DEFAULT wait (omitted /
+    /// `null`), so a plain status poll of a quiet job is never prefixed (this is the
+    /// case the existing `poll_wait_is_bounded_and_does_not_stop_a_silent_job` pins).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_short_wait_with_no_new_output_points_at_the_full_wait() {
+        let (id, _process, tx) = running_job("long-build").await;
+        // First poll consumes the only output and ends running.
+        tx.send(Chunk::Stdout(b"building\n".to_vec())).unwrap();
+        let first = BashPollTool
+            .execute(&json!({"job_id": id, "wait_ms": 1000}).to_string(), &ctx())
+            .await;
+        assert!(!first.is_error, "{}", first.content);
+        assert!(
+            !first.content.contains("no new output"),
+            "a poll that DID return output gets no backoff note: {}",
+            first.content
+        );
+
+        // Second poll: still running, no new output, EXPLICIT short wait => nudge.
+        let second = BashPollTool
+            .execute(&json!({"job_id": id, "wait_ms": 1000}).to_string(), &ctx())
+            .await;
+        assert!(!second.is_error, "{}", second.content);
+        assert!(
+            second.content.contains("no new output"),
+            "an explicit short wait finding nothing must surface the backoff note: {}",
+            second.content
+        );
+        assert!(
+            second
+                .content
+                .contains(&format!("wait_ms\":{MAX_POLL_WAIT_MS}")),
+            "the note must name the full wait: {}",
+            second.content
+        );
+
+        // An instant check (wait_ms=0) is a deliberate progress read, not a spin.
+        let instant = BashPollTool
+            .execute(&json!({"job_id": id, "wait_ms": 0}).to_string(), &ctx())
+            .await;
+        assert!(
+            !instant.content.contains("no new output"),
+            "a wait_ms=0 progress check gets no backoff note: {}",
+            instant.content
+        );
+
+        // The DEFAULT wait (wait_ms omitted) on a quiet running job stays silent —
+        // this is the regression the tightened condition exists to protect.
+        let default_wait = BashPollTool
+            .execute(&json!({"job_id": id}).to_string(), &ctx())
+            .await;
+        assert!(
+            !default_wait.content.contains("no new output"),
+            "a default-wait status poll of a quiet job gets no backoff note: {}",
+            default_wait.content
         );
         drop_job(&id).await.unwrap();
     }

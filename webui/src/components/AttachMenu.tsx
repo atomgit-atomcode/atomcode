@@ -1,16 +1,14 @@
-// Attachment actions and user-invocable skills for the composer.
+// What can be added to a message: images, files, a patch, a skill.
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { placeAttachPopover } from '../lib/attachPopoverPlacement';
-import { useSkills, refreshSkills } from '../skills';
 import { useT } from '../settings';
+import { ChevronRight, SparklesIcon } from './icons';
 import { useComposerToolbarHold } from '../lib/composerFocus';
 
 interface AttachMenuProps {
-/** Insert text into the chat input at the cursor (used for `/<skill> `).
- *  When the second arg `replaceSkill` is true, the implementation should
- *  strip any existing skill prefix before inserting. */
-onInsert: (text: string, replaceSkill?: boolean) => void;
+  /** Skills are chosen on their own page. */
+  onOpenSkills: () => void;
   /** Open the server-side file picker. */
   onPickFile: () => void;
   onImportPatch?: (file: File) => void;
@@ -48,23 +46,13 @@ function FileIcon() {
   );
 }
 
-function SkillIcon() {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M8 1.8l1.7 3.5 3.8.5-2.8 2.7.7 3.8L8 10.9 4.6 12.6l.7-3.8L2.5 5.8l3.8-.5z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" />
-    </svg>
-  );
-}
-
-export function AttachMenu({ onInsert, onPickFile, onAddImages, onImportPatch, patchDisabled, onManageSpecs }: AttachMenuProps) {
+export function AttachMenu({ onOpenSkills, onPickFile, onAddImages, onImportPatch, patchDisabled, onManageSpecs }: AttachMenuProps) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const { items: skills, loading, failed, error: skillsError } = useSkills(open);
   const rootRef = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLDivElement>(null);
   const fixedRows = useRef<HTMLDivElement>(null);
-  const skillList = useRef<HTMLDivElement>(null);
   const patchInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const toolbarHold = useComposerToolbarHold();
@@ -76,8 +64,7 @@ export function AttachMenu({ onInsert, onPickFile, onAddImages, onImportPatch, p
     const button = trigger.current;
     const panel = popover.current;
     const fixed = fixedRows.current;
-    const list = skillList.current;
-    if (!button || !panel || !fixed || !list) return;
+    if (!button || !panel || !fixed) return;
     const viewport = window.visualViewport;
 
     const position = (event?: Event) => {
@@ -92,8 +79,7 @@ export function AttachMenu({ onInsert, onPickFile, onAddImages, onImportPatch, p
       const panelCss = getComputedStyle(panel);
       const chrome = [panelCss.paddingTop, panelCss.paddingBottom, panelCss.borderTopWidth, panelCss.borderBottomWidth]
         .reduce((sum, value) => sum + parseFloat(value), 0);
-      const skillHeight = Math.min(list.scrollHeight, parseFloat(getComputedStyle(list).maxHeight));
-      const preferredHeight = fixed.offsetHeight + skillHeight + chrome;
+      const preferredHeight = fixed.offsetHeight + chrome;
       const placement = placeAttachPopover(button.getBoundingClientRect(), bounds, preferredHeight);
       panel.style.left = `${placement.left}px`;
       panel.style.width = `${placement.width}px`;
@@ -117,7 +103,7 @@ export function AttachMenu({ onInsert, onPickFile, onAddImages, onImportPatch, p
       viewport?.removeEventListener('resize', position);
       viewport?.removeEventListener('scroll', position);
     };
-  }, [open, skills, loading, failed, skillsError]);
+  }, [open]);
 
   // Close on outside click.
   useEffect(() => {
@@ -130,11 +116,6 @@ export function AttachMenu({ onInsert, onPickFile, onAddImages, onImportPatch, p
     document.addEventListener('mousedown', h);
     return () => document.removeEventListener('mousedown', h);
   }, [open]);
-
-  function pickSkill(name: string) {
-    onInsert(`/${name} `, true);
-    setOpen(false);
-  }
 
   return (
     <div class="attach-menu" ref={rootRef} onKeyDown={event => {
@@ -203,32 +184,9 @@ export function AttachMenu({ onInsert, onPickFile, onAddImages, onImportPatch, p
             </button>}
             {onManageSpecs&&<button type="button" class="attach-row" onClick={()=>{setOpen(false);onManageSpecs();}}><FileIcon/><span class="attach-row-label">{t('spec.manage')}</span></button>}
             <div class="attach-divider" />
-
-            <div class="attach-section-label">
-              <SkillIcon />
-              <span>{t('attach.skill')}</span>
-            </div>
-          </div>
-          <div class="attach-skill-list" ref={skillList}>
-            {failed && <button class="attach-row" onClick={(e) => { e.stopPropagation(); void refreshSkills(); }}>{t(skills?.length ? 'skills.refreshFailedRetry' : 'skills.loadFailedRetry')}{skillsError && <small>{skillsError}</small>}</button>}
-            {loading && <div class="attach-note">{t('attach.skillsLoading')}</div>}
-            {!loading && !failed && skills !== null && skills.length === 0 && (
-              <div class="attach-note">{t('attach.skillsEmpty')}</div>
-            )}
-            {!loading &&
-              [...(skills ?? [])].sort((a, b) => a.name.localeCompare(b.name)).map((s) => (
-                <button
-                  key={s.name}
-                  class="attach-skill-row"
-                  onClick={() => pickSkill(s.name)}
-                  title={s.description}
-                >
-                  <span class="attach-skill-name">{s.display_name ? `${s.display_name} · /${s.name}` : `/${s.name}`}</span>
-                  {s.description && (
-                    <span class="attach-skill-desc">{s.description}</span>
-                  )}
-                </button>
-              ))}
+            <button type="button" class="attach-row" onClick={() => { setOpen(false); onOpenSkills(); }}>
+              <SparklesIcon size={15} /><span class="attach-row-label">{t('attach.skill')}</span><ChevronRight />
+            </button>
           </div>
         </div>
       )}

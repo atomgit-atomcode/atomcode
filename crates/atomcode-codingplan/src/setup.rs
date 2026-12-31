@@ -34,6 +34,7 @@
 //     available model in API order.
 
 use anyhow::{Context, Result};
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::sync::Arc;
 
 use super::client::{is_auth_expired, Client};
@@ -43,7 +44,9 @@ use super::types::{ModelEntry, PlanType, StatusResponse};
 use atomcode_auth as auth;
 // Single source of truth for the CodingPlan provider-name predicate.
 use atomcode_config::config::is_codingplan_provider_name;
-use atomcode_config::config::provider::ProviderConfig;
+use atomcode_config::config::provider::{
+    ModelProfileConfig, ProviderAccountConfig, ProviderConfig,
+};
 use atomcode_config::config::Config;
 
 /// Resolve the LLM gateway base URL for CodingPlan-managed providers, used
@@ -420,7 +423,7 @@ impl SetupReport {
                         // All visible windows are short rolling (≤5h) —
                         // standard usage line.
                         out.push_str(&t(Msg::CpUsageLine {
-                            usage: &w.usage_status_desc,
+                            usage: &w.display_desc(),
                             reset_at: &w.reset_at_display,
                             duration: &format_duration_secs(w.seconds_until_reset),
                         }));
@@ -645,7 +648,7 @@ pub fn run(
                 error_data: Some(
                     serde_json::json!({
                         "step": "login",
-                        "message": "Not logged in",
+                        "message": pt(PMsg::PlanLogged),
                     })
                     .to_string(),
                 ),
@@ -719,7 +722,7 @@ pub fn run(
                 error_data: Some(
                     serde_json::json!({
                         "step": "models",
-                        "message": "Failed to fetch model list",
+                        "message": pt(PMsg::PlanFailedFetchModelList),
                     })
                     .to_string(),
                 ),
@@ -891,7 +894,10 @@ pub fn refresh_models(config: &mut Config, user_dir: &std::path::Path) -> Refres
         Err(e) => {
             return RefreshOutcome::Failed {
                 auth_expired: is_auth_expired(&e),
-                error: format!("build client: {e:#}"),
+                error: pt(PMsg::PlanBuildClient {
+                    error: &format!("{:#}", e),
+                })
+                .into_owned(),
             }
         }
     };
@@ -917,7 +923,7 @@ pub(crate) fn fetch_catalog(
     };
     let all_models = match client.list_models_v3(plan_type) {
         Ok(v) => v,
-        Err(e) => return failed("list models-v3", e),
+        Err(e) => return failed(&pt(PMsg::PlanListModelsV32), e),
     };
     install_models(
         config,
@@ -971,8 +977,18 @@ pub(crate) fn install_models(
     }
     *config = prepared;
     RefreshOutcome::Refreshed(SetupReport {
-        login: StepResult::Skipped(format!("already logged in as {username}")),
-        claim: StepResult::Skipped(format!("plan in force ({})", plan_type.as_str())),
+        login: StepResult::Skipped(
+            pt(PMsg::PlanAlreadyLogged {
+                username: &username.to_string(),
+            })
+            .into_owned(),
+        ),
+        claim: StepResult::Skipped(
+            pt(PMsg::PlanPlanForce {
+                plan_type: &plan_type.as_str().to_string(),
+            })
+            .into_owned(),
+        ),
         claim_attempts: Vec::new(),
         models,
         status: StepResult::Ok(status),
@@ -1043,11 +1059,16 @@ fn step_login(
                 }
                 _ => info.user.username.clone(),
             };
-            return StepResult::Skipped(format!("already logged in as {}", display));
+            return StepResult::Skipped(
+                pt(PMsg::PlanAlreadyLogged2 {
+                    display: &display.to_string(),
+                })
+                .into_owned(),
+            );
         }
         // Weird: is_logged_in said yes but stored auth is None. Treat
         // as "login succeeded, details unavailable" rather than failing.
-        return StepResult::Skipped("already logged in".into());
+        return StepResult::Skipped(pt(PMsg::PlanAlreadyLogged3).into());
     }
     // Not logged in — run OAuth. This prints to stdout + opens a browser.
     // Callers in TUI context must have already suspended raw mode before
@@ -1058,7 +1079,12 @@ fn step_login(
             display_name: auth_info.user.name.clone(),
             email: auth_info.user.email.clone(),
         }),
-        Err(e) => StepResult::Err(format!("login failed: {:#}", e)),
+        Err(e) => StepResult::Err(
+            pt(PMsg::PlanLoginFailed {
+                error: &format!("{:#}", e),
+            })
+            .into_owned(),
+        ),
     }
 }
 
@@ -1101,7 +1127,12 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
         Err(e) => {
             let auth_expired = is_auth_expired(&e);
             return (
-                StepResult::Err(format!("build client: {:#}", e)),
+                StepResult::Err(
+                    pt(PMsg::PlanBuildClient {
+                        error: &format!("{:#}", e),
+                    })
+                    .into_owned(),
+                ),
                 Vec::new(),
                 auth_expired,
             );
@@ -1121,10 +1152,10 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
                         },
                     });
                     let skipped = StepResult::Skipped(if resp.message.is_empty() {
-                        format!(
-                            "already claimed (or under review) — using {}",
-                            tier.as_str()
-                        )
+                        pt(PMsg::PlanAlreadyClaimedUnderReviewUsing {
+                            tier: &tier.as_str().to_string(),
+                        })
+                        .into_owned()
                     } else {
                         format!("{} ({})", resp.message, tier.as_str())
                     });
@@ -1140,7 +1171,10 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
                     });
                     let ok = StepResult::Ok(ClaimInfo {
                         message: if resp.message.is_empty() {
-                            format!("claimed {}", tier.as_str())
+                            pt(PMsg::PlanClaimed {
+                                tier: &tier.as_str().to_string(),
+                            })
+                            .into_owned()
                         } else {
                             resp.message
                         },
@@ -1158,7 +1192,10 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
                     },
                 });
                 last_msg = if resp.message.is_empty() {
-                    format!("{} claim refused", tier.as_str())
+                    pt(PMsg::PlanClaimRefused {
+                        tier: &tier.as_str().to_string(),
+                    })
+                    .into_owned()
                 } else {
                     format!("{}: {}", tier.as_str(), resp.message)
                 };
@@ -1177,7 +1214,13 @@ fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAtt
                     },
                 });
                 return (
-                    StepResult::Err(format!("claim {} request: {}", tier.as_str(), err_text)),
+                    StepResult::Err(
+                        pt(PMsg::PlanClaimRequest {
+                            tier: &tier.as_str().to_string(),
+                            error: &err_text.to_string(),
+                        })
+                        .into_owned(),
+                    ),
                     attempts,
                     auth_expired,
                 );
@@ -1205,7 +1248,12 @@ fn step_models_and_register(
         Err(e) => {
             let auth_expired = is_auth_expired(&e);
             return (
-                StepResult::Err(format!("build client: {:#}", e)),
+                StepResult::Err(
+                    pt(PMsg::PlanBuildClient {
+                        error: &format!("{:#}", e),
+                    })
+                    .into_owned(),
+                ),
                 auth_expired,
             );
         }
@@ -1215,7 +1263,12 @@ fn step_models_and_register(
         Err(e) => {
             let auth_expired = is_auth_expired(&e);
             return (
-                StepResult::Err(format!("list models-v3: {:#}", e)),
+                StepResult::Err(
+                    pt(PMsg::PlanListModelsV3 {
+                        error: &format!("{:#}", e),
+                    })
+                    .into_owned(),
+                ),
                 auth_expired,
             );
         }
@@ -1236,9 +1289,7 @@ fn register_models(
     default_policy: DefaultModelPolicy,
 ) -> StepResult<ModelsInfo> {
     if all_models.is_empty() {
-        return StepResult::Err(
-            "server returned an empty model list — cannot set up any provider".into(),
-        );
+        return StepResult::Err(pt(PMsg::PlanServerReturnedEmptyModelListSet).into());
     }
 
     // Available subset — only these become providers. Locked ones
@@ -1248,11 +1299,13 @@ fn register_models(
     // first request.
     let available: Vec<&ModelEntry> = all_models.iter().filter(|m| m.plan_available).collect();
     if available.is_empty() {
-        return StepResult::Err(format!(
-            "no models available on plan {} — server returned {} locked entries",
-            plan_type.as_str(),
-            all_models.len()
-        ));
+        return StepResult::Err(
+            pt(PMsg::PlanModelsAvailablePlanServerReturnedLocked {
+                plan_type: &plan_type.as_str().to_string(),
+                all_models: &all_models.len().to_string(),
+            })
+            .into_owned(),
+        );
     }
 
     // Use the canonical active selection (default_model → default_provider) so a
@@ -1431,7 +1484,7 @@ pub fn merge_successful_config(
     default_policy: DefaultModelPolicy,
 ) -> Result<()> {
     let StepResult::Ok(models) = &report.models else {
-        anyhow::bail!("CodingPlan model refresh did not complete");
+        anyhow::bail!(pt(PMsg::PlanCodingplanModelRefreshNotComplete));
     };
     let providers = models
         .provider_names
@@ -1441,7 +1494,11 @@ pub fn merge_successful_config(
                 .providers
                 .get(name)
                 .map(|provider| (name.clone(), provider.clone()))
-                .ok_or_else(|| anyhow::anyhow!("prepared provider {name:?} is missing"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(pt(PMsg::PlanPreparedProviderMissing {
+                        name: &format!("{:?}", name)
+                    }))
+                })
         })
         .collect::<Result<Vec<_>>>()?;
     let previous_default = latest.effective_model_selection().unwrap_or_default();
@@ -1501,6 +1558,46 @@ pub fn merge_successful_config(
         latest.vision_preprocessor_provider = prepared.vision_preprocessor_provider.clone();
     }
     Ok(())
+}
+
+/// Carry over what only a person sets on a CodingPlan model. The entry is written anew
+/// from the server's list, in the background too, and a `system_prompt` or a smaller
+/// `effective_window` was gone from `config.toml` a while after it was put there.
+/// Everything the server has a say in stays the server's.
+fn keep_own_model_settings(fresh: &mut ModelProfileConfig, own: &ModelProfileConfig) {
+    fn keep<T: Clone>(fresh: &mut Option<T>, own: &Option<T>) {
+        if fresh.is_none() {
+            fresh.clone_from(own);
+        }
+    }
+    keep(&mut fresh.display_name, &own.display_name);
+    keep(&mut fresh.system_prompt, &own.system_prompt);
+    keep(&mut fresh.effective_window, &own.effective_window);
+    keep(&mut fresh.note, &own.note);
+    keep(&mut fresh.thinking_type, &own.thinking_type);
+    keep(&mut fresh.thinking_keep, &own.thinking_keep);
+    keep(&mut fresh.reasoning_history, &own.reasoning_history);
+    keep(&mut fresh.thinking_enabled, &own.thinking_enabled);
+    keep(&mut fresh.thinking_budget, &own.thinking_budget);
+    keep(&mut fresh.retry_max_attempts, &own.retry_max_attempts);
+    keep(
+        &mut fresh.response_header_timeout_secs,
+        &own.response_header_timeout_secs,
+    );
+}
+
+/// The same for the account the models hang on.
+fn keep_own_account_settings(fresh: &mut ProviderAccountConfig, own: &ProviderAccountConfig) {
+    if fresh.display_name.is_none() {
+        fresh.display_name.clone_from(&own.display_name);
+    }
+    if fresh.user_agent.is_none() {
+        fresh.user_agent.clone_from(&own.user_agent);
+    }
+    if fresh.headers.is_empty() {
+        fresh.headers = own.headers.clone();
+    }
+    fresh.skip_tls_verify |= own.skip_tls_verify;
 }
 
 /// Move the just-merged flat `AtomGit*` providers out of `[providers.*]` and
@@ -1575,6 +1672,19 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
             ))
         })
         .collect();
+    // What the person wrote on these entries themselves, which the server never sends.
+    let own_models: std::collections::HashMap<_, _> = config
+        .models
+        .values()
+        .filter(|m| is_codingplan_provider_name(&m.account))
+        .map(|m| ((m.account.clone(), m.model.clone()), m.clone()))
+        .collect();
+    let own_accounts: std::collections::HashMap<_, _> = config
+        .provider_accounts
+        .iter()
+        .filter(|(id, _)| is_codingplan_provider_name(id))
+        .map(|(id, a)| (id.clone(), a.clone()))
+        .collect();
     // Drop any prior new-schema CodingPlan entries FIRST, so the freshly-merged
     // flat providers are the sole (authoritative) source for the projection.
     // Otherwise `logical_models`' new-schema precedence would mask updated
@@ -1598,7 +1708,10 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
     config
         .providers
         .retain(|k, _| !is_codingplan_provider_name(k));
-    for (id, a) in accounts {
+    for (id, mut a) in accounts {
+        if let Some(own) = own_accounts.get(&id) {
+            keep_own_account_settings(&mut a, own);
+        }
         config.provider_accounts.insert(id, a);
     }
     for (id, mut m) in models {
@@ -1633,6 +1746,9 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
                 m.reasoning_effort_levels.as_deref(),
             );
         }
+        if let Some(own) = own_models.get(&(m.account.clone(), m.model.clone())) {
+            keep_own_model_settings(&mut m, own);
+        }
         config.models.insert(id, m);
     }
 
@@ -1660,7 +1776,7 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
 
 fn fetch_status(user_dir: &std::path::Path) -> Result<StatusResponse> {
     Client::from_stored_auth(user_dir)
-        .context("build client")?
+        .context(pt(PMsg::PlanBuildClient2))?
         .status_v2()
         .context("status-v2")
 }
@@ -2259,6 +2375,50 @@ mod tests {
             Some(["low".to_string(), "medium".to_string(), "xhigh".to_string()].as_slice()),
             "a fieldless refresh must not revert the persisted server list to the builtin"
         );
+    }
+
+    // What a person wrote on a managed model or its account is theirs: the background
+    // refresh rewrites the entries every so often and used to drop it.
+    #[test]
+    fn persist_keeps_what_the_person_set_on_a_managed_model() {
+        let mut cfg = blank_config();
+        cfg.provider_accounts.insert(
+            "AtomGit".into(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "openai", "base_url": "https://llm-api.atomgit.com/v1",
+                "display_name": "work", "headers": { "X-Team": "a" }
+            }))
+            .unwrap(),
+        );
+        let own = serde_json::json!({
+            "account": "AtomGit", "model": "GLM-5.2", "context_window": 1_000,
+            "display_name": "mine", "system_prompt": "be brief", "effective_window": 100_000,
+            "note": "good at Rust", "thinking_type": "enabled", "thinking_keep": "all",
+            "reasoning_history": "all", "thinking_enabled": true, "thinking_budget": 9,
+            "retry_max_attempts": 2, "response_header_timeout_secs": 30
+        });
+        cfg.models
+            .insert(pxn("GLM-5.2"), serde_json::from_value(own.clone()).unwrap());
+        let mut fresh = build_codingplan_provider(&entry("GLM-5.2"));
+        fresh.context_window = 200_000;
+        cfg.providers.insert(pxn("GLM-5.2"), fresh);
+
+        persist_codingplan_as_new_schema(&mut cfg);
+
+        let kept = serde_json::to_value(&cfg.models[&pxn("GLM-5.2")]).unwrap();
+        for (key, value) in own.as_object().unwrap() {
+            if key == "context_window" {
+                assert_eq!(
+                    kept[key], 200_000,
+                    "the server's own fields are the server's"
+                );
+            } else {
+                assert_eq!(&kept[key], value, "{key}");
+            }
+        }
+        let account = &cfg.provider_accounts["AtomGit"];
+        assert_eq!(account.display_name.as_deref(), Some("work"));
+        assert!(!account.headers.is_empty());
     }
 
     // Guard: for a model with NO builtin fallback (e.g. GLM-5.2), the fold reflects the
@@ -4579,7 +4739,7 @@ mod tests {
         };
         let out = status_only_report(s).render();
         assert!(
-            out.contains("当前时间窗口用量约 2%"),
+            out.contains("About 2% of the current window used"),
             "usage_status_desc missing: {}",
             out
         );
@@ -4607,7 +4767,7 @@ mod tests {
         };
         let out = status_only_report(s).render();
         assert!(
-            out.contains("当前时间窗口用量约 5%"),
+            out.contains("About 5% of the current window used"),
             "fallback usage missing: {}",
             out
         );

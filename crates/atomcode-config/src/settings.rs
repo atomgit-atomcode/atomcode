@@ -8,8 +8,9 @@
 //! below instead of entering the static catalog, because its TOML path depends
 //! on whether the active selection uses the legacy or account/model schema.
 
+use crate::i18n::{t, Msg};
 use anyhow::{bail, Result};
-use toml_edit::{value, DocumentMut, Item, Table};
+use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
 use crate::Config;
 
@@ -102,6 +103,7 @@ const TODO_EAGERNESS: &[&str] = &["auto", "preferred", "always"];
 const THEMES: &[&str] = &["auto", "dark", "light"];
 const LANGUAGES: &[&str] = &["auto", "en", "zh_CN"];
 const SHELL_GUARD_POLICIES: &[&str] = &["prompt", "strict", "off"];
+const BASH_TIMEOUT_ACTIONS: &[&str] = &["background", "kill"];
 const SUBAGENT_LEVELS: &[&str] = &["off", "read-only", "accept-edits", "auto"];
 const MODE_SWITCH_KEYS: &[&str] = &["shift_tab", "tab"];
 const PROXY_MODES: &[&str] = &["follow_system", "no_proxy", "default_proxy"];
@@ -231,6 +233,15 @@ pub static SETTINGS: &[SettingSpec] = &[
         apply: ApplyPolicy::CapabilityReprepare,
     },
     SettingSpec {
+        id: "tools.search.threads",
+        path: &["tools", "search", "threads"],
+        label_en: "Grep threads",
+        label_zh: "Grep 线程数",
+        aliases: &["search", "grep", "parallel"],
+        kind: SettingKind::Integer { min: 1, max: 8 },
+        apply: ApplyPolicy::CapabilityReprepare,
+    },
+    SettingSpec {
         id: "tools.mcp.tool_search",
         path: &["tools", "mcp", "tool_search"],
         label_en: "MCP tool schema search",
@@ -317,6 +328,15 @@ pub static SETTINGS: &[SettingSpec] = &[
         label_zh: "Shell 安全策略",
         aliases: &["安全", "凭据", "credential", "shell"],
         kind: SettingKind::Choice(SHELL_GUARD_POLICIES),
+        apply: ApplyPolicy::CapabilityReprepare,
+    },
+    SettingSpec {
+        id: "coding.bash_timeout_action",
+        path: &["coding", "bash_timeout_action"],
+        label_en: "When a command times out (keep in background / kill)",
+        label_zh: "命令超时后（background 转后台 / kill 停止）",
+        aliases: &["timeout", "background", "bash", "超时", "后台"],
+        kind: SettingKind::Choice(BASH_TIMEOUT_ACTIONS),
         apply: ApplyPolicy::CapabilityReprepare,
     },
     SettingSpec {
@@ -416,6 +436,15 @@ pub static SETTINGS: &[SettingSpec] = &[
         label_zh: "会话滚动条",
         aliases: &["scrollbar", "滚动条"],
         kind: SettingKind::Choice(SCROLLBARS),
+        apply: ApplyPolicy::NextStartup,
+    },
+    SettingSpec {
+        id: "ui.turn_rail",
+        path: &["ui", "turn_rail"],
+        label_en: "Prompt navigation at the right edge",
+        label_zh: "右侧提问导航",
+        aliases: &["turn_rail", "navigation", "导航", "提问"],
+        kind: SettingKind::Boolean,
         apply: ApplyPolicy::NextStartup,
     },
     SettingSpec {
@@ -748,6 +777,7 @@ impl SettingSpec {
             "tools.search.follow_symlinks" => config.tools.search.follow_symlinks.to_string(),
             "tools.search.timeout_secs" => config.tools.search.timeout_secs.to_string(),
             "tools.search.max_entries" => config.tools.search.max_entries.to_string(),
+            "tools.search.threads" => config.tools.search.threads.to_string(),
             "tools.mcp.tool_search" => format!("{:?}", config.tools.mcp.tool_search).to_lowercase(),
             "tools.todo.enabled" => config.tools.todo.enabled.to_string(),
             "tools.atomgit.tool_search" => config.tools.atomgit.tool_search.to_string(),
@@ -765,6 +795,9 @@ impl SettingSpec {
             "coding.shell_guard_policy" => {
                 format!("{:?}", config.coding.shell_guard_policy).to_lowercase()
             }
+            "coding.bash_timeout_action" => {
+                format!("{:?}", config.coding.bash_timeout_action).to_lowercase()
+            }
             "loop_config.max_rounds" => config.loop_config.max_rounds.to_string(),
             "network.upstream_retry_max_attempts" => config
                 .network
@@ -777,6 +810,7 @@ impl SettingSpec {
             "subagent.codex" => config.subagent.codex.clone(),
             "subagent.claude" => config.subagent.claude.clone(),
             "ui.scrollbar" => format!("{:?}", config.ui.scrollbar).to_lowercase(),
+            "ui.turn_rail" => config.ui.turn_rail.to_string(),
             "ui.wrap_diff" => config.ui.wrap_diff.to_string(),
             "ui.mouse" => config.ui.mouse.to_string(),
             "ui.theme" => format!("{:?}", config.ui.theme).to_lowercase(),
@@ -868,7 +902,7 @@ impl SettingSpec {
                 let mut keys = toml_edit::Array::new();
                 if !input.trim().is_empty() {
                     for key in input.split(',').map(str::trim) {
-                        anyhow::ensure!(!key.is_empty(), "empty shortcut name");
+                        anyhow::ensure!(!key.is_empty(), t(Msg::ConfigEmptyShortcutName));
                         keys.push(key);
                     }
                 }
@@ -908,7 +942,7 @@ impl SettingSpec {
         if self.id == "ui.truncate_resumed_history" {
             let enabled = input
                 .parse::<bool>()
-                .map_err(|_| anyhow::anyhow!("expected true or false"))?;
+                .map_err(|_| anyhow::anyhow!(t(Msg::ConfigExpectedTrueFalse)))?;
             set_path(document, self.path, value(enabled));
             if enabled && integer_at_path(document, &["ui", "history_replay_max_rows"]) == Some(0) {
                 remove_path(document, &["ui", "history_replay_max_rows"]);
@@ -919,7 +953,7 @@ impl SettingSpec {
             SettingKind::Boolean => value(
                 input
                     .parse::<bool>()
-                    .map_err(|_| anyhow::anyhow!("expected true or false"))?,
+                    .map_err(|_| anyhow::anyhow!(t(Msg::ConfigExpectedTrueFalse)))?,
             ),
             SettingKind::OptionalBoolean => match input {
                 "auto" => {
@@ -928,7 +962,7 @@ impl SettingSpec {
                 }
                 "enabled" => value(true),
                 "disabled" => value(false),
-                _ => bail!("expected one of: auto, enabled, disabled"),
+                _ => bail!(t(Msg::ConfigExpectedOneAutoEnabledDisabled)),
             },
             SettingKind::Integer { min, max } => {
                 // Empty input clears the key (→ struct default / `None`), mirroring
@@ -943,15 +977,20 @@ impl SettingSpec {
                 }
                 let parsed = input
                     .parse::<i64>()
-                    .map_err(|_| anyhow::anyhow!("expected an integer"))?;
+                    .map_err(|_| anyhow::anyhow!(t(Msg::ConfigExpectedInteger)))?;
                 if !(min..=max).contains(&parsed) {
-                    bail!("value must be between {min} and {max}");
+                    bail!(t(Msg::ConfigValueBetween {
+                        min: &min.to_string(),
+                        max: &max.to_string()
+                    }));
                 }
                 value(parsed)
             }
             SettingKind::Choice(values) => {
                 if !values.contains(&input) {
-                    bail!("expected one of: {}", values.join(", "));
+                    bail!(t(Msg::ConfigExpectedOne {
+                        values: &values.join(", ").to_string()
+                    }));
                 }
                 if self.id == "language" && input == "auto" {
                     self.reset(document);
@@ -1015,7 +1054,7 @@ fn has_proxy_address(document: &DocumentMut, section: &str) -> bool {
 fn pin_launch_proxy(document: &mut DocumentMut) -> Result<()> {
     let captured = crate::proxy::ProxyConfig::capture_from_env();
     if !captured.has_address() {
-        bail!("there is no proxy to pin: none was set when this program started");
+        bail!(t(Msg::ConfigThereProxyPinNoneSetWhen));
     }
     for (key, address) in [
         ("http", captured.http),
@@ -1045,7 +1084,7 @@ fn patch_model_proxy_address(document: &mut DocumentMut, input: &str) -> Result<
     let address = match current {
         Some(current) if crate::proxy::masked_address(&current) == input => current,
         _ if input.contains("***@") => {
-            bail!("enter the account in full; the shown address hides it")
+            bail!(t(Msg::ConfigEnterAccountFullShownAddressHides))
         }
         _ => crate::proxy::check_address(input)?,
     };
@@ -1092,21 +1131,25 @@ const fn optional_bool_setting(
 
 fn set_path(document: &mut DocumentMut, path: &[&str], item: Item) {
     let (leaf, parents) = path.split_last().expect("setting paths are non-empty");
-    let mut table = document.as_table_mut();
+    let mut table: &mut dyn TableLike = document.as_table_mut();
     for key in parents {
-        if !table.contains_key(key) || !table[key].is_table() {
+        // `network = { … }` is a table too: replacing it would drop its other keys.
+        if !table.get(key).is_some_and(Item::is_table_like) {
             table.insert(key, Item::Table(Table::new()));
         }
-        table = table[key].as_table_mut().expect("inserted table");
+        table = table
+            .get_mut(key)
+            .and_then(Item::as_table_like_mut)
+            .expect("inserted table");
     }
-    table.insert(leaf, item);
+    crate::provider_edit::set_key(table, leaf, item);
 }
 
 fn remove_path(document: &mut DocumentMut, path: &[&str]) {
     let (leaf, parents) = path.split_last().expect("setting paths are non-empty");
-    let mut table = document.as_table_mut();
+    let mut table: &mut dyn TableLike = document.as_table_mut();
     for key in parents {
-        let Some(next) = table.get_mut(key).and_then(Item::as_table_mut) else {
+        let Some(next) = table.get_mut(key).and_then(Item::as_table_like_mut) else {
             return;
         };
         table = next;
@@ -1116,9 +1159,9 @@ fn remove_path(document: &mut DocumentMut, path: &[&str]) {
 
 fn integer_at_path(document: &DocumentMut, path: &[&str]) -> Option<i64> {
     let (leaf, parents) = path.split_last()?;
-    let mut table = document.as_table();
+    let mut table: &dyn TableLike = document.as_table();
     for key in parents {
-        table = table.get(key)?.as_table()?;
+        table = table.get(key)?.as_table_like()?;
     }
     table.get(leaf)?.as_integer()
 }
@@ -1153,7 +1196,7 @@ pub fn patch_selection_retry_max_attempts(
         document
             .as_table()
             .get(parent)
-            .and_then(Item::as_table)
+            .and_then(Item::as_table_like)
             .is_some_and(|table| table.contains_key(selection))
     };
     let parent = if contains("models") {
@@ -1161,18 +1204,22 @@ pub fn patch_selection_retry_max_attempts(
     } else if contains("providers") {
         "providers"
     } else {
-        bail!("active model selection `{selection}` is temporary or not persisted in config.toml");
+        bail!(t(Msg::ConfigActiveModelSelectionTemporaryPersistedConfig {
+            selection: &selection.to_string()
+        }));
     };
     let path = [parent, selection, "retry_max_attempts"];
     let Some(input) = input.map(str::trim).filter(|input| !input.is_empty()) else {
         remove_path(document, &path);
         return Ok(());
     };
-    let attempts = input
-        .parse::<u32>()
-        .map_err(|_| anyhow::anyhow!("expected an integer between 1 and {}", u32::MAX))?;
+    let attempts = input.parse::<u32>().map_err(|_| {
+        anyhow::anyhow!(t(Msg::ConfigExpectedIntegerBetween {
+            max: &u32::MAX.to_string()
+        }))
+    })?;
     if attempts == 0 {
-        bail!("value must be at least 1; use 1 to disable automatic retries");
+        bail!(t(Msg::ConfigValueLeastUseDisableAutomaticRetries));
     }
     set_path(document, &path, value(i64::from(attempts)));
     Ok(())
@@ -1180,6 +1227,36 @@ pub fn patch_selection_retry_max_attempts(
 
 #[cfg(test)]
 mod tests {
+    /// Changing a value leaves the note somebody wrote above it.
+    #[test]
+    fn a_changed_setting_keeps_the_comment_above_it() {
+        use super::*;
+        let source = "[ui]\n# trackpad needs this\nmouse = true\n";
+        let mut document = source.parse::<DocumentMut>().unwrap();
+        set_path(&mut document, &["ui", "mouse"], value(false));
+        assert_eq!(document.to_string(), source.replace("true", "false"));
+    }
+
+    /// Setting one key of an inline table keeps its others.
+    #[test]
+    fn an_inline_section_is_patched_in_place() {
+        use super::*;
+        let source = "ui = { keep = 1, history_replay_max_rows = 5 }\nmodels = { m = { account = \"a\", model = \"m\" } }\n";
+        let mut document = source.parse::<DocumentMut>().unwrap();
+        set_path(&mut document, &["ui", "deep", "mouse"], value(false));
+        remove_path(&mut document, &["ui", "history_replay_max_rows"]);
+        patch_selection_retry_max_attempts(&mut document, "m", Some("4")).unwrap();
+        let read = document.to_string().parse::<DocumentMut>().unwrap();
+        assert_eq!(integer_at_path(&read, &["ui", "keep"]), Some(1));
+        assert_eq!(read["ui"]["deep"]["mouse"].as_bool(), Some(false));
+        assert!(read["ui"].get("history_replay_max_rows").is_none());
+        assert_eq!(read["models"]["m"]["model"].as_str(), Some("m"));
+        assert_eq!(
+            read["models"]["m"]["retry_max_attempts"].as_integer(),
+            Some(4)
+        );
+    }
+
     #[test]
     fn the_model_proxy_turns_on_with_its_address_and_never_shows_the_account() {
         use super::*;
@@ -1993,6 +2070,7 @@ model = "model-a"
             "coding.max_reasoning_continuations",
             "coding.architecture_topology",
             "coding.shell_guard_policy",
+            "coding.bash_timeout_action",
             "subagent.max_concurrent",
             "subagent.max_rounds",
             "team.max_members",
@@ -2012,6 +2090,7 @@ model = "model-a"
                 | "datalog.enabled"
                 | "lsp.enabled"
                 | "lsp.auto_detect"
+                | "coding.bash_timeout_action"
                 | "coding.shell_guard_policy" => ApplyPolicy::CapabilityReprepare,
                 _ => ApplyPolicy::AgentReassemble,
             };

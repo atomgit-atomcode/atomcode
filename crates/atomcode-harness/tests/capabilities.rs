@@ -687,8 +687,8 @@ async fn skills_with_names_on_it_runs_them_together_rather_than_listing() {
         .await
         .unwrap();
     assert!(
-        first_use.contains("7"),
-        "repeat notice must name the logged turn: {first_use}"
+        first_use.contains("plan") && !first_use.contains('7'),
+        "using a skill again needs no notice; the listing has the count: {first_use}"
     );
     let again = agent.inbox().claim();
     assert_eq!(
@@ -707,8 +707,8 @@ async fn skills_with_names_on_it_runs_them_together_rather_than_listing() {
         .await
         .unwrap();
     assert!(
-        direct.contains("7"),
-        "direct skill commands share repeat notices: {direct}"
+        direct.contains("plan") && !direct.contains('7'),
+        "nor does a skill's own command: {direct}"
     );
     agent.inbox().claim();
 
@@ -1355,7 +1355,7 @@ async fn memory_review_distinguishes_disk_changes_from_logged_and_resumed_contex
         .review
         .as_ref()
         .unwrap()
-        .contains("No memory injection has been logged yet"));
+        .contains("No memory has been given to the model yet"));
     run_turn(&app, "hello").await.unwrap();
     let events = agent.session().events();
     let count = agent.session().len();
@@ -1412,6 +1412,54 @@ async fn memory_review_distinguishes_disk_changes_from_logged_and_resumed_contex
         .await
         .unwrap();
     assert!(review.contains("Matches latest disk preview: false"));
+}
+
+/// The session a person is about to start is the one they mean when they type
+/// `/remember` or `/forget` before their first message.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn memory_changed_before_the_first_message_is_what_the_session_is_given() {
+    for kept in ["", "- STALE_FACT\n"] {
+        let dir = scratch("memory-before-first");
+        std::fs::create_dir_all(dir.join(".atomcode")).unwrap();
+        std::fs::write(dir.join(".atomcode/memory.md"), kept).unwrap();
+        let app = start(tree(&dir, STOP, &[])).await;
+        let agent = atomcode_harness::create_agent(&app).await.unwrap();
+        let catalog = app
+            .context()
+            .service::<atomcode_harness::seams::CommandsSvc>()
+            .unwrap();
+        let run = |name: &'static str, args: &'static str| {
+            let (command, agent) = (catalog.find(name, &agent).unwrap(), agent.clone());
+            async move { command.run(agent, args).await.unwrap() }
+        };
+        run("remember", "FRESH_FACT").await;
+        let said = run("forget", "stale").await;
+        assert_eq!(
+            said.contains("[project] STALE_FACT"),
+            !kept.is_empty(),
+            "{said}"
+        );
+        let promised = run("memory", "").await;
+        run_turn(&app, "hello").await.unwrap();
+        run_turn(&app, "again").await.unwrap();
+        let given: Vec<String> = agent
+            .session()
+            .events()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                SessionEvent::Injected {
+                    text,
+                    origin: InjectionOrigin::Memory,
+                    ..
+                } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(given.len(), 1, "once, on the first turn: {given:?}");
+        assert!(given[0].contains("- FRESH_FACT\n"), "{given:?}");
+        assert!(!given[0].contains("STALE_FACT"), "{given:?}");
+        assert!(promised.contains(&given[0]), "/memory showed another text");
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1477,7 +1525,7 @@ async fn configured_knowledge_index_and_disabled_injection_are_reported() {
     let sections: Vec<atomcode_capabilities::memory::store::MemorySection> =
         serde_json::from_str(&output).unwrap();
     let review = sections[0].review.as_ref().unwrap();
-    assert!(review.contains("injection is disabled"));
+    assert!(review.contains("Memory is turned off"));
     assert!(review.contains("CUSTOM.md"));
     assert!(review.contains("Routing index included"));
 }

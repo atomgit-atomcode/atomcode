@@ -1,8 +1,9 @@
 //! `file_dependencies` — which files a file USES (its symbols' callees) and which files
 //! USE it (callers). `Safe`.
 
-use super::index::{CodeIndex, IndexLimits};
-use super::{canonical, display_path, err, ok, resolve_path};
+use super::graph::CodeGraph;
+use super::index::CodeIndex;
+use super::{canonical, display_path, err, from_graph, no_symbols_in, ok, resolve_path};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -23,6 +24,7 @@ impl FileDependenciesTool {
 
 #[derive(Deserialize)]
 struct Args {
+    #[serde(alias = "file_path", alias = "path")]
     file: String,
 }
 
@@ -33,7 +35,7 @@ impl Tool for FileDependenciesTool {
     }
     fn description(&self) -> &str {
         "Show a file's dependencies: which files it USES (its symbols' callees) and which \
-         files USE it (callers). Relative paths resolve against the working directory."
+         files USE it (callers), counted from calls. Relative paths resolve against the working directory."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -43,6 +45,11 @@ impl Tool for FileDependenciesTool {
             },
             "required": ["file"]
         })
+    }
+    /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
+    /// execution) and allowed in plan mode.
+    fn read_only_hint(&self) -> bool {
+        true
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let a: Args = match serde_json::from_str(args) {
@@ -57,27 +64,23 @@ impl Tool for FileDependenciesTool {
         let root = ctx.working_dir.clone();
         let file = resolve_path(&a.file, &ctx.working_dir);
         let display = a.file.clone();
-        tokio::task::spawn_blocking(move || render(&index, &root, &file, &display))
-            .await
-            .unwrap_or_else(|_| err("file_dependencies: task failed"))
+        tokio::task::spawn_blocking(move || {
+            from_graph("file_dependencies", &index, &root, |g, root| {
+                render(g, root, &file, &display)
+            })
+        })
+        .await
+        .unwrap_or_else(|_| err("file_dependencies: task failed"))
     }
 }
 
-fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolResult {
-    let g = match index.get_limited(root, &IndexLimits::default()) {
-        Ok(g) => g,
-        Err(e) => return err(format!("file_dependencies: {}", e)),
-    };
-    let croot = canonical(root);
-    let root: &Path = &croot;
+fn render(g: &CodeGraph, root: &Path, file: &Path, display: &str) -> ToolResult {
     let cfile = canonical(file);
     let file: &Path = &cfile;
     let symbols = match g.symbols_in_file(file) {
         Some(s) if !s.is_empty() => s.clone(),
         _ => {
-            return err(format!(
-                "File '{display}' not found in the code graph (no indexed symbols)."
-            ))
+            return err(no_symbols_in(file, display));
         }
     };
 
@@ -109,6 +112,10 @@ fn render(index: &CodeIndex, root: &Path, file: &Path, display: &str) -> ToolRes
     out.push_str(&format_files(&uses, root));
     out.push_str(&format!("\nUSED BY ({} files):\n", used_by.len()));
     out.push_str(&format_files(&used_by, root));
+    out.push_str(
+        "\n[Counted from calls. A file that only uses a type, constant or macro \
+         is not listed; find_references on the name finds it.]\n",
+    );
     ok(out)
 }
 

@@ -17,7 +17,7 @@ use atomcode_host_api::{HostCommand, HostReply};
 use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::module::{Modules, Mounted};
 use atomcode_tui::plugin::{AgentClientSvc, ModulesSvc, RewindSvc};
-use atomcode_tui::rewind::{Change, CodeOff, Done, Point, Rewind, RewindView, Scope};
+use atomcode_tui::rewind::{Change, CodeOff, Done, Point, Rewind, RewindView, Scope, Undelivered};
 use serde_json::Value;
 
 /// 行的名字,插件和点它的那一层共用一个串。
@@ -90,7 +90,12 @@ impl Rewind for RewindPort {
                 points,
                 code_unavailable,
             }) => Ok(RewindView::new(
-                points.into_iter().map(point).collect(),
+                // 面板给的两档都要回到对话里的那一回合,已经撤掉的回合没有可回的地方。
+                points
+                    .into_iter()
+                    .filter(|point| !point.undone)
+                    .map(point)
+                    .collect(),
                 code_unavailable.map(why_not),
             )),
             Ok(other) => Err(tr(SMsg::HostSaidSomethingElse {
@@ -101,8 +106,13 @@ impl Rewind for RewindPort {
         }
     }
 
-    async fn rewind(&self, turn: u64, scope: Scope) -> Result<Done, String> {
-        let (control, session, based_on) = self.link()?;
+    async fn rewind(
+        &self,
+        turn: u64,
+        scope: Scope,
+        agreed: Option<String>,
+    ) -> Result<Done, Undelivered> {
+        let (control, session, based_on) = self.link().map_err(Undelivered::Failed)?;
         let scope = match scope {
             Scope::Conversation => atomcode_kernel::session::RewindScope::Conversation,
             // 契约里的第三档(只回工作区)面板不给,所以这里也没有它可映射——
@@ -115,6 +125,7 @@ impl Rewind for RewindPort {
                 turn,
                 scope,
                 based_on,
+                agreed,
             })
             .await
         {
@@ -125,11 +136,19 @@ impl Rewind for RewindPort {
                 prompt,
                 files: restored_files.len(),
             }),
-            Ok(other) => Err(tr(SMsg::HostSaidSomethingElse {
-                reply: &format!("{other:?}"),
-            })
-            .into_owned()),
-            Err(error) => Err(said(error)),
+            Ok(other) => Err(Undelivered::Failed(
+                tr(SMsg::HostSaidSomethingElse {
+                    reply: &format!("{other:?}"),
+                })
+                .into_owned(),
+            )),
+            Err(atomcode_host_api::HostError::RewindConfirmationExpired) => {
+                Err(Undelivered::Expired)
+            }
+            Err(atomcode_host_api::HostError::RewindTakesOtherEdits { files, seen }) => {
+                Err(Undelivered::OtherEdits { files, seen })
+            }
+            Err(error) => Err(Undelivered::Failed(said(error))),
         }
     }
 }
@@ -175,24 +194,13 @@ fn why_not(why: atomcode_host_api::CodeUnavailable) -> CodeOff {
         // 而不是「回得去」。少给一次回退是误差,多给一次是把人的工作区搅了。
         other => {
             tracing::warn!(reason = ?other, "code rewind is unavailable");
-            CodeOff::Failed(format!("{other:?}"))
+            CodeOff::Failed(tr(SMsg::HostUnavailable).into_owned())
         }
     }
 }
 
-/// 宿主拒绝的话,说给人听。屏幕那边有一份同样的映射,这里不借它:那是 tui 的
-/// `pub(crate)`,而一个为了共用它而开放的函数,就是为一句话开一条公开面。
-fn said(error: atomcode_host_api::HostError) -> String {
-    use atomcode_host_api::HostError;
-    match error {
-        HostError::Busy { reason } => tr(SMsg::HostBusy { reason: &reason }).into_owned(),
-        HostError::Unavailable => tr(SMsg::HostUnavailable).into_owned(),
-        HostError::NotFound => tr(SMsg::HostNotFoundShort).into_owned(),
-        HostError::Stale { .. } => tr(SMsg::HostStale).into_owned(),
-        HostError::Failed { message } => message,
-        other => format!("{other:?}"),
-    }
-}
+/// ACP 的 `/undo` 从这里取。
+pub(crate) use crate::tui_tools::said;
 
 /// 这一行的那一层,给装配用。
 pub fn row_layer() -> String {

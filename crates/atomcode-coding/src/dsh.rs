@@ -2,6 +2,7 @@
 //! ProductDirs; workspace files cannot supply a Node command or module path.
 pub(crate) mod inventory;
 mod supervisor;
+use atomcode_config::i18n::{t, Msg};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -280,14 +281,15 @@ fn configure_node_permissions<'a>(
         None => return Ok(()),
         Some(value) if value == "0" => return Ok(()),
         Some(value) if value == "1" => {}
-        _ => anyhow::bail!("ATOMCODE_DSH_NODE_PERMISSION must be 0 or 1"),
+        _ => anyhow::bail!(t(Msg::RunAtomcodeDshNodePermission)),
     }
     let cache = profile.join(".cordis");
     std::fs::create_dir_all(&cache)?;
     anyhow::ensure!(
         std::fs::symlink_metadata(&cache)?.is_dir(),
-        "Expected a directory at {}",
-        cache.display()
+        t(Msg::RunExpectedDirectory {
+            cache: &cache.display().to_string()
+        })
     );
     // Node resolves its entry and imports under the permission model. Pass
     // canonical paths on Unix so it need not inspect an ancestor symlink
@@ -317,7 +319,7 @@ fn configure_node_permissions<'a>(
         let absolute = std::path::absolute(path)?;
         anyhow::ensure!(
             !absolute.as_os_str().as_encoded_bytes().contains(&b'*'),
-            "Node permission paths cannot contain a wildcard"
+            t(Msg::RunNodePermissionPathsCannotContainWildcard)
         );
         let mut arg = std::ffi::OsString::from(flag);
         arg.push(absolute);
@@ -379,7 +381,12 @@ async fn start(
             .into_iter()
             .chain(plugin_home.as_deref()),
     )
-    .map_err(|e| format!("Configure DSH Node permissions: {e}"))?;
+    .map_err(|e| {
+        t(Msg::RunConfigureDshNodePermissions {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
     command
         .arg(&path)
         .current_dir(path.parent().ok_or("invalid DSH entry")?);

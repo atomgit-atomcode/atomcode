@@ -218,7 +218,7 @@ async fn ignored_directory_links_need_both_switches_and_cycles_are_reported() {
         .await;
     assert!(grep.content.contains("linked/linked.txt"));
     assert!(link_dir(tmp.path(), &outside.path().join("cycle")));
-    let skip: atomcode_capabilities::world::SkipDir = Arc::new(|_: &str| false);
+    let skip: atomcode_capabilities::world::SkipDir = Arc::new(|_: &Path| false);
     let walked = LocalFs::unfenced()
         .walk_with_options(
             tmp.path(),
@@ -444,6 +444,42 @@ async fn hidden_search_does_not_silently_read_sensitive_files() {
         explicit.content.contains("private_needle"),
         "explicit paths retain the pre-existing approval gate contract"
     );
+}
+
+/// The files past the first few are searched by other threads, which must hold
+/// back the same ones: secrets by name, and links to them under another name.
+#[cfg(unix)]
+#[tokio::test]
+async fn credentials_stay_out_of_a_search_on_several_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("id_rsa"), "needle_private").unwrap();
+    for d in 0..8 {
+        let sub = dir.path().join(format!("d{d}"));
+        std::fs::create_dir(&sub).unwrap();
+        for f in 0..40 {
+            std::fs::write(sub.join(format!("f{f}.txt")), "needle_public").unwrap();
+        }
+        std::fs::write(sub.join("server.pem"), "needle_private").unwrap();
+        std::fs::write(sub.join(".env"), "needle_private").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("id_rsa"), sub.join("notes.txt")).unwrap();
+    }
+    for threads in [1, 8] {
+        let result = GrepTool::new(dirs(dir.path()))
+            .with_options(WalkOptions {
+                threads,
+                include_hidden: true,
+                follow_symlinks: true,
+                ..Default::default()
+            })
+            .execute(
+                r#"{"pattern":"needle_","max_results":1000}"#,
+                &context(dir.path()),
+            )
+            .await;
+        assert!(result.content.contains("d7/f39.txt"), "{}", result.content);
+        assert!(!result.content.contains("private"), "{}", result.content);
+    }
 }
 
 #[tokio::test]

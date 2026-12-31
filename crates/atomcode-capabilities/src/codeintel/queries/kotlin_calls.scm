@@ -9,6 +9,7 @@
 ; member / extension call:  obj.bar()  /  this.bar()
 (call_expression
   (navigation_expression
+    . (_) @on
     (navigation_suffix
       (simple_identifier) @callee))
   (call_suffix))

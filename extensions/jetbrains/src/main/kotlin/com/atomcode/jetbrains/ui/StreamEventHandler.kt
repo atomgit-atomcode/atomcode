@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.ChatEvent
 import com.atomcode.jetbrains.i18n.RuntimeErrorMessages
 import com.atomcode.jetbrains.ui.message.JBCefMessageView
@@ -76,7 +77,7 @@ class StreamEventHandler(
         flushAssistantSegment()
         assistantSegmentText = ""
         messageView.hideStreamingCursor()
-        messageView.addAssistantEvent("[Tools queued]")
+        messageView.addAssistantEvent(AtomCodeBundle.message("tools.queued"))
     }
 
     fun onToolStart(name: String, arguments: String) {
@@ -147,7 +148,7 @@ class StreamEventHandler(
     }
 
     fun onPermissionRequired(event: ChatEvent.PermissionRequest) {
-        messageView.addAssistantEvent("[Permission required] ${event.toolName}: ${event.reason}")
+        messageView.addAssistantEvent(AtomCodeBundle.message("permission.required", event.toolName.toString(), event.reason.toString()))
     }
 
     fun onStopped() {
@@ -174,15 +175,10 @@ class StreamEventHandler(
         hasOutput = true
     }
 
-    fun onUnknown(type: String) {
-        messageView.addAssistantEvent("[Unknown event] $type")
-        hasOutput = true
-    }
-
     fun onDone(tokens: Int, toolCalls: Int) {
         flushAssistantSegment()
         messageView.finishAssistantTurn()
-        addTurnSummary("Dialed in", tokens, toolCalls, failed = false)
+        addTurnSummary(AtomCodeBundle.message("turn.done"), tokens, toolCalls, failed = false)
     }
 
     /** 流完成时收尾：如果没有输出，清理思考指示器 */
@@ -192,7 +188,7 @@ class StreamEventHandler(
         if (!hasOutput) {
             messageView.replaceThinkingWithAssistant("(no output)")
         }
-        addTurnSummary("Dialed in", tokens = 0, toolCalls = 0, failed = false)
+        addTurnSummary(AtomCodeBundle.message("turn.done"), tokens = 0, toolCalls = 0, failed = false)
     }
 
     /** 重置状态，准备新一轮对话 */

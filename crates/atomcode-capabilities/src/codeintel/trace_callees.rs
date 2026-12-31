@@ -1,7 +1,11 @@
 //! `trace_callees` — forward call graph (what a symbol calls), BFS to a depth. `Safe`.
 
-use super::index::{CodeIndex, IndexLimits};
-use super::{ambiguous_symbols, canonical, display_path, err, narrow_by_file, not_indexed, ok};
+use super::graph::CodeGraph;
+use super::index::CodeIndex;
+use super::{
+    ambiguous_symbols, display_path, err, find_symbols, from_graph, in_several_files, not_indexed,
+    ok, CALLS_NOTE,
+};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -25,7 +29,7 @@ struct Args {
     #[serde(default)]
     depth: Option<usize>,
     /// Path suffix that picks one of several same-named symbols.
-    #[serde(default)]
+    #[serde(default, alias = "file_path", alias = "path")]
     file: Option<String>,
 }
 
@@ -42,12 +46,17 @@ impl Tool for TraceCalleesTool {
         json!({
             "type": "object",
             "properties": {
-                "symbol": { "type": "string", "description": "Symbol to trace callees for" },
+                "symbol": { "type": "string", "description": "Symbol to trace callees for; `Type::name` or `file.name` picks one of several" },
                 "depth": { "type": "integer", "description": "Max traversal depth (default 3, max 5)" },
                 "file": { "type": "string", "description": "Optional path suffix (e.g. \"src/db.rs\") that picks one of several same-named symbols. Required when a name is ambiguous." }
             },
             "required": ["symbol"]
         })
+    }
+    /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
+    /// execution) and allowed in plan mode.
+    fn read_only_hint(&self) -> bool {
+        true
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let a: Args = match serde_json::from_str(args) {
@@ -63,27 +72,25 @@ impl Tool for TraceCalleesTool {
         let root = ctx.working_dir.clone();
         let symbol = a.symbol.clone();
         let file = a.file.clone();
-        tokio::task::spawn_blocking(move || render(&index, &root, &symbol, file.as_deref(), depth))
-            .await
-            .unwrap_or_else(|_| err("trace_callees: task failed"))
+        tokio::task::spawn_blocking(move || {
+            from_graph("trace_callees", &index, &root, |g, root| {
+                render(g, root, &symbol, file.as_deref(), depth)
+            })
+        })
+        .await
+        .unwrap_or_else(|_| err("trace_callees: task failed"))
     }
 }
 
 fn render(
-    index: &CodeIndex,
+    g: &CodeGraph,
     root: &Path,
     symbol: &str,
     file: Option<&str>,
     depth: usize,
 ) -> ToolResult {
-    let g = match index.get_limited(root, &IndexLimits::default()) {
-        Ok(g) => g,
-        Err(e) => return err(format!("trace_callees: {}", e)),
-    };
-    let croot = canonical(root);
-    let root: &Path = &croot;
     let filter = file.map(str::trim).filter(|f| !f.is_empty());
-    let matches = narrow_by_file(g.find_by_name(symbol), filter);
+    let matches = find_symbols(g, symbol, filter);
     if matches.is_empty() {
         return err(match filter {
             Some(f) => format!(
@@ -96,16 +103,17 @@ fn render(
     }
     // Same refusal `trace_chain` gives: several same-named `main`s would otherwise be
     // concatenated into one answer where the caller cannot tell which is theirs.
-    if filter.is_none() && matches.len() > 1 {
+    if filter.is_none() && in_several_files(&matches) {
         return err(ambiguous_symbols("trace_callees", symbol, &matches, root));
     }
     let mut out = String::new();
     for sym in &matches {
         out.push_str(&format!(
-            "Callees of {} ({:?}) in {}:\n",
+            "Callees of {} ({:?}) in {}:{}\n",
             sym.name,
             sym.kind,
-            display_path(&sym.file, root)
+            display_path(&sym.file, root),
+            sym.start_line
         ));
         let callees = g.trace_callees(sym.id, depth);
         if callees.is_empty() {
@@ -115,17 +123,19 @@ fn render(
                 if let Some(node) = g.node(*callee_id) {
                     let indent = "  ".repeat(*d);
                     out.push_str(&format!(
-                        "{}[depth {}] {} ({:?}) — {}\n",
+                        "{}[depth {}] {} ({:?}) — {}:{}\n",
                         indent,
                         d,
                         node.name,
                         node.kind,
-                        display_path(&node.file, root)
+                        display_path(&node.file, root),
+                        node.start_line
                     ));
                 }
             }
         }
     }
+    out.push_str(&format!("\n{CALLS_NOTE}\n"));
     ok(out)
 }
 

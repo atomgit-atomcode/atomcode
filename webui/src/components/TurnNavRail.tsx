@@ -1,6 +1,7 @@
+import { CloseIcon, ListIcon } from './icons';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { getSessionTranscript, type TranscriptTurn } from '../api';
-import { navigationSummary, turnWindow, mergeTurnNavigation, type TurnNavigationItem } from '../lib/turnNavigation';
+import { navigationSummary, navigationTime, replyOpening, turnWindow, mergeTurnNavigation, type TurnNavigationItem } from '../lib/turnNavigation';
 import { useT } from '../settings';
 
 interface Props {
@@ -30,6 +31,9 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
   const toggleRef = useRef<HTMLButtonElement | null>(null);
   const [focused, setFocused] = useState<number | null>(null);
   const interactionRef = useRef(false);
+  const railRef = useRef<HTMLElement | null>(null);
+  // The mark being previewed: under the pointer, or reached with the keyboard.
+  const [preview, setPreview] = useState<number | null>(null);
   // Invalidate on snapshots/rewind even when turn count is unchanged, but never per token.
   const settledItems = useRef(items);
   if (!streaming) settledItems.current = items;
@@ -59,7 +63,7 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
     return () => observer.disconnect();
   }, [expanded]);
   useEffect(() => {
-    setTop(0); setFocused(null);
+    setTop(0); setFocused(null); setPreview(null);
     if (listRef.current) listRef.current.scrollTop = 0;
   }, [history, expanded]);
   useEffect(() => {
@@ -89,6 +93,7 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
   function activate(index: number) {
     const entry = entries[index];
     if (!entry) return;
+    setPreview(null); // It would cover the turn just gone to.
     if (entry.live >= 0 && items[entry.live]) {
       onNavigate(items[entry.live].messageIndex);
     } else if (entry.record) onHistory(entry.record);
@@ -104,8 +109,20 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
     setTop(el.scrollTop);
     requestAnimationFrame(() => el.querySelector<HTMLButtonElement>(`[data-turn-index="${index}"]`)?.focus());
   }
+  function describe(index: number) {
+    const record = entries[index].record;
+    const live = entries[index].live >= 0 ? items[entries[index].live] : null;
+    return {
+      record, live,
+      user: navigationSummary(record?.user ?? live?.user ?? '') || t('chat.turnNavImage'),
+      reply: replyOpening(record?.assistant ?? live?.assistant ?? ''),
+      time: navigationTime(record?.started_at ?? live?.ts),
+      badge: record?.undone ? t('chat.historyUndone') : live?.retained ? t('chat.turnNavRetained') : live?.pending ? t('chat.turnNavPending') : '',
+    };
+  }
   if (items.length === 0 && !sessionId) return null;
-  return <nav class={`turn-nav-rail${expanded ? ' is-expanded' : ''}`} aria-label={t('chat.turnNav')}
+  const shown = !expanded && preview !== null && preview < count ? describe(preview) : null;
+  return <nav ref={railRef} class={`turn-nav-rail${expanded ? ' is-expanded' : ''}`} aria-label={t('chat.turnNav')}
     onPointerEnter={() => { interactionRef.current = true; }}
     onPointerLeave={() => { interactionRef.current = false; }}
     onFocusIn={() => { interactionRef.current = true; }}
@@ -113,8 +130,9 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
     <button ref={toggleRef} class="turn-nav-toggle" type="button" aria-expanded={expanded}
       aria-label={t(expanded ? 'chat.turnNavCollapse' : 'chat.turnNavExpand')}
       title={t(expanded ? 'chat.turnNavCollapse' : 'chat.turnNavExpand')}
-      onClick={() => setExpanded(value => !value)}>{expanded ? '›' : '☷'}{expanded && <span>{t('chat.turnNav')} <small>{count}</small></span>}</button>
+      onClick={() => setExpanded(value => !value)}>{expanded ? <CloseIcon /> : <ListIcon />}{expanded && <span>{t('chat.turnNav')} <small>{count}</small></span>}</button>
     <div class="turn-nav-list" ref={listRef} onScroll={event => setTop(event.currentTarget.scrollTop)}
+      onPointerLeave={() => setPreview(null)}
       onKeyDown={event => {
         const index = Number((event.target as HTMLElement).closest<HTMLElement>('[data-turn-index]')?.dataset.turnIndex);
         if (!Number.isFinite(index) || count === 0) return;
@@ -128,20 +146,18 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
       }}>
       <div class="turn-nav-track" style={{ height: `${count * pitch}px` }}>
         {visibleIndexes.map(index => {
-          const record = entries[index].record;
-          const live = entries[index].live >= 0 ? items[entries[index].live] : null;
-          const user = navigationSummary(record?.user ?? live?.user ?? '') || t('chat.turnNavImage');
-          const assistant = navigationSummary(record?.assistant ?? live?.assistant ?? '');
-          const undone = record?.undone;
-          const retained = live?.retained;
-          const badge = undone ? t('chat.historyUndone') : retained ? t('chat.turnNavRetained') : live?.pending ? t('chat.turnNavPending') : '';
-          const label = `${record?.turn_id ?? index + 1}. ${user}${badge ? ` · ${badge}` : ''}${assistant ? `\n${assistant}` : ''}`;
+          const { record, live, user, reply, time, badge } = describe(index);
+          const assistant = navigationSummary(reply);
+          const label = `${record?.turn_id ?? index + 1}. ${user}${time ? ` · ${time}` : ''}${badge ? ` · ${badge}` : ''}${assistant ? `\n${assistant}` : ''}`;
+          const near = shown && preview !== null ? Math.abs(index - preview) : 3;
           return <button key={record ? `history-${record.turn_id}` : live!.key} type="button"
-            class={`turn-nav-node${selected === index ? ' is-active' : ''}${undone ? ' is-undone' : ''}`}
+            class={`turn-nav-node${selected === index ? ' is-active' : ''}${record?.undone ? ' is-undone' : ''}${near < 3 ? ` near-${near}` : ''}`}
             style={{ top: `${index * pitch}px`, height: `${pitch}px` }} data-turn-index={index}
             aria-label={label} aria-current={selected === index ? 'location' : undefined}
-            title={label} onClick={() => activate(index)}
-            onFocus={() => setFocused(index)} onBlur={() => setFocused(null)}>
+            title={expanded ? label : undefined} onClick={() => activate(index)}
+            onPointerEnter={event => { if (event.pointerType !== 'touch') setPreview(index); }}
+            onFocus={event => { setFocused(index); if (event.currentTarget.matches(':focus-visible')) setPreview(index); }}
+            onBlur={() => { setFocused(null); setPreview(null); }}>
             <span class="turn-nav-mark" />
             {expanded && <span class="turn-nav-summary"><span><b>{record?.turn_id ?? index + 1}</b> {user}</span>
               <small>{badge && <em>{badge} · </em>}{assistant || t('chat.turnNavWaiting')}</small></span>}
@@ -149,6 +165,13 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
         })}
       </div>
     </div>
+    {shown && <div class="turn-nav-card" aria-hidden="true" style={{
+      top: `${(listRef.current?.offsetTop ?? 0) + (preview! + 0.5) * pitch - top}px`,
+      maxWidth: `${(railRef.current?.offsetLeft ?? 0) - 16}px`,
+    }}>
+      <div class="turn-nav-card-head"><strong>{shown.user}</strong>{shown.time && <time>{shown.time}</time>}</div>
+      <p>{shown.badge && <em>{shown.badge}{shown.reply && ' · '}</em>}{shown.reply || (!shown.badge && t('chat.turnNavWaiting'))}</p>
+    </div>}
     {expanded && history && busy && <div class="turn-nav-status" role="status">{t('chat.historyLoading')}</div>}
     {expanded && history && error && <div class="turn-nav-status" role="alert">{t('chat.historyFailed')} <button onClick={() => setRetry(value => value + 1)}>{t('chat.historyRetry')}</button></div>}
     {expanded && !busy && !error && count === 0 && <div class="turn-nav-status">{t('chat.historyEmpty')}</div>}

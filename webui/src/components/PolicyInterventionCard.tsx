@@ -3,6 +3,7 @@ import type { PolicyInterventionEvent, PolicyRecoveryAction } from '../api';
 import type { MsgKey } from '../i18n';
 import { useT } from '../settings';
 import { InteractionDock } from './InteractionDock';
+import { WarningIcon } from './icons';
 
 interface PolicyInterventionCardProps {
   intervention: PolicyInterventionEvent;
@@ -85,7 +86,7 @@ export function PolicyInterventionCard({
   }
 
   return (
-    <InteractionDock title={t('policyRecovery.title')} icon="⚠">
+    <InteractionDock title={t('policyRecovery.title')} icon={<WarningIcon size={18} />}>
       <p class="permission-lead">{t('policyRecovery.question')}</p>
       <div class="field-group policy-recovery-actions">
         {actions.map((action) => (

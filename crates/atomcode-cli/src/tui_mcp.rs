@@ -13,6 +13,7 @@
 //! (信任是整项目级的,列表比单台更有用)。字段映射与失败语义见
 //! `docs/mcp-panel-design.md` §4.2、§6。
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -252,7 +253,7 @@ impl Mcp for McpPort {
         let _reconnect_guard = if action == McpAction::Reconnect {
             let mut slot = self.reconnecting.lock().expect("reconnect poisoned");
             if slot.is_some() {
-                return Err("A server reconnect is already being managed".into());
+                return Err(pt(PMsg::CliServerReconnectAlreadyBeingManaged).into());
             }
             *slot = Some((control.clone(), session.clone(), server.into()));
             Some(ReconnectPortGuard(&self.reconnecting))

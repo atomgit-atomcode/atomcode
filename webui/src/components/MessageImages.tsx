@@ -1,33 +1,54 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { createPortal } from 'preact/compat';
+import { useMemo, useState } from 'preact/hooks';
 import type { ImageData } from '../api';
 import { useT } from '../settings';
+import { CloseIcon } from './icons';
+import { ImageViewer, type ViewerImage } from './ImageViewer';
 
-/** Local image attachments only: preview uses the existing payload, never uploads it. */
+/**
+ * The payloads as viewer images, rebuilt only when the attachments change. A
+ * reply re-renders the conversation many times a second; handing the DOM a new
+ * multi-megabyte string each time made it compare every picture in full.
+ */
+function useViewerImages(images: ImageData[] | undefined): ViewerImage[] {
+  const t = useT();
+  const label = t('tool.image', { n: '{n}' });
+  return useMemo(() => (images ?? []).filter(image => !image.missing && image.data.length > 0).map((image, index) => ({
+    src: `data:${image.media_type};base64,${image.data}`,
+    alt: label.replace('{n}', String(index + 1)),
+    filename: `image-${index + 1}.${image.media_type.split('/')[1]?.replace(/\+.*/, '').replace('jpeg', 'jpg') || 'png'}`,
+  })), [images, label]);
+}
+
+/** Images in the conversation: one is shown at a readable size, several as even tiles. */
 export function MessageImages({ images }: { images?: ImageData[] }) {
   const t = useT();
   const [selected, setSelected] = useState<number | null>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const available = images?.filter(image => !image.missing && image.data.length > 0) ?? [];
-  const image = selected == null ? undefined : available[selected];
-  const src = (item: ImageData) => `data:${item.media_type};base64,${item.data}`;
-  useEffect(() => {
-    if (image && dialog.current && !dialog.current.open) dialog.current.showModal();
-  }, [image]);
+  const available = useViewerImages(images);
   if (!available.length) return null;
   return <>
-    <div class="msg-images">
+    <div class={`msg-images${available.length > 1 ? ' is-grid' : ''}`}>
       {available.map((item, index) => <button type="button" class="msg-image-button" key={index}
         onClick={() => setSelected(index)} aria-label={t('chat.previewImage', { n: index + 1 })}>
-        <img loading="lazy" decoding="async" class="msg-image" src={src(item)} alt={t('tool.image', { n: index + 1 })} />
+        <img loading="lazy" decoding="async" class="msg-image" src={item.src} alt={item.alt} />
       </button>)}
     </div>
-    {image && createPortal(<dialog ref={dialog} class="message-image-preview" aria-label={t('chat.previewImage', { n: selected! + 1 })}
-      onClose={() => setSelected(null)} onClick={event => { if (event.target === event.currentTarget) dialog.current?.close(); }}
-      onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation(); }}>
-      <button type="button" class="message-image-close" autoFocus onClick={() => dialog.current?.close()}
-        aria-label={t('chat.closeImagePreview')}>×</button>
-      <img src={src(image)} alt={t('tool.image', { n: selected! + 1 })} />
-    </dialog>, document.body)}
+    {selected !== null && <ImageViewer images={available} index={selected} onIndex={setSelected} onClose={() => setSelected(null)} />}
   </>;
+}
+
+/** Images waiting in the composer: look at one before sending, or take it out. */
+export function PendingImages({ images, onRemove }: { images: ImageData[]; onRemove: (index: number) => void }) {
+  const t = useT();
+  const [selected, setSelected] = useState<number | null>(null);
+  const available = useViewerImages(images);
+  if (!available.length) return null;
+  return <div class="input-thumbs">
+    {available.map((item, index) => <div key={index} class="input-thumb">
+      <button type="button" class="input-thumb-open" onClick={() => setSelected(index)}
+        aria-label={t('chat.previewImage', { n: index + 1 })}><img src={item.src} alt="" decoding="async" /></button>
+      <button type="button" class="input-thumb-remove" onClick={() => onRemove(index)}
+        title={t('attach.removeImage')} aria-label={t('attach.removeImage')}><CloseIcon size={10} /></button>
+    </div>)}
+    {selected !== null && <ImageViewer images={available} index={selected} onIndex={setSelected} onClose={() => setSelected(null)} />}
+  </div>;
 }

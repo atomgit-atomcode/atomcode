@@ -158,6 +158,17 @@ pub trait LlmProvider: Send + Sync {
     fn compaction_window(&self) -> u32 {
         self.context_window()
     }
+    /// The output cap this adapter puts on the wire when a request's
+    /// [`ChatOptions::max_tokens`] names none. `None` when it sends no cap, or
+    /// cannot say. Sizing a request reserves this much for the reply: a backend
+    /// that counts input plus requested output against the window refuses a
+    /// request sized around any smaller guess.
+    ///
+    /// A wrapper that delegates MUST forward this, exactly as it forwards
+    /// [`context_window`](Self::context_window).
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        None
+    }
     /// Whether this backend can carry image content in a user message.
     ///
     /// FALSE by default, and deliberately so. An adapter that needs images

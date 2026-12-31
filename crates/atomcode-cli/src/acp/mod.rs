@@ -32,11 +32,11 @@ use agent_client_protocol::schema::v1::{
     InitializeResponse, ListSessionsRequest, LoadSessionRequest, LoadSessionResponse,
     McpCapabilities, NewSessionRequest, PromptCapabilities, PromptRequest, ResumeSessionRequest,
     ResumeSessionResponse, SessionAdditionalDirectoriesCapabilities, SessionCapabilities,
-    SessionCloseCapabilities, SessionConfigOption, SessionDeleteCapabilities,
+    SessionCloseCapabilities, SessionConfigOption, SessionDeleteCapabilities, SessionId,
     SessionListCapabilities, SessionNotification, SessionResumeCapabilities, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
-use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Dispatch, Handled, Stdio};
+use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Stdio};
 use atomcode_capabilities::session::SessionManager;
 use atomcode_coding::{CodingAgentConfig, CodingProviderFactory};
 
@@ -212,6 +212,19 @@ where
     result.map_err(|e| anyhow::anyhow!("acp serve failed: {e}"))
 }
 
+/// A v1 client rebuilds its slash menu after new, resume and load. Send the
+/// current session's catalog after the response (and history replay on load).
+/// Losing this notification must never undo an already accepted session.
+async fn advertise_v1_commands(cx: &ConnectionTo<Client>, sessions: &Sessions, id: SessionId) {
+    let catalog = commands::catalog_of(sessions, id.0.as_ref()).await;
+    let _ = cx.send_notification(SessionNotification::new(
+        id,
+        SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+            commands::available_acp_commands(&catalog),
+        )),
+    ));
+}
+
 /// Build the stable v1 handler chain.
 ///
 /// Mirrors [`crate::acp::v2::build_v2_agent`]: both take a [`SharedState`],
@@ -270,7 +283,7 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                         );
                         response = response.auth_methods(vec![AuthMethod::Agent(
                             AuthMethodAgent::new(authentication::METHOD, authentication::NAME)
-                                .description(authentication::DESCRIPTION),
+                                .description(authentication::description()),
                         )]);
                     }
                     responder.respond(response.agent_capabilities(capabilities))
@@ -333,21 +346,7 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                         auto_approve, event_msg_ids.clone(), event_elicitation.clone(),
                             zed_shell_output.load(std::sync::atomic::Ordering::Relaxed),
                     ).await?;
-                    // Advertise the slash-command surface right after setup (the
-                    // names/descriptions come from the single built-in command
-                    // table). Best-effort: a dropped notification must not fail
-                    // the already-accepted session/new — swallow the error so
-                    // the handler returns success (the request is already
-                    // answered, so a send failure only means the connection is
-                    // closing and there is nobody to receive it).
-                    let catalog =
-                        crate::acp::commands::catalog_of(&sessions, sid.0.as_ref()).await;
-                    let _ = cx.send_notification(SessionNotification::new(
-                        sid,
-                        SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
-                            crate::acp::commands::available_acp_commands(&catalog),
-                        )),
-                    ));
+                    advertise_v1_commands(&cx, &sessions, sid).await;
                     Ok(())
                 }
             },
@@ -396,17 +395,7 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                             auto_approve, event_msg_ids.clone(), event_elicitation.clone(),
                             zed_shell_output.load(std::sync::atomic::Ordering::Relaxed),
                         ).await?;
-                        // Best-effort: a dropped notification must not fail the
-                        // already-accepted session/resume (same reasoning as the
-                        // session/new handler above).
-                        let catalog =
-                            crate::acp::commands::catalog_of(&sessions, id.0.as_ref()).await;
-                        let _ = cx.send_notification(SessionNotification::new(
-                            id,
-                            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
-                                crate::acp::commands::available_acp_commands(&catalog),
-                            )),
-                        ));
+                        advertise_v1_commands(&cx, &sessions, id).await;
                         Ok(())
                     }).await
                 }
@@ -470,7 +459,9 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                         dispatch::start_v1_events(
                             &cx, &sessions, &id, auto_approve, event_msg_ids.clone(), event_elicitation.clone(),
                             zed_shell_output.load(std::sync::atomic::Ordering::Relaxed),
-                        ).await
+                        ).await?;
+                        advertise_v1_commands(&cx, &sessions, id).await;
+                        Ok(())
                     }).await
                 }
             },
@@ -592,37 +583,6 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_dispatch(
-            async move |message: Dispatch, _cx: ConnectionTo<Client>| {
-                // Catch-all for messages no typed handler above claimed. CRITICAL: only
-                // claim unknown client→agent REQUESTS (reply with an error so the client
-                // gets a clean failure, not a hang). RESPONSES and NOTIFICATIONS MUST pass
-                // through (`Handled::No`) to the crate's built-in router.
-                //
-                // Why this matters: this handler receives `Dispatch<UntypedMessage>`, whose
-                // `matches_method()` is ALWAYS true, so it sees every message — including the
-                // `Dispatch::Response` carrying the client's reply to our outgoing
-                // `session/request_permission`. The old code called `respond_with_error` on
-                // it, which for a Response forwards the error to the task awaiting it — so
-                // `handle_approval`'s `block_task().await` got `Err("unhandled message")` for
-                // EVERY approval (even "Allow"), which (before the resilience fix) tore the
-                // whole ACP connection down and wiped the client's thread. Passing responses
-                // through lets the built-in forwarder deliver them to their awaiter.
-                match message {
-                    Dispatch::Request(_, responder) => {
-                        responder.respond_with_error(
-                            agent_client_protocol::util::internal_error("unhandled request"),
-                        )?;
-                        Ok(Handled::Yes)
-                    }
-                    _ => Ok(Handled::No {
-                        message,
-                        retry: false,
-                    }),
-                }
-            },
-            agent_client_protocol::on_receive_dispatch!(),
         )
 }
 

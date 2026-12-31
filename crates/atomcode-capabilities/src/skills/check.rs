@@ -14,6 +14,7 @@ use super::registry::{
     EntryKind, FailedAsset, LoadFailure, SkillRegistry, SkillRoots, TemplateDirectory,
 };
 use super::skill::{allowed_tools_with_lines, find_frontmatter_close};
+use atomcode_i18n::product::{t, Msg};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -146,7 +147,10 @@ pub fn check_sources_with_trust(
                         line: None,
                         severity: CheckSeverity::Error,
                         code: "config",
-                        message: format!("cannot read configured skill directory: {error}"),
+                        message: t(Msg::CapCannotReadConfiguredSkillDirectory {
+                            error: &error.to_string(),
+                        })
+                        .into_owned(),
                     });
                     false
                 }
@@ -190,14 +194,26 @@ fn check_registry(registry: &SkillRegistry, mut report: SkillCheckReport) -> Ski
     } in failed
     {
         if failure == LoadFailure::Rejected {
-            if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(content) = super::skill::read_skill_text(&path) {
                 check_frontmatter_shape(&path, &content, &mut report);
             }
         }
         let (code, message) = match failure {
             LoadFailure::Rejected => ("parse", reason),
-            LoadFailure::BrokenLink => ("parse", format!("symlink target is missing: {reason}")),
-            LoadFailure::NotARegularFile => ("parse", format!("not a regular file: {reason}")),
+            LoadFailure::BrokenLink => (
+                "parse",
+                t(Msg::CapSymlinkTargetMissing {
+                    reason: &reason.to_string(),
+                })
+                .into_owned(),
+            ),
+            LoadFailure::NotARegularFile => (
+                "parse",
+                t(Msg::CapNotRegularFile {
+                    reason: &reason.to_string(),
+                })
+                .into_owned(),
+            ),
         };
         report.push(SkillCheckFinding {
             path,
@@ -228,7 +244,7 @@ fn check_registry(registry: &SkillRegistry, mut report: SkillCheckReport) -> Ski
     }
 
     for asset in discovered {
-        let content = match std::fs::read_to_string(&asset.path) {
+        let content = match super::skill::read_skill_text(&asset.path) {
             Ok(content) => content,
             Err(error) => {
                 report.push(SkillCheckFinding {
@@ -236,7 +252,7 @@ fn check_registry(registry: &SkillRegistry, mut report: SkillCheckReport) -> Ski
                     line: None,
                     severity: CheckSeverity::Error,
                     code: "parse",
-                    message: error.to_string(),
+                    message: error,
                 });
                 continue;
             }
@@ -266,7 +282,7 @@ pub fn check_paths(paths: &[PathBuf]) -> SkillCheckReport {
                 severity: CheckSeverity::Error,
                 code: "name",
                 message: if error.kind() == std::io::ErrorKind::NotFound {
-                    "path does not exist".into()
+                    t(Msg::CapSkillPathMissing).into_owned()
                 } else {
                     error.to_string()
                 },
@@ -289,7 +305,7 @@ fn check_frontmatter_shape(path: &Path, content: &str, report: &mut SkillCheckRe
             line: Some(1),
             severity: CheckSeverity::Error,
             code: "frontmatter",
-            message: "frontmatter starts with `---` but has no closing `---`".into(),
+            message: t(Msg::CapSkillFrontmatterUnclosed).into_owned(),
         });
     }
 }
@@ -318,9 +334,10 @@ fn check_allowed_tools(path: &Path, content: &str, report: &mut SkillCheckReport
             line: Some(line),
             severity: CheckSeverity::Warning,
             code: "tool",
-            message: format!(
-                "unknown tool `{name}` in allowed-tools; MCP and plugin tools are not validated here"
-            ),
+            message: t(Msg::CapUnknownToolAllowedToolsMcpPlugin {
+                name: &name.to_string(),
+            })
+            .into_owned(),
         });
     }
 }
@@ -457,7 +474,10 @@ fn check_resources(path: &Path, bundle: &Path, content: &str, report: &mut Skill
                 ResourceKind::Inline => CheckSeverity::Warning,
             },
             code: "resource",
-            message: format!("referenced file does not exist: {relative}"),
+            message: t(Msg::CapReferencedFileNotExist {
+                relative: &relative.to_string(),
+            })
+            .into_owned(),
         });
     }
 }

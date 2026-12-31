@@ -163,7 +163,7 @@ try {
     {role:'assistant',content:'LARGE_OLD_FINAL',created_at:1700000004000},
     ...Array.from({length:4},(_,i)=>[
       {role:'user',content:`RECENT_REQUEST_${i}`,created_at:1700000010000+i*10000},
-      {role:'assistant',content:`RECENT_FINAL_${i}\n\n`+'Recent answer text. '.repeat(100),created_at:1700000014000+i*10000},
+      {role:'assistant',content:`RECENT_FINAL_${i}\n\n`+'Recent answer text. '.repeat(160),created_at:1700000014000+i*10000},
     ]).flat());
   navigationRecords=full.filter(message=>message.role==='user').map((message,index)=>({turn_id:index+1,user:message.content,started_at:message.created_at,undone:false}));
   for(const width of [1200,390]) {

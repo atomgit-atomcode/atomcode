@@ -130,6 +130,9 @@ pub fn collect_day_turns(sessions_root: &Path, after_ms: i64, before_ms: i64) ->
         });
     }
     out.sort_by_key(|t| t.ts);
+    // A forked session starts from its parent's turns, and they ran once.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|turn| seen.insert((turn.ts, turn.project.clone(), turn.user.clone())));
     out
 }
 

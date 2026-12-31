@@ -537,6 +537,15 @@ pub struct Moment {
     pub clip_diff: bool,
     pub scrollbar_until: Option<tokio::time::Instant>,
     pub scrollbar_dragging: bool,
+    /// The setting: one tick per prompt at the conversation's right edge.
+    pub turn_rail: bool,
+    /// Whether the mouse is ours right now, copied from the surface.
+    pub pointer_owned: bool,
+    /// Whether the terminal has sent a mouse event since it became ours.
+    pub pointer_seen: bool,
+    /// Where the pointer rests on the prompt ticks, and until when that counts.
+    pub rail_pointer: Option<(u16, u16)>,
+    pub rail_until: Option<tokio::time::Instant>,
     /// What the pointer has selected, if anything. Screen state, not a fact —
     /// which is exactly what this struct is for.
     pub selection: Option<Selection>,
@@ -628,10 +637,15 @@ pub struct Moment {
     /// minutes long and a stalled stream is recovered from silently, so without
     /// this the screen has nothing to distinguish the two.
     pub quiet_since: Option<Timestamp>,
-    /// UI clock reading when the latest provider retry was announced.
+    /// UI clock reading when the retries in progress began: the first one
+    /// announced since the turn last showed a sign of life.
     pub provider_retry_started: Option<Timestamp>,
     /// The lead session's working directory.
     pub cwd: String,
+    /// Display snapshot only. The execution policy always consults the store.
+    pub project_trusted: Option<bool>,
+    /// Confirmed by the runtime for this session, never inferred from the mode.
+    pub temporary_project_access: bool,
     /// What the status row shows and in what colours (`[ui.footer]`), read
     /// from the settings rows at start and after every `/config` write.
     pub footer: crate::footer::Footer,
@@ -659,17 +673,17 @@ pub struct Moment {
     pub effort: Option<atomcode_kernel::provider::ReasoningEffort>,
     /// Frame snapshot of the transcript's reasoning visibility.
     pub reasoning_open: bool,
-    /// What the last fold left, as the compaction measured it: the model's view
-    /// in bytes when the reading the row holds was measured, and now. A
-    /// compaction is not a request, so nothing else can say the context just
-    /// shrank — the status row scales its reading by this until the provider
-    /// reports a fresh one.
+    /// What the conversation holds, in tokens, since a compaction or an undo took
+    /// something out of it: neither is a request, so the reading the status row
+    /// folded from the log is of more than is left.
     ///
-    /// Injected from the compaction's own event rather than folded from the log:
-    /// the log records the fold, not its size. Set through [`Moment::note_fold`]
-    /// and dropped by [`crate::host::Host::absorb_logged`] on a request's own
-    /// report — see `modules::status` for the ratio it carries.
-    pub ctx_shrunk_since_reading: Option<(usize, usize)>,
+    /// The host's answer (`HostCommand::Context`), not worked out here: a long
+    /// session is opened from its newest turns, and what is not on this screen
+    /// counts too. Dropped when a request reports a prompt of its own.
+    pub ctx_left: Option<u32>,
+    /// Counts what makes an answer on its way about [`ctx_left`](Self::ctx_left)
+    /// out of date: a newer ask, a request's own report, another conversation.
+    pub ctx_asks: u64,
     /// The agents running under this one, as the registry has them now.
     /// Empty for a screen that never delegates, which is most of them.
     pub members: Vec<MemberNow>,
@@ -1122,18 +1136,25 @@ pub struct Moment {
 pub use crate::ask::Sheet as Ask;
 
 impl Moment {
-    /// Record that the model's view shrank, as a compaction measured it.
-    ///
-    /// One decision can arrive as several of these — the in-place rewrites, then
-    /// the cut — and each reports its own step (`handle.rs::project_at` measures
-    /// what the log said at that fact), so the base is kept and only the size
-    /// moves. The ratio left behind is the whole decision's rather than its last
-    /// step's, which is the ratio the runtime keeps as it walks the same events.
-    pub fn note_fold(&mut self, bytes_before: usize, bytes_after: usize) {
-        let base = self
-            .ctx_shrunk_since_reading
-            .map_or(bytes_before, |(base, _)| base);
-        self.ctx_shrunk_since_reading = (bytes_after < base).then_some((base, bytes_after));
+    /// Whether a panel that takes the keys before a waiting question is up — the
+    /// ones `plugin.rs` dispatches to ahead of it. The background panel is not:
+    /// it hands the keys over when a question comes.
+    pub(crate) fn panel_has_the_keys(&self) -> bool {
+        self.settings_panel.is_some()
+            || self.providers_panel.is_some()
+            || self.plugins_panel.is_some()
+            || self.tools_panel.is_some()
+            || self.mcp_panel.is_some()
+            || self.rewind_panel.is_some()
+            || self.resume_panel.is_some()
+            || self.sheet.is_some()
+    }
+
+    /// The figure the status row folded from the log is right again, or belongs
+    /// to another conversation: no answer still on its way may replace it.
+    pub fn context_was_read(&mut self) {
+        self.ctx_left = None;
+        self.ctx_asks = self.ctx_asks.wrapping_add(1);
     }
     pub fn working(mut self) -> Self {
         self.activity = Activity::Working;
@@ -1481,17 +1502,68 @@ impl Moment {
     /// the caret and within [`DOUBLE_PASTE_EXPAND_MS`], expands it in place
     /// instead. A small paste goes in raw.
     ///
+    /// A complete short single line ending in one newline (`"abc\n"`,
+    /// `"/quit\n"`, up to [`crate::surface::SINGLE_LINE_ENTER_MAX_CHARS`]
+    /// non-newline characters) lands **without** that trailing newline, so a
+    /// pasted `"/quit\n"` keeps its completion menu and a committed IME
+    /// candidate (`"好\n"`, `"你好\n"`) lands as clean text. Over the cap, a
+    /// lone `"\n"`, and `insert_paste_continuation` chunks keep theirs:
+    /// stripping there would glue a slow link's next line onto this one, or
+    /// lose a newline a capped paste needs back.
+    ///
     /// `now` is threaded in (not read from a clock) so the double-paste window
     /// stays testable, the same as everything else that needs the wall time.
     pub fn insert_paste(&mut self, text: &str, now: Timestamp) {
-        let text = normalize_newlines(text);
-        if self.expand_recent_folded_paste(&text, now) {
+        self.insert_paste_inner(text, now, false);
+    }
+
+    /// Insert a continuation chunk of a paste split at [`crate::surface::BURST_CAP`].
+    /// Unlike [`Self::insert_paste`], this chunk is explicitly marked as a
+    /// continuation, so a trailing newline on a single-line or lone-`\n` tail
+    /// is never stripped regardless of clock source or frame delay between chunks.
+    pub(crate) fn insert_paste_continuation(&mut self, text: &str, now: Timestamp) {
+        self.insert_paste_inner(text, now, true);
+    }
+
+    fn insert_paste_inner(&mut self, text: &str, now: Timestamp, continued: bool) {
+        let mut text = normalize_newlines(text);
+        let line_count = text.lines().count().max(1);
+        // Only strip a trailing newline on a complete, standalone single-line
+        // paste: not an explicit continuation chunk of a >BURST_CAP paste, not a
+        // lone "\n" whose preservation avoids silent data loss, and only within
+        // the length cap `crate::surface::is_paste_burst` uses — a line long
+        // enough that slow delivery kept it a paste over there must keep its
+        // newline here too, or the next chunk's line is glued onto this one.
+        // The cap alone already excludes a chunk at BURST_CAP (8192 chars), and
+        // the scans sit behind the cheap guards so only a strip candidate pays.
+        // The count stops one past the cap: a megabyte single line must not
+        // pay a full scan just to learn it is over the limit.
+        if !continued
+            && line_count <= 1
+            && text.ends_with('\n')
+            && text != "\n"
+            && text
+                .chars()
+                .filter(|c| *c != '\n')
+                .take(crate::surface::SINGLE_LINE_ENTER_MAX_CHARS + 1)
+                .count()
+                <= crate::surface::SINGLE_LINE_ENTER_MAX_CHARS
+        {
+            text.pop();
+        }
+        if text.is_empty() {
+            self.recent_folded_paste = None;
+            return;
+        }
+        // A continuation chunk of a split >BURST_CAP paste is never a second
+        // "paste again to expand" gesture: running expand on a continuation chunk
+        // would replace the previous chunk's marker and silently discard this chunk.
+        if !continued && self.expand_recent_folded_paste(&text, now) {
             return;
         }
         self.recent_folded_paste = None;
-        let line_count = text.lines().count().max(1);
         let char_count = text.chars().count();
-        let at = self.caret.min(self.input.len());
+        let at = crate::text::snap(&self.input, self.caret);
         if line_count >= PASTE_FOLD_LINES || char_count >= PASTE_FOLD_CHARS {
             let id = self.pastes.len() + 1;
             // A single long line uses `{N} chars`; `+1 lines` would misdescribe a
@@ -1525,13 +1597,8 @@ impl Moment {
     /// handling can never drift between them.
     pub fn insert_image(&mut self, image: atomcode_kernel::message::ImageContent) {
         let label = self.attachments.add(image);
-        let at = self.caret.min(self.input.len());
-        // Safe on the caret's invariant, the same one `DeleteWord` relies on:
-        // every writer of `self.caret` leaves it on a character boundary.
-        #[allow(
-            clippy::string_slice,
-            reason = "the caret is kept on a character boundary by every writer of it"
-        )]
+        let at = crate::text::snap(&self.input, self.caret);
+        #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
         let head = &self.input[..at];
         let gap = if !head.is_empty() && !head.ends_with(char::is_whitespace) {
             " "
@@ -1806,31 +1873,134 @@ mod tests {
         assert_eq!(m.caret, "hi there".len());
     }
 
-    /// One compaction can arrive as several steps — the tool output stubbed in
-    /// place, then the cut — and each reports only its own. The base stays the
-    /// reading's, so the row scales by the whole decision rather than its last
-    /// step, which is what the runtime does as it walks the same events.
     #[test]
-    fn a_decision_that_arrives_as_steps_keeps_the_whole_decision_s_ratio() {
+    fn a_single_line_paste_strips_its_trailing_newline() {
         let mut m = Moment::default();
-        m.note_fold(1_000, 400);
-        m.note_fold(400, 100);
+        m.insert_paste("/quit\n", Timestamp::millis(0));
+        assert_eq!(m.input, "/quit");
+        assert_eq!(m.caret, "/quit".len());
+
+        let mut m = Moment::default();
+        m.insert_paste("abc\r\n", Timestamp::millis(0));
+        assert_eq!(m.input, "abc");
+        assert_eq!(m.caret, "abc".len());
+
+        // A lone "\n" is preserved rather than silently dropped.
+        let mut m = Moment::default();
+        m.insert_paste("\n", Timestamp::millis(0));
+        assert_eq!(m.input, "\n");
+        assert_eq!(m.caret, 1);
+    }
+
+    /// The strip's length cap is closed: exactly `SINGLE_LINE_ENTER_MAX_CHARS`
+    /// non-newline characters is the last shape that loses its newline, one
+    /// more keeps it (long-form in `a_long_single_line_paste_keeps_its_trailing_newline`).
+    #[test]
+    fn the_trailing_newline_strip_ends_at_its_char_cap() {
+        let cap = crate::surface::SINGLE_LINE_ENTER_MAX_CHARS;
+        let mut m = Moment::default();
+        m.insert_paste(&format!("{}\n", "a".repeat(cap)), Timestamp::millis(0));
+        assert_eq!(m.input, "a".repeat(cap), "at the cap still strips");
+
+        let over = format!("{}\n", "a".repeat(cap + 1));
+        let mut m = Moment::default();
+        m.insert_paste(&over, Timestamp::millis(0));
+        assert_eq!(m.input, over, "past the cap keeps the newline");
+    }
+
+    /// What a committed IME candidate becomes: the trailing Enter's newline is
+    /// the one stripped, so the candidate lands as clean text — `"好\n"` a
+    /// JetBrains single-candidate commit, `"你好\n"` its multi-character form,
+    /// `"a\n"` the ASCII shape of the same commit.
+    #[test]
+    fn an_ime_candidate_paste_lands_without_its_trailing_newline() {
+        for (text, landed) in [("好\n", "好"), ("你好\n", "你好"), ("a\n", "a")] {
+            let mut m = Moment::default();
+            m.insert_paste(text, Timestamp::millis(0));
+            assert_eq!(m.input, landed, "{text:?}");
+            assert_eq!(m.caret, landed.len());
+        }
+    }
+
+    #[test]
+    fn a_capped_multiline_paste_preserves_trailing_newline_across_chunks() {
+        let cap = crate::surface::BURST_CAP;
+        let prefix = "x".repeat(cap);
+
+        // Case 1: 8192 chars + "\n" (lone newline continuation chunk), even across clock jump/delay.
+        let mut m = Moment::default();
+        m.insert_paste(&prefix, Timestamp::millis(1000));
+        m.insert_paste_continuation("\n", Timestamp::millis(5));
         assert_eq!(
-            m.ctx_shrunk_since_reading,
-            Some((1_000, 100)),
-            "the last step's ratio alone would read as a quarter of the shrink"
+            expand_pastes(&m.input, m.pastes.as_slice()),
+            format!("{prefix}\n"),
+            "lone newline continuation chunk must not be dropped even if now < prev"
         );
 
-        // A request reported its own prompt in between: the next fold starts from
-        // its own before-size rather than the one before it.
-        m.ctx_shrunk_since_reading = None;
-        m.note_fold(900, 300);
-        assert_eq!(m.ctx_shrunk_since_reading, Some((900, 300)));
-
-        // A step that leaves the view no smaller than the reading says nothing.
+        // Case 2: 8192 chars + "abc\n" (single-line trailing newline continuation chunk), even after long delay.
         let mut m = Moment::default();
-        m.note_fold(300, 320);
-        assert_eq!(m.ctx_shrunk_since_reading, None);
+        m.insert_paste(&prefix, Timestamp::millis(0));
+        m.insert_paste_continuation("abc\n", Timestamp::millis(5_000));
+        assert_eq!(
+            expand_pastes(&m.input, m.pastes.as_slice()),
+            format!("{prefix}abc\n"),
+            "explicit continuation chunk must keep its trailing newline regardless of clock"
+        );
+
+        // Case 3: standalone single-line paste after a capped paste still strips trailing newline,
+        // even if `now` is frozen at the exact same timestamp (no cross-clock false continuation).
+        let mut m = Moment::default();
+        m.insert_paste(&prefix, Timestamp::millis(0));
+        m.insert_paste("/quit\n", Timestamp::millis(0));
+        assert_eq!(
+            expand_pastes(&m.input, m.pastes.as_slice()),
+            format!("{prefix}/quit"),
+            "standalone single-line paste must not be misclassified as continuation"
+        );
+
+        // Case 4: identical 8192-char continuation chunk within DOUBLE_PASTE_EXPAND_MS
+        // must NOT trigger "paste again to expand" and silently drop the second chunk.
+        let mut m = Moment::default();
+        m.insert_paste(&prefix, Timestamp::millis(0));
+        m.insert_paste_continuation(&prefix, Timestamp::millis(5));
+        assert_eq!(
+            expand_pastes(&m.input, m.pastes.as_slice()),
+            format!("{prefix}{prefix}"),
+            "identical continuation chunk must not trigger double-paste expand and lose 8192 chars"
+        );
+    }
+
+    #[test]
+    fn a_multi_line_paste_keeps_its_trailing_newline() {
+        let mut m = Moment::default();
+        m.insert_paste("one\ntwo\n", Timestamp::millis(0));
+        assert_eq!(m.input, "one\ntwo\n");
+        assert_eq!(m.caret, "one\ntwo\n".len());
+    }
+
+    #[test]
+    fn a_long_single_line_paste_keeps_its_trailing_newline() {
+        let cap = crate::surface::SINGLE_LINE_ENTER_MAX_CHARS;
+        let long = format!("{}\n", "a".repeat(cap + 1));
+        let mut m = Moment::default();
+        m.insert_paste(&long, Timestamp::millis(0));
+        assert_eq!(
+            m.input, long,
+            "a line over SINGLE_LINE_ENTER_MAX_CHARS keeps its newline, the same \
+             threshold is_paste_burst uses to keep it a paste"
+        );
+
+        // The slow-link split: a long first line lands with its newline, then the
+        // next line arrives later. The newline between them must survive — without
+        // the cap it was stripped and the two lines were glued into one.
+        let mut m = Moment::default();
+        m.insert_paste(&long, Timestamp::millis(0));
+        m.insert_paste("second line", Timestamp::millis(60));
+        assert_eq!(
+            m.input,
+            format!("{long}second line"),
+            "the newline between slow-link paste chunks must survive"
+        );
     }
 
     #[test]

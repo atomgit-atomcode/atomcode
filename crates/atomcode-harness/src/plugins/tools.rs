@@ -261,12 +261,14 @@ impl Plugin for BashToolPlugin {
                 Arc::new(atomcode_capabilities::world::LocalShell),
                 sensitive.clone(),
                 provider.clone(),
+                shell_timeout_policy(ctx),
             )
             .await,
         )?;
         let bash = BashTool::new(sensitive.clone())
             .with_output_preview_provider(provider.clone())
-            .with_execution_observer(shell_execution_observer(ctx));
+            .with_execution_observer(shell_execution_observer(ctx))
+            .with_timeout_policy(shell_timeout_policy(ctx));
         let poll = Arc::new(
             atomcode_capabilities::tools::bash::BashPollTool::with_output_preview_provider(
                 provider.clone(),
@@ -450,6 +452,25 @@ pub(super) fn shell_execution_observer(
         }
     }
     Arc::new(Observer(ctx.clone()))
+}
+
+/// The host's answer, read live, and only while this tree has the tools a job is
+/// followed with: a job nobody can poll or stop would be lost rather than kept.
+pub(super) fn shell_timeout_policy(
+    ctx: &Context,
+) -> Arc<dyn atomcode_capabilities::tools::bash::TimeoutPolicy> {
+    struct Policy(Context);
+    impl atomcode_capabilities::tools::bash::TimeoutPolicy for Policy {
+        fn keeps_running(&self) -> bool {
+            self.0
+                .service::<crate::seams::ShellTimeoutSvc>()
+                .is_some_and(|policy| policy.keeps_running())
+                && self.0.service::<ToolsSvc>().is_some_and(|tools| {
+                    tools.get("bash_poll").is_some() && tools.get("bash_kill").is_some()
+                })
+        }
+    }
+    Arc::new(Policy(ctx.clone()))
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use atomcode_config::i18n::{t, Msg};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -65,21 +66,22 @@ pub(crate) fn handle(command: SessionsCli, dirs: &ProductDirs) -> Result<()> {
     let cwd = cwd
         .map(std::path::absolute)
         .transpose()
-        .context("Resolve the session working directory filter")?
+        .context(t(Msg::CliResolveSessionWorkingDirectoryFilter))?
         .map(|path| pathnorm::canonicalize(&path).unwrap_or(path));
     let root = SessionManager::sessions_root(dirs);
     let scan = SessionManager::scan_catalog(&root);
     if let Some(error) = scan.diagnostics.iter().find(|d| d.path == root) {
-        bail!(
-            "Cannot read the session catalog at {}: {}",
-            root.display(),
-            error.message
-        );
+        bail!(t(Msg::CliReadSessionCatalog {
+            root: &root.display().to_string(),
+            message: &error.message.to_string()
+        }));
     }
     if !scan.diagnostics.is_empty() {
         eprintln!(
-            "Session catalog reported {} issue(s) while scanning.",
-            scan.diagnostics.len()
+            "{}",
+            t(Msg::CliSessionCatalogReportedIssueSWhile {
+                diagnostics: &scan.diagnostics.len().to_string()
+            })
         );
     }
     let sessions: Vec<SessionRow> = scan
@@ -103,13 +105,13 @@ pub(crate) fn handle(command: SessionsCli, dirs: &ProductDirs) -> Result<()> {
         };
         writeln!(stdout, "{}", serde_json::to_string(&report)?)?;
     } else if sessions.is_empty() {
-        writeln!(stdout, "No saved sessions.")?;
+        writeln!(stdout, "{}", t(Msg::CliSavedSessions))?;
     } else {
         for row in sessions {
             let availability = match (row.needs_newer_version, row.working_directory_available) {
-                (true, _) => " [requires a newer AtomCode]",
-                (false, false) => " [working directory unavailable]",
-                (false, true) => "",
+                (true, _) => t(Msg::CliRequiresNewerAtomcode),
+                (false, false) => t(Msg::CliWorkingDirectoryUnavailable2),
+                (false, true) => "".into(),
             };
             writeln!(
                 stdout,
@@ -130,32 +132,32 @@ pub(crate) fn usage(dirs: &ProductDirs, id: &str, json: bool) -> Result<()> {
     let root = SessionManager::sessions_root(dirs);
     let scan = SessionManager::scan_catalog(&root);
     if scan.diagnostics.iter().any(|d| d.path == root) {
-        bail!("Cannot read session catalog");
+        bail!(t(Msg::CliReadSessionCatalog2));
     }
     let mut matches = scan.entries.iter().filter(|e| !e.delegated() && e.id == id);
-    let entry = matches.next().context("Saved session not found")?;
+    let entry = matches.next().context(t(Msg::CliSavedSessionNotFound))?;
     if matches.next().is_some() {
-        bail!("Ambiguous session ID across projects");
+        bail!(t(Msg::CliAmbiguousSessionIdAcrossProjects));
     }
     if entry.needs_newer_version {
-        bail!("Session requires a newer version of AtomCode");
+        bail!(t(Msg::CliSessionRequiresNewerVersionAtomcode));
     }
     let manager = SessionManager::with_root(root.join(&entry.project_bucket));
     if entry.presence == CatalogPresence::LegacyOnly || !manager.is_event_session(id) {
-        bail!("Session has no native event log");
+        bail!(t(Msg::CliSessionNoNativeEventLog));
     }
     // A fork copies the parent's log. Only facts after that prefix belong to this session.
     let header = manager
         .read_event_header(id)
-        .map_err(|_| anyhow::anyhow!("Cannot read session event header"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::CliReadSessionEventHeader)))?;
     if header.id != id || header.member.is_some() {
-        bail!("Session header does not identify the requested standalone session");
+        bail!(t(Msg::CliSessionHeaderIdentifyRequestedStandaloneSession));
     }
     let events = manager
         .load_events(id)
-        .map_err(|_| anyhow::anyhow!("Cannot read session event log"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::CliReadSessionEventLog)))?;
     if header.inherited > events.len() {
-        bail!("Session event log is missing inherited records");
+        bail!(t(Msg::CliSessionEventLogMissingInheritedRecords));
     }
     let mut prompt = 0u64;
     let mut completion = 0u64;
@@ -180,13 +182,15 @@ pub(crate) fn usage(dirs: &ProductDirs, id: &str, json: bool) -> Result<()> {
     } else {
         writeln!(
             out,
-            "Session {} ({} usage records)\nPrompt: {}  Completion: {}  Cached: {}  Total: {}",
-            id.escape_debug(),
-            records,
-            prompt,
-            completion,
-            cached,
-            prompt + completion
+            "{}",
+            t(Msg::CliSessionUsageRecordsPromptCompletionCached {
+                reason: &id.escape_debug().to_string(),
+                records: &records.to_string(),
+                prompt: &prompt.to_string(),
+                completion: &completion.to_string(),
+                cached: &cached.to_string(),
+                completion2: &(prompt + completion).to_string()
+            })
         )?;
     }
     Ok(())

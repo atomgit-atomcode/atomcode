@@ -1,5 +1,6 @@
 //! Configuration for assembling a coding agent.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -126,6 +127,9 @@ pub struct CodingAgentConfig {
     /// `Some(0)` removes the fuse. Rounds that waited a minute or more are not
     /// counted whatever this says — that is a model watching a job.
     pub repeat_stop_rounds: Option<u32>,
+    /// `[coding] bash_timeout_action`. `Background` takes effect only together with
+    /// [`Self::background_wakeups`]: without it nobody reports the job's end.
+    pub bash_timeout_action: atomcode_config::config::BashTimeoutAction,
     /// `[coding].max_reasoning_continuations` for reasoning-only stops.
     pub max_reasoning_continuations: Option<u32>,
     /// Enables the kernel's fixed interactive safety checkpoints (round cap and
@@ -216,6 +220,11 @@ pub struct CodingAgentConfig {
     /// history (`[compaction].resume_policy`): `"off"`, `"prompt"` (default) or
     /// `"auto"`. None keeps the default.
     pub compact_resume_policy: Option<String>,
+    /// Model selection id that writes the compaction summaries
+    /// (`[compaction].summary_model`), so the drain bill lands on a cheap
+    /// account instead of the conversation's paid one. None keeps the
+    /// conversation model exactly as before this setting existed.
+    pub compact_summary_model: Option<String>,
     /// Web search backend: auto (default), exa, parallel, tavily, firecrawl,
     /// tinyfish or legacy duckduckgo/ddg. An explicit backend stays pinned.
     pub web_search_provider: Option<String>,
@@ -332,6 +341,9 @@ pub struct CodingRuntimeConfig {
     /// `[compaction].resume_policy`: what the first request of a resumed session
     /// does about its stored history. None keeps the default (`"prompt"`).
     pub compact_resume_policy: Option<String>,
+    /// Model selection id that writes the compaction summaries, from
+    /// `[compaction].summary_model`. None keeps the side-provider default.
+    pub compact_summary_model: Option<String>,
     /// Explicit trusted skill roots from `[skills].extra_dirs`.
     pub extra_skill_dirs: Vec<String>,
     /// See [`CodingAgentConfig::dirs`].
@@ -405,6 +417,8 @@ pub struct CodingRuntimeConfig {
     pub architecture_topology: bool,
     /// `[coding] repeat_stop_rounds`; see [`CodingAgentConfig::repeat_stop_rounds`].
     pub repeat_stop_rounds: Option<u32>,
+    /// See [`CodingAgentConfig::bash_timeout_action`].
+    pub bash_timeout_action: atomcode_config::config::BashTimeoutAction,
     pub max_reasoning_continuations: Option<u32>,
     pub subagent_config: Option<Arc<atomcode_config::config::Config>>,
     /// Enables TUI-owned interactive safety checkpoints. A `max_rounds` hit
@@ -471,10 +485,16 @@ pub fn dap_settings_from_config(
     }
 }
 
+/// `dirs` hold the initialization files and the trace the settings name.
 pub fn lsp_settings_from_config(
     config: &atomcode_config::config::LspConfig,
+    dirs: &atomcode_capabilities::ProductDirs,
 ) -> atomcode_capabilities::codeintel::LspSettings {
     atomcode_capabilities::codeintel::LspSettings {
+        config_dir: Some(dirs.user().to_path_buf()),
+        trace_file: Some(dirs.user().join("logs").join("lsp.log")),
+        init_options_off: std::env::var("ATOMCODE_LSP_INIT_OPTIONS")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("off")),
         ide_connection_file: config.ide_connection_file.clone(),
         ide_discovery_dir: config.ide_discovery_dir.clone(),
         enabled: config.enabled,
@@ -517,7 +537,6 @@ pub fn lsp_settings_from_config(
                 )
             })
             .collect(),
-        ..Default::default()
     }
 }
 
@@ -533,10 +552,10 @@ pub fn permission_rules_from_config(
     let warnings = invalid
         .iter()
         .map(|raw| {
-            format!(
-                "[permissions] ignoring malformed rule {raw:?} \
-                 (expected `Tool` or `Tool(pattern)`, e.g. `Bash(git *)`)"
-            )
+            t(Msg::RunPermissionsIgnoringMalformedRuleExpectedTool {
+                raw: &format!("{:?}", raw),
+            })
+            .into_owned()
         })
         .collect();
     (rules, warnings)
@@ -607,10 +626,14 @@ pub fn describe_config_file_for(
          history - \"off\", \"prompt\" (default, says once that the context came back heavy), \
          or \"auto\" (also folds old tool output first, model-free so no summary bill). \
          A resumed session's first request rides the whole stored history at the cold rate; \
-         this is the one moment to say so, or act on it, before that request goes out.\n\
+         this is the one moment to say so, or act on it, before that request goes out. \
+         `summary_model`: optional model-selection id whose account writes the compaction \
+         summaries, so the drain bill lands there instead of the conversation's paid model. \
+         Omit to keep the conversation model; when the id is unknown or its model does not \
+         answer, the conversation model writes the summary and a notice says why.\n\
          - `[webui]` `host` (default `127.0.0.1`) and `port` (omit to scan from 13457, `0` for an OS-assigned port, or a nonzero fixed port). Configure via `/config`; changes apply on the next WebUI start. Explicit WebUI command options override the file.\n\
          - `[modes.plan]` and `[modes.build]` optionally bind a `model` selection id and `reasoning_effort` (unset inherits the model profile; `default` uses the API default). Cross-mode transitions apply them for this session without writing `default_model`; `/model` temporarily overrides until the next mode transition. Configure via `/config` or WebUI mode settings.\n\
-         - `[permissions]` `automation_approval`: `always` (default, consent for each schedule change) or `inherit` (preauthorize schedule changes only in current Auto mode; does not elevate scheduled task execution). Apply via capability reprepare. `default_mode`: startup mode (`build`, `plan`, `accept-edits`, `auto`); explicit -y overrides it; temporary mode switches do not save it. `allow` / `deny`: rules such as `Bash(git *)`, `Read(<path>)` or \
+         - `[permissions]` `automation_approval`: `always` (default, consent for each schedule change) or `inherit` (preauthorize schedule changes only in current Auto mode; does not elevate scheduled task execution). Apply via capability reprepare. `default_mode`: startup mode (`build`, `plan`, `accept-edits`, `auto`); explicit -y overrides it; terminal mode switches are temporary, while the WebUI records its non-Auto selection here. `allow` / `deny`: rules such as `Bash(git *)`, `Read(<path>)` or \
          `mcp__<server>__<tool>`. `deny` wins, and `allow` never opens a sensitive path.\n\
          - `[dap]` `enabled` (default true): local DAP debugging with automatic Python/debugpy and LLDB discovery on launch. Optional `[dap.adapters.<id>]` `command` / `args` override built-ins; adapters are installed separately. Reload configuration after editing; never put credentials in adapter arguments. Debugging uses execution approval and is not restored with a session.\n\
          - `[coding]` `architecture_topology` (default false): opt in to read-only repository architecture evidence; use `/config` to toggle and reload capabilities, or reload/restart after editing the file. No scan until the tool is called.\n\
@@ -619,7 +642,10 @@ pub fn describe_config_file_for(
          `max_rounds` (per turn; 0 = no cap; `ATOMCODE_TURN_MAX_ROUNDS` wins), \
          `max_reasoning_continuations` (automatic retries after a reasoning-only stop; 0–{max_reasoning_stop_retries}, default {default_reasoning_stop_retries}; configure via /config), \
          `repeat_stop_rounds` (stop a turn after this many rounds of the very same tool \
-         calls; default 6, 0 = never; a round that waited a minute or more is not counted) \
+         calls; default 6, 0 = never; a round that waited a minute or more is not counted), \
+         `bash_timeout_action` (a command still running at its timeout: `background`, the \
+         default, keeps it as a background job whose end is reported, and stops it after 30 \
+         minutes without output; `kill` stops it at the timeout; `-p` always stops it) \
          and `shell_guard_policy`: a shell command that reaches for credentials is asked \
          about (`prompt`, the default), refused and the turn ended (`strict`), or left to \
          the ordinary approval rules (`off`).\n\
@@ -630,12 +656,16 @@ pub fn describe_config_file_for(
          roster, including idle members. `[team.role_request_budgets]` maps role names to provider calls per member turn (omitted or 0 = unlimited, plus at most one text-only closing call); `codex` / `claude` = `off` | `read-only` | `accept-edits` | \
          `auto`, and `[[subagent.external]]` entries (`name`, `kind` = `codex` | \
          `claude-code` | `grok` | `opencode`, `model`, `permission`, `timeout_secs`, `enabled`), add \
-         an external CLI as a delegate. Grok and OpenCode support only `read-only`.\n\
+         an external CLI as a delegate. Codex and Claude Code also accept `reasoning_effort`. \
+         Calls may override the profile's model and effort or shorten its timeout (default 1800s). \
+         Use separate Git worktrees for simultaneous writable external agents. \
+         Grok and OpenCode support only `read-only`. A `read-only` Claude Code has only its \
+         Read, Grep and Glob tools and loads nothing from the project (hooks, permissions, MCP servers, CLAUDE.md).\n\
          - `[tools.todo]` `enabled`, and `eager` = `auto` | `preferred` | `always`.\n\
          - `[tools.atomgit]` `tool_search` (default true): discover the schemas of AtomGit and other low-frequency built-ins (scheduled tasks, `debug`, patch files) via `builtin_search`; false sends them all eagerly.\n\
          - `[tools.mcp]` `tool_search`: `on` (default), `auto`, or `off`; \
          lazily expose large MCP schemas through `mcp_search`, without changing approvals.\n\
-         - `[tools.search]` `respect_gitignore`, `include_hidden`, `follow_symlinks`, `timeout_secs`, `max_entries`: Glob/Grep discovery defaults; per-project search.toml under the product settings directory overrides individual keys; permissions still apply.\n\
+         - `[tools.search]` `respect_gitignore`, `include_hidden`, `follow_symlinks`, `timeout_secs`, `max_entries`, `threads`: Glob/Grep discovery defaults; per-project search.toml under the product settings directory overrides individual keys; permissions still apply.\n\
          - `[tools.output]` `threshold_bytes`: a tool result larger than this (default \
          51200, clamped to 46080..=4194304) is saved whole and shown as a head + tail \
          preview that `fetch_output` reads past; `ATOMCODE_TOOL_OUTPUT_THRESHOLD_BYTES` \
@@ -760,6 +790,7 @@ impl CodingRuntimeConfig {
                 .stub_recent_budget
                 .map(|limit| limit.get()),
             compact_resume_policy: config.compaction.resume_policy.clone(),
+            compact_summary_model: config.compaction.summary_model.clone(),
             extra_skill_dirs: config.skills.extra_dirs.clone(),
             dirs: dirs.clone(),
             api_key: r.and_then(|r| r.api_key.clone()).unwrap_or_default(),
@@ -836,6 +867,7 @@ impl CodingRuntimeConfig {
                 std::env::var("ATOMCODE_AUTO_REVIEW").ok().as_deref(),
             ),
             repeat_stop_rounds: config.coding.repeat_stop_rounds,
+            bash_timeout_action: config.coding.bash_timeout_action,
             max_reasoning_continuations: config.coding.max_reasoning_continuations,
             subagent_config: Some(Arc::new(config.clone())),
             // Default off; only the interactive TUI opts in (see the CLI's
@@ -844,14 +876,7 @@ impl CodingRuntimeConfig {
             next_prompt_suggestions: false,
             background_wakeups: false,
             require_approval_hook: false,
-            lsp: {
-                let mut lsp = lsp_settings_from_config(&config.lsp);
-                lsp.config_dir = Some(dirs.user().to_path_buf());
-                lsp.trace_file = Some(dirs.user().join("logs").join("lsp.log"));
-                lsp.init_options_off = std::env::var("ATOMCODE_LSP_INIT_OPTIONS")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("off"));
-                lsp
-            },
+            lsp: lsp_settings_from_config(&config.lsp, &dirs),
             dap: dap_settings_from_config(&config.dap),
             web_search_provider: web_search_from_config(&config.web_search).0,
             web_search_api_key: web_search_from_config(&config.web_search).1,
@@ -873,6 +898,7 @@ impl CodingRuntimeConfig {
         config.compact_token_limit = self.compact_token_limit;
         config.compact_stub_recent_budget = self.compact_stub_recent_budget;
         config.compact_resume_policy = self.compact_resume_policy.clone();
+        config.compact_summary_model = self.compact_summary_model.clone();
         config.context_window = self.context_window;
         config.effective_window = self.effective_window;
         config.supports_vision = self.supports_vision;
@@ -918,6 +944,7 @@ impl CodingRuntimeConfig {
         config.auto_review = self.auto_review;
         config.architecture_topology = self.architecture_topology;
         config.repeat_stop_rounds = self.repeat_stop_rounds;
+        config.bash_timeout_action = self.bash_timeout_action;
         config.max_reasoning_continuations = self.max_reasoning_continuations;
         config.subagent_config = self.subagent_config.clone();
         config.interactive = self.interactive;
@@ -1395,6 +1422,7 @@ impl CodingAgentConfig {
             auto_review: true,
             architecture_topology: false,
             repeat_stop_rounds: None,
+            bash_timeout_action: Default::default(),
             max_reasoning_continuations: None,
             require_approval_hook: false,
             round_cap_checkpoint: false,
@@ -1418,6 +1446,7 @@ impl CodingAgentConfig {
             compact_token_limit: None,
             compact_stub_recent_budget: None,
             compact_resume_policy: None,
+            compact_summary_model: None,
             web_search_provider: None,
             web_search_api_key: None,
             lsp: Default::default(),
@@ -1624,6 +1653,7 @@ mod tests {
     fn the_config_file_is_described_as_the_product_s() {
         let file = std::path::Path::new("/h/config.toml");
         let stock = describe_config_file(file);
+        assert!(stock.contains("`reasoning_effort`") && stock.contains("1800s"));
         assert!(
             stock.contains("— the AtomCode home's `config.toml`"),
             "{stock}"

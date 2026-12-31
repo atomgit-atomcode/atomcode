@@ -74,6 +74,10 @@ pub struct CodeGraph {
     pub edges_in: HashMap<SymbolId, Vec<Edge>>,
     pub file_symbols: HashMap<PathBuf, Vec<SymbolId>>,
     pub file_mtimes: HashMap<PathBuf, u64>,
+    /// The type a symbol is a member of, for those that are one: a Go method and a C++ one
+    /// are not written inside of it.
+    #[serde(default)]
+    pub owners: HashMap<SymbolId, String>,
     /// name → symbol ids. Derivable from `nodes`; `#[serde(skip)]` keeps it out of any
     /// serialized form, so `rebuild_name_index` must be called after a deserialize.
     /// Lets `find_by_name` be O(candidates) instead of an O(nodes) scan.

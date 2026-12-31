@@ -1,4 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 
 /// Error returned by [`install`] when the plugin is already present in
 /// `installed_plugins.json`. Carries the canonical plugin id so the
@@ -12,8 +13,10 @@ impl std::fmt::Display for AlreadyInstalledError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "plugin `{}` is already installed.\nPS: To reinstall, first run `/plugin uninstall {}` then `/plugin install {}`",
-            self.id, self.id, self.id
+            "{}",
+            pt(PMsg::CapPluginAlreadyInstalledPsReinstallFirst {
+                id: &self.id.to_string()
+            })
         )
     }
 }
@@ -67,7 +70,8 @@ fn install_external(
     marketplace: &str,
     ext: &ExternalSource,
 ) -> Result<String> {
-    let plugins_root = paths::plugins_root(dirs.user()).ok_or_else(|| anyhow!("no plugin home"))?;
+    let plugins_root =
+        paths::plugins_root(dirs.user()).ok_or_else(|| anyhow!(pt(PMsg::CapNoPluginHome)))?;
     let target_rel = format!("installed/{}/{}", marketplace, plugin_key);
     let target_abs = plugins_root.join(&target_rel);
     if let ExternalSource::Local { path } = ext {
@@ -86,46 +90,72 @@ fn install_external(
             .map(|f| f.plugins.contains_key(&id))
             .unwrap_or(false);
         if is_registered {
-            bail!(
-                "plugin install dir already exists and is registered: {}",
-                target_abs.display()
-            );
+            bail!(pt(PMsg::CapPluginInstallDirAlreadyExistsRegistered {
+                target_abs: &target_abs.display().to_string()
+            }));
         }
         // Stale leftover — remove and continue.
         std::fs::remove_dir_all(&target_abs).with_context(|| {
-            format!(
-                "failed to remove stale install dir {}",
-                target_abs.display()
-            )
+            pt(PMsg::CapFailedRemoveStaleInstallDir {
+                target_abs: &target_abs.display().to_string(),
+            })
+            .into_owned()
         })?;
     }
     if let Some(parent) = target_abs.parent() {
         std::fs::create_dir_all(parent).ok();
     }
 
+    materialize_external(dirs, ext, target_rel, &target_abs)
+}
+
+fn materialize_external(
+    dirs: &ProductDirs,
+    ext: &ExternalSource,
+    target_rel: String,
+    target_abs: &Path,
+) -> Result<String> {
     let git = super::marketplace::find_git()?;
     match ext {
         ExternalSource::Url { url, pin } | ExternalSource::Git { url, pin } => {
             validate_git_url(url)?;
-            git_clone_with_pin(&git, url, &target_abs, pin, dirs.user())
-                .with_context(|| format!("clone {}", url))?;
+            git_clone_with_pin(&git, url, target_abs, pin, dirs.user()).with_context(|| {
+                pt(PMsg::CapClone {
+                    url: &url.to_string(),
+                })
+                .into_owned()
+            })?;
         }
         ExternalSource::Github { repo, pin } => {
             let url = expand_github_repo(repo)?;
-            git_clone_with_pin(&git, &url, &target_abs, pin, dirs.user())
-                .with_context(|| format!("clone {}", url))?;
+            git_clone_with_pin(&git, &url, target_abs, pin, dirs.user()).with_context(|| {
+                pt(PMsg::CapClone {
+                    url: &url.to_string(),
+                })
+                .into_owned()
+            })?;
         }
         ExternalSource::GitSubdir { url, path, pin } => {
             // The recorded plugin_dir points INTO the subtree, so return early
             // with the subdir-qualified path rather than the clone root.
-            return git_subdir_clone(&git, url, path, pin, &target_abs, dirs.user())
+            return git_subdir_clone(&git, url, path, pin, target_abs, dirs.user())
                 .map(|_| format!("{}/{}", target_rel, normalize_rel_subdir(path)))
-                .with_context(|| format!("git-subdir clone {} ({})", url, path));
+                .with_context(|| {
+                    pt(PMsg::CapGitSubdirClone {
+                        url: &url.to_string(),
+                        path: &path.to_string(),
+                    })
+                    .into_owned()
+                });
         }
         ExternalSource::Local { path } => {
             let src = expand_local_path(path)?;
-            copy_plugin_tree(&src, &target_abs)
-                .with_context(|| format!("copy {}", src.display()))?;
+            copy_plugin_tree(&src, target_abs).with_context(|| {
+                pt(PMsg::CapCopy {
+                    src: &src.display().to_string(),
+                })
+                .into_owned()
+            })?;
         }
     }
     Ok(target_rel)
@@ -154,7 +184,7 @@ fn git_subdir_clone(
     validate_plugin_source(path)?;
     let sub = normalize_rel_subdir(path);
     if sub.is_empty() {
-        bail!("git-subdir source has empty path");
+        bail!(pt(PMsg::CapGitSubdirSourceEmptyPath));
     }
     let clone_url = resolve_subdir_url(url)?;
 
@@ -209,7 +239,7 @@ fn git_subdir_clone(
             user_dir,
             build_plain,
         )
-        .context("git-subdir clone")?;
+        .context(pt(PMsg::CapGitSubdirClone2))?;
     }
 
     // Scope the working tree to the subdir, then check it out. `--no-cone` +
@@ -218,29 +248,30 @@ fn git_subdir_clone(
         .args(["sparse-checkout", "set", "--no-cone", "--", &sub])
         .current_dir(target)
         .output()
-        .context("spawn git sparse-checkout")?;
+        .context(pt(PMsg::CapSpawnGitSparseCheckout))?;
     if !sparse.status.success() {
-        bail!(
-            "git sparse-checkout failed: {}",
-            String::from_utf8_lossy(&sparse.stderr)
-        );
+        bail!(pt(PMsg::CapGitSparseCheckoutFailed {
+            stderr: &String::from_utf8_lossy(&sparse.stderr).to_string()
+        }));
     }
     let checkout = Command::new(git)
         .args(["checkout"])
         .current_dir(target)
         .output()
-        .context("spawn git checkout (git-subdir)")?;
+        .context(pt(PMsg::CapSpawnGitCheckoutGitSubdir))?;
     if !checkout.status.success() {
-        bail!(
-            "git checkout failed: {}",
-            String::from_utf8_lossy(&checkout.stderr)
-        );
+        bail!(pt(PMsg::CapGitCheckoutFailed {
+            stderr: &String::from_utf8_lossy(&checkout.stderr).to_string()
+        }));
     }
 
     // The subdir must actually exist in the repo, or this plugin is empty.
     let materialised = target.join(&sub);
     if !materialised.is_dir() {
-        bail!("git-subdir path `{}` not found in repo {}", sub, clone_url);
+        bail!(pt(PMsg::CapGitSubdirPathNotFoundRepo {
+            sub: &sub.to_string(),
+            clone_url: &clone_url.to_string()
+        }));
     }
     Ok(())
 }
@@ -268,7 +299,9 @@ fn expand_github_repo(repo: &str) -> Result<String> {
     let trimmed = repo.trim().trim_end_matches(".git").trim_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
     if parts.len() != 2 || parts.iter().any(|s| s.is_empty()) {
-        bail!("github repo must be in `owner/name` form, got `{}`", repo);
+        bail!(pt(PMsg::CapGithubRepoOwnerNameFormGot {
+            repo: &repo.to_string()
+        }));
     }
     for seg in &parts {
         if !seg
@@ -276,13 +309,17 @@ fn expand_github_repo(repo: &str) -> Result<String> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             || seg.contains("..")
         {
-            bail!("github repo `{}` contains disallowed characters", repo);
+            bail!(pt(PMsg::CapGithubRepoContainsDisallowedCharacters {
+                repo: &repo.to_string()
+            }));
         }
         // Reject leading `-`: `git clone https://github.com/-x/foo.git`
         // (or any URL whose path component begins with `-`) lets git
         // interpret the segment as a flag — CVE-2017-1000117 family.
         if seg.starts_with('-') {
-            bail!("github repo `{}` segment must not start with '-'", repo);
+            bail!(pt(PMsg::CapGithubRepoSegmentNotStart {
+                repo: &repo.to_string()
+            }));
         }
     }
     Ok(format!("https://github.com/{}/{}.git", parts[0], parts[1]))
@@ -293,15 +330,17 @@ fn expand_github_repo(repo: &str) -> Result<String> {
 fn expand_local_path(path: &str) -> Result<PathBuf> {
     let expanded = if let Some(rest) = path.strip_prefix("~/") {
         crate::pathutil::real_home_dir()
-            .ok_or_else(|| anyhow!("no home dir to expand `~`"))?
+            .ok_or_else(|| anyhow!(pt(PMsg::CapNoHomeDirExpand)))?
             .join(rest)
     } else if path == "~" {
-        crate::pathutil::real_home_dir().ok_or_else(|| anyhow!("no home dir to expand `~`"))?
+        crate::pathutil::real_home_dir().ok_or_else(|| anyhow!(pt(PMsg::CapNoHomeDirExpand)))?
     } else {
         PathBuf::from(path)
     };
     if !expanded.exists() {
-        bail!("local plugin source does not exist: {}", expanded.display());
+        bail!(pt(PMsg::CapLocalPluginSourceNotExist {
+            expanded: &expanded.display().to_string()
+        }));
     }
     Ok(expanded)
 }
@@ -331,7 +370,7 @@ fn resolve_copy_destination(path: &Path) -> Result<PathBuf> {
                 missing.push(
                     cursor
                         .file_name()
-                        .ok_or_else(|| anyhow!("invalid plugin copy destination"))?
+                        .ok_or_else(|| anyhow!(pt(PMsg::CapInvalidPluginCopyDestination)))?
                         .to_os_string(),
                 );
                 if !cursor.pop() {
@@ -346,22 +385,22 @@ fn resolve_copy_destination(path: &Path) -> Result<PathBuf> {
 fn validate_copy_paths(src: &Path, dst: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(src)?;
     if metadata.file_type().is_symlink() {
-        bail!(
-            "symbolic links are not supported in plugin copies: {}",
-            src.display()
-        );
+        bail!(pt(PMsg::CapSymbolicLinksNotSupportedPluginCopies {
+            src: &src.display().to_string()
+        }));
     }
     if !metadata.is_dir() {
-        bail!("plugin copy source is not a directory: {}", src.display());
+        bail!(pt(PMsg::CapPluginCopySourceNotDirectory {
+            src: &src.display().to_string()
+        }));
     }
     let source = std::fs::canonicalize(src)?;
     let target = resolve_copy_destination(dst)?;
     if target.starts_with(&source) || source.starts_with(&target) {
-        bail!(
-            "plugin copy source and destination overlap: {} -> {}",
-            src.display(),
-            dst.display()
-        );
+        bail!(pt(PMsg::CapPluginCopySourceDestinationOverlap {
+            src: &src.display().to_string(),
+            dst: &dst.display().to_string()
+        }));
     }
     Ok(())
 }
@@ -369,12 +408,14 @@ fn validate_copy_paths(src: &Path, dst: &Path) -> Result<()> {
 fn copy_plugin_tree(src: &Path, dst: &Path) -> Result<()> {
     validate_copy_paths(src, dst)?;
     if std::fs::symlink_metadata(dst).is_ok() {
-        bail!("plugin copy destination already exists: {}", dst.display());
+        bail!(pt(PMsg::CapPluginCopyDestinationAlreadyExists {
+            dst: &dst.display().to_string()
+        }));
     }
     let target = resolve_copy_destination(dst)?;
     let parent = target
         .parent()
-        .ok_or_else(|| anyhow!("plugin copy destination has no parent"))?;
+        .ok_or_else(|| anyhow!(pt(PMsg::CapPluginCopyDestinationNoParent)))?;
     std::fs::create_dir_all(parent)?;
     let staging = tempfile::Builder::new()
         .prefix(".plugin-copy-")
@@ -389,22 +430,27 @@ fn copy_plugin_tree(src: &Path, dst: &Path) -> Result<()> {
             let from = entry.path();
             let to = destination.join(entry.file_name());
             if ty.is_symlink() {
-                bail!(
-                    "symbolic links are not supported in plugin copies: {}",
-                    from.display()
-                );
+                bail!(pt(PMsg::CapSymbolicLinksNotSupportedPluginCopies2 {
+                    from: &from.display().to_string()
+                }));
             } else if ty.is_dir() {
                 std::fs::create_dir(&to)?;
                 pending.push((from, to));
             } else if ty.is_file() {
                 std::fs::copy(&from, &to)?;
             } else {
-                bail!("unsupported file type in plugin copy: {}", from.display());
+                bail!(pt(PMsg::CapUnsupportedFileTypePluginCopy {
+                    from: &from.display().to_string()
+                }));
             }
         }
     }
-    std::fs::rename(staging.path(), &target)
-        .with_context(|| format!("activate plugin copy {}", dst.display()))?;
+    std::fs::rename(staging.path(), &target).with_context(|| {
+        pt(PMsg::CapActivatePluginCopy {
+            dst: &dst.display().to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(())
 }
 
@@ -439,13 +485,12 @@ fn git_clone_with_pin(
             .args(["checkout", "--detach", rev])
             .current_dir(target)
             .output()
-            .context("spawn git checkout")?;
+            .context(pt(PMsg::CapSpawnGitCheckout))?;
         if !out.status.success() {
-            bail!(
-                "git checkout {} failed: {}",
-                rev,
-                String::from_utf8_lossy(&out.stderr)
-            );
+            bail!(pt(PMsg::CapGitCheckoutFailed2 {
+                rev: &rev.to_string(),
+                stderr: &String::from_utf8_lossy(&out.stderr).to_string()
+            }));
         }
     }
     Ok(())
@@ -496,20 +541,18 @@ fn validate_plugin_source(source: &str) -> Result<()> {
             Component::Normal(s) => {
                 let s = s.to_string_lossy();
                 if s.is_empty() || s == ".." || s.contains('\0') {
-                    bail!(
-                        "plugin source path '{}' contains disallowed components",
-                        source
-                    );
+                    bail!(pt(PMsg::CapPluginSourcePathContainsDisallowedComponents {
+                        source: &source.to_string()
+                    }));
                 }
             }
             Component::CurDir => {
                 // "./" is fine; skip.
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!(
-                    "plugin source path '{}' contains disallowed components",
-                    source
-                );
+                bail!(pt(PMsg::CapPluginSourcePathContainsDisallowedComponents {
+                    source: &source.to_string()
+                }));
             }
         }
     }
@@ -564,26 +607,25 @@ pub fn install(
     scope: InstallScope,
 ) -> Result<InstalledPluginInfo> {
     let mp_state = load_marketplaces_file(&paths::marketplaces_file(dirs.user()).unwrap())?;
-    let entry = mp_state
-        .marketplaces
-        .get(marketplace)
-        .ok_or_else(|| anyhow!("marketplace `{}` not registered", marketplace))?;
+    let entry = mp_state.marketplaces.get(marketplace).ok_or_else(|| {
+        anyhow!(pt(PMsg::CapMarketplaceNotRegistered {
+            marketplace: &marketplace.to_string()
+        }))
+    })?;
     if !entry.plugins.iter().any(|p| p == plugin) {
-        bail!(
-            "plugin `{}` not found in marketplace `{}`",
-            plugin,
-            marketplace
-        );
+        bail!(pt(PMsg::CapPluginNotFoundMarketplace {
+            plugin: &plugin.to_string(),
+            marketplace: &marketplace.to_string()
+        }));
     }
 
     // Resolve plugin source dir relative to marketplace root.
     let mp_root_rel = format!("marketplaces/{}", marketplace);
     let mp_root_abs = paths::plugins_root(dirs.user()).unwrap().join(&mp_root_rel);
     if !mp_root_abs.exists() {
-        bail!(
-            "marketplace `{}` clone is missing — run `/plugin update {marketplace}` to restore it",
-            marketplace
-        );
+        bail!(pt(PMsg::CapMarketplaceCloneMissingRunPluginUpdate {
+            marketplace: &marketplace.to_string()
+        }));
     }
     let manifest = super::manifest::load_marketplace_manifest(&mp_root_abs)?;
     let plugin_entry: PluginEntry = match manifest {
@@ -591,7 +633,11 @@ pub fn install(
             .plugins
             .into_iter()
             .find(|p| sanitize_name(&p.name) == plugin || p.name == plugin)
-            .ok_or_else(|| anyhow!("plugin `{}` missing from manifest", plugin))?,
+            .ok_or_else(|| {
+                anyhow!(pt(PMsg::CapPluginMissingManifest {
+                    plugin: &plugin.to_string()
+                }))
+            })?,
         None => PluginEntry {
             name: plugin.to_string(),
             source: PluginSource::Inline("./".into()),
@@ -604,7 +650,9 @@ pub fn install(
     // is already a sanitized key (enforced in add_marketplace).
     let plugin_key = sanitize_name(plugin);
     if plugin_key.is_empty() {
-        bail!("plugin name `{}` sanitized to empty string", plugin);
+        bail!(pt(PMsg::CapPluginNameSanitizedEmptyString {
+            plugin: &plugin.to_string()
+        }));
     }
 
     let plugin_dir_rel = match &plugin_entry.source {
@@ -620,12 +668,10 @@ pub fn install(
             }
         }
         PluginSource::Unknown(raw) => {
-            bail!(
-                "plugin `{}` uses an unsupported source type and cannot be \
-                 installed by this build: {}",
-                plugin,
-                raw
-            );
+            bail!(pt(PMsg::CapPluginUsesUnsupportedSourceTypeInstalled {
+                plugin: &plugin.to_string(),
+                raw: &raw.to_string()
+            }));
         }
     };
 
@@ -681,10 +727,14 @@ pub fn install(
             // Project-level install: copy the plugin files into the project's
             // .atomcode/plugins/ directory and record in the project-level
             // installed_plugins.json.
-            let working_dir =
-                std::env::current_dir().context("cannot determine current working directory")?;
-            let project_root = paths::project_plugins_root(dirs, &working_dir, &scope)
-                .ok_or_else(|| anyhow!("no project plugins root for scope {:?}", scope))?;
+            let working_dir = std::env::current_dir()
+                .context(pt(PMsg::CapCannotDetermineCurrentWorkingDirectory))?;
+            let project_root =
+                paths::project_plugins_root(dirs, &working_dir, &scope).ok_or_else(|| {
+                    anyhow!(pt(PMsg::CapNoProjectPluginsRootScope {
+                        scope: &format!("{:?}", scope)
+                    }))
+                })?;
 
             // Source: the actual plugin files on disk (resolved from the global
             // plugins root since marketplaces always live there).
@@ -692,10 +742,9 @@ pub fn install(
                 .unwrap()
                 .join(&plugin_dir_rel);
             if !source_abs.exists() {
-                bail!(
-                    "plugin source directory does not exist: {}",
-                    source_abs.display()
-                );
+                bail!(pt(PMsg::CapPluginSourceDirectoryNotExist {
+                    source_abs: &source_abs.display().to_string()
+                }));
             }
 
             // Destination: project-level plugins dir.
@@ -709,23 +758,26 @@ pub fn install(
                 // as a stale leftover from a cancelled / failed install and
                 // remove it.  Otherwise, bail out.
                 let state_path = paths::project_installed_plugins_file(dirs, &working_dir, &scope)
-                    .ok_or_else(|| anyhow!("no project state file for scope {:?}", scope))?;
+                    .ok_or_else(|| {
+                        anyhow!(pt(PMsg::CapNoProjectStateFileScope {
+                            scope: &format!("{:?}", scope)
+                        }))
+                    })?;
                 let id = plugin_id(&plugin_key, marketplace);
                 let is_registered = load_installed_plugins_file(&state_path)
                     .map(|f| f.plugins.contains_key(&id))
                     .unwrap_or(false);
                 if is_registered {
-                    bail!(
-                        "plugin already installed in project at {}",
-                        dest_abs.display()
-                    );
+                    bail!(pt(PMsg::CapPluginAlreadyInstalledProject {
+                        dest_abs: &dest_abs.display().to_string()
+                    }));
                 }
                 // Stale leftover — remove and continue.
                 std::fs::remove_dir_all(&dest_abs).with_context(|| {
-                    format!(
-                        "failed to remove stale project install dir {}",
-                        dest_abs.display()
-                    )
+                    pt(PMsg::CapFailedRemoveStaleProjectInstallDir {
+                        dest_abs: &dest_abs.display().to_string(),
+                    })
+                    .into_owned()
                 })?;
             }
             if let Some(parent) = dest_abs.parent() {
@@ -733,22 +785,29 @@ pub fn install(
             }
 
             // Copy the plugin files into the project directory.
-            copy_plugin_tree(&source_abs, &dest_abs)
-                .with_context(|| format!("copy plugin to project dir {}", dest_abs.display()))?;
+            copy_plugin_tree(&source_abs, &dest_abs).with_context(|| {
+                pt(PMsg::CapCopyPluginProjectDir {
+                    dest_abs: &dest_abs.display().to_string(),
+                })
+                .into_owned()
+            })?;
 
             // Record in project-level installed_plugins.json.
             let state_path = paths::project_installed_plugins_file(dirs, &working_dir, &scope)
-                .ok_or_else(|| anyhow!("no project state file for scope {:?}", scope))?;
+                .ok_or_else(|| {
+                    anyhow!(pt(PMsg::CapNoProjectStateFileScope {
+                        scope: &format!("{:?}", scope)
+                    }))
+                })?;
             let mut state = load_installed_plugins_file(&state_path)?;
             let id = plugin_id(&plugin_key, marketplace);
             if state.plugins.contains_key(&id) {
                 // Clean up the copy we just made.
                 std::fs::remove_dir_all(&dest_abs).ok();
-                bail!(
-                    "plugin `{}` already installed in project scope {}",
-                    id,
-                    scope
-                );
+                bail!(pt(PMsg::CapPluginAlreadyInstalledProjectScope {
+                    id: &id.to_string(),
+                    scope: &scope.to_string()
+                }));
             }
             state.plugins.insert(
                 id.clone(),
@@ -772,6 +831,161 @@ pub fn install(
     }
 }
 
+/// The pull that just updated a marketplace may have moved an inline plugin inside
+/// it, and the loader passes over a directory that is not there. One that cannot be
+/// followed stays recorded as it was.
+pub(super) fn follow_moved(dirs: &ProductDirs, marketplace: &str) {
+    let (Some(root), Ok(installed)) = (paths::plugins_root(dirs.user()), list_installed(dirs))
+    else {
+        return;
+    };
+    let checkout = format!("marketplaces/{marketplace}");
+    for plugin in installed {
+        if plugin.marketplace == marketplace
+            && Path::new(&plugin.plugin_dir).starts_with(&checkout)
+            && !root.join(&plugin.plugin_dir).is_dir()
+        {
+            if let Err(error) = refresh_user_plugin(dirs, &plugin.plugin, marketplace) {
+                tracing::warn!(
+                    plugin = plugin.plugin,
+                    "moved plugin not found again: {error:#}"
+                );
+            }
+        }
+    }
+}
+
+/// Refresh a user plugin, following it when the marketplace has moved it.
+/// Inline plugins already follow the marketplace checkout. External downloads
+/// must finish before the old tree is moved. A failed refresh leaves the old
+/// installation as it was, and never uninstalls or changes scope.
+pub fn refresh_user_plugin(
+    dirs: &ProductDirs,
+    plugin: &str,
+    marketplace: &str,
+) -> Result<InstalledPluginInfo> {
+    if plugin.is_empty()
+        || marketplace.is_empty()
+        || sanitize_name(plugin) != plugin
+        || sanitize_name(marketplace) != marketplace
+    {
+        bail!(pt(PMsg::CapInvalidPluginMarketplaceKey));
+    }
+    let root = paths::plugins_root(dirs.user()).context(pt(PMsg::CapNoPluginHome))?;
+    let state_path =
+        paths::installed_plugins_file(dirs.user()).context(pt(PMsg::CapNoPluginState))?;
+    let id = plugin_id(plugin, marketplace);
+    let installed = load_installed_plugins_file(&state_path)?;
+    let old = installed
+        .plugins
+        .get(&id)
+        .context(pt(PMsg::CapPluginNotInstalled))?;
+    let markets = load_marketplaces_file(&paths::marketplaces_file(dirs.user()).unwrap())?;
+    let market = markets
+        .marketplaces
+        .get(marketplace)
+        .context(pt(PMsg::CapUnknownMarketplace))?;
+    let base = format!("marketplaces/{marketplace}");
+    let manifest = super::manifest::load_marketplace_manifest(&root.join(&base))?;
+    let source = match manifest {
+        Some(m) => {
+            m.plugins
+                .into_iter()
+                .find(|p| sanitize_name(&p.name) == plugin)
+                .context(pt(PMsg::CapPluginMissingMarketplace))?
+                .source
+        }
+        // Without a manifest the whole checkout is one plugin: not this one,
+        // unless the marketplace says so.
+        None if market.plugins.iter().any(|p| p == plugin) => PluginSource::Inline("./".into()),
+        None => bail!(pt(PMsg::CapPluginMissingMarketplace)),
+    };
+    // Point the record at where the plugin is now, unless somebody else
+    // changed the installation meanwhile.
+    let record = |dir: &str| -> Result<()> {
+        let mut current = load_installed_plugins_file(&state_path)?;
+        let entry = current
+            .plugins
+            .get_mut(&id)
+            .filter(|p| p.installed_at == old.installed_at && p.plugin_dir == old.plugin_dir)
+            .context(pt(PMsg::CapInstallationChangedDuringRefresh))?;
+        if entry.plugin_dir != dir {
+            entry.plugin_dir = dir.to_string();
+            save_installed_plugins_file(&state_path, &current)?;
+        }
+        Ok(())
+    };
+    let own_tree = format!("installed/{marketplace}/{plugin}");
+    let in_checkout = |dir: String| -> Result<String> {
+        if !root.join(&dir).is_dir() {
+            bail!(pt(PMsg::CapPluginFilesMissingMarketplace));
+        }
+        record(&dir)?;
+        // It used to have a download of its own; nothing points there now.
+        if old.plugin_dir.starts_with("installed/") {
+            std::fs::remove_dir_all(root.join(&own_tree)).ok();
+        }
+        Ok(dir)
+    };
+    let plugin_dir = match source {
+        PluginSource::Inline(path) => in_checkout(resolve_inline_dir(&path, &base)?)?,
+        PluginSource::External(ext) if external_matches_marketplace(&ext, &market.source) => {
+            in_checkout(base)?
+        }
+        PluginSource::External(ext) => {
+            let target = root.join(&own_tree);
+            let parent = target.parent().context(pt(PMsg::CapMissingPluginParent))?;
+            std::fs::create_dir_all(parent)?;
+            let stage = tempfile::Builder::new()
+                .prefix(".update-")
+                .tempdir_in(parent)?;
+            let next = stage.path().join("new");
+            let new_dir = materialize_external(dirs, &ext, own_tree.clone(), &next)?;
+            if !next
+                .join(Path::new(&new_dir).strip_prefix(&own_tree)?)
+                .is_dir()
+            {
+                bail!(pt(PMsg::CapPluginFilesMissingDownload));
+            }
+            let current = load_installed_plugins_file(&state_path)?;
+            if !current.plugins.get(&id).is_some_and(|p| {
+                p.installed_at == old.installed_at && p.plugin_dir == old.plugin_dir
+            }) {
+                bail!(pt(PMsg::CapInstallationChangedDuringRefresh));
+            }
+            let backup = stage.path().join("previous");
+            let had_old = target.try_exists()?;
+            if had_old {
+                std::fs::rename(&target, &backup)?;
+            }
+            let placed = match std::fs::rename(&next, &target) {
+                Ok(()) => record(&new_dir).inspect_err(|_| {
+                    let _ = std::fs::rename(&target, &next);
+                }),
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = placed {
+                if had_old && std::fs::rename(&backup, &target).is_err() {
+                    let saved = stage.keep();
+                    bail!(pt(PMsg::CapNotRestorePreviousPlugin {
+                        saved: &saved.display().to_string(),
+                        error: &error.to_string()
+                    }));
+                }
+                return Err(error);
+            }
+            new_dir
+        }
+        PluginSource::Unknown(_) => bail!(pt(PMsg::CapUnsupportedPluginSource)),
+    };
+    Ok(InstalledPluginInfo {
+        plugin: plugin.into(),
+        marketplace: marketplace.into(),
+        plugin_dir,
+        scope: InstallScope::User,
+    })
+}
+
 /// Ensure a plugin from a marketplace is fully installed (user scope),
 /// automatically recovering from missing marketplace registrations or
 /// deleted clones. This is the single entry-point for `/guide` auto-install
@@ -791,12 +1005,8 @@ pub fn ensure_plugin_installed(
     if needs_add {
         match super::marketplace::add_marketplace(dirs, marketplace_url) {
             Ok(_) => {}
-            Err(e) => {
-                let msg = e.to_string();
-                if !msg.contains("already exists") {
-                    return Err(e);
-                }
-            }
+            Err(e) if e.is::<super::marketplace::MarketplaceExists>() => {}
+            Err(e) => return Err(e),
         }
     }
 
@@ -807,15 +1017,20 @@ pub fn ensure_plugin_installed(
         .join(marketplace);
     if !mp_root.exists() {
         let mp_state = load_marketplaces_file(&mp_file)?;
-        let entry = mp_state
-            .marketplaces
-            .get(marketplace)
-            .ok_or_else(|| anyhow!("marketplace `{}` not registered", marketplace))?;
+        let entry = mp_state.marketplaces.get(marketplace).ok_or_else(|| {
+            anyhow!(pt(PMsg::CapMarketplaceNotRegistered {
+                marketplace: &marketplace.to_string()
+            }))
+        })?;
         let url = entry.source.clone();
         drop(mp_state);
 
-        super::marketplace::git_clone(&url, &mp_root, dirs.user())
-            .with_context(|| format!("re-clone marketplace `{}`", marketplace))?;
+        super::marketplace::git_clone(&url, &mp_root, dirs.user()).with_context(|| {
+            pt(PMsg::CapReCloneMarketplace {
+                marketplace: &marketplace.to_string(),
+            })
+            .into_owned()
+        })?;
     }
 
     // Step 3: Install the plugin (user scope by default for auto-install).
@@ -838,10 +1053,11 @@ pub fn uninstall(
         InstallScope::User => {
             let installed_path = paths::installed_plugins_file(dirs.user()).unwrap();
             let mut installed = load_installed_plugins_file(&installed_path)?;
-            let entry = installed
-                .plugins
-                .remove(&id)
-                .ok_or_else(|| anyhow!("plugin `{}` not installed", id))?;
+            let entry = installed.plugins.remove(&id).ok_or_else(|| {
+                anyhow!(pt(PMsg::CapPluginNotInstalled2 {
+                    id: &id.to_string()
+                }))
+            })?;
             save_installed_plugins_file(&installed_path, &installed)?;
 
             // Garbage-collect external clones. `marketplaces/*` belongs to the
@@ -858,23 +1074,38 @@ pub fn uninstall(
             }
         }
         InstallScope::Project | InstallScope::Local => {
-            let working_dir =
-                std::env::current_dir().context("cannot determine current working directory")?;
+            let working_dir = std::env::current_dir()
+                .context(pt(PMsg::CapCannotDetermineCurrentWorkingDirectory))?;
             let state_path = paths::project_installed_plugins_file(dirs, &working_dir, &scope)
-                .ok_or_else(|| anyhow!("no project state file for scope {:?}", scope))?;
+                .ok_or_else(|| {
+                    anyhow!(pt(PMsg::CapNoProjectStateFileScope {
+                        scope: &format!("{:?}", scope)
+                    }))
+                })?;
             let mut state = load_installed_plugins_file(&state_path)?;
             let entry = state.plugins.remove(&id).ok_or_else(|| {
-                anyhow!("plugin `{}` not installed in project scope {}", id, scope)
+                anyhow!(pt(PMsg::CapPluginNotInstalledProjectScope {
+                    id: &id.to_string(),
+                    scope: &scope.to_string()
+                }))
             })?;
             save_installed_plugins_file(&state_path, &state)?;
 
             // Remove the copied plugin files.
-            let project_root = paths::project_plugins_root(dirs, &working_dir, &scope)
-                .ok_or_else(|| anyhow!("no project plugins root for scope {:?}", scope))?;
+            let project_root =
+                paths::project_plugins_root(dirs, &working_dir, &scope).ok_or_else(|| {
+                    anyhow!(pt(PMsg::CapNoProjectPluginsRootScope {
+                        scope: &format!("{:?}", scope)
+                    }))
+                })?;
             if entry.plugin_dir.starts_with("installed/") {
                 let install_root_rel = format!("installed/{}/{}", entry.marketplace, entry.plugin);
                 let abs = project_root.join(&install_root_rel);
-                if abs.exists() {
+                // The names came with the repository, and this deletes a directory.
+                let plain = std::path::Path::new(&install_root_rel)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+                if plain && abs.exists() {
                     std::fs::remove_dir_all(&abs).ok();
                 }
             }
@@ -1124,7 +1355,112 @@ mod tests {
         let abs = paths::plugins_root(dirs.user())
             .unwrap()
             .join(&info.plugin_dir);
-        assert!(abs.join("skills/x/SKILL.md").exists(), "local copy missing");
+        let skill = abs.join("skills/x/SKILL.md");
+        assert!(skill.exists(), "local copy missing");
+        std::fs::write(local_src.join("skills/x/SKILL.md"), "updated").unwrap();
+        refresh_user_plugin(&dirs, "loc", "mp_local").unwrap();
+        assert_eq!(std::fs::read_to_string(&skill).unwrap(), "updated");
+        std::fs::remove_dir_all(local_src).unwrap();
+        assert!(refresh_user_plugin(&dirs, "loc", "mp_local").is_err());
+        assert_eq!(std::fs::read_to_string(skill).unwrap(), "updated");
+        assert!(list_installed(&dirs)
+            .unwrap()
+            .iter()
+            .any(|p| p.plugin == "loc"));
+    }
+
+    /// The marketplace moves a plugin between its own checkout and a source
+    /// elsewhere: an update follows it, and one that fails changes nothing.
+    #[test]
+    #[serial_test::serial]
+    fn an_update_follows_a_plugin_the_marketplace_moved() {
+        let _home = isolated_home();
+        let dirs = _home.dirs();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("MARK"), "elsewhere").unwrap();
+        let manifest = |source: serde_json::Value| {
+            serde_json::json!({"name": "mp_move", "plugins": [{"name": "mv", "source": source}]})
+                .to_string()
+        };
+        let mp_repo = make_repo("mp_move", Some(&manifest("./a".into())));
+        add_marketplace(&dirs, &format!("file://{}", mp_repo.display())).unwrap();
+        let root = paths::plugins_root(dirs.user()).unwrap();
+        let checkout = root.join("marketplaces/mp_move");
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(checkout.join(dir)).unwrap();
+            std::fs::write(checkout.join(dir).join("MARK"), dir).unwrap();
+        }
+        install(&dirs, "mv", "mp_move", InstallScope::User).unwrap();
+        let mark = || {
+            let dir = list_installed(&dirs).unwrap().remove(0).plugin_dir;
+            std::fs::read_to_string(root.join(dir).join("MARK")).unwrap()
+        };
+        let own = root.join("installed/mp_move/mv");
+        let local = |path: &Path| serde_json::json!({"source": "local", "path": path});
+        for (source, expected) in [
+            ("./b".into(), "b"),
+            (local(elsewhere.path()), "elsewhere"),
+            ("./a".into(), "a"),
+        ] {
+            std::fs::write(
+                checkout.join(".atomcode-plugin/marketplace.json"),
+                manifest(source),
+            )
+            .unwrap();
+            refresh_user_plugin(&dirs, "mv", "mp_move").unwrap();
+            assert_eq!(mark(), expected);
+            assert_eq!(own.exists(), expected == "elsewhere", "{expected}");
+        }
+        for source in ["./gone".into(), local(Path::new("/no/such/plugin"))] {
+            std::fs::write(
+                checkout.join(".atomcode-plugin/marketplace.json"),
+                manifest(source),
+            )
+            .unwrap();
+            assert!(refresh_user_plugin(&dirs, "mv", "mp_move").is_err());
+            assert_eq!(mark(), "a");
+        }
+    }
+
+    /// Updating the marketplace is enough for an inline plugin that moved in it.
+    #[test]
+    #[serial_test::serial]
+    fn a_marketplace_update_follows_a_plugin_moved_inside_it() {
+        let home = isolated_home();
+        let dirs = home.dirs();
+        let manifest = |source: &str| {
+            serde_json::json!({"name": "mp_sync", "plugins": [{"name": "mv", "source": source}]})
+                .to_string()
+        };
+        let repo = make_repo("mp_sync", Some(&manifest("./a")));
+        let commit = |from: Option<&str>, to: &str| {
+            if let Some(from) = from {
+                std::fs::remove_dir_all(repo.join(from)).unwrap();
+            }
+            std::fs::create_dir_all(repo.join(to)).unwrap();
+            std::fs::write(repo.join(to).join("MARK"), to).unwrap();
+            std::fs::write(
+                repo.join(".atomcode-plugin/marketplace.json"),
+                manifest(&format!("./{to}")),
+            )
+            .unwrap();
+            for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", to]] {
+                let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+                let done = Command::new("git")
+                    .args(identity)
+                    .args(args)
+                    .current_dir(&repo)
+                    .status();
+                assert!(done.unwrap().success());
+            }
+        };
+        commit(None, "a");
+        add_marketplace(&dirs, &format!("file://{}", repo.display())).unwrap();
+        install(&dirs, "mv", "mp_sync", InstallScope::User).unwrap();
+        commit(Some("a"), "b");
+        super::super::marketplace::update_marketplace(&dirs, "mp_sync").unwrap();
+        let dir = list_installed(&dirs).unwrap().remove(0).plugin_dir;
+        assert_eq!(dir, "marketplaces/mp_sync/b");
     }
 
     /// Real-world ascend pattern: the marketplace.json's plugin source URL

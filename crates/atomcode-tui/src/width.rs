@@ -96,6 +96,53 @@ pub fn take_width(s: &str, max: usize) -> String {
     out
 }
 
+/// Whether `c` belongs to a script written without spaces, where a row may end between
+/// any two characters: Chinese and Japanese, with their full-width punctuation.
+pub fn is_cjk(c: char) -> bool {
+    matches!(u32::from(c),
+        0x2E80..=0x30FF | 0x31C0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
+}
+
+/// Punctuation that no row starts with.
+fn ends_a_phrase(c: char) -> bool {
+    "，。、；：？！）》」』】〕〉”’…—～·,.;:?!)]}%ー々".contains(c)
+}
+
+/// Punctuation that no row ends with.
+fn opens_a_phrase(c: char) -> bool {
+    "（《「『【〔〈“‘([{".contains(c)
+}
+
+/// The pieces of `s` a row may end after, in order and with nothing left out: a word
+/// with the space behind it, or one character of [`is_cjk`] with the punctuation that
+/// stays by it.
+pub fn words(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut before: Option<char> = None;
+    for (at, c) in s.char_indices() {
+        let may_break = before.is_some_and(|b| {
+            if b == ' ' {
+                return true;
+            }
+            c != ' '
+                && (is_cjk(b) || is_cjk(c))
+                && !ends_a_phrase(c)
+                && !opens_a_phrase(b)
+                // A mark or a joiner belongs to the character before it.
+                && char_width(c) > 0
+        });
+        if may_break {
+            out.extend(s.get(start..at));
+            start = at;
+        }
+        before = Some(c);
+    }
+    out.extend(s.get(start..).filter(|rest| !rest.is_empty()));
+    out
+}
+
 /// The longest suffix of `s` that fits in `max` cells, cut on grapheme
 /// boundaries — the tail-reading twin of `take_width`.
 ///
@@ -206,6 +253,20 @@ pub fn wrap(s: &str, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_may_end_between_chinese_characters_but_not_inside_a_word() {
+        assert_eq!(words("run the tests"), ["run ", "the ", "tests"]);
+        assert_eq!(
+            words("用atomcode写，好（吗）？"),
+            ["用", "atomcode", "写，", "好", "（吗）？"]
+        );
+        assert_eq!(words("  缩进 a"), [" ", " ", "缩", "进 ", "a"]);
+        assert_eq!(words(""), Vec::<&str>::new());
+        for text in ["a 中 b", "“引用”，e\u{301}中\u{fe0f}", "👩‍💻中文"] {
+            assert_eq!(words(text).concat(), text);
+        }
+    }
 
     /// On a CJK console, the ambiguous characters a full-width font draws wide
     /// count two — `℃` is the table cell that pushed its border out — while the

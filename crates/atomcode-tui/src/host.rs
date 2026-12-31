@@ -192,6 +192,9 @@ pub struct Presentation {
     /// counts, and a caller that forgot one of them would keep a count of a
     /// screen nobody is looking at.
     revision: u64,
+    /// First and last affected block of the latest hand fold. A missed
+    /// revision or any global presentation change forces a full reflow.
+    local_fold: Option<(BlockId, BlockId)>,
 }
 
 impl Presentation {
@@ -219,6 +222,7 @@ impl Presentation {
     pub fn default_folds() -> Self {
         let mut by_kind: Vec<(&'static str, Showing)> = vec![
             ("reasoning", Showing::Hidden),
+            (crate::content::ProcessNote::KIND, Showing::Folded),
             // Tool calls open by default, each shown in full (`● ReadFile(name)`
             // over `⎿ …`), the way the reference does it: expanding a call is how
             // a reader sees what actually ran, and a folded lid over a single call
@@ -263,6 +267,7 @@ impl Presentation {
             undone: std::collections::BTreeSet::new(),
             rewound: std::collections::BTreeSet::new(),
             revision: 0,
+            local_fold: None,
         }
     }
 
@@ -300,6 +305,21 @@ impl Presentation {
     /// next one somebody adds.
     fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.local_fold = None;
+    }
+
+    fn bump_fold(&mut self, run: &[BlockId]) {
+        self.bump();
+        self.local_fold = run.first().copied().zip(run.last().copied());
+    }
+
+    fn fold_since(&self, revision: u64, stream: &Stream) -> Option<(usize, usize)> {
+        if self.revision != revision.wrapping_add(1) {
+            return None;
+        }
+        let (first, last) = self.local_fold?;
+        let (first, last) = (stream.position_of(first)?, stream.position_of(last)?);
+        Some((first.min(last), first.max(last)))
     }
 
     /// What the row count keys on. See `host::row_index`.
@@ -542,7 +562,7 @@ impl Presentation {
     /// block's *run* is before it can mean anything — see `Host::toggle_block`.
     pub fn set_block(&mut self, id: BlockId, folded: bool) {
         self.by_block.insert(id, folded);
-        self.bump();
+        self.bump_fold(&[id]);
     }
 
     /// Collapse a tool call to its one-row lid by default, from the moment it
@@ -572,10 +592,12 @@ impl Presentation {
     ///
     /// [`tool_show`]: Self::tool_show
     /// [`is_block_folded`]: Self::is_block_folded
+    ///
+    /// Not a [`bump`](Self::bump): the call has only now opened, so nothing measured or
+    /// drawn is of it yet, and a bump would have every block of the conversation
+    /// measured again for each call the agent makes.
     pub fn fold_by_default(&mut self, id: BlockId) {
-        if self.auto_folded.insert(id) {
-            self.bump();
-        }
+        self.auto_folded.insert(id);
     }
 }
 
@@ -612,7 +634,8 @@ impl Presentation {
 /// by default to `● 后台「…」的结果回来了  点击展开`, with the conversation that
 /// started the job answering under it — and, left out of this list, a row that
 /// promised a click and answered none.
-const CLICKABLE: [&str; 9] = [
+const CLICKABLE: [&str; 10] = [
+    crate::content::ProcessNote::KIND,
     "provider_diagnostic",
     "tool_call",
     "reasoning",
@@ -683,6 +706,10 @@ type RowOwner = Option<(BlockId, &'static str)>;
 fn blank_between(upper: &str, lower: &str, calls_apart: bool) -> bool {
     // A `!` command's closing line is the same separator, with the same air.
     if upper == "turn_end" || lower == "turn_end" || upper == "shell_end" || lower == "shell_end" {
+        return true;
+    }
+    // Start the reply below a visible decision, folded or expanded.
+    if lower == "assistant" && matches!(upper, "choice" | "choice:auto") {
         return true;
     }
     if lower == "web_sources" {
@@ -1016,11 +1043,11 @@ struct Run {
 /// default in every mode, but both forms respect a call opened by the reader.
 /// Membership and hand choices determine the drawing; no second history or
 /// task state is kept in step.
+#[derive(Default)]
 struct Lids {
-    /// Per slot: the run it belongs to, when it is in one that merges. One
-    /// vector rather than a map and a set, because this is asked once per slot
-    /// per frame and the runs *are* contiguous.
-    runs: Vec<Option<Run>>,
+    /// One tag per stream slot, shared with the row index. A change to a
+    /// merged run invalidates its members even if their content is frozen.
+    tags: Vec<Measured>,
 }
 
 impl Lids {
@@ -1029,92 +1056,139 @@ impl Lids {
     /// The last member, because the painter walks the stream backwards and so
     /// reaches it first — the lid is drawn there and covers the rest.
     fn at(&self, i: usize) -> Option<Run> {
-        self.runs.get(i).copied().flatten().filter(|r| r.last == i)
+        self.tags
+            .get(i)
+            .and_then(|tag| tag.run)
+            .filter(|r| r.last == i)
     }
 
     /// Whether this slot's rows were already painted by a lid.
     fn covers(&self, i: usize) -> bool {
-        self.runs
+        self.tags
             .get(i)
-            .copied()
-            .flatten()
+            .and_then(|tag| tag.run)
             .is_some_and(|r| r.last != i)
     }
-}
 
-fn lids(
-    slots: &[crate::block::Slot],
-    pres: &Presentation,
-    activity: crate::moment::Activity,
-) -> Lids {
-    let mut runs: Vec<Option<Run>> = vec![None; slots.len()];
-    let mut i = 0usize;
-    while i < slots.len() {
-        if !drawn_call(slots, i, pres) {
-            i += 1;
-            continue;
+    fn set(&mut self, i: usize, run: Option<Run>, barrier: bool) {
+        let tag = &mut self.tags[i];
+        if tag.run != run {
+            tag.reusable = false;
+            tag.run = run;
         }
-        let (members, next) = run_from(slots, i, pres);
-        let poll = slots[i]
-            .block()
-            .content
-            .as_tool_call()
-            .is_some_and(|c| c.idle_poll_job().is_some());
-        let all_folded = members.iter().all(|m| {
-            let id = slots[*m].block().id;
-            if poll {
-                pres.by_block.get(&id) != Some(&false) && !pres.full_open.contains(&id)
-            } else {
-                pres.is_block_folded(id, "tool_call")
-            }
-        });
-        // Ordinary tool runs follow the selected mode. Unchanged background
-        // checks merge by default in every mode, until the reader opens them.
-        if members.len() > 1 && all_folded && (poll || pres.merges_tool_runs()) {
-            let failed = members
-                .iter()
-                .filter(|m| {
-                    slots[**m]
-                        .block()
-                        .content
-                        .as_tool_call()
-                        // A page with nothing to read is not an alarm (see
-                        // `unread_page`), so it is not counted as one here.
-                        .is_some_and(|c| c.is_failed() && c.unread_page().is_none())
-                })
-                .count();
-            // Live while the turn is still running and nothing visible follows
-            // the run's last call. The turn ending collapses the lid even with
-            // nothing after it: the count is the settled form, and a turn that
-            // stopped leaves nothing in flight to keep drawing. A hidden slot
-            // contributes no rows, so it does not end the run's tenure as the
-            // newest thing on screen. `run_from` ended the run at `next`, so
-            // everything from there on is what follows it.
-            // Live only while NOTHING non-hidden follows the run — decided by the
-            // block's EXISTENCE, not its current rendered height. Blocks only
-            // accumulate, so "a non-hidden block follows" is monotonic and the fold
-            // never flips back to live. The earlier `!lines(bare(1)).is_empty()`
-            // check read the *following* block's height each frame, which a
-            // streaming answer (and reasoning that is stripped and re-filled)
-            // toggles empty↔non-empty — flipping `live` true↔false and re-expanding
-            // an already-folded run every few frames: the tool-output flicker.
-            let live = activity == crate::moment::Activity::Working
-                && !slots[next..]
-                    .iter()
-                    .any(|s| !pres.is_hidden(s.block().kind()));
-            let run = Run {
-                last: *members.last().expect("a run has a first member"),
-                count: members.len(),
-                failed,
-                live,
-            };
-            for m in members {
-                runs[m] = Some(run);
-            }
-        }
-        i = next;
+        tag.barrier = barrier;
     }
-    Lids { runs }
+
+    /// Only the run immediately before a changed suffix can reach into it
+    /// (or cease to be live). Hidden blocks are transparent. A visible
+    /// non-call that stayed visible, e.g. a growing answer, still separates
+    /// the same neighbours and need not revisit even that preceding run.
+    fn update(
+        &mut self,
+        slots: &[crate::block::Slot],
+        pres: &Presentation,
+        activity: crate::moment::Activity,
+        dirty: usize,
+    ) -> usize {
+        let mut from = dirty.min(slots.len());
+        let still_separate = from < slots.len()
+            && self.tags.get(from).is_some_and(|m| m.barrier)
+            && !pres.is_hidden(slots[from].block().kind())
+            && !behind_a_lid(slots[from].block());
+        if !still_separate {
+            let end = from;
+            for i in (0..end).rev() {
+                let b = slots[i].block();
+                if pres.is_hidden(b.kind()) {
+                    continue;
+                }
+                if !behind_a_lid(b) || (from != end && !same_tool_run(b, slots[from].block())) {
+                    break;
+                }
+                from = i;
+            }
+        }
+        self.tags.truncate(slots.len());
+        self.tags
+            .extend(slots[self.tags.len()..].iter().map(|slot| Measured {
+                id: slot.block().id,
+                run: None,
+                reusable: false,
+                barrier: false,
+            }));
+        let mut i = from;
+        while i < slots.len() {
+            if !drawn_call(slots, i, pres) {
+                self.set(i, None, !pres.is_hidden(slots[i].block().kind()));
+                i += 1;
+                continue;
+            }
+            let (members, next) = run_from(slots, i, pres);
+            let poll = slots[i]
+                .block()
+                .content
+                .as_tool_call()
+                .is_some_and(|c| c.idle_poll_job().is_some());
+            let all_folded = members.iter().all(|m| {
+                let id = slots[*m].block().id;
+                if poll {
+                    pres.by_block.get(&id) != Some(&false) && !pres.full_open.contains(&id)
+                } else {
+                    pres.is_block_folded(id, "tool_call")
+                }
+            });
+            // Ordinary tool runs follow the selected mode. Unchanged background
+            // checks merge by default in every mode, until the reader opens them.
+            let run = if members.len() > 1 && all_folded && (poll || pres.merges_tool_runs()) {
+                let failed = members
+                    .iter()
+                    .filter(|m| {
+                        slots[**m]
+                            .block()
+                            .content
+                            .as_tool_call()
+                            // A page with nothing to read is not an alarm (see
+                            // `unread_page`), so it is not counted as one here.
+                            .is_some_and(|c| c.is_failed() && c.unread_page().is_none())
+                    })
+                    .count();
+                // Live while the turn is still running and nothing visible follows
+                // the run's last call. The turn ending collapses the lid even with
+                // nothing after it: the count is the settled form, and a turn that
+                // stopped leaves nothing in flight to keep drawing. A hidden slot
+                // contributes no rows, so it does not end the run's tenure as the
+                // newest thing on screen. `run_from` ended the run at `next`, so
+                // everything from there on is what follows it.
+                // Live only while NOTHING non-hidden follows the run — decided by the
+                // block's EXISTENCE, not its current rendered height. Blocks only
+                // accumulate, so "a non-hidden block follows" is monotonic and the fold
+                // never flips back to live. The earlier `!lines(bare(1)).is_empty()`
+                // check read the *following* block's height each frame, which a
+                // streaming answer (and reasoning that is stripped and re-filled)
+                // toggles empty↔non-empty — flipping `live` true↔false and re-expanding
+                // an already-folded run every few frames: the tool-output flicker.
+                let live = activity == crate::moment::Activity::Working
+                    && !slots[next..]
+                        .iter()
+                        .any(|s| !pres.is_hidden(s.block().kind()));
+                Some(Run {
+                    last: *members.last().expect("a run has a first member"),
+                    count: members.len(),
+                    failed,
+                    live,
+                })
+            } else {
+                None
+            };
+            // Also clear stale membership on hidden slots between calls.
+            let mut calls = members.into_iter().peekable();
+            for j in i..next {
+                self.set(j, calls.next_if_eq(&j).and(run), false);
+            }
+            i = next;
+        }
+        from
+    }
 }
 
 /// How many rows slot `i` contributes, in the terms the frame counts.
@@ -1132,7 +1206,6 @@ fn lid_row(
     pres: &Presentation,
 ) -> Option<SlotRows> {
     let kind = b.kind();
-    let room = ctx.width;
     if pres.is_hidden(kind) {
         return None;
     }
@@ -1154,8 +1227,9 @@ fn lid_row(
             // block was one row; a call the model explained draws two, and a
             // `1` here would be the ghost/overlap class of bug — the scroll
             // counting one row under a block that wrote two.
-            rows: b.content.summary_lines(ctx).len(),
+            rows: slots[i].summary_rows(ctx).len(),
             kind,
+            calls_apart: pres.calls_apart(),
             lid: None,
             lid_failed: 0,
             lid_live: false,
@@ -1168,8 +1242,11 @@ fn lid_row(
         // The last member of a merged run draws the lid, which stands for the
         // whole run.
         Some(run) => Some(SlotRows {
-            rows: lid_lines(slots, i, run.count, run.failed, run.live, room).len(),
+            rows: slots[i]
+                .group_rows(ctx, run.count, run.failed, run.live)
+                .len(),
             kind,
+            calls_apart: pres.calls_apart(),
             lid: Some(run.count),
             lid_failed: run.failed,
             lid_live: run.live,
@@ -1187,6 +1264,7 @@ fn lid_row(
             Some(SlotRows {
                 rows: head_rows(full),
                 kind,
+                calls_apart: pres.calls_apart(),
                 lid: None,
                 lid_failed: 0,
                 lid_live: false,
@@ -1199,8 +1277,9 @@ fn lid_row(
             // Measured, not assumed — same reason as the undone branch above:
             // this is the number `stream_height` sums and the painter scrolls
             // by, and a folded call the model explained draws two rows.
-            rows: b.content.summary_lines(ctx).len(),
+            rows: slots[i].summary_rows(ctx).len(),
             kind,
+            calls_apart: pres.calls_apart(),
             lid: None,
             lid_failed: 0,
             lid_live: false,
@@ -1211,6 +1290,7 @@ fn lid_row(
         None => Some(SlotRows {
             rows: slots[i].rows_at(ctx).0,
             kind,
+            calls_apart: pres.calls_apart(),
             lid: None,
             lid_failed: 0,
             lid_live: false,
@@ -1218,29 +1298,6 @@ fn lid_row(
             preview: false,
             undone: false,
         }),
-    }
-}
-
-/// The one lid a merged run is drawn as, from its last call.
-///
-/// `failed` is counted over the whole run, not read off the last call: the lid
-/// draws the last call's result and nothing else, so a run whose third call
-/// failed and whose fourth succeeded would otherwise read as one that did not.
-/// `live` is whether the run is still the newest thing on screen: a live lid
-/// draws the call in flight, a settled one the count.
-fn lid_lines(
-    slots: &[crate::block::Slot],
-    last: usize,
-    count: usize,
-    failed: usize,
-    live: bool,
-    w: u16,
-) -> Vec<crate::frame::Line> {
-    match slots[last].block().content.as_tool_call() {
-        Some(call) => crate::content::ToolCallBlock::group_lines(call, count, failed, live, w),
-        // Unreachable while `behind_a_lid` and `as_tool_call` agree; a row of
-        // nothing is what keeps a disagreement from taking the screen down.
-        None => Vec::new(),
     }
 }
 
@@ -1253,11 +1310,12 @@ fn lid_lines(
 /// that says `4 个工具` and then hands over three of them is a lie about what
 /// was behind it.
 fn run_around(
-    slots: &[crate::block::Slot],
+    stream: &Stream,
     pres: &Presentation,
     id: crate::block::BlockId,
 ) -> Vec<crate::block::BlockId> {
-    let Some(at) = slots.iter().position(|s| s.block().id == id) else {
+    let slots = stream.slots();
+    let Some(at) = stream.position_of(id) else {
         return vec![id];
     };
     if !behind_a_lid(slots[at].block()) {
@@ -1397,6 +1455,7 @@ pub struct Hits {
     /// Where the "back to the bottom" badge was, when it was up.
     jump: Option<Rect>,
     scrollbar: Option<crate::scrollbar::Bar>,
+    turn_rail: Option<crate::turn_rail::Rail>,
     /// Where the composer was drawn, so a click in it can find a caret.
     field: Option<Rect>,
     /// Where the question panel was drawn, so a click on it can find an answer.
@@ -1609,27 +1668,34 @@ pub struct Host {
     /// (measured, debug, 2026-09-15): `scroll_limit` 4.1ms + `compose` 13.7ms,
     /// both O(slots) and both re-deriving the same arithmetic.
     ///
-    /// Keyed on `(stream revision, presentation revision, width)` rather than
-    /// invalidated by hand. Those three are the whole of what a row count
-    /// depends on, so "when is this stale" is a question the type answers
-    /// instead of one somebody has to remember — and the two revisions are
-    /// bumped by every writer, not by the call sites that happen to exist today.
+    /// All readers share one index. Stream writes mark the earliest changed
+    /// slot, while the presentation revision, shape and locale guard reflow.
     row_index: Mutex<RowIndex>,
+    drawn_rows: Mutex<crate::block::DrawnRows>,
     history_layout_rows: std::sync::atomic::AtomicUsize,
-    /// The in-flow user bar shown while a picture is being recognised for a
-    /// text-only model, before the message that carries it is logged.
+    /// The person's message as they sent it, shown until it is in the log.
     ///
-    /// The person's words reach the screen the instant they submit — in the
-    /// conversation flow, not the bottom strip — rather than only once the
-    /// multi-second recognition finishes and the folded message is written. It is
-    /// a live block on its own `echo` producer ([`Host::open_echo`]); when the
+    /// The words reach the screen the instant they submit — in the conversation
+    /// flow, not the bottom strip — rather than only once the message is logged.
+    /// What is in between is not the screen's to hurry: Git is asked about the
+    /// checkout, the person's hooks read the prompt, a picture is recognised. It
+    /// is a live block on its own `echo` producer ([`Host::open_echo`]); when the
     /// real message lands from the log the transcript draws the permanent user
     /// line and this one is amended to nothing ([`Host::clear_echo`]), so replay,
     /// which never opens it, is unchanged and the two never both show.
-    pending_echo: Mutex<Option<BlockId>>,
+    pending_echo: Mutex<Option<Echo>>,
 }
 
-/// The producer id the pre-turn recognising echo writes under — its own, so
+/// See [`Host::pending_echo`].
+struct Echo {
+    block: BlockId,
+    /// The receipt it was sent under, and the words: what a refusal names, and
+    /// what it hands back.
+    sent: String,
+    text: String,
+}
+
+/// The producer id the echo of a send writes under — its own, so
 /// amending it away never touches a transcript block, and so `settle_all` on any
 /// other producer leaves it alone.
 const ECHO: &str = "echo";
@@ -1638,8 +1704,8 @@ const RECAP: &str = "recap";
 
 /// A block amended to nothing: it draws no rows, and a slot that draws no rows is
 /// not a neighbour, so the seams around where it was stay where they were
-/// (`lid_row`, and the `rows > 0` guard in `row_index`). What the recognising
-/// echo becomes once the real user line has arrived.
+/// (`lid_row`, and the `rows > 0` guard in `row_index`). What the echo of a send
+/// becomes once the real user line has arrived.
 #[derive(Debug)]
 struct Gone;
 
@@ -1678,36 +1744,29 @@ struct RowIndex {
     /// match the picture, which is the "one number, two answers" failure this
     /// table exists to avoid. See [`crate::block::ShapeCaps`].
     caps: crate::block::ShapeCaps,
+    /// And the language: a sentence of ours wraps where its words end.
+    locale: crate::i18n::Locale,
     presentation: u64,
     /// Whether the turn was still running when this index was built. It is
     /// part of the key for the same reason the presentation revision is: a
     /// live run's lid draws the call in flight (two rows), and the turn
-    /// ending collapses it to the count (one row) — an answer that changes
-    /// for every slot at once, without any block or fold changing.
+    /// ending collapses it to the count (one row). Only the final visible
+    /// run can change this way, without any block or fold changing.
     activity: crate::moment::Activity,
-    /// One entry per slot measured so far, in slot order. May be shorter than
-    /// the stream while entries are being added at the end.
-    measured: Vec<Measured>,
+    /// Group membership and measurement validity, one tag per stream slot.
+    lids: Lids,
+    #[cfg(test)]
+    grouped_slots: usize,
+    #[cfg(test)]
+    summed_slots: usize,
     /// `rows[i]` — see [`SlotRows`], `None` for a slot that draws nothing.
     rows: Vec<Option<SlotRows>>,
-    /// How much a newest-first walk has accumulated once it has passed every
-    /// slot from the end down to `i` — in **the walk's own terms**, seams and
-    /// all: `rows_j` plus the seam `j` owns (the one between it and the next
-    /// drawn slot newer).
-    ///
-    /// A suffix sum rather than a prefix sum, and that is the point. A prefix sum
-    /// can say what is *above* a slot; only this can say what the walk will have
-    /// in `skipped` when it gets there — and those two differ by exactly one
-    /// seam per boundary, because the two walks disagree about which side of a
-    /// seam owns it. Deriving the value from a prefix sum got that off by one and
-    /// scrolled the first thing said off the top; storing the walk's own number
-    /// cannot be off, because no second conversion is involved.
-    ///
-    /// Length `slots.len() + 1`, so `skip_from[n] == 0` is the reader at the
-    /// bottom with nothing passed yet.
-    skip_from: Vec<usize>,
-    /// The sum over the whole stream, which is `before.last()` plus the last
-    /// slot's own rows.
+    /// `before[i]` counts all rows ABOVE slot i, including the seam
+    /// charged to the previous drawn slot. A hidden slot and the next
+    /// visible one therefore have the same value. The newest-first walk's
+    /// exact count is `total - before[i]` even across runs of empty slots.
+    /// Changing the tail only updates that tail and the preceding seam.
+    before: Vec<usize>,
     total: usize,
 }
 
@@ -1723,10 +1782,10 @@ struct Measured {
     /// The block this was measured for, so a slot reused for a different block
     /// is not mistaken for the same one.
     id: crate::block::BlockId,
-    /// Whether the block was settled when it was measured. A settled block's
-    /// content cannot change, so its row count holds; a live one can grow, so
-    /// it is measured again every time.
-    settled: bool,
+    /// A settled measurement remains valid until its run or shape changes.
+    reusable: bool,
+    /// A visible non-member separates any runs on either side of this slot.
+    barrier: bool,
 }
 
 /// What one slot contributes to the row count — and everything the painter
@@ -1746,6 +1805,8 @@ struct SlotRows {
     rows: usize,
     /// The block's kind, kept so the walk does not call `kind()` again.
     kind: &'static str,
+    /// Whether the mode puts a blank row between two calls.
+    calls_apart: bool,
     /// Its turn was taken back: drawn as one dim line.
     undone: bool,
     /// The run this slot draws a lid for — its member count — or `None`.
@@ -1766,12 +1827,88 @@ struct SlotRows {
     folded: bool,
 }
 
+impl SlotRows {
+    fn blank_below(self, below: Option<Self>) -> bool {
+        below.is_some_and(|next| blank_between(self.kind, next.kind, self.calls_apart))
+    }
+}
+
 impl RowIndex {
+    fn skip_from(&self, i: usize) -> usize {
+        self.total - self.before[i]
+    }
+
+    fn first_at(&self, distance: usize) -> usize {
+        self.before[1..].partition_point(|above| self.total - above >= distance)
+    }
+
+    /// Recompute just the changed suffix. The previous drawn block owns
+    /// the joining blank. Delay writing that boundary (and any intervening
+    /// hidden slots) until its next visible neighbour is known.
+    fn sum_from(&mut self, first: usize) {
+        let previous = (self.loaded_start..first)
+            .rev()
+            .find_map(|i| self.rows[i].filter(|r| r.rows > 0).map(|r| (i, r)));
+        let (mut boundary, mut total, mut above) = match previous {
+            Some((i, row)) => (i + 1, self.before[i] + row.rows, Some(row)),
+            None => (self.loaded_start, 0, None),
+        };
+        #[cfg(test)]
+        {
+            self.summed_slots += self.rows.len() - boundary;
+        }
+        for i in first..self.rows.len() {
+            let Some(row) = self.rows[i].filter(|r| r.rows > 0) else {
+                continue;
+            };
+            total += usize::from(above.is_some_and(|prior| prior.blank_below(Some(row))));
+            self.before[boundary..=i].fill(total);
+            total += row.rows;
+            above = Some(row);
+            boundary = i + 1;
+        }
+        self.before[boundary..].fill(total);
+        self.total = total;
+    }
+
+    fn measure(
+        &mut self,
+        slots: &[crate::block::Slot],
+        i: usize,
+        ctx: &crate::block::RenderCtx,
+        pres: &Presentation,
+    ) {
+        let block = slots[i].block();
+        let tag = &self.lids.tags[i];
+        if tag.reusable && tag.id == block.id && slots[i].is_settled() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.measurements += 1;
+        }
+        let room = ctx.width.saturating_sub(inset(block.kind()));
+        self.rows[i] = lid_row(
+            &self.lids,
+            slots,
+            i,
+            &crate::block::RenderCtx {
+                width: room,
+                ..*ctx
+            },
+            block,
+            pres,
+        );
+        let tag = &mut self.lids.tags[i];
+        tag.id = block.id;
+        tag.reusable = slots[i].is_settled();
+    }
+
     /// Where a newest-first walk may start, and the state it should start in.
     ///
     /// Returns `(start, skipped, below)`: the index to begin at, the rows a walk
-    /// would have skipped by the time it got there, and the kind of the block
-    /// below the window it would be carrying.
+    /// would have skipped by the time it got there, and the block
+    /// below the window whose spacing it would be carrying.
     ///
     /// **The arithmetic.** `total - before[i]` is the rows at or after slot `i`,
     /// which falls as `i` rises — so it is sorted, and the boundary between
@@ -1786,7 +1923,7 @@ impl RowIndex {
     /// from the newest block. On a 1570-slot session that was 5.25 of the 5.37ms
     /// a frame cost at the top of the scroll (release; 20 of 20.4ms in debug),
     /// for a window 24 rows tall.
-    fn jump_to(&self, scroll: usize) -> (usize, usize, Option<&'static str>) {
+    fn jump_to(&self, scroll: usize) -> (usize, usize, Option<SlotRows>) {
         let n = self.rows.len();
         if n == 0 {
             return (0, 0, None);
@@ -1797,7 +1934,7 @@ impl RowIndex {
         let (mut lo, mut hi) = (0usize, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.skip_from[mid] <= scroll {
+            if self.skip_from(mid) <= scroll {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -1806,28 +1943,17 @@ impl RowIndex {
         // One slot earlier than the first certainly-covered one, so the ordinary
         // loop decides the boundary exactly rather than this function guessing it.
         let start = lo.saturating_sub(1);
-        let skipped = self.skip_from.get(start + 1).copied().unwrap_or(0);
+        let skipped = self.skip_from(start + 1);
         // What the walk would carry in `below`: the nearest slot above the
         // starting one that drew rows. A slot that draws nothing is not a
         // neighbour, so it is not an answer.
-        let below = (start + 1..n).find_map(|i| {
-            self.rows
-                .get(i)
-                .copied()
-                .flatten()
-                .filter(|e| e.rows > 0)
-                .map(|e| e.kind)
-        });
+        let below =
+            (start + 1..n).find_map(|i| self.rows.get(i).copied().flatten().filter(|e| e.rows > 0));
         (start, skipped, below)
     }
 }
 
 impl Host {
-    /// Where sent images are cached: `<user tree>/image-cache`.
-    pub fn image_cache(&self) -> Option<std::path::PathBuf> {
-        self.dirs.get().map(|dirs| dirs.user().join("image-cache"))
-    }
-
     /// Our own per-project dir's name, for the file index; empty when unset.
     pub fn project_dir_name(&self) -> &str {
         self.dirs
@@ -1867,17 +1993,23 @@ impl Host {
             last_room: Mutex::new(Rect::default()),
             pin_gate: Mutex::new(()),
             history_layout_rows: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            drawn_rows: Mutex::default(),
             row_index: Mutex::new(RowIndex {
                 #[cfg(test)]
                 measurements: 0,
                 loaded_start: usize::MAX,
                 width: 0,
                 caps: crate::block::ShapeCaps::of(&crate::caps::Caps::default()),
+                locale: crate::i18n::current_locale(),
                 presentation: 0,
                 activity: crate::moment::Activity::default(),
-                measured: Vec::new(),
+                lids: Lids::default(),
+                #[cfg(test)]
+                grouped_slots: 0,
+                #[cfg(test)]
+                summed_slots: 0,
                 rows: Vec::new(),
-                skip_from: Vec::new(),
+                before: Vec::new(),
                 total: 0,
             }),
             pending_echo: Mutex::new(None),
@@ -1914,6 +2046,7 @@ impl Host {
         // A question belongs to a turn of the session that asked it.
         self.asks.refuse_all();
         let mut m = self.moment.write().expect("moment poisoned");
+        m.runtime_queue.clear();
         m.members.clear();
         m.member_cwd = None;
         m.team_return = None;
@@ -1929,6 +2062,9 @@ impl Host {
         m.title = None;
         // The replacement session's mode is read from its host after switching.
         m.mode = None;
+        m.temporary_project_access = false;
+        // (`m.usage` is cleared by `switch_view`, which this calls — the one
+        // view-switch choke point, also reached by `look_at`.)
     }
 
     /// Where the session on screen works, as its host answered: what the status
@@ -1943,6 +2079,22 @@ impl Host {
     pub fn set_session_dir(&self, dir: &str) {
         *self.session_dir.write().expect("dir poisoned") = Some(Arc::from(dir));
         self.moment.write().expect("moment poisoned").cwd = dir.to_string();
+        self.refresh_project_trust();
+    }
+
+    pub(crate) fn refresh_project_trust(&self) {
+        use atomcode_capabilities::project_trust::directory;
+        let Some(dirs) = self.dirs.get() else { return };
+        let cwd = self.moment.read().expect("moment poisoned").cwd.clone();
+        let status = match directory::lookup(dirs, std::path::Path::new(&cwd)) {
+            Ok(project) => project
+                .map(|p| p.needs_no_choice() || p.decision == Some(directory::Decision::Trusted)),
+            Err(_) => Some(false),
+        };
+        let mut m = self.moment.write().expect("moment poisoned");
+        if m.cwd == cwd {
+            m.project_trusted = status;
+        }
     }
 
     /// The screen, emptied to draw another agent of the same session — the lead
@@ -1950,6 +2102,9 @@ impl Host {
     /// does the team: only what was drawn from the one on screen goes.
     pub fn switch_view(&self) {
         *self.stream.write().expect("stream poisoned") = Stream::new();
+        // Went with the stream it was drawn in. Its message is drawn from the
+        // log like any other when this conversation is looked at again.
+        *self.pending_echo.lock().expect("echo poisoned") = None;
         *self.presentation.write().expect("presentation poisoned") = Presentation::default_folds();
         *self.row_index.lock().expect("row index poisoned") = RowIndex {
             #[cfg(test)]
@@ -1957,11 +2112,16 @@ impl Host {
             loaded_start: usize::MAX,
             width: 0,
             caps: crate::block::ShapeCaps::of(&crate::caps::Caps::default()),
+            locale: crate::i18n::current_locale(),
             presentation: 0,
             activity: crate::moment::Activity::default(),
-            measured: Vec::new(),
+            lids: Lids::default(),
+            #[cfg(test)]
+            grouped_slots: 0,
+            #[cfg(test)]
+            summed_slots: 0,
             rows: Vec::new(),
-            skip_from: Vec::new(),
+            before: Vec::new(),
             total: 0,
         };
         for producer in self.modules.producers() {
@@ -1973,6 +2133,12 @@ impl Host {
             }
         }
         let mut m = self.moment.write().expect("moment poisoned");
+        if m.sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.page.id() == "btw")
+        {
+            m.sheet = None;
+        }
         m.screen_epoch = m.screen_epoch.wrapping_add(1);
         m.mascot_started = None;
         m.welcome_since = None;
@@ -1987,6 +2153,7 @@ impl Host {
         m.generation = Default::default();
         m.last_turn_stop = None;
         m.quiet_since = None;
+        m.context_was_read();
         m.provider_retry_started = None;
         m.steering.clear();
         // What a stop withdrew was taken off before this (`Host::take_stopped`);
@@ -2029,6 +2196,15 @@ impl Host {
         // left. Carried across `/resume`, `/clear` or a member switch it sat in the
         // arriving session's empty composer, one Tab or → from being sent there.
         m.suggestion = None;
+        // The Usage page's figures belong to the session that left: a stale
+        // `fetched_at` inside the TTL would let the arriving view's reopen RIDE
+        // them (the freshness contract re-asks only a stale/absent/failed page),
+        // drawing the previous conversation's allowance over the new one's. This
+        // is the ONE view-switch choke point — `switch_session` (`/cd`) calls it,
+        // and `look_at` (member/background switch) calls it directly — so clearing
+        // here covers both; a `switch_session`-only clear would leave the member
+        // path riding the old figures.
+        m.usage = None;
     }
 
     /// Which team panel row a screen point is on, when it is a row that switches
@@ -2063,7 +2239,7 @@ impl Host {
         let Some(rect) = self.hits.lock().expect("hits poisoned").todo else {
             return false;
         };
-        let header = rect.y + u16::from(rect.h >= 2);
+        let header = rect.y + crate::modules::todo::top_margin(rect.h);
         let mut moment = self.moment.write().expect("moment poisoned");
         let hit = rect.contains(x, y)
             && if moment.todo_expanded {
@@ -2091,7 +2267,10 @@ impl Host {
         if !rect.contains(x, y) || !moment.todo_expanded {
             return false;
         }
-        let visible = usize::from(rect.h).saturating_sub(1 + usize::from(rect.h >= 2));
+        let visible = usize::from(
+            rect.h
+                .saturating_sub(1 + crate::modules::todo::top_margin(rect.h)),
+        );
         moment.todo_offset = moment
             .todo_offset
             .saturating_add_signed(by as isize)
@@ -2214,36 +2393,6 @@ impl Host {
         changed
     }
 
-    /// Whether the latest turn on screen thought something that is off the
-    /// screen right now.
-    ///
-    /// Reasoning opens hidden (`Presentation::default_folds`), and hidden means
-    /// no lid either — so nothing on screen says there was any, and a person has
-    /// no reason to look for the key that brings it back. This is the moment to
-    /// tell them: a turn just ended, it did think, and they cannot see it.
-    /// Only the latest turn, so an old session's reasoning does not raise it for
-    /// a turn that had none.
-    pub fn last_turn_reasoning_hidden(&self) -> bool {
-        if self
-            .presentation
-            .read()
-            .expect("presentation poisoned")
-            .showing("reasoning")
-            != Showing::Hidden
-        {
-            return false;
-        }
-        let stream = self.stream.read().expect("stream poisoned");
-        let Some(last) = stream.slots().iter().map(|s| s.block().at.turn).max() else {
-            return false;
-        };
-        last > 0
-            && stream
-                .slots()
-                .iter()
-                .any(|s| s.block().at.turn == last && s.block().kind() == "reasoning")
-    }
-
     /// Show received thinking immediately, including live chunks. The return
     /// value asks the caller to explain an empty view while keeping it enabled
     /// for future chunks. Read presentation and stream without nested locks.
@@ -2273,11 +2422,19 @@ impl Host {
 
     /// Update one live call through its owning producer. Late/orphan activity
     /// is ignored and never becomes a notice or a persisted transcript fact.
+    ///
+    /// Pinned like any other row the conversation gains: the first note adds a
+    /// row under a folded call, and unpinned it slid the text a scrolled-back
+    /// reader was on.
     pub fn tool_progress(&self, call_id: &str, message: &str) -> bool {
-        let mut stream = self.stream.write().expect("stream poisoned");
-        self.modules.producers().iter().any(|producer| {
-            producer.tool_progress(call_id, message, &mut stream.writer(producer.id()))
-        })
+        let mut taken = false;
+        self.pinned(true, || {
+            let mut stream = self.stream.write().expect("stream poisoned");
+            taken = self.modules.producers().iter().any(|producer| {
+                producer.tool_progress(call_id, message, &mut stream.writer(producer.id()))
+            });
+        });
+        taken
     }
 
     /// Deliver one committed fact to every module, with no sequence number of
@@ -2437,7 +2594,8 @@ impl Host {
                 // nothing, so the silence keeps counting and the live row's
                 // `Esc 停止` stays up across it.
                 let mut m = self.moment.write().expect("moment poisoned");
-                m.provider_retry_started = Some(m.now);
+                let now = m.now;
+                m.provider_retry_started.get_or_insert(now);
             }
             // The newest wins, which is the whole rule the fact carries. The window
             // title takes any name; the composer pill reads `user_set` to show only
@@ -2481,6 +2639,7 @@ impl Host {
             | SessionEvent::Answered { .. }
             | SessionEvent::Compacted { .. } => {
                 let mut m = self.moment.write().expect("moment poisoned");
+                m.provider_retry_started = None;
                 if m.turn_started.is_some() {
                     m.quiet_since = Some(m.now);
                 }
@@ -2489,16 +2648,16 @@ impl Host {
         }
 
         // A request is the authority on the prompt it really sent, so its report
-        // retires the fold record and the status row goes back to the measured
-        // number. Here rather than in the status module because this is the one
-        // place that sees both the fact and the reading: cleared on its own, a
-        // frame could paint the pre-fold reading between the two and flash the
-        // very number the fold had just taken down.
-        if matches!(fact, SessionEvent::Usage { .. }) {
+        // retires what the host said was left, and the status row goes back to
+        // the measured number. Here rather than in the status module because this
+        // is the one place that sees both the fact and the reading: cleared on
+        // its own, a frame could paint the reading from before the compaction
+        // between the two.
+        if matches!(fact, SessionEvent::Usage { usage, .. } if usage.prompt > 0) {
             self.moment
                 .write()
                 .expect("moment poisoned")
-                .ctx_shrunk_since_reading = None;
+                .context_was_read();
         }
 
         // Pinned while the reader is holding a position: what the fact does to
@@ -2525,7 +2684,6 @@ impl Host {
         // several at once (one per tool call in a message), and each of them is a
         // one-row lid from here rather than from its result — see
         // [`Presentation::fold_by_default`].
-        let mut opened: Vec<BlockId> = Vec::new();
         {
             let mut stream = self.stream.write().expect("stream poisoned");
             let before = stream.len();
@@ -2534,16 +2692,18 @@ impl Host {
                 let mut w = stream.writer(p.id()).in_dir(dir.clone());
                 p.absorb(logged, &mut w);
             }
-            for slot in &stream.slots()[before..] {
-                if slot.block().content.as_tool_call().is_some() {
-                    opened.push(slot.block().id);
+            // Publish the defaults with the new slots, in the same lock
+            // order as the painter. A reader must not consume the stream's
+            // change marker while an opening call still has the wrong shape.
+            let mut calls = stream.slots()[before..]
+                .iter()
+                .filter(|slot| slot.block().content.as_tool_call().is_some())
+                .peekable();
+            if calls.peek().is_some() {
+                let mut pres = self.presentation.write().expect("presentation poisoned");
+                for slot in calls {
+                    pres.fold_by_default(slot.block().id);
                 }
-            }
-        }
-        if !opened.is_empty() {
-            let mut pres = self.presentation.write().expect("presentation poisoned");
-            for id in opened {
-                pres.fold_by_default(id);
             }
         }
         for id in self.modules.view_ids() {
@@ -2614,10 +2774,6 @@ impl Host {
                 visual_changed = true;
             }
         });
-        // A turn that ended before its first fact (an immediate error) takes the
-        // recognising line down here rather than through `settle_working`; the
-        // echo that stood in for the message goes with it.
-        self.clear_echo();
         visual_changed
     }
 
@@ -2711,10 +2867,9 @@ impl Host {
         );
     }
 
-    /// Echo the message the person just submitted into the conversation, now,
-    /// while its picture is being recognised for a text-only model — so their
-    /// words are in the flow the instant they hit Enter, not held back the several
-    /// seconds recognition takes.
+    /// Echo the message the person just submitted under `receipt` into the
+    /// conversation, now — so their words are in the flow the instant they hit
+    /// Enter, not held back by whatever runs before the message is logged.
     ///
     /// A live block on the [`ECHO`] producer: in the stream, so it sits in the
     /// conversation flow (not the bottom strip the `正在识别图片` line rides), and
@@ -2722,37 +2877,61 @@ impl Host {
     /// logged user line arrives. `text` is exactly what the submit sent — the same
     /// words the transcript will later fold out of the message — so the echo and
     /// the permanent line show the same thing.
-    pub fn open_echo(&self, text: String) {
+    pub fn open_echo(&self, receipt: &str, text: String) {
         if text.is_empty() {
             return;
         }
-        // Sweep any echo still up: a second image submitted before the first
-        // finished recognising would otherwise leave the first one live forever,
-        // a stale bar nothing takes down. One echo at a time.
+        // One echo at a time: one still up would otherwise be left live forever,
+        // a stale bar nothing takes down.
         self.clear_echo();
-        let id = {
+        let block = {
             let mut stream = self.stream.write().expect("stream poisoned");
             stream.writer(ECHO).open(
                 crate::block::Coord::default(),
-                Arc::new(crate::content::UserSaid(text)),
+                Arc::new(crate::content::UserSaid::new(text.clone())),
             )
         };
-        *self.pending_echo.lock().expect("echo poisoned") = Some(id);
+        *self.pending_echo.lock().expect("echo poisoned") = Some(Echo {
+            block,
+            sent: receipt.to_string(),
+            text,
+        });
     }
 
-    /// Take the recognising echo down: the real user line is on screen now (or the
-    /// send never became one), so the placeholder amends to nothing and settles.
-    /// A no-op when there is no echo up, and on replay, which never opens one.
-    pub fn clear_echo(&self) {
-        let Some(id) = self.pending_echo.lock().expect("echo poisoned").take() else {
-            return;
-        };
+    /// The receipt of the message whose echo is up, when one is.
+    pub fn echoing(&self) -> Option<String> {
+        let echo = self.pending_echo.lock().expect("echo poisoned");
+        echo.as_ref().map(|echo| echo.sent.clone())
+    }
+
+    /// Take the echo down: the real user line is on screen now (or the send never
+    /// became one), so the placeholder amends to nothing and settles. `false` when
+    /// there is no echo up — on replay, for one, which never opens one.
+    pub fn clear_echo(&self) -> bool {
+        let echo = self.pending_echo.lock().expect("echo poisoned").take();
+        echo.map(|echo| self.drop_echo(&echo)).is_some()
+    }
+
+    /// The message sent under `receipt` was refused: take its echo down and hand
+    /// back the words. `None` when the echo is another message's, or none is up.
+    pub(crate) fn refuse_echo(&self, receipt: &str) -> Option<String> {
+        let mut pending = self.pending_echo.lock().expect("echo poisoned");
+        if pending.as_ref()?.sent != receipt {
+            return None;
+        }
+        let echo = pending.take()?;
+        drop(pending);
+        self.drop_echo(&echo);
+        Some(echo.text)
+    }
+
+    fn drop_echo(&self, echo: &Echo) {
         let mut stream = self.stream.write().expect("stream poisoned");
         let mut writer = stream.writer(ECHO);
         // Amend first (only a live block can be), then settle: the block stays,
         // drawing no rows, rather than lingering live to be swept at turn's end.
-        writer.amend(id, Arc::new(Gone));
-        writer.settle(id);
+        writer.amend(echo.block, Arc::new(Gone));
+        writer.settle(echo.block);
     }
 
     /// A turn has started: remember to raise the working line, but not yet —
@@ -2794,9 +2973,6 @@ impl Host {
             m.recognizing_image = false;
             m.activity = crate::moment::Activity::Working;
         });
-        // The turn's first fact — its own message — is on screen; the echo that
-        // stood in for it while the picture was read hands over to it.
-        self.clear_echo();
         true
     }
 
@@ -4837,18 +5013,51 @@ impl Host {
         true
     }
 
+    /// The host did nothing yet: these files may hold the person's own changes, and they
+    /// have to say whether those go too. False when the panel is no longer up.
+    pub fn rewind_other_edits(&self, files: Vec<String>, seen: String) -> bool {
+        let mut m = self.moment.write().expect("moment poisoned");
+        let Some(panel) = m.rewind_panel.as_mut() else {
+            return false;
+        };
+        panel.ask_about(files, seen);
+        // The busy frame is not evidence that this new question is visible.
+        self.hits.lock().expect("hits poisoned").rewind = None;
+        true
+    }
+
+    pub(crate) fn rewind_resized(&self) {
+        self.hits.lock().expect("hits poisoned").rewind = None;
+        let mut m = self.moment.write().expect("moment poisoned");
+        if let Some(panel) = m.rewind_panel.as_mut() {
+            panel.take = false;
+            panel.page = 0;
+            panel.files_from = 0;
+        }
+    }
+
     /// Run one key against the rewind panel: the panel it writes back, and the
     /// work to send over the seam when the key asked for some.
     pub fn rewind_key(
         &self,
         press: crate::surface::KeyPress,
     ) -> (bool, Option<crate::rewind::Step>) {
+        let drawn = self.hits.lock().expect("hits poisoned").rewind;
         let mut m = self.moment.write().expect("moment poisoned");
         let view = m.rewind.clone();
         let Some(panel) = m.rewind_panel.as_mut() else {
             return (false, None);
         };
+        let rect = drawn.unwrap_or_default();
+        // With no manual edits the scope key itself can immediately restore files.
+        if panel.stage == crate::rewind::Stage::Scope
+            && press.key == crate::surface::Key::Enter
+            && !crate::modules::rewind::scope_fits(rect.h.into(), rect.w.into())
+        {
+            return (false, None);
+        }
         let before = panel.clone();
+        crate::modules::rewind::set_file_page(panel, rect);
         let step = crate::rewind::key(&view, panel, press);
         let changed = *panel != before;
         match step {
@@ -4863,15 +5072,10 @@ impl Host {
 
     /// The wheel over the rewind panel walks its list.
     pub fn rewind_wheel(&self, x: u16, y: u16, by: i32) -> bool {
-        let over = self
-            .hits
-            .lock()
-            .expect("hits poisoned")
-            .rewind
-            .is_some_and(|rect| rect.contains(x, y));
-        if !over {
+        let drawn = self.hits.lock().expect("hits poisoned").rewind;
+        let Some(rect) = drawn.filter(|rect| rect.contains(x, y)) else {
             return false;
-        }
+        };
         let mut m = self.moment.write().expect("moment poisoned");
         let rows = match m.rewind_panel.as_ref() {
             // A rewind in flight has no list to walk, and the wheel is still the
@@ -4883,6 +5087,11 @@ impl Host {
         let Some(panel) = m.rewind_panel.as_mut() else {
             return false;
         };
+        if panel.stage == crate::rewind::Stage::OtherEdits {
+            crate::modules::rewind::set_file_page(panel, rect);
+            panel.scroll_files(by);
+            return true;
+        }
         let want = match by < 0 {
             true => panel.cursor.saturating_sub(by.unsigned_abs() as usize),
             false => panel.cursor.saturating_add(by as usize),
@@ -5223,6 +5432,43 @@ impl Host {
         true
     }
 
+    /// Reuse the pick token so a late answer cannot replace another sheet.
+    pub(crate) fn open_pending_sheet(&self, mut sheet: crate::sheet::Sheet) -> Option<u64> {
+        let token = self
+            .sheet_picks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        sheet.pending = Some(token);
+        self.open_sheet(sheet).then_some(token)
+    }
+
+    pub(crate) fn sheet_pending(&self, token: u64) -> bool {
+        self.moment
+            .read()
+            .expect("moment poisoned")
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.pending == Some(token))
+    }
+
+    /// A side question that got no answer, back on the line it was typed on —
+    /// while its sheet is still up, and only onto an empty line: what a person
+    /// has written since is theirs. True when it is there.
+    pub(crate) fn put_back_side_question(&self, token: u64, line: &str) -> bool {
+        let mut m = self.moment.write().expect("moment poisoned");
+        let waiting = m
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.pending == Some(token));
+        if !waiting || !m.input.is_empty() {
+            return false;
+        }
+        m.input = line.to_string();
+        m.caret = m.input.len();
+        m.history_at = None;
+        m.draft.clear();
+        true
+    }
+
     /// Put the sheet away. True when it was up.
     pub fn close_sheet(&self) -> bool {
         self.moment
@@ -5401,6 +5647,21 @@ impl Host {
         }
     }
 
+    /// Text pasted while the resume panel is up narrows its list, like typing it.
+    pub fn resume_paste(&self, text: &str) -> bool {
+        let text = crate::text::one_line(text);
+        let mut m = self.moment.write().expect("moment poisoned");
+        match m.resume_panel.as_mut() {
+            Some(panel) if !text.is_empty() => {
+                panel.query.push_str(&text);
+                panel.cursor = 0;
+                panel.armed = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     // ---- the background panel ---------------------------------------------------
 
     /// Whether the background panel is up.
@@ -5410,6 +5671,21 @@ impl Host {
             .expect("moment poisoned")
             .bg_panel
             .is_some()
+    }
+
+    /// Text pasted while the background panel is up goes into its box, the only
+    /// one on screen.
+    pub fn bg_paste(&self, text: &str) -> bool {
+        let text = crate::text::one_line(text);
+        let mut m = self.moment.write().expect("moment poisoned");
+        match m.bg_panel.as_mut() {
+            Some(panel) if !text.is_empty() => {
+                panel.input.push_str(&text);
+                panel.armed = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Bring the background panel up, putting away any other panel a hand works
@@ -5436,7 +5712,7 @@ impl Host {
         m.sheet = None;
         let mut panel = crate::bg::Panel::new(moved);
         let view = m.bg.clone();
-        panel.settle(&view);
+        panel.settle(&view, None);
         m.bg_panel = Some(panel);
         true
     }
@@ -5454,7 +5730,7 @@ impl Host {
         if let Some(panel) = m.bg_panel.as_mut() {
             panel.aim = Some(session.to_string());
             panel.return_to = return_to;
-            panel.settle(&view);
+            panel.settle(&view, None);
         }
         true
     }
@@ -5514,9 +5790,14 @@ impl Host {
         if m.bg == view {
             return false;
         }
+        let under = m
+            .bg_panel
+            .as_ref()
+            .and_then(|panel| m.bg.at(panel.cursor))
+            .map(|session| session.id.clone());
         m.bg = view.clone();
         if let Some(panel) = m.bg_panel.as_mut() {
-            panel.settle(&view);
+            panel.settle(&view, under.as_deref());
         }
         true
     }
@@ -6208,8 +6489,8 @@ impl Host {
     /// same lines under the same eyes.
     ///
     /// `only_when_held`: true for the routes where "at the bottom" means follow
-    /// the output (the whole point there is to keep up, and the walk is
-    /// O(conversation)). **False for a click**, which is different: the person
+    /// the output (the whole point there is to keep up).
+    /// **False for a click**, which is different: the person
     /// pointed at a row, and the row has to stay where they pointed. A block
     /// that unfolds grows *upward* — its header is the first thing to leave —
     /// and that is exactly the most common case, done at the bottom.
@@ -6255,8 +6536,11 @@ impl Host {
         if grew == 0 {
             return 0;
         }
+        // The last frame already removed the rail and the other regions.
+        // Laying out this pane as a whole terminal subtracts them twice,
+        // forcing two full-width reflows per chunk while reading history.
+        let max = after_h.saturating_sub(self.stream_rows_in(room, &after) as usize) as i64;
         let mut m = self.moment.write().expect("moment poisoned");
-        let max = self.scroll_limit((room.w, room.h), &after) as i64;
         m.scroll = crate::moment::ScrollPos((m.scroll.0 as i64 + grew).clamp(0, max) as usize);
         grew
     }
@@ -6589,10 +6873,13 @@ impl Host {
             }
             _ => line.to_string(),
         };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
         let mut stream = self.stream.write().expect("stream poisoned");
         stream.writer("commands").emit(
             crate::block::Coord::default(),
-            std::sync::Arc::new(crate::content::UserSaid(shown)),
+            std::sync::Arc::new(crate::content::UserSaid::at(shown, now)),
         );
     }
 
@@ -6814,7 +7101,9 @@ impl Host {
     /// `(B + T_rest) - (H - T_held)` is the same `(B + T) - H` — so nothing that
     /// bounds the scroll has to know.
     ///
-    /// Browsers and the background input keep their rows on short terminals.
+    /// Browsers, the background input and the rewind panel keep their rows on short
+    /// terminals: a rewind asks before it touches files, and rolled away it could only
+    /// say that the window is too small, with the room for its answers right there.
     /// Other held panels can roll away when fewer than [`HOLD_LEAVES`]
     /// transcript rows are available.
     fn pane_geometry(pane: Rect, scroll: usize, heights: &[(String, u16)]) -> Pane {
@@ -6827,10 +7116,9 @@ impl Host {
         };
         let (rolling, held) = capped.split_at(held_from);
         let held_h: u16 = held.iter().map(|(_, h)| *h).sum();
-        // Browse panels and the background input stay accessible even when
-        // the transcript only has a few rows left.
+        // These stay accessible even when the transcript only has a few rows left.
         let first = capped[held_from].0.as_str();
-        if first != crate::modules::bg::ID
+        if ![crate::modules::bg::ID, crate::modules::rewind::ID].contains(&first)
             && !BROWSE_PANELS.contains(&first)
             && pane.h.saturating_sub(held_h) < HOLD_LEAVES
         {
@@ -6943,7 +7231,7 @@ impl Host {
         };
         let index = self.row_index_window(
             &ctx,
-            stream.slots(),
+            &stream,
             &pres,
             moment.activity,
             self.selection_layout_budget(
@@ -6959,9 +7247,9 @@ impl Host {
             .block_scroll
             .saturating_add(rect.h as usize)
             .min(index.total);
-        // The suffix table is sorted: jump to the viewport rather than scanning
+        // The offsets are sorted: jump to the viewport rather than scanning
         // every block on every token in a long session.
-        let first = index.skip_from[1..].partition_point(|passed| *passed >= distance);
+        let first = index.first_at(distance);
         let first =
             (first..index.rows.len()).find(|i| index.rows[*i].is_some_and(|row| row.rows > 0))?;
         if stream.slots()[first].block().kind() == "user" {
@@ -6969,8 +7257,7 @@ impl Host {
         }
         // A reserved row must not push the reading position into the next
         // prompt while still labeling it with the preceding turn.
-        let reduced =
-            index.skip_from[1..].partition_point(|passed| *passed >= distance.saturating_sub(1));
+        let reduced = index.first_at(distance.saturating_sub(1));
         if (reduced..index.rows.len())
             .find(|i| index.rows[*i].is_some_and(|row| row.rows > 0))
             .is_some_and(|i| stream.slots()[i].block().kind() == "user")
@@ -7035,7 +7322,8 @@ impl Host {
         let tick = moment.tick;
         let stream = self.stream.read().expect("stream poisoned");
         let pres = self.presentation.read().expect("presentation poisoned");
-        let calls_apart = pres.calls_apart();
+        let mut drawn = self.drawn_rows.lock().expect("drawn rows poisoned");
+        drawn.begin_frame();
         let mut out: Vec<Line> = Vec::new();
         // Grown in lockstep with `out`, so a row and its owner cannot get out
         // of step — the alternative is two loops that agree until one changes.
@@ -7075,7 +7363,7 @@ impl Host {
                 width: rect.w,
                 caps,
             },
-            stream.slots(),
+            &stream,
             &pres,
             activity,
             self.history_layout_budget(scroll, want),
@@ -7096,7 +7384,7 @@ impl Host {
             (
                 stream.slots().len().saturating_sub(1),
                 0usize,
-                None::<&'static str>,
+                None::<SlotRows>,
             )
         } else {
             index.jump_to(scroll)
@@ -7127,7 +7415,9 @@ impl Host {
             // it happens to be folded right now. Conflating the two made an
             // already-folded block refuse a click that had just folded it: the
             // click worked once and then the row stopped answering.
-            let foldable = !block.content.always_open();
+            // A Head preview can still open even if the call refuses a one-row fold.
+            let foldable =
+                !block.content.always_open() || entry.preview || pres.full_open.contains(&block.id);
             // A block that carries a picture is clickable too — clicking its
             // attachment marker or result-image row opens the picture, even
             // though neither folds. Without this the row never enters
@@ -7152,22 +7442,13 @@ impl Host {
                 // the last call, so a click anywhere on the lid folds the run
                 // that drew it — which is the only thing that click could mean.
                 own = Some((block.id, kind));
-                Arc::new(lid_lines(
-                    stream.slots(),
-                    i,
-                    count,
-                    entry.lid_failed,
-                    entry.lid_live,
-                    room,
-                ))
+                slot.group_rows(&ctx, count, entry.lid_failed, entry.lid_live)
             } else if entry.undone {
                 // Dimmed as well as folded: it is still there to read, and it
                 // is no longer what the model sees.
-                let rows = block
-                    .content
-                    .summary_lines(&crate::block::RenderCtx { width: room, caps });
+                let rows = slot.summary_rows(&ctx);
                 Arc::new(
-                    rows.into_iter()
+                    rows.iter()
                         .map(|line| {
                             let width = line.width();
                             line.restyle(0, width, |_| crate::theme::fg(crate::theme::Role::Muted))
@@ -7175,7 +7456,7 @@ impl Host {
                         .collect(),
                 )
             } else if entry.folded {
-                Arc::new(block.content.summary_lines(&ctx))
+                slot.summary_rows(&ctx)
             } else {
                 // The count comes from the index — the same number
                 // `stream_height` summed — rather than from a second measurement
@@ -7205,20 +7486,17 @@ impl Host {
                 // the guard proved both fit — counting only `n` let the seam
                 // push `skipped` one past `scroll`, and the window then started
                 // a row higher than the scroll said.
-                let seam = usize::from(below.is_some_and(|b| blank_between(kind, b, calls_apart)));
+                let seam = usize::from(entry.blank_below(below));
                 if n + seam <= scroll.saturating_sub(skipped) {
                     skipped += n + seam;
-                    below = Some(kind);
+                    below = Some(entry);
                     continue;
                 }
                 // Rendered only now, because the count above proved the reader
                 // can see this block — and rendering is the one part of this walk
                 // that cannot come from a table. Still through `rows_at`, so a
                 // growing answer extends its live cache in place.
-                let mut lines = match slot.rows_at(&ctx).1 {
-                    Some(lines) => lines,
-                    None => Arc::new(block.content.lines(&ctx)),
-                };
+                let mut lines = drawn.rows_of(slot, &ctx);
                 if let Some(since) = moment.welcome_since.filter(|_| kind == "welcome") {
                     let elapsed = moment.now.0.saturating_sub(since.0);
                     block.content.animate_opening(
@@ -7284,14 +7562,14 @@ impl Host {
             if out.len() >= want {
                 break;
             }
-            let seam = usize::from(below.is_some_and(|b| blank_between(kind, b, calls_apart)));
+            let blank = entry.blank_below(below);
+            let seam = usize::from(blank);
             if n + seam <= scroll.saturating_sub(skipped) {
                 skipped += n + seam;
-                below = Some(kind);
+                below = Some(entry);
                 continue;
             }
-            let blank = below.is_some_and(|b| blank_between(kind, b, calls_apart));
-            below = Some(kind);
+            below = Some(entry);
             // The blank belongs to the seam between this block and the one
             // below it, so it goes into the buffer first: rows go in
             // bottom-to-top, and a row pushed before this block's own rows ends
@@ -7424,6 +7702,136 @@ impl Host {
         frame.place("attachment-preview", rect, lines);
     }
 
+    /// Every prompt, oldest first, and which one the reader is in: the one whose
+    /// turn the top row belongs to, or the newest when the view is at the bottom.
+    ///
+    /// Asked of the row index, like the pinned prompt: the rows remembered for
+    /// clicks name only the blocks a click acts on.
+    fn prompts_and_reading(&self, stream: &Stream, moment: &Moment) -> (Vec<BlockId>, usize) {
+        let slots = stream.slots();
+        let pres = self.presentation.read().expect("presentation poisoned");
+        let prompts = crate::turn_rail::prompts(slots, &pres);
+        let ids = prompts.iter().map(|i| slots[*i].block().id).collect();
+        let newest = prompts.len().saturating_sub(1);
+        if moment.scroll.0 == 0 {
+            return (ids, newest);
+        }
+        let room = *self.last_room.lock().expect("room poisoned");
+        let pane = Self::pane_geometry(room, moment.scroll.0, &self.tail_heights(room.w, moment));
+        let ctx = crate::block::RenderCtx {
+            width: room.w,
+            caps: crate::block::ShapeCaps::of(&moment.caps).with_diff_wrap(!moment.clip_diff),
+        };
+        let index = self.row_index_window(
+            &ctx,
+            stream,
+            &pres,
+            moment.activity,
+            self.history_layout_budget(moment.scroll.0, room.h as usize),
+            true,
+        );
+        let top = pane
+            .block_scroll
+            .saturating_add(pane.block_rect.h as usize)
+            .min(index.total);
+        let from = index.first_at(top);
+        let first = (from..index.rows.len())
+            .find(|i| index.rows[*i].is_some_and(|row| row.rows > 0))
+            .unwrap_or(slots.len());
+        let current = prompts.partition_point(|p| *p <= first).saturating_sub(1);
+        (ids, current)
+    }
+
+    /// Whether the person is busy with something the ticks must not interrupt:
+    /// a question or approval, a password, a flow, a menu.
+    ///
+    /// The one answer for drawing, previewing and pressing, so a tick that is
+    /// on screen always works and one that would not is not there.
+    fn turn_rail_yields(&self, moment: &Moment) -> bool {
+        moment.asking.is_some()
+            || moment.fallback_approval.is_some()
+            || moment.secret.is_some()
+            || self.asks.is_waiting()
+            || self.overlays.current().is_some()
+            || self.menu_open()
+            || self.context_menu_open()
+    }
+
+    /// The prompt ticks, and the preview when the pointer rests on one.
+    fn place_turn_rail(&self, frame: &mut Frame, track: Rect, conversation: Rect, moment: &Moment) {
+        if self.turn_rail_yields(moment) {
+            return;
+        }
+        let stream = self.stream.read().expect("stream poisoned");
+        let slots = stream.slots();
+        let (ids, current) = self.prompts_and_reading(&stream, moment);
+        let Some(rail) = crate::turn_rail::Rail::new(
+            track,
+            conversation.bottom(),
+            &ids,
+            current,
+            moment.rail_pointer,
+        ) else {
+            return;
+        };
+        for (rect, line) in rail.rows(&moment.caps) {
+            frame.place("turn-rail", rect, vec![line]);
+        }
+        if let Some((prompt, y)) = rail.hovered() {
+            if let Some((rect, lines)) = crate::turn_rail::preview(
+                slots,
+                prompt,
+                y,
+                conversation,
+                track.right(),
+                &moment.caps,
+            ) {
+                frame.place("turn-preview", rect, lines);
+            }
+        }
+        self.hits.lock().expect("hits poisoned").turn_rail = Some(rail);
+    }
+
+    pub(crate) fn turn_rail_shown(&self) -> bool {
+        self.hits.lock().expect("hits poisoned").turn_rail.is_some()
+    }
+
+    /// The prompt whose painted tick is under a point.
+    pub(crate) fn turn_rail_at(&self, x: u16, y: u16) -> Option<BlockId> {
+        let id = {
+            let hits = self.hits.lock().expect("hits poisoned");
+            hits.turn_rail.as_ref()?.at(x, y)?
+        };
+        // Asked again: a question can arrive after the frame was painted.
+        let moment = self.moment.read().expect("moment poisoned");
+        (!self.turn_rail_yields(&moment)).then_some(id)
+    }
+
+    /// The scroll offset of the nearest prompt above (`back`) or below the
+    /// reading position. Past the newest one is the bottom.
+    pub(crate) fn step_prompt(&self, back: bool, moment: &Moment) -> Option<usize> {
+        let (ids, current) = {
+            let stream = self.stream.read().expect("stream poisoned");
+            self.prompts_and_reading(&stream, moment)
+        };
+        let here = moment.scroll.0;
+        // Several short turns can share the last screenful and so an offset;
+        // a step has to move, so those are passed over.
+        if back {
+            ids.iter()
+                .take(current + 1)
+                .rev()
+                .filter_map(|id| self.prompt_scroll(*id, moment))
+                .find(|scroll| *scroll > here)
+        } else {
+            ids.iter()
+                .skip(current)
+                .filter_map(|id| self.prompt_scroll(*id, moment))
+                .find(|scroll| *scroll < here)
+                .or(Some(0))
+        }
+    }
+
     pub(crate) fn compose_with_approval(
         &self,
         size: (u16, u16),
@@ -7434,6 +7842,8 @@ impl Host {
         {
             let mut hits = self.hits.lock().expect("hits poisoned");
             hits.scrollbar = None;
+            hits.turn_rail = None;
+            hits.rewind = None;
             hits.prompt_header = None;
             hits.jump = None;
         }
@@ -7472,7 +7882,8 @@ impl Host {
             }
             match region {
                 Region::Stream { tail } => {
-                    let rect = crate::scrollbar::content_rect(rect);
+                    let region = rect;
+                    let rect = crate::turn_rail::content_rect(rect, &moment);
                     // The pane is split before anything is drawn: the modules
                     // riding the tail take their rows off the bottom, and what
                     // is left is the conversation's. With no tail declared this
@@ -7483,6 +7894,7 @@ impl Host {
                     let (pane_room, scroll) = self.browse_pane_room(rect, &heights, &moment);
                     moment.scroll.0 = scroll;
                     let mut pane = Self::pane_geometry(pane_room, scroll, &heights);
+                    let conversation = pane.block_rect;
                     let header_rect =
                         Rect::new(pane.block_rect.x, pane.block_rect.y, pane.block_rect.w, 1);
                     let prompt_header =
@@ -7519,6 +7931,7 @@ impl Host {
                         reasoning_toggle: None,
                         jump: None,
                         scrollbar: None,
+                        turn_rail: None,
                         field: None,
                         ask: None,
                         team: None,
@@ -7537,24 +7950,22 @@ impl Host {
                     };
                     *self.last_room.lock().expect("room poisoned") = pane_room;
                     frame.place("stream", pane.block_rect, lines);
-                    if let Some(bar) = crate::scrollbar::Bar::new(
-                        Rect::new(rect.right(), pane.scroll_rect.y, 1, pane.scroll_rect.h),
-                        if rect.right() < w {
-                            self.scroll_limit(size, &moment)
-                        } else {
-                            0
-                        },
-                        moment.scroll.0,
-                        pane.scroll_rect.h,
-                    ) {
-                        if crate::scrollbar::visible(&moment, tokio::time::Instant::now()) {
-                            frame.place(
-                                "conversation-scrollbar",
-                                bar.track,
-                                bar.lines(&moment.caps),
-                            );
-                            self.hits.lock().expect("hits poisoned").scrollbar = Some(bar);
-                        }
+                    // Asked first: how far the conversation scrolls takes a walk
+                    // over the whole of it, and most screens have no bar.
+                    let bar = (rect.right() < w
+                        && crate::scrollbar::visible(&moment, tokio::time::Instant::now()))
+                    .then(|| {
+                        crate::scrollbar::Bar::new(
+                            Rect::new(rect.right(), pane.scroll_rect.y, 1, pane.scroll_rect.h),
+                            self.scroll_limit(size, &moment),
+                            moment.scroll.0,
+                            pane.scroll_rect.h,
+                        )
+                    })
+                    .flatten();
+                    if let Some(bar) = bar {
+                        frame.place("conversation-scrollbar", bar.track, bar.lines(&moment.caps));
+                        self.hits.lock().expect("hits poisoned").scrollbar = Some(bar);
                     }
                     // A tail module is placed under **its own id**, not a
                     // path: `named_twice` already refuses a tree that names one
@@ -7637,6 +8048,9 @@ impl Host {
                             self.hits.lock().expect("hits poisoned").bg = Some(*tail_rect);
                         }
                         frame.place(id.clone(), *tail_rect, lines);
+                    }
+                    if let Some(track) = crate::turn_rail::track(region, pane_room, &moment) {
+                        self.place_turn_rail(&mut frame, track, conversation, &moment);
                     }
                 }
                 Region::Module(id) => {
@@ -7870,12 +8284,108 @@ impl Host {
     /// term the stream scrolls off its own top and the region goes blank, which
     /// reads as the conversation having been lost.
     pub fn stream_rows(&self, size: (u16, u16), moment: &Moment) -> u16 {
-        let room = self.stream_room(size, moment);
+        self.stream_rows_in(self.stream_room(size, moment), moment)
+    }
+
+    fn stream_rows_in(&self, room: Rect, moment: &Moment) -> u16 {
         let heights = self.tail_heights(room.w, moment);
         let (room, scroll) = self.browse_pane_room(room, &heights, moment);
         let pane = Self::pane_geometry(room, scroll, &heights);
         room.h
             .saturating_sub(u16::from(self.prompt_header(&pane, moment).is_some()))
+    }
+
+    /// Keep the first visible block in view when wrapping or pane height changes.
+    /// A zero offset follows incoming output and must stay at the bottom.
+    pub(crate) fn reanchor_after_resize(&self, old: (u16, u16), new: (u16, u16)) {
+        self.rewind_resized();
+        self.reanchor(old, new, |_| {});
+    }
+
+    /// The same for a change to the moment that moves the conversation's edge,
+    /// such as the prompt ticks' gutter coming and going with the mouse.
+    pub(crate) fn reanchor(
+        &self,
+        old: (u16, u16),
+        new: (u16, u16),
+        change: impl FnOnce(&mut Moment),
+    ) {
+        let mut m = self.moment.write().expect("moment poisoned");
+        let before = if m.scroll.0 == 0 {
+            None
+        } else {
+            self.block_view(old, &m)
+        };
+        change(&mut m);
+        let Some(before) = before else {
+            return;
+        };
+        let after = self.stream_room(new, &m);
+        if before.rect.is_empty() || after.is_empty() {
+            return;
+        }
+        // A question with no panel to ride holds the foot of the pane at every
+        // scroll position, so its rows are not the conversation's on either side.
+        let question = |width| {
+            if self.ask_panel_mounted() {
+                0
+            } else {
+                self.fallback_ask_lines(width, usize::MAX, &m).len()
+            }
+        };
+        let (asked_before, asked_after) = (question(before.rect.w), question(after.w));
+        let distance = before
+            .scroll
+            .saturating_add(usize::from(before.rect.h).saturating_sub(asked_before));
+        let caps = crate::block::ShapeCaps::of(&m.caps).with_diff_wrap(!m.clip_diff);
+        let target = {
+            let stream = self.stream.read().expect("stream poisoned");
+            let pres = self.presentation.read().expect("presentation poisoned");
+            let measure = |width, budget| {
+                self.row_index_window(
+                    &crate::block::RenderCtx { width, caps },
+                    &stream,
+                    &pres,
+                    m.activity,
+                    budget,
+                    true,
+                )
+            };
+            let index = measure(before.rect.w, distance);
+            let depth = distance.min(index.total);
+            if depth == 0 {
+                return;
+            }
+            let (slot, _, _) = index.jump_to(depth - 1);
+            let Some(row) = index.rows[slot] else { return };
+            let offset = index.skip_from(slot) - depth;
+            drop(index);
+
+            // With paged history a narrower pane can need more than one page
+            // to reach the old block. Only extend the measured suffix as needed.
+            let mut budget = self
+                .history_layout_budget(m.scroll.0, after.h as usize)
+                .max(1);
+            loop {
+                let index = measure(after.w, budget);
+                if index.loaded_start <= slot {
+                    let Some(next) = index.rows[slot] else { return };
+                    // Approximate progress inside wrapped prose. A separating
+                    // blank belongs to the preceding block, after its last row.
+                    let within = (offset * next.rows + row.rows / 2) / row.rows;
+                    break index.skip_from(slot).saturating_sub(within);
+                }
+                budget = budget.saturating_mul(2);
+            }
+        };
+        let (total, tail) = self.stream_height_in(after, &m);
+        let bottom = (target + tail + asked_after).min(total);
+        // Whether the pane gives a row to the prompt header depends on where it
+        // is scrolled to, so ask again from the position just worked out.
+        for _ in 0..2 {
+            let rows = usize::from(self.stream_rows(new, &m));
+            m.scroll.0 = bottom.saturating_sub(rows);
+        }
     }
 
     /// The box the conversation gets on a screen of `size`.
@@ -7900,7 +8410,7 @@ impl Host {
             .into_iter()
             .find_map(|(region, rect)| {
                 matches!(region, Region::Stream { .. })
-                    .then_some(crate::scrollbar::content_rect(rect))
+                    .then(|| crate::turn_rail::content_rect(rect, moment))
             })
             .unwrap_or_else(|| Rect::sized(w, h))
     }
@@ -7910,8 +8420,10 @@ impl Host {
     /// The moment is an argument, not a field read: the caller is holding the
     /// write lock on it when it asks, and a `RwLock` does not forgive that.
     pub fn scroll_limit(&self, size: (u16, u16), moment: &Moment) -> usize {
-        self.stream_height(size, moment)
-            .saturating_sub(self.stream_rows(size, moment) as usize)
+        let room = self.stream_room(size, moment);
+        self.stream_height_in(room, moment)
+            .0
+            .saturating_sub(self.stream_rows_in(room, moment) as usize)
     }
 
     /// How many rendered lines the stream currently holds, for scroll bounds.
@@ -7927,10 +8439,8 @@ impl Host {
     ///
     /// [`stream_lines`]: Self::stream_lines
     ///
-    /// The row count of a settled block is remembered on the block itself, so
-    /// this walks the whole conversation in arithmetic rather than in markdown.
-    /// It is called per chunk while the reader is scrolled back, which is the
-    /// one time the whole conversation is in the sum.
+    /// The row index keeps the previous total and repairs the affected
+    /// suffix when a chunk arrives while the reader is scrolled back.
     pub fn stream_height(&self, size: (u16, u16), moment: &Moment) -> usize {
         self.stream_height_in(self.stream_room(size, moment), moment)
             .0
@@ -7941,7 +8451,11 @@ impl Host {
     /// Used when the history layout setting changes and by the ratchet proving
     /// that incremental measurements agree with a fresh rebuild.
     fn forget_row_index(&self) {
-        self.row_index.lock().expect("row index poisoned").width = 0;
+        self.row_index
+            .lock()
+            .expect("row index poisoned")
+            .before
+            .clear();
     }
 
     /// The direct walk, kept as the ratchet's reference.
@@ -7962,7 +8476,8 @@ impl Host {
         slots: &[crate::block::Slot],
         pres: &Presentation,
     ) -> Vec<Option<SlotRows>> {
-        let lids = lids(slots, pres, crate::moment::Activity::Working);
+        let mut lids = Lids::default();
+        lids.update(slots, pres, crate::moment::Activity::Working, 0);
         (0..slots.len())
             .map(|i| {
                 let b = slots[i].block();
@@ -8023,6 +8538,8 @@ impl Host {
         if moment.stream_selection.is_some() {
             let idx = self.row_index.lock().expect("row index poisoned");
             if idx.loaded_start != 0
+                || idx.before.is_empty()
+                || idx.locale != crate::i18n::current_locale()
                 || idx.width != width
                 || idx.caps
                     != crate::block::ShapeCaps::of(&moment.caps).with_diff_wrap(!moment.clip_diff)
@@ -8039,175 +8556,120 @@ impl Host {
     fn row_index<'a>(
         &'a self,
         ctx: &crate::block::RenderCtx,
-        slots: &[crate::block::Slot],
+        stream: &Stream,
         pres: &Presentation,
         activity: crate::moment::Activity,
     ) -> std::sync::MutexGuard<'a, RowIndex> {
-        self.row_index_window(ctx, slots, pres, activity, usize::MAX, true)
+        self.row_index_window(ctx, stream, pres, activity, usize::MAX, true)
     }
 
-    /// Build or extend the row index, and hand it back.
-    ///
-    /// **One row sum for the whole host.** `stream_height_in` bounds the scroll
-    /// with it and `stream_lines` fills the viewport from it, so the two cannot
-    /// disagree about how tall anything is — the failure the old duplicate walks
-    /// could only avoid by being kept identical by hand.
-    ///
-    /// Incremental in the two directions that matter, which are different
-    /// cadences:
-    ///
-    /// * **A scroll** changes neither revision, so this returns what it built
-    ///   last frame and the walks below cost an array read per slot instead of a
-    ///   lock, a hashmap and a fold lookup.
-    /// * **A streamed chunk** amends the trailing live block without touching the
-    ///   stream revision (`amend` is deliberately not a bump — see `Stream`), so
-    ///   only that one slot is re-measured. Everything settled keeps the count it
-    ///   settled with, which is the promise settling makes.
-    ///
-    /// A different width or a different idea of what is folded changes the
-    /// answer for every slot, so those start over. Both are revisions rather
-    /// than arguments somebody passes correctly: see `Presentation::revision`.
+    /// One index for measurement, painting, hit testing and scrolling. The
+    /// stream coalesces mutations until this lock is taken. With no new
+    /// input a second reader only needs to check the requested history budget.
     fn row_index_window<'a>(
         &'a self,
         ctx: &crate::block::RenderCtx,
-        slots: &[crate::block::Slot],
+        stream: &Stream,
         pres: &Presentation,
         activity: crate::moment::Activity,
         budget: usize,
         retain_loaded: bool,
     ) -> std::sync::MutexGuard<'a, RowIndex> {
         let mut idx = self.row_index.lock().expect("row index poisoned");
-        if idx.width != ctx.width
+        let slots = stream.slots();
+        let n = slots.len();
+        let dirty = stream.take_layout_change();
+        let locale = crate::i18n::current_locale();
+        let fold = pres.fold_since(idx.presentation, stream);
+        let reflow = idx.before.is_empty()
+            || idx.width != ctx.width
             || idx.caps != ctx.caps
-            || idx.presentation != pres.revision()
-            || idx.activity != activity
-        {
-            idx.measured.clear();
+            || idx.locale != locale
+            || (idx.presentation != pres.revision() && fold.is_none());
+        if reflow {
             idx.rows.clear();
-            idx.loaded_start = usize::MAX;
+            idx.before.clear();
+            idx.lids.tags.clear();
+            // A full reflow ends at the viewport in the common bottom-follow
+            // case, so the newest rows are still warm for the painter. A
+            // bounded window has to start at the end to discover its size.
+            idx.loaded_start = if budget == usize::MAX { 0 } else { n };
+            idx.total = 0;
             idx.width = ctx.width;
             idx.caps = ctx.caps;
-            idx.presentation = pres.revision();
+            idx.locale = locale;
+        }
+        idx.presentation = pres.revision();
+        let dirty = fold.map_or(dirty, |(first, _)| dirty.min(first));
+
+        let old_len = idx.rows.len();
+        let old_start = idx.loaded_start.min(n);
+        let changed = reflow || dirty != usize::MAX || old_len != n || idx.activity != activity;
+        // During resume a batch can push the entire measured page out of
+        // view. A reader holding history keeps the prefix they already saw.
+        let slide = !retain_loaded && old_len != n && budget != usize::MAX;
+        if changed {
             idx.activity = activity;
-        }
-        let lids = lids(slots, pres, activity);
-        // Facts arrive in batches during resume. A growing stream must not
-        // pin its first batch forever: keep a moving suffix at the requested
-        // budget. A stable stream keeps already visited history cached.
-        let loaded_start = if retain_loaded || idx.measured.len() == slots.len() {
-            idx.loaded_start.min(slots.len())
-        } else {
-            idx.loaded_start = usize::MAX;
-            slots.len()
-        };
-        idx.measured.truncate(slots.len());
-        idx.rows.truncate(slots.len());
-        while idx.measured.len() < slots.len() {
-            let i = idx.measured.len();
-            idx.measured.push(Measured {
-                run: None,
-                id: slots[i].block().id,
-                settled: false,
-            });
-            idx.rows.push(None);
-        }
-        let mut measured_rows = 0usize;
-        let mut measured_below: Option<&'static str> = None;
-        for i in (0..slots.len()).rev() {
-            if measured_rows >= budget && i < loaded_start {
-                break;
-            }
-            idx.loaded_start = idx.loaded_start.min(i);
-            let slot = &slots[i];
-            let b = slot.block();
-            let settled = slot.is_settled();
-            // Reuse only what settling froze at this exact width. A live block
-            // can have grown since, and that is the whole reason it is not
-            // cached.
-            //
-            // A settled tool slot is reusable when its merged-run geometry is
-            // unchanged. A growing run can move its lid or change its count,
-            // failure summary, or live state without changing the slot id.
-            let run = lids.runs.get(i).copied().flatten();
-            let reusable = settled
-                && idx
-                    .measured
-                    .get(i)
-                    .is_some_and(|m| m.settled && m.id == b.id && m.run == run);
-            if reusable {
-                if let Some(entry) = idx.rows[i].filter(|entry| entry.rows > 0) {
-                    let seam = measured_below
-                        .is_some_and(|below| blank_between(entry.kind, below, pres.calls_apart()));
-                    measured_rows = measured_rows
-                        .saturating_add(entry.rows)
-                        .saturating_add(usize::from(seam));
-                    measured_below = Some(entry.kind);
-                }
-                continue;
-            }
-            // The same width the painter will use: a row count is only the
-            // painter's if it was measured at the width the painter draws at,
-            // and a block that is set in draws two cells narrower.
-            let room = ctx.width.saturating_sub(inset(b.kind()));
-            // Kept as `Option`, not folded to zero. A slot that draws nothing is
-            // not a row AND not a neighbour — the seams around it stay where
-            // they were — and collapsing the two made a hidden block add itself
-            // to the running kind, which moved every blank below it. The ratchet
-            // beside this caught exactly that on its first run.
+            idx.rows.resize(n, None);
+            idx.before.resize(n + 1, 0);
+            let from = idx
+                .lids
+                .update(slots, pres, activity, dirty.min(old_len).min(n));
             #[cfg(test)]
             {
-                idx.measurements += 1;
+                idx.grouped_slots += n - from;
             }
-            let entry = lid_row(
-                &lids,
-                slots,
-                i,
-                &crate::block::RenderCtx {
-                    width: room,
-                    ..*ctx
-                },
-                b,
-                pres,
-            );
-            if let Some(entry) = entry.filter(|entry| entry.rows > 0) {
-                let seam = measured_below
-                    .is_some_and(|below| blank_between(entry.kind, below, pres.calls_apart()));
-                measured_rows = measured_rows
-                    .saturating_add(entry.rows)
-                    .saturating_add(usize::from(seam));
-                measured_below = Some(entry.kind);
+            // Replacing the presentation-only opener preserves even its ID.
+            if let Some(tag) = idx.lids.tags.get_mut(dirty) {
+                tag.reusable = false;
             }
-            let m = Measured {
-                id: b.id,
-                settled,
-                run,
-            };
-            idx.measured[i] = m;
-            idx.rows[i] = entry;
-        }
-        for i in 0..idx.loaded_start.min(slots.len()) {
-            idx.rows[i] = None;
-            idx.measured[i].settled = false;
-        }
-        // The suffix sum, in the walk's terms — see `skip_from`. Backwards, so
-        // the slot seen last is the one *below* the current one, which is the
-        // seam the newest-first walk charges to this slot.
-        let mut below: Option<&'static str> = None;
-        let mut acc = 0usize;
-        let calls_apart = pres.calls_apart();
-        idx.skip_from.clear();
-        idx.skip_from.resize(slots.len() + 1, 0);
-        for i in (0..slots.len()).rev() {
-            if let Some(entry) = idx.rows.get(i).copied().flatten() {
-                if entry.rows > 0 {
-                    let seam = below.is_some_and(|b| blank_between(entry.kind, b, calls_apart));
-                    acc += entry.rows + usize::from(seam);
-                    below = Some(entry.kind);
+            if let Some((first, last)) = fold {
+                for tag in idx.lids.tags.get_mut(first..=last).into_iter().flatten() {
+                    tag.reusable = false;
                 }
             }
-            idx.skip_from[i] = acc;
+            if slide {
+                idx.loaded_start = n;
+                idx.total = 0;
+            } else {
+                idx.loaded_start = old_start;
+                let first = from.max(old_start);
+                for i in first..n {
+                    idx.measure(slots, i, ctx, pres);
+                }
+                idx.sum_from(first);
+            }
         }
-        idx.total = acc;
+
+        if slide || (idx.total < budget && idx.loaded_start > 0) {
+            let start = idx.loaded_start;
+            let mut accumulated = idx.total;
+            let mut below = idx.rows[start..]
+                .iter()
+                .flatten()
+                .find(|r| r.rows > 0)
+                .copied();
+            for i in (0..start).rev() {
+                if accumulated >= budget {
+                    break;
+                }
+                idx.measure(slots, i, ctx, pres);
+                idx.loaded_start = i;
+                if let Some(row) = idx.rows[i].filter(|r| r.rows > 0) {
+                    accumulated += row.rows + usize::from(row.blank_below(below));
+                    below = Some(row);
+                }
+            }
+            let loaded = idx.loaded_start;
+            if loaded > old_start {
+                idx.rows[old_start..loaded].fill(None);
+                idx.before[old_start..loaded].fill(0);
+                for tag in &mut idx.lids.tags[old_start..loaded] {
+                    tag.reusable = false;
+                }
+            }
+            idx.sum_from(loaded);
+        }
         idx
     }
 
@@ -8235,7 +8697,9 @@ impl Host {
             .layout_with(Rect::sized(w, h), &asked)
             .into_iter()
             .find_map(|(region, rect)| match region {
-                Region::Stream { tail } => Some((crate::scrollbar::content_rect(rect), tail)),
+                Region::Stream { tail } => {
+                    Some((crate::turn_rail::content_rect(rect, moment), tail))
+                }
                 _ => None,
             })?;
         let heights = self.tail_heights_of(&tail, rect.w, moment);
@@ -8261,7 +8725,7 @@ impl Host {
         let pres = self.presentation.read().expect("presentation poisoned");
         self.row_index_window(
             &crate::block::RenderCtx { width, caps },
-            stream.slots(),
+            &stream,
             &pres,
             moment.activity,
             self.selection_layout_budget(width, moment, moment.scroll.0, height, pres.revision()),
@@ -8280,7 +8744,7 @@ impl Host {
                     caps: crate::block::ShapeCaps::of(&moment.caps)
                         .with_diff_wrap(!moment.clip_diff),
                 },
-                stream.slots(),
+                &stream,
                 &pres,
                 moment.activity,
                 usize::MAX,
@@ -8461,7 +8925,7 @@ impl Host {
         let total = self
             .row_index_window(
                 &crate::block::RenderCtx { width, caps },
-                stream.slots(),
+                &stream,
                 &pres,
                 moment.activity,
                 self.selection_layout_budget(
@@ -8483,7 +8947,7 @@ impl Host {
         // This is the one place that would otherwise count rows the frame
         // declined to draw, putting them out of reach at the bottom of the
         // scroll.
-        let tail: usize = Self::cap_tail(self.tail_heights(width, moment), room.h)
+        let tail: usize = Self::cap_tail(self.tail_heights(room.w, moment), room.h)
             .iter()
             .map(|(_, h)| *h as usize)
             .sum();
@@ -8608,7 +9072,17 @@ impl Host {
         // is drawn on its own row, and opening all of them because one was
         // clicked buried the one asked for among the rest — the person scrolled
         // through every call's output to reach it.
-        if let Some(at) = slots.iter().position(|s| s.block().id == id) {
+        if let Some(at) = stream.position_of(id) {
+            if kind == "tool_call" && slots[at].block().content.always_open() {
+                let mut pres = self.presentation.write().expect("presentation poisoned");
+                if pres.tool_output == ToolOutput::Head {
+                    if !pres.full_open.remove(&id) {
+                        pres.full_open.insert(id);
+                    }
+                    pres.bump_fold(&[id]);
+                }
+                return;
+            }
             if slots[at]
                 .block()
                 .content
@@ -8616,12 +9090,12 @@ impl Host {
                 .is_some_and(|c| c.idle_poll_job().is_some())
             {
                 let mut pres = self.presentation.write().expect("presentation poisoned");
-                let run = run_around(slots, &pres, id);
+                let run = run_around(&stream, &pres, id);
                 if run.len() > 1 {
                     let expanded = run.iter().any(|id| {
                         pres.by_block.get(id) == Some(&false) || pres.full_open.contains(id)
                     });
-                    for id in run {
+                    for &id in &run {
                         pres.by_block.insert(id, expanded);
                         if !expanded && pres.tool_output == ToolOutput::Head {
                             pres.full_open.insert(id);
@@ -8629,7 +9103,7 @@ impl Host {
                             pres.full_open.remove(&id);
                         }
                     }
-                    pres.bump();
+                    pres.bump_fold(&run);
                     return;
                 }
             }
@@ -8637,7 +9111,7 @@ impl Host {
         let (run, show) = {
             let pres = self.presentation.read().expect("presentation poisoned");
             let run = if pres.merges_tool_runs() {
-                run_around(slots, &pres, id)
+                run_around(&stream, &pres, id)
             } else {
                 vec![id]
             };
@@ -8645,7 +9119,7 @@ impl Host {
         };
         let mut pres = self.presentation.write().expect("presentation poisoned");
         if kind == "tool_call" && pres.tool_output == ToolOutput::Head {
-            for block in run {
+            for &block in &run {
                 match show {
                     ToolShow::Preview => {
                         pres.by_block.remove(&block);
@@ -8660,16 +9134,17 @@ impl Host {
                     }
                 }
             }
-            pres.bump();
+            pres.bump_fold(&run);
             return;
         }
         // `is_block_folded` and not the raw choice: a call nobody has spoken
         // about follows its kind, and every kind but reasoning defaults to
         // folded.
         let folded = pres.is_block_folded(id, kind);
-        for block in run {
-            pres.set_block(block, !folded);
+        for &block in &run {
+            pres.by_block.insert(block, !folded);
         }
+        pres.bump_fold(&run);
     }
 
     /// Resolve against the scrollbar actually painted, with overlays taking priority.
@@ -8726,11 +9201,10 @@ impl Host {
         let distance = {
             let stream = self.stream.read().expect("stream poisoned");
             let pres = self.presentation.read().expect("presentation poisoned");
-            let slots = stream.slots();
-            let at = slots.iter().rposition(|slot| slot.block().id == id)?;
+            let at = stream.position_of(id)?;
             let index = self.row_index_window(
                 &ctx,
-                slots,
+                &stream,
                 &pres,
                 moment.activity,
                 self.history_layout_budget(moment.scroll.0, room.h as usize),
@@ -8740,12 +9214,12 @@ impl Host {
             // window. Load the older rows on the jump, without doing it on paint.
             let index = if at < index.loaded_start {
                 drop(index);
-                self.row_index_window(&ctx, slots, &pres, moment.activity, usize::MAX, true)
+                self.row_index_window(&ctx, &stream, &pres, moment.activity, usize::MAX, true)
             } else {
                 index
             };
             index.rows[at].filter(|row| row.kind == "user" && row.rows > 0)?;
-            index.skip_from[at]
+            index.skip_from(at)
         };
 
         let heights = self.tail_heights(room.w, moment);
@@ -9493,7 +9967,7 @@ mod tests {
             .iter()
             .map(|slot| slot.block().content.content_hash())
             .collect();
-        let bar = |text: &str| crate::content::UserSaid(text.into()).content_hash();
+        let bar = |text: &str| crate::content::UserSaid::new(text.into()).content_hash();
         assert_eq!(
             echoed,
             vec![bar("/connect ******"), bar("/rename my session")]
@@ -9515,6 +9989,7 @@ mod tests {
             "a queued line is not drawn with the steered ones"
         );
         let item = |receipt: &str, text: &str| atomcode_host_api::QueuedMessage {
+            recovered: false,
             receipt: receipt.into(),
             text: text.into(),
             images: 0,
@@ -9692,7 +10167,7 @@ mod tests {
         let h = host();
         let before = lines_of(&h);
 
-        h.open_echo("[Image #1] 看看这个".into());
+        h.open_echo("tui-1", "[Image #1] 看看这个".into());
         let during = lines_of(&h);
         assert!(
             during.iter().any(|l| l.contains("看看这个")),
@@ -9718,8 +10193,8 @@ mod tests {
 
         // A second image submitted before the first finished recognising sweeps
         // the first echo — one bar, not a stale one left live under the new one.
-        h.open_echo("第一张 [Image #1]".into());
-        h.open_echo("第二张 [Image #2]".into());
+        h.open_echo("tui-1", "第一张 [Image #1]".into());
+        h.open_echo("tui-2", "第二张 [Image #2]".into());
         let two = lines_of(&h);
         assert!(
             two.iter().any(|l| l.contains("第二张")),
@@ -9952,6 +10427,38 @@ mod tests {
     }
 
     #[test]
+    fn approval_and_reply_have_one_blank_row() {
+        let h = host();
+        let id = {
+            let mut stream = h.stream.write().unwrap();
+            let mut writer = stream.writer("asks");
+            let id = writer.emit(
+                crate::block::Coord::default(),
+                Arc::new(crate::content::ChoiceBlock {
+                    question: "write_file notes.md".into(),
+                    options: vec!["总是允许".into()],
+                    answer: Some("总是允许".into()),
+                }),
+            );
+            writer.emit(
+                crate::block::Coord::default(),
+                Arc::new(crate::content::ModelSaid("\n已完成。".into())),
+            );
+            id
+        };
+        let size = (80, 24);
+        let check = || {
+            let rows = stream_rows(&h, size);
+            let approval = rows.iter().position(|r| r.contains("→ 总是允许")).unwrap();
+            assert!(rows[approval + 1].is_empty(), "{rows:?}");
+            assert!(rows[approval + 2].contains("已完成。"), "{rows:?}");
+        };
+        check();
+        h.toggle_block(id, "choice");
+        check();
+    }
+
+    #[test]
     fn tool_pictures_share_the_calls_spacing() {
         for apart in [false, true] {
             assert!(!blank_between("tool_call", "tool_image", apart));
@@ -10120,49 +10627,39 @@ mod tests {
         assert_eq!(h.moment.read().unwrap().activity, Activity::Idle);
     }
 
-    /// A fold fact does not touch the record the status row scales its reading
-    /// by; the request that reports a prompt of its own does. Merged, one of the
-    /// two would be applied to the other's number: a fold's ratio onto a reading
-    /// that already includes it, or a scale that outlives the reading it fits.
+    /// What the host said was left after a compaction stands until a request
+    /// reports a prompt of its own — not one that reports none — and an answer
+    /// still on its way by then is of no use any more.
     #[test]
-    fn a_requests_report_retires_the_fold() {
+    fn a_requests_report_retires_what_the_host_said_was_left() {
         let h = host();
-        h.moment
-            .write()
-            .expect("moment poisoned")
-            .note_fold(1_000, 250);
+        h.moment.write().unwrap().ctx_left = Some(250);
+        let usage = |prompt| SessionEvent::Usage {
+            turn: 1,
+            round: 1,
+            usage: atomcode_kernel::stream::TokenUsage {
+                prompt,
+                completion: 5,
+                cached: 0,
+            },
+        };
+        let now = |h: &Host| {
+            let m = h.moment.read().unwrap();
+            (m.ctx_left, m.ctx_asks)
+        };
+        let asked = now(&h).1;
         h.absorb(&SessionEvent::Compacted {
             turn: 1,
             through: 3,
             summary: "folded".into(),
             from: 1,
         });
-        assert!(
-            h.moment
-                .read()
-                .expect("moment poisoned")
-                .ctx_shrunk_since_reading
-                .is_some(),
-            "the fold's own fact left the record alone"
-        );
+        h.absorb(&usage(0));
+        assert_eq!(now(&h), (Some(250), asked));
 
-        h.absorb(&SessionEvent::Usage {
-            turn: 1,
-            round: 1,
-            usage: atomcode_kernel::stream::TokenUsage {
-                prompt: 900,
-                completion: 5,
-                cached: 0,
-            },
-        });
-        assert_eq!(
-            h.moment
-                .read()
-                .expect("moment poisoned")
-                .ctx_shrunk_since_reading,
-            None,
-            "a request's own prompt supersedes the fold's estimate"
-        );
+        h.absorb(&usage(900));
+        assert_eq!(now(&h).0, None);
+        assert_ne!(now(&h).1, asked);
     }
 
     /// A session's name is read off the log, and the newest one wins — the
@@ -11024,6 +11521,41 @@ mod tests {
             before,
             "and it is back as it was"
         );
+    }
+
+    #[test]
+    fn a_side_question_cannot_land_after_dismissal_or_switching_views() {
+        let h = host();
+        h.modules
+            .add_view(Arc::new(Mounted::<crate::modules::sheet::SheetView>::new()))
+            .unwrap();
+        let panel = || {
+            crate::sheet::Sheet::doc(crate::sheet::Doc::new(
+                "btw",
+                vec![],
+                vec![crate::sheet::DocTab::new("", "waiting")],
+            ))
+        };
+        let first = h.open_pending_sheet(panel()).unwrap();
+        assert!(h.close_sheet());
+        let second = h.open_pending_sheet(panel()).unwrap();
+        assert!(!h.settle_sheet_pick(first, Some(panel())));
+        assert!(h.sheet_pending(second));
+        h.switch_view();
+        assert!(!h.settle_sheet_pick(second, Some(panel())));
+        assert!(h.moment.read().unwrap().sheet.is_none());
+
+        // The question comes back only for the sheet still waiting for it, and
+        // never over words that are already on the line.
+        assert!(!h.put_back_side_question(second, "/btw why?"));
+        let third = h.open_pending_sheet(panel()).unwrap();
+        h.moment.write().unwrap().input = "a draft".into();
+        assert!(!h.put_back_side_question(third, "/btw why?"));
+        assert_eq!(h.moment.read().unwrap().input, "a draft");
+        h.moment.write().unwrap().input.clear();
+        assert!(h.put_back_side_question(third, "/btw why?"));
+        let m = h.moment.read().unwrap();
+        assert_eq!((m.input.as_str(), m.caret), ("/btw why?", 9));
     }
 
     /// The bottom sheet (`/agents`, `/cd`, `/diff`, `/view`) stands where the
@@ -12151,6 +12683,12 @@ mod tests {
         assert_eq!(h.moment.read().unwrap().todo_offset, 0);
         assert!(h.toggle_todo_at(3, 4));
         assert!(!h.todo_wheel(3, 6, 1));
+
+        h.hits.lock().unwrap().todo = Some(Rect::new(2, 3, 60, 2));
+        assert!(h.toggle_todo_at(3, 3), "no margin in two rows");
+        assert!(h.todo_wheel(3, 4, 100));
+        assert_eq!(h.moment.read().unwrap().todo_offset, 19);
+        assert!(h.toggle_todo_at(3, 3));
     }
 
     /// Folded, the `+N 更多` row (and any item) opens the list; open, a press on
@@ -12394,6 +12932,119 @@ mod tests {
             (head as u16) < y,
             "it moved up to make room, rather than holding at row {y}:\n{shown}"
         );
+    }
+
+    #[test]
+    fn resize_keeps_the_same_message_in_paged_history() {
+        let h = host();
+        h.set_history_layout_rows(Some(40));
+        for i in 0..60 {
+            h.absorb(&SessionEvent::AssistantMessage {
+                turn: 1,
+                round: i,
+                text: format!("MSG{i:02} {}", "abcdef ".repeat(40)),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+        }
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(90);
+        let visible = |size| stream_rows(&h, size).join("\n");
+        let wide = (120, 24);
+        let narrow = (48, 24);
+        let tall = (48, 36);
+        let initial = visible(wide);
+        let marker = initial
+            .split_whitespace()
+            .find(|word| word.starts_with("MSG"))
+            .unwrap();
+        for (from, to) in [(wide, narrow), (narrow, tall), (tall, wide)] {
+            h.reanchor_after_resize(from, to);
+            let text = visible(to);
+            assert!(text.contains(marker), "lost {marker}: {text}");
+        }
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos::BOTTOM;
+        h.reanchor_after_resize(wide, narrow);
+        assert_eq!(h.moment.read().unwrap().scroll.0, 0);
+        assert!(visible(narrow).contains("MSG59"));
+    }
+
+    /// Thirty turns of a prompt and a reply whose words are numbered, so the top
+    /// row says exactly where the reader is.
+    fn numbered_conversation(h: &Host) {
+        for i in 0..30 {
+            h.absorb(&SessionEvent::UserMessage {
+                turn: i,
+                text: format!("ask {i}"),
+                images: Vec::new(),
+            });
+            h.absorb(&SessionEvent::AssistantMessage {
+                turn: i,
+                round: 0,
+                text: (0..90)
+                    .map(|w| format!("w{i:02}x{w:02}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+        }
+    }
+
+    /// The numbered words on screen, top to bottom.
+    fn numbered_words(h: &Host, size: (u16, u16)) -> Vec<String> {
+        stream_rows(h, size)
+            .join(" ")
+            .split_whitespace()
+            .filter(|word| word.starts_with('w') && word.contains('x'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Dragging an edge resizes once per column. The row the prompt header takes
+    /// comes and goes on the way, and must not cost the reader a line each time.
+    #[test]
+    fn dragging_the_edge_there_and_back_returns_to_the_same_line() {
+        for back in [15, 64, 85] {
+            let h = host();
+            numbered_conversation(&h);
+            let mut size = (120, 24);
+            h.moment.write().unwrap().scroll = crate::moment::ScrollPos(back);
+            let before = numbered_words(&h, size);
+            for width in (60..120).rev().chain(61..=120) {
+                let to = (width, 24);
+                h.reanchor_after_resize(size, to);
+                size = to;
+                let _ = stream_rows(&h, size);
+            }
+            assert_eq!(numbered_words(&h, size), before, "scrolled back {back}");
+        }
+    }
+
+    /// With no ask panel mounted the question sits at the foot of the pane, and
+    /// is not part of what the reader has scrolled past.
+    #[test]
+    fn resize_keeps_the_reading_line_above_a_question_with_no_panel() {
+        for back in [15, 43, 85, 134] {
+            let h = host();
+            numbered_conversation(&h);
+            drop(h.asks.push(atomcode_harness::seams::Question::plain(
+                format!("Allow this? {}", "because it matters ".repeat(12)),
+                &["yes", "no"],
+            )));
+            assert!(!h.ask_panel_mounted());
+            let (wide, narrow) = ((120, 30), (60, 30));
+            h.moment.write().unwrap().scroll = crate::moment::ScrollPos(back);
+            let before = numbered_words(&h, wide);
+            h.reanchor_after_resize(wide, narrow);
+            // The place inside a message is an estimate: within a row or two.
+            let near = &before[..24];
+            let top = numbered_words(&h, narrow)[0].clone();
+            assert!(near.contains(&top), "{back}: {top} is not in {near:?}");
+        }
     }
 
     /// The screen row the call's own header is drawn on.
@@ -12704,6 +13355,17 @@ mod tests {
     }
 
     #[test]
+    fn the_first_frame_paints_the_rows_just_measured_even_after_a_long_history() {
+        let (h, asked) = counted(350);
+        let size = (80, 20);
+        let first = stream_rows(&h, size);
+        assert!(first.iter().any(|row| row.contains("paragraph 349")));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 350);
+        assert_eq!(stream_rows(&h, size), first);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 350);
+    }
+
+    #[test]
     fn scrolling_back_renders_the_screen_and_not_the_session() {
         // 「翻上去特别卡」. The painter walks newest-first and skips `scroll` rows
         // to reach the viewport, so reaching it used to mean rendering every
@@ -12738,6 +13400,158 @@ mod tests {
             "a four-times-longer session made one scrolled frame cost more: what \
              is above the fold is still being rendered"
         );
+    }
+
+    #[test]
+    fn a_pinned_live_tail_reuses_both_the_groups_and_the_row_sum() {
+        let (h, _) = counted(1_500);
+        let chunk = |delta: &str| SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 1,
+            reasoning: false,
+            delta: delta.into(),
+        };
+        h.absorb(&chunk("first"));
+        let size = (80, 20);
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(50);
+        let held = stream_rows(&h, size);
+        let counts = || {
+            let idx = h.row_index.lock().unwrap();
+            (
+                idx.measurements,
+                idx.grouped_slots,
+                idx.summed_slots,
+                idx.total,
+            )
+        };
+        let (measured, grouped, summed, total) = counts();
+        for _ in 0..4 {
+            h.stream_height(size, &h.moment.read().unwrap().clone());
+            assert_eq!(stream_rows(&h, size), held);
+        }
+        assert_eq!(counts(), (measured, grouped, summed, total));
+
+        // Pinning asks for the height before and after the amendment and
+        // may also ask for a scroll limit. Only the amendment costs a row.
+        h.absorb(&chunk("\n\nsecond"));
+        assert_eq!(stream_rows(&h, size), held);
+        let (m, g, s, grown) = counts();
+        assert_eq!((m - measured, g - grouped, s - summed), (1, 1, 1));
+        assert!(grown > total);
+        assert_eq!(h.moment.read().unwrap().scroll.0, 50 + grown - total);
+        h.forget_row_index();
+        assert_eq!(stream_rows(&h, size), held);
+        assert_eq!(counts().3, grown);
+    }
+
+    #[test]
+    fn a_paged_index_extends_and_repairs_only_the_affected_tool_run() {
+        use crate::moment::Activity::{Idle, Working};
+        let (h, _) = counted(600);
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Group);
+        let emit = || emit_call(&h, Some(crate::content::Outcome::Ok("ok".into())));
+        let block = |kind: &'static str| {
+            Arc::new(Kinded {
+                kind,
+                lines: vec!["row".into()],
+            })
+        };
+        emit();
+        let middle = h
+            .stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .open(crate::block::Coord::default(), block("reasoning"));
+        emit();
+        let last = h.stream.read().unwrap().slots().last().unwrap().block().id;
+        let inspect = |budget, activity| {
+            let stream = h.stream.read().unwrap();
+            let pres = h.presentation.read().unwrap();
+            let idx = h.row_index_window(
+                &crate::block::RenderCtx::bare(80),
+                &stream,
+                &pres,
+                activity,
+                budget,
+                true,
+            );
+            // Independently charge every seam in the painter's reverse order,
+            // including the hidden slot and the entire not-yet-loaded prefix.
+            let mut below = None;
+            let mut total = 0;
+            for (i, row) in idx.rows.iter().enumerate().rev() {
+                if let Some(row) = row.filter(|r| r.rows > 0) {
+                    total += row.rows + usize::from(row.blank_below(below));
+                    below = Some(row);
+                }
+                assert_eq!(idx.skip_from(i), total, "boundary {i}");
+            }
+            assert_eq!(idx.total, total);
+            let lid = idx
+                .rows
+                .iter()
+                .flatten()
+                .find_map(|r| r.lid.map(|n| (n, r.lid_live)));
+            (idx.loaded_start, idx.measurements, idx.grouped_slots, lid)
+        };
+        let (start, measured, grouped, lid) = inspect(12, Working);
+        assert!(start > 0);
+        assert_eq!(lid, Some((2, true)));
+        let (older, expanded, visits, _) = inspect(80, Working);
+        assert!(older < start && older > 0);
+        assert_eq!(expanded - measured, start - older);
+        assert_eq!(visits, grouped, "extending history must reuse its groups");
+
+        h.toggle_block(last, "tool_call");
+        let (_, opened, visits, lid) = inspect(80, Working);
+        assert!(opened - expanded <= 3 && visits - grouped <= 3);
+        assert_eq!(lid, None);
+        h.toggle_block(last, "tool_call");
+        assert_eq!(inspect(80, Working).3, Some((2, true)));
+        assert_eq!(inspect(80, Idle).3, Some((2, false)));
+
+        // Splitting a run and changing the activity in one read must
+        // refresh both sides, even though neither call changed its content.
+        assert!(h
+            .stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .amend(middle, block("assistant")));
+        assert_eq!(inspect(80, Working).3, None);
+        assert!(h
+            .stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .amend(middle, block("assistant")));
+        assert_eq!(inspect(80, Idle).3, None);
+        assert!(h
+            .stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .amend(middle, block("reasoning")));
+        assert_eq!(inspect(80, Working).3, Some((2, true)));
+        let tail = h
+            .stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .open(crate::block::Coord::default(), block("assistant"));
+        assert_eq!(inspect(80, Working).3, Some((2, false)));
+        assert!(h
+            .stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .amend(tail, block("assistant")));
+        assert_eq!(inspect(80, Idle).3, Some((2, false)));
+        assert_eq!(inspect(usize::MAX, Working).0, 0);
     }
 
     #[test]
@@ -13000,12 +13814,12 @@ mod tests {
             let slots = stream.slots();
             let walk = h.rows_by_walk(&ctx, slots, &pres);
             let kept = h
-                .row_index(&ctx, slots, &pres, crate::moment::Activity::Working)
+                .row_index(&ctx, &stream, &pres, crate::moment::Activity::Working)
                 .rows
                 .clone();
             h.forget_row_index();
             let fresh = h
-                .row_index(&ctx, slots, &pres, crate::moment::Activity::Working)
+                .row_index(&ctx, &stream, &pres, crate::moment::Activity::Working)
                 .rows
                 .clone();
             assert_eq!(
@@ -13094,7 +13908,7 @@ mod tests {
         let kept = h
             .row_index(
                 &narrow_ctx,
-                stream.slots(),
+                &stream,
                 &pres,
                 crate::moment::Activity::Working,
             )
@@ -13288,8 +14102,8 @@ mod tests {
     ///
     /// 跳转必须自己算对两样东西：走动能累积多少（`skipped`）和它手里握着哪一块
     /// 的 kind（`below`）。**第一版在第二样上错了** —— 用前缀和反推，差一个空
-    /// 行，视口低一行、最开始那句话被顶出屏幕。所以索引存的是**走动自己的那个
-    /// 数**（后缀和），而不是让人再换算一次。棘轮
+    /// 行，视口低一行、最开始那句话被顶出屏幕。现在 `sum_from` 把空行计入
+    /// 前一个可见块，使 `total - before[i]` 和倒序走动逐槽相等。棘轮
     /// `the_jump_draws_what_the_walk_draws` 把每个滚动位置都比一遍。
     ///
     /// ## 量这个必须核对对照物本身
@@ -13723,6 +14537,78 @@ mod tests {
             rows_at_rest,
             "and the rows under the eyes are the ones that were there"
         );
+    }
+
+    #[test]
+    fn a_progress_note_under_a_running_call_is_pinned_too() {
+        // A sub-agent reports progress every few seconds. Its first note adds
+        // rows under the folded call, and the reader who had scrolled back saw
+        // the page slide by that much.
+        let _locale = crate::i18n::test_lock();
+        let size = (80, 24);
+        for mode in [ToolOutput::Each, ToolOutput::Group] {
+            let h = host();
+            h.presentation.write().unwrap().set_tool_output(mode);
+            h.absorb(&SessionEvent::TurnStart { turn: 1 });
+            let say =
+                |round: u32, text: String, call: Option<&str>| SessionEvent::AssistantMessage {
+                    turn: 1,
+                    round,
+                    text,
+                    reasoning: String::new(),
+                    tool_calls: call
+                        .map(|id| atomcode_kernel::tool::ToolCall {
+                            id: id.into(),
+                            name: "bash".into(),
+                            arguments: r#"{"command":"cargo test"}"#.into(),
+                        })
+                        .into_iter()
+                        .collect(),
+                    reasoning_blocks: Vec::new(),
+                    meta: None,
+                };
+            for round in 0..30 {
+                h.absorb(&say(round, format!("paragraph {round}"), None));
+            }
+            for (round, id) in [(30, "a"), (31, "b"), (32, "c")] {
+                h.absorb(&say(round, String::new(), Some(id)));
+                if id != "c" {
+                    h.absorb(&SessionEvent::ToolResultLogged {
+                        turn: 1,
+                        round,
+                        call_id: id.into(),
+                        content: "ok".into(),
+                        is_error: false,
+                        images: Vec::new(),
+                    });
+                }
+            }
+            let _ = h.compose(size);
+            let height = || h.stream_height(size, &h.moment.read().unwrap().clone());
+            let quiet = height();
+
+            h.moment.write().unwrap().scroll = crate::moment::ScrollPos(12);
+            let rows_before = lines_of(&h.compose(size), "stream");
+            assert!(h.tool_progress("c", "compiling"));
+            let grew = height() - quiet;
+            assert!(
+                grew > 0,
+                "{mode:?}: the note added no row, so nothing is judged"
+            );
+            assert_eq!(h.moment.read().unwrap().scroll.0, 12 + grew, "{mode:?}");
+            assert_eq!(
+                lines_of(&h.compose(size), "stream"),
+                rows_before,
+                "{mode:?}"
+            );
+
+            // Replacing the note adds no row, and at the bottom nothing is held.
+            assert!(h.tool_progress("c", "linking"));
+            assert_eq!(h.moment.read().unwrap().scroll.0, 12 + grew, "{mode:?}");
+            h.moment.write().unwrap().scroll = crate::moment::ScrollPos::BOTTOM;
+            assert!(h.tool_progress("c", "running"));
+            assert_eq!(h.moment.read().unwrap().scroll.0, 0, "{mode:?}");
+        }
     }
 
     /// What `modules::live` asks for while its row is up: the blank row above
@@ -14237,11 +15123,13 @@ mod tests {
     }
 
     #[test]
-    fn a_short_background_panel_keeps_its_place_when_the_conversation_is_scrolled() {
-        let heights = [(crate::modules::bg::ID.into(), 24)];
-        let p = Host::pane_geometry(Rect::sized(80, 6), 50, &heights);
-        assert_eq!(p.tail[0].1, Rect::new(0, 1, 80, 5));
-        assert_eq!(p.block_rect.h, 1);
+    fn a_short_panel_keeps_its_place_when_the_conversation_is_scrolled() {
+        for id in [crate::modules::bg::ID, crate::modules::rewind::ID] {
+            let heights = [(id.into(), 24)];
+            let p = Host::pane_geometry(Rect::sized(80, 6), 50, &heights);
+            assert_eq!(p.tail[0].1, Rect::new(0, 1, 80, 5), "{id}");
+            assert_eq!(p.block_rect.h, 1, "{id}");
+        }
     }
 
     #[test]
@@ -15137,6 +16025,29 @@ mod tests {
         );
     }
 
+    /// The Usage page's figures belong to the session that collected them: a
+    /// `/cd` or resume takes a new session in, and the previous conversation's
+    /// allowance must not ride into it. A stale `fetched_at` inside the TTL would
+    /// let the next session's reopen RIDE the old figures (the freshness contract
+    /// re-asks only a stale/absent/failed page), drawing one conversation's
+    /// usage over another's — so `switch_session` clears the page outright.
+    #[test]
+    fn switching_session_clears_the_usage_page_so_another_session_does_not_ride_it() {
+        let h = host();
+        // A collected page with a fresh stamp — the exact shape the reopen
+        // contract would otherwise ride.
+        h.moment.write().unwrap().usage = Some(crate::settings::UsagePage {
+            fetched_at: Some(tokio::time::Instant::now()),
+            ..Default::default()
+        });
+        assert!(h.moment.read().unwrap().usage.is_some());
+        h.switch_session();
+        assert!(
+            h.moment.read().unwrap().usage.is_none(),
+            "a session switch must clear the Usage page, not carry it over"
+        );
+    }
+
     /// An approval auto mode answered draws nothing: nobody was asked, and
     /// `→ 允许一次` under every call read as a choice the person had made. The
     /// same approval answered by a person is still drawn.
@@ -15481,6 +16392,57 @@ mod tests {
     }
 
     #[test]
+    fn a_head_preview_of_a_write_opens_without_folding_away_the_diff() {
+        let h = host();
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Head);
+        let source: String = (0..405).map(|n| format!("line-{n}\n")).collect();
+        let write = crate::content::ToolCallBlock::pending(
+            "c",
+            "write_file",
+            serde_json::json!({"file_path": "big.rs", "content": source}).to_string(),
+        )
+        .with(crate::content::Outcome::Ok(
+            "Overwrote big.rs (was 1000 lines, now 405 lines, -595)\n\
+             ⚠ WARNING: file shrank by 60%."
+                .into(),
+        ));
+        h.stream
+            .write()
+            .unwrap()
+            .writer("bench")
+            .emit(crate::block::Coord::default(), Arc::new(write));
+        let size = (80, 60);
+        let frame = h.compose(size);
+        let stream = frame.part("stream").unwrap();
+        assert!(stream
+            .lines
+            .iter()
+            .any(|l| l.plain().contains("WARNING: file shrank")));
+        let seam = stream
+            .lines
+            .iter()
+            .position(|l| l.plain().contains("点击展开"))
+            .unwrap();
+        let (id, kind) = h.block_at(2, stream.rect.y + seam as u16).unwrap();
+        let rows = || {
+            h.transcript_lines(80, &Moment::default())
+                .into_iter()
+                .map(|r| r.plain())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!rows().contains("line-212"));
+        h.toggle_block(id, kind);
+        assert!(rows().contains("line-212"));
+        assert!(h.reading_text(&Moment::default()).contains(&source));
+        h.toggle_block(id, kind);
+        assert!(rows().contains("点击展开") && rows().contains("line-399"));
+    }
+
+    #[test]
     fn each_draws_one_row_a_call_and_merges_nothing() {
         // The mode that used to be unspellable. `Folded` meant both "one row
         // each" and "one lid for the run", so asking for the first got the
@@ -15556,44 +16518,55 @@ mod tests {
         assert!(broken.contains("1 失败"), "{broken}");
     }
 
-    #[test]
-    fn a_lid_says_how_many_of_the_run_failed_not_only_the_last() {
-        // The lid draws the *last* call's result and nothing else, so a run
-        // whose first call failed and whose second succeeded would read as one
-        // that never failed — and the red on a failed call is the one thing a
-        // fold has to keep. Built by hand rather than taken from the corpus,
-        // which fails the call it also shows last.
+    fn parallel_reads(first_fails: bool) -> Host {
         let h = host();
-        h.presentation
-            .write()
-            .unwrap()
-            .set_tool_output(crate::host::ToolOutput::Group);
-        let call = |id: &str| SessionEvent::AssistantMessage {
+        h.absorb(&SessionEvent::AssistantMessage {
             turn: 1,
             round: 1,
             text: String::new(),
             reasoning: String::new(),
-            tool_calls: vec![atomcode_kernel::tool::ToolCall {
-                id: id.into(),
-                name: "read_file".into(),
-                arguments: format!(r#"{{"file_path":"{id}.rs"}}"#),
-            }],
+            tool_calls: ["c1", "c2"]
+                .into_iter()
+                .map(|id| atomcode_kernel::tool::ToolCall {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"file_path":"{id}.rs"}}"#),
+                })
+                .collect(),
             reasoning_blocks: Vec::new(),
             meta: None,
-        };
-        let result = |id: &str, is_error: bool| SessionEvent::ToolResultLogged {
-            turn: 1,
-            round: 1,
-            call_id: id.into(),
-            content: if is_error { "boom" } else { "ok" }.into(),
-            is_error,
-            images: Vec::new(),
-        };
-        h.absorb(&call("c1"));
-        h.absorb(&result("c1", true)); // fails
-        h.absorb(&call("c2"));
-        h.absorb(&result("c2", false)); // and the one the lid shows succeeds
+        });
+        for (id, is_error) in [("c1", first_fails), ("c2", false)] {
+            h.absorb(&SessionEvent::ToolResultLogged {
+                turn: 1,
+                round: 1,
+                call_id: id.into(),
+                content: if is_error { "boom" } else { "ok" }.into(),
+                is_error,
+                images: Vec::new(),
+            });
+        }
+        h
+    }
 
+    #[test]
+    fn a_lid_says_how_many_of_the_run_failed_not_only_the_last() {
+        // The first call failed and the one the live lid shows succeeded.
+        let h = parallel_reads(true);
+        h.presentation
+            .write()
+            .unwrap()
+            .set_tool_output(ToolOutput::Group);
+        h.set_activity(crate::moment::Activity::Working);
+        let live = stream_rows(&h, (80, 40)).join("\n");
+        assert!(
+            live.contains("ReadFile(c2.rs)") && live.contains("ok") && live.contains("1 失败"),
+            "{live}"
+        );
+        assert!(stream_rows(&h, (12, 40)).join("\n").contains("1 失败"));
+
+        h.set_activity(crate::moment::Activity::Idle);
+        assert!(stream_rows(&h, (12, 40)).join("\n").contains("1 失败"));
         let rows: Vec<String> = h
             .compose((80, 40))
             .part("stream")
@@ -15663,12 +16636,12 @@ mod tests {
             .map(|slot| slot.block().id)
             .collect();
         assert_eq!(ids.len(), 8);
-        assert_eq!(run_around(slots, &pres, ids[0]), ids[0..2]);
-        assert_eq!(run_around(slots, &pres, ids[1]), ids[0..2]);
-        assert_eq!(run_around(slots, &pres, ids[3]), ids[2..6]);
-        assert_eq!(run_around(slots, &pres, ids[4]), ids[2..6]);
-        assert_eq!(run_around(slots, &pres, ids[6]), vec![ids[6]]);
-        assert_eq!(run_around(slots, &pres, ids[7]), vec![ids[7]]);
+        assert_eq!(run_around(&stream, &pres, ids[0]), ids[0..2]);
+        assert_eq!(run_around(&stream, &pres, ids[1]), ids[0..2]);
+        assert_eq!(run_around(&stream, &pres, ids[3]), ids[2..6]);
+        assert_eq!(run_around(&stream, &pres, ids[4]), ids[2..6]);
+        assert_eq!(run_around(&stream, &pres, ids[6]), vec![ids[6]]);
+        assert_eq!(run_around(&stream, &pres, ids[7]), vec![ids[7]]);
         drop(pres);
         drop(stream);
         let rows = h.compose((100, 60)).rows().join("\n");
@@ -16910,6 +17883,27 @@ mod tests {
             h.moment.read().unwrap().provider_retry_started,
             Some(crate::moment::Timestamp::millis(1000))
         );
+        // A later retry does not restart the clock; output ends it.
+        let retry = SessionEvent::Notice {
+            turn: 1,
+            notice: NoticeKind::ProviderRetry,
+            detail: "timeout".into(),
+            retry: None,
+        };
+        h.moment.write().unwrap().now = crate::moment::Timestamp::millis(9000);
+        h.absorb(&retry);
+        assert_eq!(
+            h.moment.read().unwrap().provider_retry_started,
+            Some(crate::moment::Timestamp::millis(1000))
+        );
+        h.absorb(&SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 1,
+            delta: "hi".into(),
+            reasoning: false,
+        });
+        assert_eq!(h.moment.read().unwrap().provider_retry_started, None);
+        h.absorb(&retry);
         h.absorb(&SessionEvent::TurnStart { turn: 2 });
         assert_eq!(h.moment.read().unwrap().provider_retry_started, None);
     }
@@ -17154,6 +18148,170 @@ mod tests {
         );
     }
 
+    fn note_screen(h: &Host) -> String {
+        stream_rows(h, (100, 60)).join("\n")
+    }
+
+    fn process_message(reasoning: &str, text: &str) -> SessionEvent {
+        SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 1,
+            text: text.into(),
+            reasoning: reasoning.into(),
+            tool_calls: vec![atomcode_kernel::tool::ToolCall {
+                id: "cmd".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"pwd","intent":"检查目录"}"#.into(),
+            }],
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        }
+    }
+
+    fn stream_process(h: &Host, reasoning: &str, text: &str) {
+        // The switch can fall at a token boundary, including a standalone space.
+        for (reasoning, delta) in [(true, reasoning), (false, " "), (false, text)] {
+            h.absorb(&SessionEvent::AssistantChunk {
+                turn: 1,
+                round: 1,
+                reasoning,
+                delta: delta.into(),
+            });
+        }
+    }
+
+    fn click_process_note(h: &Host) {
+        let frame = h.compose((100, 60));
+        let part = frame.part("stream").unwrap();
+        let row = part
+            .lines
+            .iter()
+            .position(|l| l.plain().contains("思考过程"))
+            .unwrap();
+        let y = part.rect.y + row as u16;
+        let (id, kind) = h.block_at(6, y).expect("the note answers a click");
+        assert_eq!(kind, crate::content::ProcessNote::KIND);
+        h.held_open_while(6, y, id, || h.toggle_block(id, kind));
+    }
+
+    #[test]
+    fn process_note_is_one_clickable_row_live_and_on_replay() {
+        let _locale = crate::i18n::test_lock();
+        let thought = "idea ".repeat(230) + "word";
+        let body = format!("continues **MARKER**\n\n{}\n\nTAIL", "detail ".repeat(170));
+        let live = host();
+        stream_process(&live, &thought, &body);
+        let message = process_message(&thought, &format!(" {body}"));
+        let replay = host();
+        for view in [&live, &replay] {
+            view.absorb(&message);
+            view.absorb(&SessionEvent::AssistantMessage {
+                turn: 1,
+                round: 2,
+                text: "最终回答".into(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+            let folded = note_screen(view);
+            assert_eq!(folded.matches("● 思考过程  ▸").count(), 1);
+            assert!(!folded.contains("MARKER"));
+            assert!(
+                folded.contains("检查目录") && folded.contains("最终回答"),
+                "{folded}"
+            );
+            click_process_note(view);
+            let open = note_screen(view);
+            assert!(open.contains("● 思考过程  ▾") && open.contains("TAIL"));
+            assert!(open.contains("MARKER") && !open.contains("**MARKER**"));
+            click_process_note(view);
+            assert_eq!(note_screen(view), folded);
+        }
+    }
+
+    /// What follows a long thought can be the answer as well as more of the thought. Only
+    /// the call after it tells, and until then a person has to see that something is being
+    /// written.
+    #[test]
+    fn an_answer_is_in_sight_while_it_is_written() {
+        let _locale = crate::i18n::test_lock();
+        let thought = "idea ".repeat(240) + "word";
+        let body = "Next paragraph **DETAIL** ".repeat(60);
+        let seen = |h: &Host, when: &str| {
+            let rows = note_screen(h);
+            assert!(
+                rows.contains("DETAIL") && !rows.contains("思考过程"),
+                "{when}: {rows}"
+            );
+        };
+        for prefix in ["\n\n", "\r\n\r\n", " ", "\n "] {
+            let written = || {
+                let h = host();
+                let chunk = |reasoning, delta: &str| {
+                    h.absorb(&SessionEvent::AssistantChunk {
+                        turn: 1,
+                        round: 1,
+                        reasoning,
+                        delta: delta.into(),
+                    });
+                };
+                chunk(true, &thought);
+                for c in prefix.chars() {
+                    chunk(false, &c.to_string());
+                }
+                chunk(false, &body);
+                seen(&h, "while it is written");
+                h
+            };
+            let text = format!("{prefix}{body}");
+
+            let h = written();
+            let mut message = process_message(&thought, &text);
+            h.absorb(&message);
+            let rows = note_screen(&h);
+            assert!(rows.contains("思考过程") && !rows.contains("DETAIL"));
+
+            let h = written();
+            if let SessionEvent::AssistantMessage { tool_calls, .. } = &mut message {
+                tool_calls.clear();
+            }
+            h.absorb(&message);
+            seen(&h, "the final answer");
+
+            let h = written();
+            h.absorb(&SessionEvent::PartialReply {
+                turn: 1,
+                round: 1,
+                text,
+                reasoning: thought.clone(),
+            });
+            seen(&h, "what was said before a stop");
+        }
+    }
+
+    #[test]
+    fn ordinary_progress_is_not_a_process_note() {
+        let _locale = crate::i18n::test_lock();
+        let thought = "x".repeat(1200);
+        let long = "detail ".repeat(170);
+        for (reasoning, text) in [
+            (thought.as_str(), " checking now".into()),
+            (&thought, format!("Checking now. {long}")),
+            (&thought, format!("    code {long}")),
+            (&thought, format!("\n\n    code {long}")),
+            (&thought, format!("\n\n## Overview {long}")),
+            ("short", format!(" checking now {long}")),
+            (&format!("{thought}."), format!(" checking now {long}")),
+        ] {
+            let h = host();
+            h.absorb(&process_message(reasoning, &text));
+            let rows = note_screen(&h);
+            assert!(!rows.contains("思考过程"));
+            assert!(rows.contains(text.split_whitespace().find(|word| *word != "##").unwrap()));
+        }
+    }
+
     #[test]
     fn clicking_a_thought_opens_that_thought() {
         // The gesture that used to be missing: ctrl-r moves every thought in the
@@ -17348,7 +18506,7 @@ mod tests {
         let h = host();
         h.absorb(&SessionEvent::Injected {
             turn: 1,
-            text: "后台「审查」的结果回来了:\n\nTHE-REPORT-ITSELF".into(),
+            text: "后台「审查」的结果回来了：\n\nTHE-REPORT-ITSELF".into(),
             origin: atomcode_kernel::session::InjectionOrigin::Peer {
                 from: "elsewhere".into(),
                 outside: true,
@@ -18049,44 +19207,6 @@ mod tests {
         );
     }
 
-    /// Hidden reasoning in the turn that just ended is what the one-time
-    /// "ctrl-o shows it" line is said for — and only that: once reasoning is
-    /// on the screen, or the latest turn did not think, there is nothing to
-    /// point at.
-    #[test]
-    fn hidden_reasoning_in_the_last_turn_is_noticed_and_only_then() {
-        assert!(!host().last_turn_reasoning_hidden(), "an empty screen");
-
-        // The conformance log's first turn thinks; its second does not.
-        let first_turn = || {
-            let h = host();
-            for f in conformance::facts()
-                .into_iter()
-                .take_while(|f| !matches!(f, SessionEvent::TurnStart { turn: 2 }))
-            {
-                h.absorb(&f);
-            }
-            h
-        };
-
-        let h = first_turn();
-        assert!(
-            h.last_turn_reasoning_hidden(),
-            "turn 1 thought, off the screen"
-        );
-
-        h.presentation.write().unwrap().toggle("reasoning");
-        assert!(
-            !h.last_turn_reasoning_hidden(),
-            "a lid is on screen: the key has been found"
-        );
-
-        assert!(
-            !fed().last_turn_reasoning_hidden(),
-            "the latest turn did not think; turn 1's reasoning is old news"
-        );
-    }
-
     #[test]
     fn reasoning_is_off_the_screen_by_default_and_the_key_brings_it_back() {
         // The reasoning channel is the working, not the answer. A lid between
@@ -18170,6 +19290,33 @@ mod tests {
             lid.iter().any(|r| r.contains("fix the build")),
             "shown: scrolled to the limit and the first thing said is gone: {lid:?}"
         );
+    }
+
+    #[test]
+    fn a_hidden_nudge_can_be_read_without_hiding_the_budget_stop() {
+        let h = host();
+        let original = "Tools are disabled for this closing request.";
+        h.absorb(&SessionEvent::Injected {
+            turn: 1,
+            origin: atomcode_harness::session::InjectionOrigin::InternalNudge,
+            text: original.into(),
+        });
+        h.absorb(&SessionEvent::TurnEnd {
+            turn: 1,
+            stop: atomcode_harness::seams::StopReason::MaxRounds,
+            error: None,
+        });
+        let screen = || stream_rows(&h, (80, 24)).join("\n");
+        let hidden = screen();
+        assert!(!hidden.contains(original) && !hidden.contains("[nudge]"));
+        assert!(hidden.contains(&*crate::i18n::t(crate::i18n::Msg::StopMaxRounds)));
+        let toggle = || h.presentation.write().unwrap().toggle("injected:nudge");
+        toggle();
+        assert!(screen().contains("[nudge]") && !screen().contains(original));
+        toggle();
+        assert!(screen().contains(original));
+        toggle();
+        assert_eq!(screen(), hidden);
     }
 
     #[test]
@@ -18856,6 +20003,41 @@ mod tests {
         );
     }
 
+    /// A paste goes where typing goes: into the panel on screen.
+    #[test]
+    fn a_paste_reaches_the_background_and_resume_panels() {
+        let mods = Arc::new(Modules::new());
+        mods.add_view(Arc::new(Mounted::<crate::modules::bg::Bg>::new()))
+            .unwrap();
+        mods.add_view(Arc::new(Mounted::<crate::modules::resume::Resume>::new()))
+            .unwrap();
+        let h = Host::new(mods, default_layout());
+        assert!(!h.bg_paste("x") && !h.resume_paste("x"), "no panel is up");
+
+        assert!(h.open_bg(None));
+        assert!(h.bg_paste("fix the\nbuild"));
+        assert_eq!(
+            h.moment
+                .read()
+                .unwrap()
+                .bg_panel
+                .as_ref()
+                .map(|p| p.input.clone()),
+            Some("fix the build".to_string())
+        );
+        assert!(h.open_resume());
+        assert!(h.resume_paste("login"));
+        assert_eq!(
+            h.moment
+                .read()
+                .unwrap()
+                .resume_panel
+                .as_ref()
+                .map(|p| p.query.clone()),
+            Some("login".to_string())
+        );
+    }
+
     /// 屏幕上有别的问题在等，后台的就先不提 —— 前台优先。
     #[test]
     fn a_background_question_stays_out_while_the_screen_has_one() {
@@ -19204,6 +20386,58 @@ mod tests {
                 .rows()
                 .join("\n")
                 .contains("已检查 3 次"));
+        }
+    }
+
+    /// The looks open from the first of them, so that one takes the row that was
+    /// clicked, and none of what opened is above it.
+    #[test]
+    fn opening_the_row_of_several_looks_puts_the_first_where_it_was() {
+        for mode in [
+            ToolOutput::Full,
+            ToolOutput::Head,
+            ToolOutput::Each,
+            ToolOutput::Group,
+        ] {
+            let h = host();
+            h.presentation.write().unwrap().set_tool_output(mode);
+            let ask = |turns: std::ops::Range<u64>| {
+                for turn in turns {
+                    h.absorb(&SessionEvent::UserMessage {
+                        text: format!("问题 {turn}"),
+                        turn,
+                        images: Vec::new(),
+                    });
+                }
+            };
+            ask(1..12);
+            for id in ["p1", "p2", "p3"] {
+                emit_poll(
+                    &h,
+                    id,
+                    "bg-1",
+                    crate::content::Outcome::Ok("status: running".into()),
+                    12,
+                    "/project",
+                );
+            }
+            ask(13..40);
+            let size = (110, 30);
+            let row = |what: &str| {
+                let rows = h.compose(size).rows();
+                rows.iter().position(|r| r.contains(what)).map(|y| y as u16)
+            };
+            row("问题");
+            for _ in 0..200 {
+                if row("已检查 3 次").is_some_and(|y| (5..10).contains(&y)) {
+                    break;
+                }
+                h.moment.write().unwrap().scroll.0 += 1;
+            }
+            let at = row("已检查 3 次").expect("the row they share");
+            let (id, kind) = h.block_at(6, at).expect("it answers a click");
+            h.held_open_while(6, at, id, || h.toggle_block(id, kind));
+            assert_eq!(row("waiting-p1"), Some(at), "{mode:?}");
         }
     }
 

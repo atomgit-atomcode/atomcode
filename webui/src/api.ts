@@ -1,4 +1,6 @@
 import { apiFetch, startupRead, ApiStreamInterruptedError, hasRelayPairing, UNAUTHORIZED_EVENT } from './lib/transport.ts';
+import { SaidError, httpFailureText, pageText } from './lib/httpFailure.ts';
+import { configRead } from './lib/configNotice.ts';
 
 // Task 12 — API client for atomcode webui
 
@@ -20,7 +22,7 @@ const CHAT_REQUEST_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 function encodeChatBody(body: StreamChatBody | { message: string; images?: ImageData[] }): string {
   const json = JSON.stringify(body);
   if (new Blob([json]).size > CHAT_REQUEST_BODY_LIMIT_BYTES) {
-    throw new ApiCallError('Chat request exceeds 32 MiB', 413);
+    throw new ApiCallError(httpFailureText(413), 413);
   }
   return json;
 }
@@ -43,8 +45,7 @@ async function readJson<T>(r: Response): Promise<T> {
   if (!r.ok) throw await failure(r);
   if (r.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/html') {
     throw new ApiCallError(
-      'The API returned a page instead of data. Check the server address and relay pairing. / 接口返回了页面而不是数据，请检查服务地址与中继配对。',
-      r.status, 'unexpected_html',
+      pageText('net.html'), r.status, 'unexpected_html',
     );
   }
   return r.json() as Promise<T>;
@@ -57,7 +58,7 @@ async function readJson<T>(r: Response): Promise<T> {
  * JSON string on some (`/sessions/resolve/:id`'s 409 names the buckets an id is
  * duplicated across). Either way that sentence is the part a person can act
  * on, and "HTTP 409 Conflict" alone is the part they cannot. An HTML error
- * page from a proxy is not shown — only its status.
+ * page from a proxy is not shown — only what its status means.
  */
 export async function failure(r: Response): Promise<ApiCallError> {
   // Ask Root to revalidate /project immediately. A provider or another
@@ -65,7 +66,6 @@ export async function failure(r: Response): Promise<ApiCallError> {
   if (hasRelayPairing() && (r.status === 401 || r.status === 403)) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
-  const status = `HTTP ${r.status}${r.statusText ? ' ' + r.statusText : ''}`;
   const text = await r.text().catch(() => '');
   let said = '';
   let code: string | undefined;
@@ -90,7 +90,7 @@ export async function failure(r: Response): Promise<ApiCallError> {
   // The daemon's sentence alone when it gave one — that is what the person
   // reads, and the model settings page shows it verbatim; the status stays on
   // `.status` for code that branches on it.
-  return new ApiCallError(said || `${status} ${r.url}`, r.status, code);
+  return new ApiCallError(said || httpFailureText(r.status), r.status, code);
 }
 
 export type SSEEvent =
@@ -98,6 +98,8 @@ export type SSEEvent =
   | { type: 'context_summary'; count: number; record: boolean }
   | { type: 'runtime_info'; provider: string; model: string }
   | { type: 'turn_started' }
+  /** The message was stopped before the model could have it; `done` follows. */
+  | { type: 'input_withdrawn' }
   | { type: 'session_assigned'; session_id: string }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
@@ -107,7 +109,7 @@ export type SSEEvent =
   | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[]; diff_stats?: DiffStats }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
   | { type: 'permission_resolved'; call_id: string; approval_id: string }
-  | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: unknown; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
+  | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: unknown; allow_all_bash?: boolean; once?: boolean; project_rule?: { rule: string; file: string } }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
   | { type: 'done'; tokens: unknown; tool_calls: unknown; session_id: string; stats?: TurnStats; stop_reason?: string; message?: string }
@@ -178,7 +180,7 @@ export interface ModelInfo {
 export async function getModels(): Promise<ModelInfo[]> {
   const r = await apiFetch('/models', { headers: authHeaders() });
   const body: unknown = await readJson(r);
-  if (!Array.isArray(body)) throw new Error('list models returned an invalid payload');
+  if (!Array.isArray(body)) throw new SaidError(pageText('net.invalid'));
   return body as ModelInfo[];
 }
 
@@ -219,7 +221,7 @@ export async function getActiveChatSessions(signal?: AbortSignal): Promise<strin
     const resp = await startupRead('/chat/active', { signal: controller.signal, headers: authHeaders() });
     const body: unknown = await readJson(resp);
     if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string')) {
-      throw new Error('active chats returned an invalid payload');
+      throw new SaidError(pageText('net.invalid'));
     }
     return body;
   } finally {
@@ -248,9 +250,9 @@ export async function cancelDetachedChat(
 // envelopes and inline content such as images in live snapshots.
 const SSE_EVENT_LIMIT_BYTES = 32 * 1024 * 1024;
 
-export class SseEventTooLargeError extends Error {
+export class SseEventTooLargeError extends SaidError {
   constructor() {
-    super('Server-sent event exceeds 32 MiB');
+    super(pageText('net.replyTooLarge'));
     this.name = 'SseEventTooLargeError';
   }
 }
@@ -358,6 +360,10 @@ export async function streamChat(
   };
   resetIdleTimer();
   let terminalSeen = false;
+  // A standalone failure may close /chat with only an error. If the stream
+  // continues producing output, that earlier diagnostic cannot cover a later
+  // disconnect. A real done/stopped remains authoritative throughout.
+  let trailingError = false;
   try {
     const resp = await apiFetch('/chat', {
       method: 'POST',
@@ -372,7 +378,8 @@ export async function streamChat(
       // Preserve /chat's existing callback isolation; /live dispatch errors
       // propagate so its caller can reconnect rather than appear healthy.
       try {
-        if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
+        trailingError = event.type === 'error';
+        if (event.type === 'done' || event.type === 'stopped') {
           terminalSeen = true;
         }
         onEvent(event);
@@ -381,8 +388,8 @@ export async function streamChat(
   } catch (error) {
     // A terminal already delivered to the UI wins over a later stream failure.
     if (timedOut && !signal?.aborted) {
-      if (!terminalSeen) throw new ApiStreamInterruptedError();
-    } else if (!terminalSeen || !(error instanceof ApiStreamInterruptedError || error instanceof SseEventTooLargeError)) {
+      if (!terminalSeen && !trailingError) throw new ApiStreamInterruptedError();
+    } else if ((!terminalSeen && !trailingError) || !(error instanceof ApiStreamInterruptedError || error instanceof SseEventTooLargeError)) {
       throw error;
     }
   } finally {
@@ -395,7 +402,7 @@ export async function streamChat(
     error.name = 'AbortError';
     throw error;
   }
-  if (!terminalSeen) {
+  if (!terminalSeen && !trailingError) {
     throw new ApiStreamInterruptedError();
   }
 }
@@ -554,6 +561,8 @@ export interface SessionDetail extends TodoSnapshot {
   history_seed?: SessionMessage[];
   history_older?: DisplayHistoryCursor;
   summary_count?: number;
+  /** Handed back as `known`, it asks only whether the session changed. */
+  mark?: string;
   id: string;
   name: string;
   working_dir: string;
@@ -670,7 +679,7 @@ export async function renameSession(
   if (!resp.ok) throw await failure(resp);
 }
 
-export class DeleteSessionError extends Error {
+export class DeleteSessionError extends SaidError {
   readonly code?: string;
 
   constructor(message: string, code?: string) {
@@ -796,11 +805,16 @@ export interface ConfigInfo {
   reasoning_effort_levels?: string[];
   /** 完成通知配置；旧 daemon 未暴露时为 undefined，前端回退默认值。 */
   notifications?: NotificationConfigInfo;
+  /** One line for each setting in the file that did not take effect. Only on
+   * the answers that read it: `GET /config` and `POST /config/reload`. */
+  config_warnings?: string[];
 }
 
 export async function getConfig(): Promise<ConfigInfo> {
   const resp = await apiFetch('/config', { headers: authHeaders() });
-  return readJson(resp);
+  const config = await readJson<ConfigInfo>(resp);
+  configRead(config.config_warnings);
+  return config;
 }
 
 export async function saveVisionPreprocessor(provider: string): Promise<ConfigInfo> {
@@ -823,7 +837,9 @@ export async function postConfigReload(): Promise<ConfigReloadResult> {
     method: 'POST',
     headers: authHeaders(),
   });
-  return readJson(resp);
+  const config = await readJson<ConfigReloadResult>(resp);
+  configRead(config.config_warnings);
+  return config;
 }
 
 // --- Projects types ---
@@ -843,7 +859,7 @@ export interface ProjectInfo {
 export async function getProjects(signal?: AbortSignal): Promise<ProjectInfo[]> {
   const resp = await startupRead('/projects', { signal, headers: authHeaders() });
   const body: unknown = await readJson(resp);
-  if (!Array.isArray(body)) throw new Error('list projects returned an invalid payload');
+  if (!Array.isArray(body)) throw new SaidError(pageText('net.invalid'));
   return body as ProjectInfo[];
 }
 
@@ -893,6 +909,12 @@ export interface McpServerInfo {
 }
 
 export interface McpStatusInfo {
+  /** Echo this exact project on trust. Older daemons cannot verify a target. */
+  working_dir?: string;
+  writable?: boolean;
+  source?: 'live' | 'daemon';
+  transports?: Record<string, 'stdio' | 'http'>;
+  user_servers?: string[];
   servers: McpServerInfo[];
   /** Whether the current project is trusted for MCP. Absent on older daemons — treat as untrusted. */
   trusted?: boolean;
@@ -916,11 +938,12 @@ export async function getMcpStatus(): Promise<McpStatusInfo> {
   return readJson(resp);
 }
 
-/** Trust the current project for MCP servers, then rebuild the MCP registry. */
-export async function postLiveMcpTrust(): Promise<{ ok: boolean; error?: string }> {
+/** Trust the project shown in the MCP list. The write can succeed even if reload fails. */
+export async function postLiveMcpTrust(workingDir: string): Promise<{ ok: boolean; trusted?: boolean; error?: string }> {
   const resp = await apiFetch('/live/mcp/trust', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ working_dir: workingDir }),
   });
   return readJson(resp);
 }
@@ -928,6 +951,7 @@ export async function postLiveMcpTrust(): Promise<{ ok: boolean; error?: string 
 // --- User-invocable skills (for the input "+" attach menu) ---
 
 export interface SkillInfo {
+  removable?: boolean;
   name: string;
   display_name?: string;
   description: string;
@@ -937,7 +961,7 @@ export async function getSkills(): Promise<SkillInfo[]> {
   const resp = await apiFetch('/skills', { headers: authHeaders() });
   const value: unknown = await readJson(resp);
   if (!Array.isArray(value) || value.some(item => !item || typeof item.name !== 'string' || typeof item.description !== 'string' || (item.display_name !== undefined && typeof item.display_name !== 'string'))) {
-    throw new Error('Invalid skill list response / 技能列表响应格式异常');
+    throw new SaidError(pageText('net.invalid'));
   }
   return value as SkillInfo[];
 }
@@ -1010,15 +1034,20 @@ export async function discoverProviderModels(body: {
     body: JSON.stringify(body),
   });
   const payload = await readJson<{ models?: unknown }>(r);
-  if (!Array.isArray(payload.models)) throw new Error('model discovery returned an invalid payload');
+  if (!Array.isArray(payload.models)) throw new SaidError(pageText('net.invalid'));
   return payload.models as DiscoveredModelInfo[];
 }
 
 // --- Provider accounts (account → models), written by the shared provider book ---
 
+/** No live session answers here: the page has to be connected to one first. */
+export function sessionNotConnected(error: unknown): boolean {
+  return error instanceof ApiCallError && (error.code === 'unbound' || error.code === 'runtime_unavailable');
+}
+
 /** A refusal from the daemon: `code` names it so the page can say it in the
  * person's language; `message` is the daemon's own words. */
-export class ApiCallError extends Error {
+export class ApiCallError extends SaidError {
   code?: string;
   status: number;
   constructor(message: string, status: number, code?: string) {
@@ -1030,8 +1059,7 @@ export class ApiCallError extends Error {
 
 export class RelayRejectedError extends ApiCallError {
   constructor(code: 'daemon_offline' | 'daemon_busy') {
-    super(code === 'daemon_busy' ? 'Relay request limit reached. / 中继请求已达并发上限。'
-      : 'Relay tunnel offline. Check the host or reopen the latest pairing link. / 中继隧道离线，请检查主机或重新打开最新配对链接。', 503, code);
+    super(pageText(code === 'daemon_busy' ? 'net.relayBusy' : 'net.relayOffline'), 503, code);
   }
 }
 
@@ -1086,8 +1114,11 @@ export interface EditAccountBody {
 }
 
 /** PATCH /provider-accounts/:id — the connection every model on it shares. */
-export function editAccount(id: string, body: EditAccountBody) {
-  return call<{ config: ConfigInfo }>('PATCH', `/provider-accounts/${enc(id)}`, body);
+export function editAccount(account: Pick<ProviderAccountInfo, 'id' | 'provider' | 'base_url' | 'has_api_key'>, body: EditAccountBody) {
+  const { id, provider, base_url, has_api_key } = account;
+  return call<{ config: ConfigInfo }>('PATCH', `/provider-accounts/${enc(id)}`, {
+    ...body, expected_connection: { provider, base_url, has_api_key },
+  });
 }
 
 /** DELETE /provider-accounts/:id — the account and every model on it. */
@@ -1178,6 +1209,10 @@ export interface FsSearchMatch {
 export interface FsSearchResult {
   path: string;
   matches: FsSearchMatch[];
+  /** There are matches beyond these (searches by name). */
+  more?: boolean;
+  /** Why the search was refused, when it was. */
+  error?: string;
 }
 
 /** Recursive, gitignore-aware `@`-mention search under `dir`. `token` is the raw
@@ -1188,9 +1223,11 @@ export async function searchFiles(
   dir: string,
   token: string,
   signal?: AbortSignal,
+  /** Match file and folder names only, not the folders on the way. */
+  names = false,
 ): Promise<FsSearchResult> {
   const resp = await apiFetch(
-    '/fs/search?path=' + encodeURIComponent(dir) + '&q=' + encodeURIComponent(token),
+    '/fs/search?path=' + encodeURIComponent(dir) + '&q=' + encodeURIComponent(token) + (names ? '&names=true' : ''),
     { headers: authHeaders(), signal },
   );
   return readJson(resp);
@@ -1287,6 +1324,17 @@ export function getSessionPage(projectHash: string, sessionId: string, signal?: 
   return getSession(projectHash, sessionId, signal, before, true);
 }
 
+/** The newest page again, or null while it is still the one marked `known`. */
+export async function getSessionPageIfChanged(projectHash: string, sessionId: string, known: string | undefined, signal?: AbortSignal): Promise<SessionDetail | null> {
+  if (!known) return getSessionPage(projectHash, sessionId, signal);
+  const resp = await startupRead(`/projects/${projectHash}/sessions/${sessionId}?recent=true&known=${encodeURIComponent(known)}`, {
+    headers: authHeaders(),
+    signal,
+  });
+  const answer: SessionDetail & { unchanged?: boolean } = await readJson(resp);
+  return answer.unchanged ? null : answer;
+}
+
 export interface TranscriptStep {
   text: string;
   reasoning: string;
@@ -1371,6 +1419,8 @@ export interface LiveGoalProgress {
   control_id?: string;
   active: boolean;
   phase: string;
+  terminal?: 'met' | 'stopped' | 'failed' | 'cancelled' | null;
+  round?: number;
   condition?: string;
   elapsed_secs?: number;
   last_reason: string | null;
@@ -1412,7 +1462,7 @@ export type LiveWireEvent =
   | { type: 'persistence_warning'; message: string }
   | { type: 'rate_limited'; reset_at_display: string; reset_label: string; secs_until_reset: number | null; auto_resuming: boolean; server_message?: string | null }
   | { type: 'permission_resolved'; request_id: number }
-  | { type: 'permission_request'; request_id?: number; session_scoped?: boolean; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: string; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
+  | { type: 'permission_request'; request_id?: number; session_scoped?: boolean; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: string; allow_all_bash?: boolean; once?: boolean; project_rule?: { rule: string; file: string } }
   | { type: 'user_input_request'; request_id: number; header: string; question: string; mode: 'single' | 'multiple' | 'text'; options: { label: string; description?: string }[] }
   | { type: 'user_input_resolved'; request_id: number }
   | PolicyInterventionEvent
@@ -1420,9 +1470,13 @@ export type LiveWireEvent =
   | { type: 'policy_intervention_cleared'; intervention_id: number }
   | { type: 'steered'; count: number; inputs: { text: string; images: ImageData[] }[]; client_input_ids: Array<string | null> }
   | { type: 'queue_changed'; items: LiveQueuedItem[]; removed?: string[] }
+  /** Handed back to its sender: one that was queued, or one already shown that
+   *  was stopped while a hook was still judging it. */
   | { type: 'queue_withdrawn'; client_input_id: string; text: string; images: ImageData[] }
   /** `handed_over`: the session left behind keeps its runtime, and its queue. */
   | { type: 'session_switched'; session_id: string; handed_over?: boolean }
+  /** Part of the conversation was taken back elsewhere; a new connection has it as it stands. */
+  | { type: 'history_changed' }
   | { type: 'session_renamed'; session_id: string; name: string }
   | { type: 'working_dir'; working_dir: string }
   | { type: 'command_output'; text: string };
@@ -1442,6 +1496,8 @@ export async function streamLive(
 
 /** One message waiting to run after the current live turn (issue #1909). */
 export interface LiveQueuedItem {
+  /** A recovered draft requires explicit confirmation. */
+  recovered?: boolean;
   client_input_id: string;
   text: string;
   /** How many pictures ride with it; the bytes stay on the server. */
@@ -1489,7 +1545,7 @@ export async function postLiveMessage(
   clientInputId?: string,
 ): Promise<LiveSubmitReceipt<'started' | 'steered'>> {
   const receipt = await submitLive(message, images, provider, sessionId, clientInputId, false);
-  if (receipt.disposition === 'queued') throw new Error('live runtime queued a message that was sent');
+  if (receipt.disposition === 'queued') throw new SaidError(pageText('net.invalid'));
   return receipt as LiveSubmitReceipt<'started' | 'steered'>;
 }
 
@@ -1551,7 +1607,7 @@ async function submitLive(
     typeof body.generation !== 'number' ||
     typeof body.turn_id !== 'number'
   ) {
-    throw new Error('live runtime returned an invalid submit receipt');
+    throw new SaidError(pageText('net.invalid'));
   }
   return {
     disposition: body.disposition,
@@ -1588,7 +1644,7 @@ export async function postLiveStop(sessionId?: string | null, turn?: LiveTurnTar
     body: JSON.stringify(turn ? { ...turn, session_id: sessionId } : sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
-  if (!body.accepted) throw new Error('live runtime rejected the stop request');
+  if (!body.accepted) throw new SaidError(pageText('net.notStopped'));
 }
 
 export async function postLiveGoalStart(sessionId: string, condition: string): Promise<void> {
@@ -1649,11 +1705,16 @@ export async function postLiveSwitchSession(
   const body = await readJson(resp) as {
     ok?: boolean;
     active_turn?: boolean;
+    code?: string | null;
     error?: string;
     session_id?: string | null;
     forked_from?: string | null;
     moved_from?: string | null;
   };
+  // Nothing is running yet (a daemon just started): there is no runtime to
+  // move, and subscribing to the session starts one. To the page that is a
+  // session opened on a runtime of its own.
+  if (body.ok !== true && (body.code === 'unbound' || /^session switch rejected: Unbound$/.test(body.error ?? ''))) return { ok: true, activeTurn: false };
   return {
     ok: body.ok === true,
     // Older embedded daemons flattened Busy into a nested debug string.
@@ -1670,16 +1731,16 @@ export async function postLiveSwitchSession(
 export async function postLiveProvider(
   provider: string,
   sessionId?: string | null,
-): Promise<{ ok: boolean; activeTurn: boolean; error?: string }> {
+): Promise<{ ok: boolean; activeTurn: boolean; error?: string; warning?: string }> {
   const resp = await apiFetch('/live/provider', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ provider, ...(sessionId ? { session_id: sessionId } : {}) }),
+    body: JSON.stringify({ provider, persist: true, ...(sessionId ? { session_id: sessionId } : {}) }),
   });
   // A business rejection (e.g. active_turn) is NOT thrown — the caller reverts its
   // optimistic selection and shows a notice. Only transport failures throw.
-  const body = await readJson(resp) as { ok?: boolean; active_turn?: boolean; error?: string };
-  return { ok: body.ok === true, activeTurn: body.active_turn === true, error: body.error };
+  const body = await readJson(resp) as { ok?: boolean; active_turn?: boolean; error?: string; warning?: string };
+  return { ok: body.ok === true, activeTurn: body.active_turn === true, error: body.error, warning: body.warning };
 }
 
 // --- /command endpoint ---
@@ -1690,7 +1751,7 @@ export type CommandResult =
   | { kind: 'undo'; undone: number }
   | { kind: 'remember'; scope: 'global' | 'project' | 'local'; text?: string }
   | { kind: 'memory_action'; text: string }
-  | { kind: 'forget'; removed: string[] }
+  | { kind: 'forget'; removed: string[]; text?: string }
   | { kind: 'memory'; global: string[]; project: string[]; local?: string[]; text?: string }
   | { kind: 'context'; used_tokens: number; total_messages: number; ctx_window: number; utilization: number; ctx_name: string }
   | { kind: 'compact'; diagnostic?: string; applied: boolean; stopped?: boolean; removed_messages: number; before_tokens: number; after_tokens: number }
@@ -1718,28 +1779,45 @@ export async function postCommand(body: {
   return readJson(resp);
 }
 
-/** Switch the approval mode (build / accept_edits / bypass / plan). Runtime
- *  session state — the next turn's PermissionDecider follows it; broadcast to
- *  other tabs. */
 export interface ModeSelection {model:string;reasoning_effort:string|null}
-export interface ModeSelectionResult {ok:boolean;mode:ApprovalMode;error?:string;selection?:ModeSelection}
+export interface ModeSelectionResult extends ApprovalModeResponse {
+  error?: string;
+  selection?: ModeSelection;
+  warning?: string;
+  applied_to?: 'next_chat' | 'running_chat' | 'live' | 'unchanged';
+  running_unchanged?: string[];
+}
+
+export class RunningModeUnchanged extends Error {}
+
+/** A sync request controls the named live session. Independent choices go on
+ * the next /chat, or address exactly one running /chat by both ids. */
 export async function postModeSelection(mode: ApprovalMode, context: {
   independent?: boolean; current_model?: ModeSelection; return_model?: ModeSelection; previous_mode?: ApprovalMode; running?: boolean;
-  /** The session whose mode this is; without it the live view's (the terminal's, when one shares). */
+  persist?: boolean;
   session_id?: string;
+  request_id?: string;
 } = {}): Promise<ModeSelectionResult> {
-  const resp = await apiFetch('/approval_mode', {method:'POST', headers:{'Content-Type':'application/json',...authHeaders()}, body:JSON.stringify({mode,...context})});
+  const resp = await apiFetch('/approval_mode', {method:'POST', headers:{'Content-Type':'application/json',...authHeaders()}, body:JSON.stringify({mode,persist:true,...context})});
   const body = await readJson<ModeSelectionResult>(resp);
-  if(!body.ok) throw new Error(body.error || 'live runtime rejected the mode switch');
+  if (context.independent && (body.running_unchanged?.length ||
+      (context.running && body.ok && body.applied_to !== 'running_chat'))) {
+    throw new RunningModeUnchanged(body.error);
+  }
+  if (!body.ok || body.applied_to === 'unchanged') throw new Error(body.error || 'live runtime rejected the mode switch');
   return body;
 }
 export async function postLiveMode(mode: ApprovalMode): Promise<ApprovalMode> {
   return (await postModeSelection(mode)).mode;
 }
 
-export async function getApprovalMode(): Promise<ApprovalMode> {
-  const resp = await apiFetch('/approval_mode', { headers: authHeaders() });
-  const body = await readJson<ApprovalModeResponse>(resp);
+export async function getApprovalMode(sessionId?: string | null, independent = false): Promise<ApprovalMode> {
+  const query = new URLSearchParams();
+  if (sessionId) query.set('session_id', sessionId);
+  if (independent) query.set('independent', 'true');
+  const resp = await apiFetch('/approval_mode' + (query.size ? '?' + query : ''), { headers: authHeaders() });
+  const body = await readJson<ModeSelectionResult>(resp);
+  if (!body.ok) throw new Error(body.error || 'approval mode unavailable');
   return body.mode;
 }
 
@@ -1949,7 +2027,9 @@ export interface GitRemote {
 
 export interface GitStatus {
   repo: boolean;
-  root?: string;
+  root?: string | null;
+  /** The directory to which init and clone apply when there is no repository. */
+  working_dir?: string;
   branch: string;
   upstream: string;
   ahead: number;
@@ -2009,44 +2089,56 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
   return readJson<T>(resp);
 }
 
-export async function gitStatus(): Promise<GitStatus> {
-  const resp = await apiFetch('/git/status', { headers: authHeaders() });
+interface GitRepoTarget {
+  session_id?: string;
+  expected_root: string;
+}
+
+interface GitDirectoryTarget {
+  session_id?: string;
+  expected_working_dir: string;
+}
+
+export async function gitStatus(sessionId?: string): Promise<GitStatus> {
+  const scope = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+  const resp = await apiFetch('/git/status' + scope, { headers: authHeaders() });
   return readJson<GitStatus>(resp);
 }
 
-export async function gitDiff(path: string, kind: GitDiffKind): Promise<GitDiffResult> {
-  const resp = await apiFetch(`/git/diff?path=${encodeURIComponent(path)}&kind=${kind}`, {
+export async function gitDiff(path: string, kind: GitDiffKind, target: GitRepoTarget): Promise<GitDiffResult> {
+  const scope = target.session_id ? `&session_id=${encodeURIComponent(target.session_id)}` : '';
+  const resp = await apiFetch(`/git/diff?path=${encodeURIComponent(path)}&kind=${kind}&expected_root=${encodeURIComponent(target.expected_root)}${scope}`, {
     headers: authHeaders(),
   });
   return readJson<GitDiffResult>(resp);
 }
 
-export function gitInit(): Promise<GitInitResult> {
-  return postJson<GitInitResult>('/git/init');
+export function gitInit(target: GitDirectoryTarget): Promise<GitInitResult> {
+  return postJson<GitInitResult>('/git/init', target);
 }
 
-export function gitStage(paths: string[]): Promise<GitCommandResult> {
-  return postJson<GitCommandResult>('/git/stage', { paths });
+export function gitStage(paths: string[], target: GitRepoTarget): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/stage', { paths, ...target });
 }
 
-export function gitUnstage(paths: string[]): Promise<GitCommandResult> {
-  return postJson<GitCommandResult>('/git/unstage', { paths });
+export function gitUnstage(paths: string[], target: GitRepoTarget): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/unstage', { paths, ...target });
 }
 
-export function gitCommit(message: string): Promise<GitCommitResult> {
-  return postJson<GitCommitResult>('/git/commit', { message });
+export function gitCommit(message: string, target: GitRepoTarget): Promise<GitCommitResult> {
+  return postJson<GitCommitResult>('/git/commit', { message, ...target });
 }
 
-export function gitPull(remote?: string, branch?: string): Promise<GitCommandResult> {
-  return postJson<GitCommandResult>('/git/pull', { remote, branch });
+export function gitPull(target: GitRepoTarget, remote?: string, branch?: string): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/pull', { remote, branch, ...target });
 }
 
-export function gitPush(remote?: string, branch?: string): Promise<GitPushResult> {
-  return postJson<GitPushResult>('/git/push', { remote, branch });
+export function gitPush(target: GitRepoTarget, remote?: string, branch?: string): Promise<GitPushResult> {
+  return postJson<GitPushResult>('/git/push', { remote, branch, ...target });
 }
 
-export function gitClone(url: string, dir?: string): Promise<GitCloneResult> {
-  return postJson<GitCloneResult>('/git/clone', { url, dir });
+export function gitClone(url: string, dir: string | undefined, target: GitDirectoryTarget): Promise<GitCloneResult> {
+  return postJson<GitCloneResult>('/git/clone', { url, dir, ...target });
 }
 
 export async function listGitCredentials(): Promise<GitCredential[]> {
@@ -2071,8 +2163,8 @@ export function storeGitCredential(
   });
 }
 
-export async function removeGitCredential(host: string): Promise<boolean> {
-  const resp = await apiFetch(`/git/credentials/${encodeURIComponent(host)}`, {
+export async function removeGitCredential(host: string, username: string): Promise<boolean> {
+  const resp = await apiFetch(`/git/credentials/${encodeURIComponent(host)}?${new URLSearchParams({ username })}`, {
     method: 'DELETE',
     headers: authHeaders(),
   });
@@ -2226,7 +2318,7 @@ export async function downloadHelperApk(
   const query = name ? `?name=${encodeURIComponent(name)}` : '';
   const resp = await apiFetch(`/packages/market/helper${query}`, { headers: authHeaders() });
   const body = await readJson<{ path?: string; version?: string; package?: string }>(resp);
-  if (!body.path) throw new Error('the daemon did not return a provider file');
+  if (!body.path) throw new SaidError(pageText('net.invalid'));
   return { path: body.path, version: body.version ?? '', packageId: body.package ?? null };
 }
 
@@ -2334,7 +2426,7 @@ export async function discoverLocalPackages(
   }
 
   if (streamError) throw new Error(streamError);
-  if (!finished) throw new Error('package discovery stream ended without a result');
+  if (!finished) throw new SaidError(pageText('net.invalid'));
 }
 
 /** One event on the install progress stream. */
@@ -2402,7 +2494,7 @@ export async function installPackageStreaming(
   }
 
   if (streamError) throw new Error(streamError);
-  if (!installed) throw new Error('install stream ended without a result');
+  if (!installed) throw new SaidError(pageText('net.invalid'));
   return installed;
 }
 
@@ -2620,12 +2712,12 @@ export async function readGitCommit(session: string, rev: string): Promise<GitCo
 
 /** Explicit raw upload: no text decoding, base64 or model echo. */
 export async function importPatchFile(session: string, file: File, signal?: AbortSignal): Promise<string> {
-  if (file.size > 8 * 1024 * 1024) throw new Error('Patch exceeds 8 MiB');
+  if (file.size > 8 * 1024 * 1024) throw new ApiCallError(httpFailureText(413), 413);
   const response = await apiFetch('/live/patch?' + new URLSearchParams({ session_id: session }), {
     method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/octet-stream'}, body: file, signal,
   });
   const value = await readJson<{ reference?: unknown }>(response);
-  if (typeof value.reference !== 'string') throw new Error('Invalid patch reference');
+  if (typeof value.reference !== 'string') throw new SaidError(pageText('net.invalid'));
   return value.reference;
 }
 
@@ -2747,7 +2839,7 @@ export interface HookCatalogue {
 export interface HookTestResult { completed: boolean; exit_code: number | null; stdout: string; stderr: string }
 export async function getHooks(signal?: AbortSignal): Promise<HookCatalogue> {
   const value = await readJson<HookCatalogue>(await apiFetch('/hooks', { headers: authHeaders(), signal }));
-  if (!value || typeof value.cwd !== 'string' || !Array.isArray(value.items) || !Array.isArray(value.files) || !Array.isArray(value.plugins)) throw new Error('Invalid hooks catalogue response');
+  if (!value || typeof value.cwd !== 'string' || !Array.isArray(value.items) || !Array.isArray(value.files) || !Array.isArray(value.plugins)) throw new SaidError(pageText('net.invalid'));
   return value;
 }
 export async function testHook(id: string): Promise<{ item: HookEntry; result: HookTestResult }> {
@@ -2818,7 +2910,7 @@ export async function changeDshModelAccess(row: DshPackage): Promise<void> {
 }
 
 export async function trustDshPackage(row: DshPackage): Promise<void> {
-  if (!row.installed_digest) throw new Error('Missing installed package digest');
+  if (!row.installed_digest) throw new SaidError(pageText('net.invalid'));
   return postDshChange({ operation: 'trust', package: row.name, digest: row.installed_digest });
 }
 
@@ -2833,4 +2925,59 @@ async function postDshChange(change: object): Promise<void> {
   });
   if (!response.ok) throw await failure(response);
   window.dispatchEvent(new Event('dsh-packages-changed'));
+}
+
+export interface InstalledCapabilities {
+  writable: boolean;
+  plugins: string[];
+  commands: SkillInfo[];
+}
+export async function getInstalledCapabilities(): Promise<InstalledCapabilities> {
+  return readJson(await apiFetch('/skills/installed', { headers: authHeaders(), cache: 'no-store' }));
+}
+
+export type CapabilityChange =
+  | { action: 'import_mcp'; config: unknown }
+  | { action: 'edit_mcp'; name: string; entry: unknown }
+  | { action: 'toggle_mcp'; name: string; disabled: boolean; session?: string }
+  | { action: 'reconnect_mcp'; name: string; session: string }
+  | { action: 'add_stdio'; name: string; command: string; args: string[] }
+  | { action: 'add_http'; name: string; url: string }
+  | { action: 'add_skill'; name: string; description: string; body: string }
+  | { action: 'remove_mcp' | 'remove_skill'; name: string };
+
+export async function changeCapability(change: CapabilityChange): Promise<{ runtime_reloaded: boolean }> {
+  return readJson(await apiFetch('/capabilities/change', {
+    method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(change),
+  }));
+}
+
+export interface HubItem {
+  name: string;
+  installed: boolean;
+  category?: string;
+  author?: string;
+  version?: string;
+  description?: string;
+  zh?: string;
+  verified?: boolean;
+  link?: string;
+}
+export interface SkillHubCatalog {
+  items: HubItem[];
+  categories: { k: string; zh: string; en: string }[];
+  writable: boolean;
+}
+export type HubChange = { action: 'sync' } | { action: 'install' | 'uninstall' | 'update'; name: string };
+
+export async function getSkillHub(): Promise<SkillHubCatalog> {
+  return readJson(await apiFetch('/skills/market', { headers: authHeaders(), cache: 'no-store' }));
+}
+
+export async function changeSkillHub(change: HubChange): Promise<{ runtime_reloaded: boolean }> {
+  return readJson(await apiFetch('/skills/market', {
+    method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(change),
+  }));
 }

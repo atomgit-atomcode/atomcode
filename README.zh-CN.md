@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.3.1-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-5.3.2-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows%20%7C%20Android%20%28Termux%29-lightgrey" alt="platform">
@@ -104,9 +104,11 @@ AtomCode 是一款住在你终端里的 AI 编码助手。用自然语言给它�
 ### 会话与登录
 
 - **持久化会话** —— 每次对话都会保存；命令行可用 `atomcode --continue` 或 `-c` 继续上一次会话，在 TUI 内可用 `/resume` 恢复或切换
+- **会话清理** —— 输入 `/gc` 预览闲置超过 30 天的会话，确认后用 `/gc --apply` 永久删除。全局最近 20 个对话和每个项目最近 10 个对话都会保留。只有日志头、没有附属数据的空会话会单独计数，不占用这些名额。正在使用的会话会跳过。
 - **AtomGit OAuth 登录** —— `/login`（或 `atomcode login`）将 CLI 与你的 AtomGit 账号绑定
 - **SSO 登录** —— `/login-with-sso`，GitCode 内部用户使用
 - **Headless 模式** —— `atomcode -p "..."` 非交互式跑一条 prompt，结果直接输出到 stdout（类似 Claude Code 的 `-p`）；需要确认的 `bash` 会自动批准，其他需要确认的工具会被拒绝
+- **ACP 模式**（实验性）—— `atomcode acp` 供 Zed 等支持 [Agent Client Protocol](https://agentclientprotocol.com) 的客户端接入，见[接入说明](#acp)
 - **Daemon 模式** —— `atomcode-daemon` 提供 HTTP API，用于查询会话历史和 SSE 流式对话
 
 ### 终端 UI
@@ -122,6 +124,8 @@ AtomCode 是一款住在你终端里的 AI 编码助手。用自然语言给它�
 - **Skills** —— 从 skill 目录加载的用户自定义命令，像普通斜杠命令一样调用
 
 会话右侧滚动条默认不显示，滚轮和键盘翻页仍可正常使用。可在 `/config` 中设置 `ui.scrollbar` 为 `hidden`（默认）、`auto` 或 `always`。
+
+会话右侧每条提问对应一个刻度：鼠标移上去预览这一轮，点击跳转过去。只在终端把鼠标交给 AtomCode、窗口宽度不小于 60 列且 `ui.scrollbar` 为 `hidden` 时显示，可在 `/config` 中用 `ui.turn_rail` 关闭。没有鼠标时用 `Alt+↑` / `Alt+↓` 在提问之间跳转。
 
 ### Web UI
 
@@ -216,8 +220,8 @@ cd ..
 ```
 
 不使用 webui 可跳过这一步（发布脚本会在 `cargo build` 前自动构建前端）。
-注意 cargo 不会跟踪 `webui/dist/` 的变化：重新构建前端后，需强制重编 daemon crate
-（`cargo clean -p atomcode-daemon`）才会重新嵌入新 bundle。然后构建并安装：
+重新构建前端后，下一次 Rust 构建会自动嵌入新 bundle；开发前端时如需免去每次重编 Rust，
+见 [webui/README.md](webui/README.md)。然后构建并安装：
 
 ```bash
 cargo install --path crates/atomcode-cli --locked
@@ -328,7 +332,7 @@ curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/un
 irm https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/uninstall.ps1 | iex
 ```
 
-默认保留凭据（`auth.toml`、`mcp.json`、`config.toml`、`ATOMCODE.md`），传 `--purge` 才会一起清除。
+默认保留对话记录和凭据（`auth.toml`、`mcp.json`、`config.toml`、`ATOMCODE.md`），传 `--purge` 才会一起清除。
 
 ## 快速开始
 
@@ -399,6 +403,7 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 外部应用可以用 `atomcode model list --json` 查询模型，用 `atomcode usage --json` 查询 CodingPlan 额度。详见[模型选择与会话用量 CLI 接口](docs/cli-model-usage.md)。
 
 在 headless 模式下，需要确认的 `bash` 会自动批准并写到 stderr；其他需要确认的工具会被拒绝。
+加上 `--read-only` 后，模型只能读取项目，没有修改文件、运行命令和联网的工具，也没有 MCP、Skill 和子代理工具；你自己配置的 Hook 照常运行。
 
 然后直接用自然语言描述你想做的事：
 
@@ -410,6 +415,18 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 > 把数据库模块重构为使用连接池
 
 > 给支付处理模块写单元测试
+```
+
+### ACP
+
+先在终端运行 `atomcode` 并确认能正常对话。将 ACP 客户端的启动命令设为 `atomcode`，参数设为 `["acp"]`。例如，在 Zed 的 `settings.json` 中加入以下配置，然后在 Agent 面板选择 AtomCode。
+
+```json
+{
+  "agent_servers": {
+    "AtomCode": { "type": "custom", "command": "atomcode", "args": ["acp"] }
+  }
+}
 ```
 
 ## 快捷键
@@ -499,7 +516,9 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 | 命令                 | 动作                                                                          |
 | -------------------- | ----------------------------------------------------------------------------- |
 | `/fork`              | 复制当前对话并切换；可在副本 `/compact`，用 `/resume <原会话ID>` 返回（工作目录文件仍共用） |
+| `/btw <问题>`        | 主任务运行时在临时面板里提问（也可用 `/side`）；不调用工具，问答不写入会话 |
 | `/resume`            | 恢复或切换会话                                                                |
+| `/gc`                | 预览闲置超过 30 天的会话，`/gc --apply` 确认清理                               |
 | `/session`           | 创建新会话                                                                    |
 | `/rename <名称>`     | 重命名当前会话                                                                |
 | `/clear`             | 开始新对话（清空上下文与屏幕）                                                |
@@ -582,7 +601,7 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 
 默认 `keep_interrupted_context = true` 时，中断保留已记录的任务进度；设为 `false` 仍会撤销被中断回合，包括该回合的 Todo 改动。
 
-WebUI 在执行时实时展示过程；回合完成且有最终正文后，会默认收起过程，点击“执行过程”可展开。搜索时自动展开，中断或失败时保持过程可见；折叠不删除历史，也不影响 Todo。
+WebUI 把每一轮的执行步骤收成一行，执行中和完成后都是如此。执行时模型说的话照常显示，此刻在做什么显示在输入框上方；完成后保留最终正文。点击这一行可展开步骤，也可以在设置里把“执行过程”改成“展开”。搜索时自动展开，中断或失败时保留已经说过的话；折叠不删除历史，也不影响 Todo。
 
 WebUI 历史在滚动接近顶部或底部时自动补载，不再显示前后分页按钮；没有更多内容时停止加载。已完成的历史按完整对话组展示（用户消息、收起的过程、最终结果），展开超长过程后仍分段加载。消息图片可点击放大，按 Esc、点击遮罩或关闭按钮退出。已有缩略图时隐藏末尾重复的图片占位文字，缺失图片的提示仍保留。
 
@@ -751,6 +770,8 @@ cargo run -p atomcode-daemon
 ```
 
 ### 测试
+
+37 项产品指标的样本数、重测门槛和任务验收标准见[产品回归基线](docs/product-metrics-baseline.md)。
 
 ```bash
 # 按受影响 crate 运行测试（需安装 cargo-nextest）

@@ -17,10 +17,10 @@
     <string name="notification_waiting_approval_plural">%1$d 个会话在等你批准</string>
     <string name="notification_last_turn_ok">%1$s · 上一轮已完成</string>
     <string name="notification_last_turn_cancelled">%1$s · 上一轮被你停止</string>
-    <string name="notification_last_turn_failed">%1$s · 上一轮失败（%2$s）</string>
+    <string name="notification_last_turn_failed">%1$s · 上一轮失败，打开查看原因</string>
     <string name="notification_multiple_results">%1$s · %2$d 个会话有结果</string>
     <string name="notification_result_ok">已完成</string>
-    <string name="notification_result_failed">失败（%1$s）</string>
+    <string name="notification_result_failed">失败，打开查看原因</string>
     <string name="notification_result_cancelled">已停止</string>
     <string name="notification_session_unknown">未命名会话</string>
     <!-- 通知上的操作按钮，只在有回合在跑时出现。 -->

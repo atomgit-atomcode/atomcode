@@ -21,7 +21,7 @@ use crate::world::FileSystem;
 /// controls model-visible output, but decoding still needs the complete file for
 /// UTF-8/GB18030 detection and codeintel. Refuse pathological inputs uniformly,
 /// including callers that supplied an offset/limit.
-const MAX_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 /// Default page size when the caller omits `limit`. Sized SO THE 50 KiB byte budget
 /// (`MAX_READ_OUTPUT_BYTES`) — not the line count — is what usually bounds a page: a
 /// default read returns a substantial window in ONE call instead of truncating early at a
@@ -172,6 +172,26 @@ fn render_page(
     (out, end_idx)
 }
 
+/// `head` and then `lines`, as many as `MAX_READ_OUTPUT_BYTES` holds. What was left out
+/// is counted and `rest` says how to reach it: a directory of generated files, and the
+/// outline of a bundled script, are megabytes of names.
+fn bounded_listing(head: String, lines: &[String], what: &str, rest: &str) -> String {
+    const NOTE_RESERVE: usize = 200;
+    let mut out = head;
+    for (shown, line) in lines.iter().enumerate() {
+        if out.len() + line.len() + 1 > MAX_READ_OUTPUT_BYTES - NOTE_RESERVE {
+            out.push_str(&format!(
+                "\n[{shown} of {} {what} shown. {rest}.]",
+                lines.len()
+            ));
+            break;
+        }
+        out.push('\n');
+        out.push_str(line);
+    }
+    out
+}
+
 /// Read several disjoint line windows in ONE call — collapses what would otherwise be
 /// N sequential paginated reads. Ranges render in the order given (no merge/dedup: the
 /// caller asked for exactly these), each under a `[Lines a-b]` header, ALL sharing the
@@ -181,8 +201,9 @@ fn render_page(
 /// re-request them.
 fn render_multi_range(file_path: &str, text: &str, total: usize, ranges: &[RangeArg]) -> String {
     // Keep content under a cap that reserves room for the trailing "budget reached" line,
-    // so the whole result (content + summary) stays within MAX_READ_OUTPUT_BYTES.
-    const SUMMARY_RESERVE: usize = 160;
+    // and the one that names a cut window, so the whole result (content + summary) stays
+    // within MAX_READ_OUTPUT_BYTES.
+    const SUMMARY_RESERVE: usize = 320;
     let content_cap = MAX_READ_OUTPUT_BYTES.saturating_sub(SUMMARY_RESERVE);
 
     let lines: Vec<&str> = text.lines().collect();
@@ -201,29 +222,38 @@ fn render_multi_range(file_path: &str, text: &str, total: usize, ranges: &[Range
         }
         let limit = r.limit.unwrap_or(DEFAULT_READ_LIMIT).max(1);
         let end_idx = start_idx.saturating_add(limit).min(total);
-        let header = format!("\n[Lines {start}-{end_idx}]\n");
+        let header = |last: usize| format!("\n[Lines {start}-{last}]\n");
+        let room = content_cap.saturating_sub(out.len() + header(end_idx).len());
 
         // Build the window body first; commit header + body together only if at least one
         // line fits, so the budget never leaves a bare header with no content behind (and a
         // content-less window is never counted as "shown").
         let mut body = String::new();
+        let mut last = start_idx;
         for (i, line) in lines.iter().enumerate().take(end_idx).skip(start_idx) {
             let rendered = render_line(i + 1, line);
-            if out.len() + header.len() + body.len() + rendered.len() > content_cap {
+            if body.len() + rendered.len() > room {
                 budget_hit = true;
                 break;
             }
             body.push_str(&rendered);
+            last = i + 1;
         }
         if body.is_empty() {
             // Not even the first line fit → report overflow instead of an empty section.
             budget_hit = true;
             break;
         }
-        out.push_str(&header);
+        out.push_str(&header(last));
         out.push_str(&body);
         shown += 1;
         if budget_hit {
+            out.push_str(&format!(
+                "\n[Cut at the output limit: lines {}-{end_idx} of this range are not shown. \
+                 Continue with offset={}.]\n",
+                last + 1,
+                last + 1
+            ));
             break;
         }
     }
@@ -592,7 +622,7 @@ where
 }
 
 macro_rules! read_file_description {
-    ($image_guidance:literal) => {
+    ($documents:literal, $image_guidance:literal) => {
         concat!(
             "Read a file — or any slice of one — from the filesystem. This is the way to read \
              or slice files: prefer it over `bash cat`/`head`/`tail` or a `python`/`awk` script, \
@@ -604,13 +634,40 @@ macro_rules! read_file_description {
              window is needed; avoid many tiny overlapping reads. To grab several disjoint \
              windows at once (e.g. multiple symbols listed in a skeleton), pass `ranges` instead \
              of paginating or splitting the file yourself. If the path is a directory its entries \
-             are listed instead. Relative paths resolve against the working directory. Word, \
-             Excel and PowerPoint files (.docx/.xlsx/.pptx) are returned as their extracted \
-             text, so no shell converter is needed for them. \
-             ",
+             are listed instead. Relative paths resolve against the working directory. ",
+            $documents,
+            " ",
             $image_guidance
         )
     };
+}
+
+impl ReadFileTool {
+    /// What the model is told about a file with nothing to show as text. A
+    /// picture is named as one: called an unknown binary, the model could only
+    /// guess, and the person never learned that another model would have seen it.
+    fn undisplayable(&self, path: &std::path::Path, shown: &str, len: u64) -> String {
+        if image_media_type(path).is_none() {
+            return format!(
+                "Binary file ({len} bytes), cannot display as text.{}",
+                binary_recovery_hint(path, shown)
+            );
+        }
+        if self.vision {
+            return format!(
+                "Image file ({len} bytes), too large to view: the limit is {} MiB. Nothing of \
+                 the picture was read, so do not guess what it shows. Make a smaller copy and \
+                 read that, or ask the user for one.",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            );
+        }
+        format!(
+            "Image file ({len} bytes), not shown: the current model cannot view images. Nothing \
+             of the picture was read, so do not guess what it shows. Unless another available \
+             tool can read images, tell the user that this model cannot see the picture and that \
+             switching to one that accepts image input will let you look at it."
+        )
+    }
 }
 
 #[async_trait]
@@ -619,16 +676,36 @@ impl Tool for ReadFileTool {
         "read_file"
     }
     fn description(&self) -> &str {
-        if self.vision {
-            read_file_description!(
-                "You can see images: whenever a relevant JPG, JPEG, PNG, GIF, or WebP path is \
-                 present, proactively call this tool to inspect it. The image is returned as \
-                 visual content."
+        // Whether PDFs are promised is a fact about the process (see
+        // `tools::pdf`), settled before any tool is built, so the description
+        // is as stable as the vision flag.
+        macro_rules! by_vision {
+            ($documents:literal) => {
+                if self.vision {
+                    read_file_description!(
+                        $documents,
+                        "You can see images: whenever a relevant JPG, JPEG, PNG, GIF, or WebP \
+                         path is present, proactively call this tool to inspect it. The image \
+                         is returned as visual content."
+                    )
+                } else {
+                    read_file_description!(
+                        $documents,
+                        "This tool cannot display image contents in the current text-only \
+                         mode; do not treat JPG, JPEG, PNG, GIF, or WebP files as readable text."
+                    )
+                }
+            };
+        }
+        if super::pdf::available() {
+            by_vision!(
+                "Word, Excel, PowerPoint and PDF files (.docx/.xlsx/.pptx/.pdf) are returned as \
+                 their extracted text, so no shell converter is needed for them."
             )
         } else {
-            read_file_description!(
-                "This tool cannot display image contents in the current text-only mode; do not \
-                 treat JPG, JPEG, PNG, GIF, or WebP files as readable text."
+            by_vision!(
+                "Word, Excel and PowerPoint files (.docx/.xlsx/.pptx) are returned as their \
+                 extracted text, so no shell converter is needed for them."
             )
         }
     }
@@ -716,22 +793,27 @@ impl Tool for ReadFileTool {
         };
 
         if meta.is_dir {
-            let mut entries = Vec::new();
-            if let Ok(listed) = self.world.list(&path).await {
-                for e in listed {
-                    let name = e
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    entries.push(if e.is_dir { format!("{name}/") } else { name });
-                }
-            }
+            // One that may not be listed is not an empty one.
+            let listed = match self.world.list(&path).await {
+                Ok(listed) => listed,
+                Err(error) => return err(format!("read_file: {error}")),
+            };
+            let mut entries: Vec<String> = listed
+                .iter()
+                .map(|e| {
+                    let name = e.path.file_name().unwrap_or_default().to_string_lossy();
+                    format!("{name}{}", if e.is_dir { "/" } else { "" })
+                })
+                .collect();
             entries.sort();
-            return ok(format!(
-                "[NOTE: {} is a directory. Its contents:]\n{}",
-                crate::pathnorm::to_display(&path),
-                entries.join("\n")
+            return ok(bounded_listing(
+                format!(
+                    "[NOTE: {} is a directory. Its contents:]",
+                    crate::pathnorm::to_display(&path)
+                ),
+                &entries,
+                "entries",
+                "Use glob with a pattern to find the rest",
             ));
         }
 
@@ -753,11 +835,16 @@ impl Tool for ReadFileTool {
         // path below stays the only correct option. `ranges` keeps that path in
         // this first version.
         let window_requested = !has_ranges && (a.offset.is_some() || a.limit.is_some());
-        // An Office document is a zip: its lines exist only after extraction,
-        // so it always takes the in-memory path.
+        // An Office document is a zip and a PDF a tree of compressed objects:
+        // their lines exist only after extraction, so they take the in-memory path.
         let office = super::office::OfficeKind::of(&path);
+        let pdf = super::pdf::available()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         if window_requested
             && office.is_none()
+            && !pdf
             && meta.len > WINDOW_STREAM_THRESHOLD_BYTES
             && self.world.supports_random_read()
         {
@@ -783,11 +870,7 @@ impl Tool for ReadFileTool {
                         && meta.len <= MAX_IMAGE_BYTES
                         && image_media_type(&path).is_some();
                     if !image {
-                        return ok(format!(
-                            "Binary file ({} bytes), cannot display as text.{}",
-                            meta.len,
-                            binary_recovery_hint(&path, &a.file_path),
-                        ));
+                        return ok(self.undisplayable(&path, &a.file_path, meta.len));
                     }
                 }
                 // Legacy encodings still need the whole file: fall through.
@@ -801,7 +884,7 @@ impl Tool for ReadFileTool {
             }
         }
 
-        let bytes = match self
+        let mut bytes = match self
             .world
             .read_bytes_bounded(&path, MAX_IN_MEMORY_BYTES)
             .await
@@ -817,17 +900,27 @@ impl Tool for ReadFileTool {
                 ))
             }
         };
-        let extracted = match office {
-            Some(kind) => match super::office::extract_text(kind, &bytes) {
-                Ok(text) => Some((kind, text)),
-                Err(why) => {
-                    return ok(format!(
-                        "Could not extract text from {}: {why}.{}",
-                        a.file_path,
-                        binary_recovery_hint(&path, &a.file_path),
-                    ))
-                }
-            },
+        let extraction = match office {
+            Some(kind) => Some(
+                super::office::extract_text(kind, &bytes)
+                    .map(|text| (kind.note().to_string(), text)),
+            ),
+            // The worker has the bytes now; they are not read as text here.
+            None if pdf => super::pdf::extract(std::mem::take(&mut bytes), &ctx.cancel)
+                .await
+                .map(|done| done.map(|e| (e.note, e.text))),
+            None => None,
+        };
+        let extracted = match extraction {
+            Some(Ok(extracted)) => Some(extracted),
+            Some(Err(_)) if ctx.cancel.is_cancelled() => return err("read_file: cancelled"),
+            Some(Err(why)) => {
+                return ok(format!(
+                    "Could not extract text from {}: {why}.{}",
+                    a.file_path,
+                    binary_recovery_hint(&path, &a.file_path),
+                ))
+            }
             None => None,
         };
         if extracted.is_none() && looks_binary(&bytes) {
@@ -866,40 +959,30 @@ impl Tool for ReadFileTool {
                     );
                 }
             }
-            return ok(format!(
-                "Binary file ({} bytes), cannot display as text.{}",
-                bytes.len(),
-                binary_recovery_hint(&path, &a.file_path),
-            ));
+            return ok(self.undisplayable(&path, &a.file_path, bytes.len() as u64));
         }
 
         // Decode: prefer UTF-8; fall back to GB18030 (GBK/GB2312 superset) for text-ish
         // extensions. Chinese Windows editors write .txt/.md/.csv as GBK, which a lossy
         // UTF-8 decode would mangle into replacement chars (mojibake). If neither decodes,
         // treat it as binary and hand back a recovery hint.
-        let (note, text): (Option<&str>, std::borrow::Cow<str>) = match extracted {
-            Some((kind, text)) => {
+        let (note, text): (Option<String>, std::borrow::Cow<str>) = match extracted {
+            Some((note, text)) => {
                 if text.trim().is_empty() {
-                    return ok(format!("{}\n[The document contains no text.]", kind.note()));
+                    return ok(format!("{note}\n[The document contains no text.]"));
                 }
-                (Some(kind.note()), std::borrow::Cow::Owned(text))
+                (Some(note), std::borrow::Cow::Owned(text))
             }
             None => match std::str::from_utf8(&bytes) {
                 Ok(s) => (None, std::borrow::Cow::Borrowed(s)),
                 Err(_) => match crate::tools::encoding::decode_non_utf8_text(&path, &bytes) {
                     Some(s) => (None, std::borrow::Cow::Owned(s)),
-                    None => {
-                        return ok(format!(
-                            "Binary file ({} bytes), cannot display as text.{}",
-                            bytes.len(),
-                            binary_recovery_hint(&path, &a.file_path),
-                        ))
-                    }
+                    None => return ok(self.undisplayable(&path, &a.file_path, bytes.len() as u64)),
                 },
             },
         };
         // Extracted text says what it is above its first line.
-        let noted = |out: String| match note {
+        let noted = |out: String| match &note {
             Some(note) => format!("{note}\n{out}"),
             None => out,
         };
@@ -926,7 +1009,14 @@ impl Tool for ReadFileTool {
         #[cfg(feature = "codeintel")]
         if a.offset.is_none() && a.limit.is_none() && total > SKELETON_THRESHOLD {
             if let Some(skel) = crate::codeintel::skeleton(&path, text.as_ref(), &a.file_path) {
-                return ok(skel);
+                let mut lines = skel.lines().map(str::to_string);
+                let head = lines.next().unwrap_or_default();
+                return ok(bounded_listing(
+                    head,
+                    &lines.collect::<Vec<_>>(),
+                    "outline lines",
+                    "Use grep on this file, or read_file with offset/limit, for the rest",
+                ));
             }
         }
 
@@ -1593,6 +1683,21 @@ mod tests {
             out.len()
         );
         assert!(out.contains("Output budget reached"), "{out}");
+
+        // One window alone, longer than the budget: it does not claim lines it left out.
+        let range = RangeArg {
+            offset: Some(1),
+            limit: Some(1500),
+        };
+        let out = render_multi_range("big.txt", &text, total, &[range]);
+        assert!(out.len() <= MAX_READ_OUTPUT_BYTES);
+        assert!(!out.contains("[Lines 1-1500]"));
+        let last = out.lines().filter(|line| line.contains("xxx")).count();
+        assert!(out.contains(&format!("[Lines 1-{last}]")), "{last}");
+        assert!(
+            out.contains(&format!("Continue with offset={}.", last + 1)),
+            "{last}"
+        );
     }
 
     #[tokio::test]
@@ -1742,22 +1847,49 @@ mod tests {
         );
     }
 
+    /// A text-only model gets no image, and is told it is one it cannot see —
+    /// not that the file is some unknown binary.
     #[tokio::test]
-    async fn image_file_stays_binary_text_for_text_only_model() {
-        // A text-only model would reject a base64 image / waste tokens → keep the
-        // existing "Binary file" text and attach NO image.
+    async fn a_text_only_model_is_told_it_cannot_see_the_picture() {
         let d = tempfile::tempdir().unwrap();
         let bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         std::fs::write(d.path().join("cover.jpg"), bytes).unwrap();
-        let r = ReadFileTool::new(false)
-            .execute(r#"{"file_path":"cover.jpg"}"#, &ctx(d.path()))
+        // Paged and whole reads take different paths to the same answer.
+        for args in [
+            r#"{"file_path":"cover.jpg"}"#,
+            r#"{"file_path":"cover.jpg","offset":1,"limit":5}"#,
+            r#"{"file_path":"cover.jpg","ranges":[{"offset":1,"limit":5}]}"#,
+        ] {
+            let r = ReadFileTool::new(false).execute(args, &ctx(d.path())).await;
+            assert!(!r.is_error);
+            assert!(
+                r.images.is_empty(),
+                "text-only model must NOT receive an image"
+            );
+            assert!(
+                r.content.starts_with("Image file (6 bytes)"),
+                "{}",
+                r.content
+            );
+            assert!(r.content.contains("cannot view images"), "{}", r.content);
+            assert!(!r.content.contains("Binary file"), "{}", r.content);
+        }
+    }
+
+    /// Over the size cap a vision model is told the size is the problem, not to
+    /// change models.
+    #[tokio::test]
+    async fn a_picture_over_the_cap_says_so_to_a_vision_model() {
+        let d = tempfile::tempdir().unwrap();
+        let mut bytes = vec![0u8; MAX_IMAGE_BYTES as usize + 1];
+        bytes[..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        std::fs::write(d.path().join("huge.jpg"), bytes).unwrap();
+        let r = ReadFileTool::new(true)
+            .execute(r#"{"file_path":"huge.jpg"}"#, &ctx(d.path()))
             .await;
-        assert!(!r.is_error);
-        assert!(
-            r.images.is_empty(),
-            "text-only model must NOT receive an image"
-        );
-        assert!(r.content.starts_with("Binary file"), "{}", r.content);
+        assert!(r.images.is_empty());
+        assert!(r.content.contains("limit is 4 MiB"), "{}", r.content);
+        assert!(!r.content.contains("cannot view images"), "{}", r.content);
     }
 
     #[tokio::test]
@@ -1968,6 +2100,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decodes_utf16_by_its_mark() {
+        use crate::tools::encoding::{encode, FileEncoding};
+        let d = tempfile::tempdir().unwrap();
+        // Long enough for a window of it to be streamed.
+        let text = "结果 of the build 😀\r\n".repeat(40_000);
+        for encoding in [FileEncoding::Utf16Le, FileEncoding::Utf16Be] {
+            std::fs::write(d.path().join("out"), encode(&text, encoding).unwrap()).unwrap();
+            for args in [
+                r#"{"file_path":"out"}"#,
+                r#"{"file_path":"out","offset":39999}"#,
+            ] {
+                let r = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+                assert!(
+                    r.content.contains("\t结果 of the build 😀\n"),
+                    "{}",
+                    r.content
+                );
+            }
+        }
+        // The mark alone proves nothing: an odd byte, UTF-32, half a surrogate pair.
+        for bytes in [
+            &b"\xff\xfea\0b"[..],
+            b"\xff\xfe\0\0a\0\0\0",
+            b"\xff\xfe\x3d\xd8",
+        ] {
+            std::fs::write(d.path().join("out"), bytes).unwrap();
+            let r = ReadFileTool::default()
+                .execute(r#"{"file_path":"out"}"#, &ctx(d.path()))
+                .await;
+            assert!(r.content.starts_with("Binary file"), "{}", r.content);
+        }
+    }
+
+    #[tokio::test]
     async fn decodes_gbk_text_file() {
         // Chinese Windows editors write .txt/.md as GBK/GB18030, not UTF-8.
         // from_utf8_lossy would mangle these into replacement chars (mojibake);
@@ -2070,6 +2236,25 @@ mod tests {
             "{}",
             r.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_directory_of_very_many_files_is_listed_in_part() {
+        let d = tempfile::tempdir().unwrap();
+        for n in 0..1200 {
+            let name = format!("{n:04}-{}", "generated".repeat(7));
+            std::fs::write(d.path().join(name), "").unwrap();
+        }
+        let args = serde_json::json!({ "file_path": d.path() }).to_string();
+        let r = ReadFileTool::default().execute(&args, &ctx(d.path())).await;
+        assert!(!r.is_error);
+        assert!(
+            r.content.len() <= MAX_READ_OUTPUT_BYTES,
+            "{}",
+            r.content.len()
+        );
+        assert!(r.content.contains("0000-") && !r.content.contains("1199-"));
+        assert!(r.content.contains("of 1200 entries shown"), "{}", r.content);
     }
 
     #[tokio::test]

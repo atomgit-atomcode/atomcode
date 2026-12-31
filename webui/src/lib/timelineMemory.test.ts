@@ -52,6 +52,10 @@ test('copy ranges include every segment and transparent notice, stopping at real
   ];
   assert.deepEqual(assistantTurnRange(messages, 3), { start: 1, end: 4 });
   assert.deepEqual(assistantTurnRange(messages, 5), { start: 5, end: 6 });
+  const woken: TimelineMessage[] = [{ role: 'user', parts: [] }, { role: 'assistant', parts: [tool(1)], ts: 1 },
+    { role: 'assistant', parts: [tool(2)], ts: 2 }];
+  assert.deepEqual(assistantTurnRange(woken, 1), { start: 1, end: 2 });
+  assert.deepEqual(assistantTurnRange(woken, 2), { start: 2, end: 3 }, 'a turn that started by itself is copied alone');
 });
 
 test('session cache eviction retains latest sessions and never modifies payloads', () => {
@@ -134,4 +138,16 @@ test('tool result image bytes count toward resident budget and leave with archiv
   const archived = archivedMessage(pictured, 'image-turn');
   assert.equal(archived.parts.length, 0);
   assert.equal(pictured.parts[0].kind === 'tool' && pictured.parts[0].tool.images?.[0], image);
+});
+
+test('repeated splits retain retry details once on the mutable tail, never on archived prefixes', () => {
+  const original = { role: 'assistant' as const, parts: Array.from({ length: 30 }, (_, i) => tool(i)), retryDiagnostics: ['retry A'] };
+  const first = segmentMessages([original]);
+  const tail = first.pop()!;
+  const next = segmentMessages([...first, { ...tail, retryDiagnostics: [...tail.retryDiagnostics, 'retry B'],
+    parts: [...tail.parts, ...Array.from({ length: 25 }, (_, i) => tool(30 + i))] }]);
+  assert.ok(next.length > 5);
+  assert.deepEqual(next.at(-1)?.retryDiagnostics, ['retry A', 'retry B']);
+  assert.ok(next.slice(0, -1).every(m => !archivedMessage(m, 'key').retryDiagnostics));
+  assert.deepEqual(next.flatMap(m => m.retryDiagnostics ?? []), ['retry A', 'retry B']);
 });

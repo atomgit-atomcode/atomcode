@@ -5,6 +5,20 @@ import "@xterm/xterm/css/xterm.css";
 import { ApiCallError, workbenchRequest } from "../api";
 import { useSettings } from "../settings";
 
+/** The page's own colours, as they are now. */
+function terminalTheme() {
+  const style = getComputedStyle(document.documentElement);
+  const color = (name: string) => style.getPropertyValue(name).trim();
+  const foreground = color("--app-primary-foreground");
+  return {
+    background: color("--app-primary-background"),
+    foreground,
+    cursor: foreground,
+    cursorAccent: color("--app-primary-background"),
+    selectionBackground: "rgba(77, 132, 255, 0.3)",
+  };
+}
+
 export function WorkbenchTerminal({
   session,
   id,
@@ -14,10 +28,13 @@ export function WorkbenchTerminal({
   id: string;
   onRestart: () => Promise<void>;
 }) {
-  const { lang } = useSettings();
+  const { lang, theme } = useSettings();
+  const terminal = useRef<Terminal | null>(null);
   const zh = lang === "zh";
   const host = useRef<HTMLDivElement>(null);
   const [error, setError] = useState("");
+  /** Why reading fails now; what input was lost stays in `error`. */
+  const [offline, setOffline] = useState("");
   const [exited, setExited] = useState(false);
   const [restarting, setRestarting] = useState(false);
   useEffect(() => {
@@ -25,10 +42,14 @@ export function WorkbenchTerminal({
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 13,
+      fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--app-monospace-font-family").trim() || "monospace",
       scrollback: 3000,
-      theme: { background: "#16181d", foreground: "#e6e6eb" },
+      theme: terminalTheme(),
+      // Programs pick colours for a dark screen; keep them readable on a light one.
+      minimumContrastRatio: 4.5,
     });
     const fit = new FitAddon();
+    terminal.current = term;
     term.loadAddon(fit);
     term.open(host.current!);
     let stopped = false;
@@ -36,10 +57,15 @@ export function WorkbenchTerminal({
     let offset = 0;
     let writes = Promise.resolve();
     let pendingWrites = 0;
+    let losses = 0;
+    const lose = (message: string) => {
+      losses++;
+      setError(message);
+    };
     const send = (body: object) => {
       // Keep input bounded even when a proxy stalls. Never retry uncertain input.
       if (pendingWrites >= 128) {
-        setError(
+        lose(
           zh
             ? "终端输入队列已满，请等待连接恢复。"
             : "Terminal input queue is full; wait for the connection.",
@@ -47,16 +73,19 @@ export function WorkbenchTerminal({
         return;
       }
       pendingWrites++;
+      const known = losses;
       writes = writes
-        .then(() => {
-          if (!stopped)
-            return workbenchRequest<void>("terminals/" + id, {
-              session_id: session,
-              ...body,
-            });
+        .then(async () => {
+          if (stopped) return;
+          await workbenchRequest<void>("terminals/" + id, {
+            session_id: session,
+            ...body,
+          });
+          // Only input typed after the loss: showing the message resizes the terminal.
+          if ("input" in body && known === losses) setError("");
         })
         .catch((e) => {
-          if (!stopped) setError(String(e));
+          if (!stopped) lose(String(e));
         })
         .finally(() => {
           pendingWrites--;
@@ -66,7 +95,7 @@ export function WorkbenchTerminal({
     let inputTimer: ReturnType<typeof setTimeout> | undefined;
     const input = term.onData((data) => {
       if (new TextEncoder().encode(buffered + data).length > 16384) {
-        setError(
+        lose(
           zh
             ? "粘贴内容超过终端输入上限（16 KiB）。"
             : "Paste exceeds the 16 KiB terminal input limit.",
@@ -106,6 +135,7 @@ export function WorkbenchTerminal({
             }),
         );
         if (stopped) return;
+        setOffline("");
         if (result.truncated)
           term.write(
             zh
@@ -123,7 +153,7 @@ export function WorkbenchTerminal({
         timer = setTimeout(poll, result.bytes.length === 65536 ? 0 : 250);
       } catch (e) {
         if (!stopped) {
-          setError(String(e));
+          setOffline(String(e));
           if (!(e instanceof ApiCallError && e.status === 404))
             timer = setTimeout(poll, 2000);
         }
@@ -136,9 +166,23 @@ export function WorkbenchTerminal({
       clearTimeout(inputTimer);
       input.dispose();
       observer.disconnect();
+      terminal.current = null;
       term.dispose();
     };
   }, [session, id]);
+  useEffect(() => {
+    const apply = () => {
+      if (terminal.current) terminal.current.options.theme = terminalTheme();
+    };
+    // After the page itself has switched, whichever effect ran first.
+    const frame = requestAnimationFrame(apply);
+    const system = window.matchMedia("(prefers-color-scheme: light)");
+    system.addEventListener("change", apply);
+    return () => {
+      cancelAnimationFrame(frame);
+      system.removeEventListener("change", apply);
+    };
+  }, [theme]);
   return (
     <div class="workbench-terminal">
       {exited && <button disabled={restarting} onClick={async () => {
@@ -147,9 +191,9 @@ export function WorkbenchTerminal({
         finally { setRestarting(false); }
       }}>{zh ? "重新启动终端" : "Restart terminal"}</button>}
       <div ref={host} class="workbench-terminal-host" />
-      {error && (
+      {(offline || error) && (
         <div role="alert" class="workbench-error">
-          {error}
+          {offline || error}
         </div>
       )}
     </div>

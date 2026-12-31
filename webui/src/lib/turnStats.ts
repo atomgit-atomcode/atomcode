@@ -7,10 +7,21 @@ export function formatTurnDuration(ms: number): string {
   return `${Math.floor(rounded / 60)}m${rounded % 60}s`;
 }
 
+/** The same time in words, for a sentence: "40 秒", "2 分 5 秒". */
+export function formatTurnTime(ms: number, lang: 'zh' | 'en'): string {
+  if (lang !== 'zh') return formatTurnDuration(ms);
+  return formatTurnDuration(ms).replace('m', ' 分 ').replace('s', ' 秒');
+}
+
 export function formatTurnTokens(tokens: number): string {
   if (tokens < 1000) return String(tokens);
   if (tokens < 1_000_000) return `${Math.round(tokens / 100) / 10}K`;
   return `${Math.round(tokens / 100_000) / 10}M`;
+}
+
+/** False when the provider reported no usage: the turn was not free, its cost is unknown. */
+export function turnTokensReported(stats: TurnStats): boolean {
+  return stats.prompt_tokens > 0 || stats.completion_tokens > 0;
 }
 
 export function turnCacheHit(stats: TurnStats): number | null {

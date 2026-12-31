@@ -68,6 +68,16 @@ pub enum HostCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<atomcode_kernel::message::ImageContent>,
     },
+    /// Act on a recovered draft by its runtime-issued receipt.
+    QueueDraft {
+        session: String,
+        receipt: String,
+        discard: bool,
+    },
+    /// The front end is leaving for good and is about to stop the turn: what
+    /// is queued stays with the session as drafts instead of being handed back
+    /// to a composer that is closing.
+    KeepQueue { session: String },
     /// Explicit user operations over original task specifications.
     TaskSpecs { session: String, args: String },
     /// Import explicit user file bytes without model or argv transport.
@@ -129,6 +139,11 @@ pub enum HostCommand {
         turn: u64,
         scope: atomcode_kernel::session::RewindScope,
         based_on: SeqNo,
+        /// The `seen` of the [`HostError::RewindTakesOtherEdits`] the person was shown and
+        /// goes back all the same. It is bound to that session, revision, turn, scope and
+        /// list. A changed list is shown again; a vanished question expires.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agreed: Option<String>,
     },
     /// The model `session`'s requests go to from now on, by the id a person
     /// picks it by.
@@ -136,6 +151,9 @@ pub enum HostCommand {
     /// How much `session` may do without asking, from now on
     /// (`docs/plans/2026-09-18-tui-panels-and-commands-inventory.md` A1).
     SetMode { session: String, mode: Mode },
+    /// Direct interaction only. Unlike a copied mode, temporarily lifts the
+    /// current project's extra review while Auto lasts in this session.
+    EnableAutoForProject { session: String },
     /// How much `session` may do without asking, as it stands now.
     ///
     /// [`HostCommand::SetMode`]'s reading half, and it is not redundant with
@@ -224,6 +242,8 @@ pub enum HostCommand {
     /// person coming back to it. For the screen only: nothing is added to the
     /// conversation, and the model never reads it back.
     Recap { session: String },
+    /// One tool-free question about the current conversation. Neither side is logged.
+    SideQuestion { session: String, question: String },
     /// Turn one tool off or back on for `session`. `pattern` is a tool name or
     /// a glob — `mcp__github__*` is one server's tools — so hiding a whole MCP
     /// server and hiding one of its tools are the same command. The connection
@@ -444,6 +464,8 @@ impl HostCommand {
             | Self::TaskSpecs { session, .. }
             | Self::FollowUp { session, .. }
             | Self::Queue { session, .. }
+            | Self::QueueDraft { session, .. }
+            | Self::KeepQueue { session }
             | Self::Hooks { session, .. }
             | Self::ImportPatch { session, .. }
             | Self::SetReasoningEffort { session, .. }
@@ -455,6 +477,7 @@ impl HostCommand {
             | Self::SetSetting { session, .. }
             | Self::ResetSetting { session, .. }
             | Self::SetMode { session, .. }
+            | Self::EnableAutoForProject { session }
             | Self::Mode { session }
             | Self::ChangeDirectory { session, .. }
             | Self::Models { session }
@@ -467,6 +490,7 @@ impl HostCommand {
             | Self::McpDetail { session, .. }
             | Self::McpAct { session, .. }
             | Self::ToolCatalog { session }
+            | Self::SideQuestion { session, .. }
             | Self::Recap { session }
             | Self::SwitchTool { session, .. }
             | Self::WithdrawMcpTools { session }
@@ -630,6 +654,10 @@ pub enum HostReply {
     ToolCatalog {
         tools: Vec<CatalogTool>,
     },
+    /// Only for the requesting view.
+    SideAnswer {
+        answer: SideAnswer,
+    },
     /// The recap [`HostCommand::Recap`] asked for; `None` when there was
     /// nothing worth saying or no answer in time.
     Recap {
@@ -668,6 +696,8 @@ pub enum HostReply {
     /// between `None` and a stopped goal.
     Mode {
         mode: Option<Mode>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        temporary_project_access: bool,
     },
     /// How much of the window this session occupies.
     Context {
@@ -1261,6 +1291,9 @@ pub struct RewindPoint {
     /// Whether the workspace can be put back to before it.
     #[serde(default)]
     pub code: bool,
+    /// The conversation no longer has this turn; only its files can still go back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
 }
 
 /// Why the workspace half of a rewind is not on offer.
@@ -1615,6 +1648,8 @@ pub struct QueuedMessage {
     /// How many pictures ride with it.
     #[serde(default)]
     pub images: usize,
+    #[serde(default)]
+    pub recovered: bool,
 }
 
 /// A session kept running out of view.
@@ -1804,6 +1839,15 @@ pub enum HostError {
     CodeRewindUnavailable {
         message: String,
     },
+    /// The original question no longer applies. Start a fresh rewind without `agreed`.
+    RewindConfirmationExpired,
+    /// Going back would also undo changes to these files that no turn is known to have
+    /// made: by hand, or by something still running between two turns. Nothing was touched;
+    /// ask the person, and send the rewind again with `seen` as its `agreed` if they agree.
+    RewindTakesOtherEdits {
+        files: Vec<String>,
+        seen: String,
+    },
     /// The conversation moved on since the fact the command was based on.
     Stale {
         current: SeqNo,
@@ -1822,6 +1866,24 @@ pub enum HostError {
     BackgroundJobKept {
         job_id: String,
     },
+}
+
+/// What a [`HostCommand::SideQuestion`] came to. A front end says the reason in
+/// its own words, so the fact is here rather than a sentence.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SideAnswer {
+    Answered {
+        text: String,
+    },
+    /// The model's provider refused or broke off. Its own words, the ones a
+    /// failed turn carries; not made for showing as they are.
+    Failed {
+        message: String,
+    },
+    TimedOut,
+    /// Cut off, empty, or not an answer.
+    Incomplete,
 }
 
 /// Why there is no model to talk to.
@@ -1859,6 +1921,20 @@ pub struct HostConnection {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_mode_replies_never_imply_temporary_project_access() {
+        let reply = HostReply::Mode {
+            mode: Some(Mode::Auto),
+            temporary_project_access: false,
+        };
+        let old = serde_json::to_value(&reply).unwrap();
+        assert!(!old["Mode"]
+            .as_object()
+            .unwrap()
+            .contains_key("temporary_project_access"));
+        assert_eq!(serde_json::from_value::<HostReply>(old).unwrap(), reply);
+    }
+
     #[test]
     fn source_summaries_are_optional_on_existing_wire_replies() {
         let old = serde_json::json!({"label":"sources", "files":[]});
@@ -1989,6 +2065,7 @@ mod tests {
                 turn: 2,
                 scope: atomcode_kernel::session::RewindScope::Both,
                 based_on: 40,
+                agreed: Some("4f2a".into()),
             },
             HostCommand::SwitchModel {
                 session: "a".into(),
@@ -2001,6 +2078,9 @@ mod tests {
                 session: "a".into(),
                 id: "ui.theme".into(),
                 value: "dark".into(),
+            },
+            HostCommand::EnableAutoForProject {
+                session: "a".into(),
             },
             HostCommand::SetMode {
                 session: "a".into(),
@@ -2104,6 +2184,10 @@ mod tests {
             HostCommand::ToolCatalog {
                 session: "a".into(),
             },
+            HostCommand::SideQuestion {
+                session: "a".into(),
+                question: "why?".into(),
+            },
             HostCommand::Recap {
                 session: "a".into(),
             },
@@ -2144,6 +2228,14 @@ mod tests {
             HostCommand::DropBackgroundJob {
                 job_id: "bg-7".into(),
             },
+            HostCommand::QueueDraft {
+                session: "a".into(),
+                receipt: "draft-1".into(),
+                discard: true,
+            },
+            HostCommand::KeepQueue {
+                session: "a".into(),
+            },
             // Issue #1909: a message to run after the turn, not into it.
             HostCommand::Queue {
                 session: "a".into(),
@@ -2155,6 +2247,8 @@ mod tests {
         for c in &all {
             match c {
                 HostCommand::Queue { .. }
+                | HostCommand::QueueDraft { .. }
+                | HostCommand::KeepQueue { .. }
                 | HostCommand::Browser { .. }
                 | HostCommand::DisplayHistory { .. }
                 | HostCommand::ListTaskSessions { .. }
@@ -2174,6 +2268,7 @@ mod tests {
                 | HostCommand::Settings { .. }
                 | HostCommand::SetSetting { .. }
                 | HostCommand::SetMode { .. }
+                | HostCommand::EnableAutoForProject { .. }
                 | HostCommand::Mode { .. }
                 | HostCommand::ChangeDirectory { .. }
                 | HostCommand::Models { .. }
@@ -2189,6 +2284,7 @@ mod tests {
                 | HostCommand::McpDetail { .. }
                 | HostCommand::McpAct { .. }
                 | HostCommand::ToolCatalog { .. }
+                | HostCommand::SideQuestion { .. }
                 | HostCommand::Recap { .. }
                 | HostCommand::SwitchTool { .. }
                 | HostCommand::WithdrawMcpTools { .. }
@@ -2294,6 +2390,7 @@ mod tests {
                         staged: true,
                     }],
                     code: true,
+                    undone: false,
                 }],
                 code_unavailable: Some(CodeUnavailable::Failed {
                     message: "not a repository".into(),
@@ -2430,11 +2527,15 @@ mod tests {
                 fix: Some("login".into()),
             },
             HostReply::Mode {
+                temporary_project_access: false,
                 mode: Some(Mode::Plan),
             },
             // And the host that cannot say, which is a different answer from
             // the most careful mode.
-            HostReply::Mode { mode: None },
+            HostReply::Mode {
+                temporary_project_access: false,
+                mode: None,
+            },
             HostReply::Context {
                 window: 200_000,
                 used: 48_000,
@@ -2496,6 +2597,22 @@ mod tests {
                         detail: None,
                     }],
                 }],
+            },
+            HostReply::SideAnswer {
+                answer: SideAnswer::Answered {
+                    text: "because".into(),
+                },
+            },
+            HostReply::SideAnswer {
+                answer: SideAnswer::Failed {
+                    message: "HTTP 429: slow down".into(),
+                },
+            },
+            HostReply::SideAnswer {
+                answer: SideAnswer::TimedOut,
+            },
+            HostReply::SideAnswer {
+                answer: SideAnswer::Incomplete,
             },
             HostReply::Recap {
                 text: Some("在修端口绑定;下一步等你确认。".into()),
@@ -2606,6 +2723,7 @@ mod tests {
                 | HostReply::Identity { .. }
                 | HostReply::Sources { .. }
                 | HostReply::ToolCatalog { .. }
+                | HostReply::SideAnswer { .. }
                 | HostReply::Recap { .. }
                 | HostReply::Backgrounded { .. }
                 | HostReply::BackgroundSessions { .. }
@@ -2741,6 +2859,7 @@ mod tests {
             HostEvent::QueueChanged {
                 session: "b".into(),
                 items: vec![QueuedMessage {
+                    recovered: false,
                     receipt: "tui-3".into(),
                     text: "顺便更新 README".into(),
                     images: 0,
@@ -2846,6 +2965,11 @@ mod tests {
             HostError::CodeRewindUnavailable {
                 message: "not a repository".into(),
             },
+            HostError::RewindConfirmationExpired,
+            HostError::RewindTakesOtherEdits {
+                files: vec!["src/parser.rs".into()],
+                seen: "4f2a".into(),
+            },
             HostError::Stale { current: 42 },
             HostError::NotFound,
             HostError::BackgroundJobKept {
@@ -2864,6 +2988,8 @@ mod tests {
                 | HostError::UndoOutOfRange { .. }
                 | HostError::RewindPointNotFound { .. }
                 | HostError::CodeRewindUnavailable { .. }
+                | HostError::RewindConfirmationExpired
+                | HostError::RewindTakesOtherEdits { .. }
                 | HostError::Stale { .. }
                 | HostError::NotFound
                 | HostError::BackgroundJobKept { .. } => {}

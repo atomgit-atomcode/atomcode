@@ -19,12 +19,13 @@
 //! **挂着的东西是一个,不是每块屏幕一个**:hub 一次只绑一个 runtime,所以绑定放在
 //! 这里的静态槽里,`/webui`、`/app`、`/sync` 共用它(经典界面同样如此)。
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use atomcode_coding::{CodingRuntimeEvent, CodingRuntimeHandle, SequencedRuntimeEvent, UserInput};
-use atomcode_daemon::live_hub::LiveBinding;
+use atomcode_daemon::{live_hub::LiveBinding, WebuiPort};
 
 /// 活着的那个 runtime,照共享要用的样子。
 ///
@@ -69,7 +70,7 @@ pub fn follow_with<T>(next: Arc<dyn Live>, commit: impl FnOnce() -> T) -> Result
                 SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
             },
         )
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
         *guard = Some(binding);
         atomcode_daemon::live_set_mode(mode);
         Ok(committed.expect("successful handover committed the driver"))
@@ -151,7 +152,7 @@ fn attach_configured(
             fingerprint,
             Arc::new(handle.clone()),
         )
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
         *bound = Some(binding.clone());
         atomcode_daemon::live_set_mode(mode);
         // Keep sink and pump registration under the binding lock too: a detach
@@ -194,7 +195,7 @@ fn detach_binding(expected: Option<&LiveBinding>) -> Result<bool, String> {
         return Ok(false);
     }
     atomcode_daemon::native_live::unregister_embedded_runtime(binding)
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.to_string())?;
     *guard = None;
     if let Some(pump) = relay_pump().lock().expect("pump poisoned").take() {
         pump.abort();
@@ -398,11 +399,34 @@ fn resolved_selection(config: &atomcode_config::config::Config) -> (String, Stri
 
 // ---- 给手机:中继 + 配对链接 ----------------------------------------------
 
-/// 跑着的那个中继客户端子进程。`/app stop` 靠它把进程收掉;进程退出不代表共享结束,
-/// 所以它和绑定分开记。
-fn relay_child() -> &'static Mutex<Option<tokio::process::Child>> {
-    static CHILD: OnceLock<Mutex<Option<tokio::process::Child>>> = OnceLock::new();
-    CHILD.get_or_init(|| Mutex::new(None))
+// /app stop and sign-out also invalidate a pairing still downloading its
+// binary. The daemon owns one App server, so serialize its bind and handoff.
+static PHONE_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static PHONE: Mutex<PhoneRelay> = Mutex::new(PhoneRelay {
+    generation: 0,
+    child: None,
+});
+
+struct PhoneRelay {
+    generation: u64,
+    child: Option<tokio::process::Child>,
+}
+
+impl PhoneRelay {
+    fn stop(&mut self) -> bool {
+        self.generation = self.generation.wrapping_add(1);
+        // The child is always spawned with kill_on_drop.
+        let killed = self.child.take().is_some();
+        atomcode_daemon::stop_app_server() || killed
+    }
+
+    fn check(&self, generation: u64) -> Result<(), String> {
+        if self.generation == generation {
+            Ok(())
+        } else {
+            Err(pt(PMsg::RelayStartCancelled).into_owned())
+        }
+    }
 }
 
 /// 中继地址推出两样:拨号用的 ws、手机用的 https 根。与经典界面同一套推法。
@@ -456,7 +480,17 @@ async fn start_for_phone(config_path: &std::path::Path) -> Result<String, String
         return Err(tr(SMsg::AppRelayDisabled).into_owned());
     }
     // 先把旧的收掉:两个中继客户端连同一个 token,手机连上的是哪一个说不准。
-    stop_for_phone();
+    let generation = {
+        let mut phone = PHONE.lock().expect("relay child poisoned");
+        phone.stop();
+        phone.generation
+    };
+    let binary = crate::relay::ensure_relay_client_bin().await?;
+    let _serial = PHONE_START.lock().await;
+    PHONE
+        .lock()
+        .expect("relay child poisoned")
+        .check(generation)?;
     let signed_in = atomcode_auth::oauth::get_stored_auth(
         atomcode_coding::config::product_dirs_from_env().user(),
     );
@@ -478,45 +512,68 @@ async fn start_for_phone(config_path: &std::path::Path) -> Result<String, String
     let machine = std::env::var("HOSTNAME")
         .ok()
         .filter(|name| !name.is_empty());
-    let binary = crate::relay::ensure_relay_client_bin().await?;
-    let mut command = tokio::process::Command::new(&binary);
-    command
-        .arg("run")
-        .arg("--relay")
-        .arg(&ws)
-        .arg("--token")
-        .arg(&token)
-        .arg("--daemon")
-        .arg(format!("http://127.0.0.1:{port}"))
-        .arg("--supervise-daemon")
-        .arg("false")
-        .kill_on_drop(true);
-    crate::relay::capture_relay_output(&mut command, "app");
+    let mut command =
+        crate::relay::relay_command(&binary, &ws, &token, &format!("http://127.0.0.1:{port}"));
+    let log = crate::relay::capture_relay_output(&mut command, "app");
     if let Some(name) = &machine {
         command.arg("--machine-name").arg(name);
     }
-    if let Some(secret) = std::env::var("ATOMCODE_APP_RELAY_SECRET")
-        .ok()
-        .or_else(|| std::env::var("ATOM_RELAY_REGISTER_SECRET").ok())
-        .filter(|secret| !secret.is_empty())
     {
-        command.arg("--register-secret").arg(secret);
+        let mut phone = PHONE.lock().expect("relay child poisoned");
+        // Stop may have raced the asynchronous bind. No newer start can
+        // install a server while we hold PHONE_START.
+        if let Err(error) = phone.check(generation) {
+            atomcode_daemon::stop_app_server();
+            return Err(error);
+        }
+        phone.child = Some(command.spawn().map_err(|error| {
+            atomcode_daemon::stop_app_server();
+            tr(SMsg::AppRelayNotStarted {
+                error: &error.to_string(),
+                path: &binary,
+            })
+            .into_owned()
+        })?);
     }
-    let child = command.spawn().map_err(|error| {
-        tr(SMsg::AppRelayNotStarted {
-            error: &error.to_string(),
-            path: &binary,
-        })
-        .into_owned()
-    })?;
-    *relay_child().lock().expect("relay child poisoned") = Some(child);
-    // 挂上要排在最后:挂不上就把刚拉起来的收掉,不留一个连着中继、却不共享任何
-    // 会话的进程。
-    if let Err(why) = attach(config_path).await {
-        stop_for_phone();
-        return Err(why);
-    }
+    finish_phone_pairing(generation, log.as_ref(), config_path).await?;
     Ok(pair_uri(&https_base, &token, machine.as_deref()))
+}
+
+/// A loader error can follow a successful spawn. Stop this launch on early
+/// exit, failed attachment or cancellation, without touching a replacement.
+async fn finish_phone_pairing(
+    generation: u64,
+    log: Option<&crate::relay::RelayLog>,
+    config_path: &std::path::Path,
+) -> Result<(), String> {
+    struct Pending(Option<u64>);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            let Some(generation) = self.0 else { return };
+            let mut phone = PHONE.lock().expect("relay child poisoned");
+            if phone.generation == generation {
+                phone.stop();
+            }
+        }
+    }
+
+    let mut pending = Pending(Some(generation));
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let mut phone = PHONE.lock().expect("relay child poisoned");
+    phone.check(generation)?;
+    let child = phone
+        .child
+        .as_mut()
+        .ok_or_else(|| pt(PMsg::RelayStartCancelled).into_owned())?;
+    crate::relay::check_relay_running(child, log)?;
+    // Publish the attachment under the same lock as stop, so sign-out cannot
+    // detach the hub and then have this operation republish it.
+    if !attach_if_configured(config_path)? {
+        return Err(tr(SMsg::ShareNoModel).into_owned());
+    }
+    // This pairing is now owned by /app stop and PhoneRelayGuard.
+    pending.0 = None;
+    Ok(())
 }
 
 /// 进程退出时收掉手机中继子进程。
@@ -533,15 +590,7 @@ impl Drop for PhoneRelayGuard {
 
 /// 收掉中继客户端和 App server。返回是否真有东西被收掉。
 fn stop_for_phone() -> bool {
-    let child = relay_child().lock().expect("relay child poisoned").take();
-    let killed = match child {
-        Some(mut child) => {
-            let _ = child.start_kill();
-            true
-        }
-        None => false,
-    };
-    atomcode_daemon::stop_app_server() || killed
+    PHONE.lock().expect("relay child poisoned").stop()
 }
 
 /// 不再把这个会话给任何人看:收掉配对的手机,并从 hub 上摘下来。
@@ -637,13 +686,15 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
     }
 
     fn commands(&self) -> Vec<atomcode_tui::command::Command> {
-        use atomcode_tui::command::Command;
-        vec![
+        use atomcode_tui::command::{Category, Command};
+        [
             Command::said_taking("webui", tr(SMsg::WebuiTakes), tr(SMsg::CmdAboutWebui)),
             Command::said_taking("sync", tr(SMsg::SyncTakes), tr(SMsg::CmdAboutSync)),
             Command::said_taking("app", tr(SMsg::AppTakes), tr(SMsg::CmdAboutApp)),
             Command::said("desktop", tr(SMsg::CmdAboutDesktop)),
         ]
+        .map(|command| command.with_category(Category::Devices))
+        .into()
     }
 
     /// 配对屏关掉时交回来的那一行;见 [`PAIRED`]。
@@ -661,7 +712,7 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
         use atomcode_tui::command::Outcome;
         let args = args.trim();
         match name {
-            "desktop" => Outcome::Said(open_desktop()),
+            "desktop" => Outcome::Said(open_desktop().await),
             "sync" if args == "off" => match detach() {
                 Ok(true) => Outcome::Said(tr(SMsg::ShareStopped).into_owned()),
                 Ok(false) => Outcome::Said(tr(SMsg::ShareWasNotOn).into_owned()),
@@ -730,9 +781,12 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
                 if launched.relay_target.is_none() {
                     if let Some(Attachment::NewlyShared(binding)) = attachment {
                         if let Err(error) = detach_binding(Some(&binding)) {
-                            launched
-                                .message
-                                .push_str(&format!("\nFailed to stop session sharing: {error}"));
+                            launched.message.push_str(
+                                &pt(PMsg::CliFailedStopSessionSharing {
+                                    error: &error.to_string(),
+                                })
+                                .into_owned(),
+                            );
                         }
                     }
                     return Outcome::Refused(launched.message);
@@ -776,7 +830,7 @@ fn webui_feedback(
 #[derive(Debug, PartialEq, Eq)]
 struct WebuiOptions {
     host: String,
-    port: atomcode_daemon::WebuiPort,
+    port: WebuiPort,
     open_browser: bool,
     remote: bool,
 }
@@ -785,6 +839,9 @@ fn webui_options(
     args: &str,
     config: &atomcode_config::config::WebuiConfig,
 ) -> Result<WebuiOptions, String> {
+    // Explicit open may target a running instance started with a CLI override.
+    let reopen = args.trim() == "open";
+    let args = if reopen { "" } else { args };
     let mut host = None;
     let mut port = None;
     let mut open_browser = true;
@@ -830,8 +887,15 @@ fn webui_options(
     } else {
         host
     };
-    let (host, port) = crate::webui_relay::bind_options(config, host, port);
-    open_browser &= crate::webui_relay::is_loopback(&host);
+    let (host, mut port) = crate::webui_relay::bind_options(config, host, port);
+    if reopen {
+        if let WebuiPort::Fixed(saved) = port {
+            port = WebuiPort::ReuseOrFixed(saved);
+        }
+        open_browser = true;
+    } else {
+        open_browser &= crate::webui_relay::is_loopback(&host);
+    }
     Ok(WebuiOptions {
         remote,
         host,
@@ -840,8 +904,14 @@ fn webui_options(
     })
 }
 
+#[cfg(target_env = "ohos")]
+async fn open_desktop() -> String {
+    crate::desktop::ohos::launch().await.message()
+}
+
 /// 打开桌面端,或说它没装、去哪儿下载。
-fn open_desktop() -> String {
+#[cfg(not(target_env = "ohos"))]
+async fn open_desktop() -> String {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map(std::path::PathBuf::from)
@@ -882,6 +952,33 @@ mod tests {
         super::webui_options(args, &Default::default())
     }
 
+    /// The same file read again is the same configuration. This program is
+    /// built with `serde_json/preserve_order`, under which the order of a hash map
+    /// reached the hash, and a message could reload the model for no reason.
+    #[test]
+    fn reading_the_same_configuration_again_keeps_its_fingerprint() {
+        let read = || {
+            let config: atomcode_config::config::Config = toml::from_str(
+                r#"
+                default_provider = "a"
+                [providers.a]
+                type = "openai"
+                model = "a"
+                [providers.b]
+                type = "openai"
+                model = "b"
+                [providers.c]
+                type = "openai"
+                model = "c"
+                "#,
+            )
+            .unwrap();
+            atomcode_daemon::native_live::provider_fingerprint(&config, "a").unwrap()
+        };
+        let first = read();
+        assert!((0..32).all(|_| read() == first));
+    }
+
     #[test]
     fn webui_reads_saved_binding_and_respects_explicit_options() {
         use atomcode_daemon::WebuiPort;
@@ -892,6 +989,10 @@ mod tests {
         let options = super::webui_options("", &config.webui).unwrap();
         assert_eq!(options.host, "0.0.0.0");
         assert_eq!(options.port, WebuiPort::Fixed(20000));
+        assert_eq!(
+            super::webui_options("open", &config.webui).unwrap().port,
+            WebuiPort::ReuseOrFixed(20000)
+        );
         assert!(!options.open_browser);
         let options = super::webui_options("--host 127.0.0.1 --port 0", &config.webui).unwrap();
         assert_eq!(options.host, "127.0.0.1");
@@ -899,6 +1000,54 @@ mod tests {
         let options = super::webui_options("remote", &config.webui).unwrap();
         assert_eq!(options.host, "127.0.0.1");
         assert_eq!(options.port, WebuiPort::Fixed(20000));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn phone_relay_rejects_early_exit_and_cleans_up_cancelled_pairing() {
+        let mut child = tokio::process::Command::new("false").spawn().unwrap();
+        child.wait().await.unwrap();
+        let config = std::path::Path::new("unused.toml");
+        let generation = {
+            let mut phone = PHONE.lock().unwrap();
+            phone.child = Some(child);
+            phone.generation
+        };
+        let error = finish_phone_pairing(generation, None, config)
+            .await
+            .unwrap_err();
+        assert_eq!(error, pt(PMsg::RelayClientExited { log: "" }));
+        assert!(PHONE.lock().unwrap().child.is_none());
+
+        let generation = {
+            let mut phone = PHONE.lock().unwrap();
+            phone.child = Some(
+                tokio::process::Command::new("sleep")
+                    .arg("30")
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap(),
+            );
+            phone.generation
+        };
+        // Poll up to the first suspension, then drop the pairing future.
+        tokio::select! {
+            biased;
+            _ = finish_phone_pairing(generation, None, config) => panic!("missing startup grace period"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(PHONE.lock().unwrap().child.is_none());
+    }
+
+    #[test]
+    fn stop_invalidates_a_phone_pairing_before_it_spawns() {
+        let mut phone = PhoneRelay {
+            generation: 0,
+            child: None,
+        };
+        let generation = phone.generation;
+        phone.stop();
+        assert!(phone.check(generation).is_err());
     }
 
     #[tokio::test]
@@ -1072,6 +1221,29 @@ mod tests {
             assert!(!options.open_browser);
         }
         assert!(!webui_options("lan").unwrap().open_browser);
+        assert_eq!(webui_options("open").unwrap(), webui_options("").unwrap());
+        assert_eq!(
+            webui_options("  open  ").unwrap(),
+            webui_options("").unwrap()
+        );
+        assert!(webui_options("open").unwrap().open_browser);
+        for invalid in ["open lan", "open --no-open", "open extra"] {
+            assert!(webui_options(invalid).is_err(), "{invalid}");
+        }
+        let mut lan_config = atomcode_config::config::WebuiConfig::default();
+        for saved_host in ["0.0.0.0", "192.168.1.9"] {
+            lan_config.host = Some(saved_host.into());
+            assert!(
+                !super::webui_options("", &lan_config).unwrap().open_browser,
+                "plain /webui keeps non-loopback auto-open off for {saved_host}"
+            );
+            assert!(
+                super::webui_options("open", &lan_config)
+                    .unwrap()
+                    .open_browser,
+                "explicit /webui open must open browser even for saved host {saved_host}"
+            );
+        }
         for args in [
             "remote lan",
             "remote --local",

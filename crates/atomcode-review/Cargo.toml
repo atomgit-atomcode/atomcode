@@ -6,6 +6,7 @@ description = "L2 review specialization: assembles the neutral kernel + capabili
 
 [dependencies]
 atomcode-kernel = { path = "../atomcode-kernel" }
+atomcode-i18n = { path = "../atomcode-i18n" }
 # Read-only review toolset: fs read/grep/glob + ast_grep + report_finding (in `tools`),
 # code-intelligence (`codeintel`), and web_search (`web`). NO write/edit/bash mounted.
 atomcode-capabilities = { path = "../atomcode-capabilities", features = ["provider", "tools", "codeintel", "web", "skills"] }

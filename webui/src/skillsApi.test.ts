@@ -9,13 +9,13 @@ test('skill requests preserve HTTP errors and reject a successful non-list paylo
     globalThis.fetch = async () => Response.json({ error: 'skill service unavailable' }, { status: 503 });
     await assert.rejects(getSkills(), /skill service unavailable/);
     globalThis.fetch = async () => Response.json({ error: 'not a list' });
-    await assert.rejects(getSkills(), /Invalid skill list response/);
+    await assert.rejects(getSkills(), /返回的内容无法识别/);
     globalThis.fetch = async () => Response.json([{ name: 'plugin:skill', description: 'usable skill' }]);
     assert.deepEqual(await getSkills(), [{ name: 'plugin:skill', description: 'usable skill' }]);
     const titled = [{ name: 'packager', display_name: '玲珑打包技能', description: 'Build packages' }];
     globalThis.fetch = async () => Response.json(titled);
     assert.deepEqual(await getSkills(), titled);
     globalThis.fetch = async () => Response.json([{ name: 'packager', display_name: 123, description: 'Build packages' }]);
-    await assert.rejects(getSkills(), /Invalid skill list response/);
+    await assert.rejects(getSkills(), /返回的内容无法识别/);
   } finally { globalThis.fetch = original; }
 });

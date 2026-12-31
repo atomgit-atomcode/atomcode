@@ -50,6 +50,9 @@ impl LlmProvider for UsageRecordingProvider {
     fn context_window(&self) -> u32 {
         self.inner.context_window()
     }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.inner.default_max_output_tokens()
+    }
 
     fn compaction_window(&self) -> u32 {
         self.inner.compaction_window()

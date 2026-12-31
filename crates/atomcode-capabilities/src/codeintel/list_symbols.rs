@@ -14,6 +14,7 @@ pub struct ListSymbolsTool;
 
 #[derive(Deserialize)]
 struct Args {
+    #[serde(alias = "file", alias = "path")]
     file_path: String,
 }
 
@@ -39,6 +40,11 @@ impl Tool for ListSymbolsTool {
             },
             "required": ["file_path"]
         })
+    }
+    /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
+    /// execution) and allowed in plan mode.
+    fn read_only_hint(&self) -> bool {
+        true
     }
     // read-only → risk() defaults to Safe.
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
@@ -82,7 +88,7 @@ fn render(path: &Path, display: &str) -> ToolResult {
             }
         }
     };
-    let source = match std::fs::read_to_string(path) {
+    let source = match super::read_source(path) {
         Ok(s) => s,
         Err(e) => return err(format!("list_symbols: cannot read {}: {e}", path.display())),
     };

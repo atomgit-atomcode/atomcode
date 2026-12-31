@@ -1,5 +1,6 @@
 //! Bounded, runtime-owned outage scheduling. No agent, transport or persistence owner.
 use atomcode_config::config::GoalRecoveryConfig;
+use atomcode_kernel::event::StopReason;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -64,15 +65,7 @@ impl RetryBudget {
         let remaining =
             Duration::from_secs(policy.max_elapsed_secs.min(86_400)).saturating_sub(elapsed);
         let attempt = self.attempts.saturating_add(1);
-        let base = policy.base_delay_secs.clamp(1, 3600);
-        let cap = policy.max_delay_secs.clamp(base, 3600);
-        let raw = base.saturating_mul(1u64 << (attempt - 1).min(16)).min(cap);
-        let jitter = 800 + RandomState::new().hash_one(attempt) % 201;
-        let delay = raw
-            .saturating_mul(jitter)
-            .div_ceil(1000)
-            .max(1)
-            .max(retry_after.unwrap_or(0));
+        let delay = backoff_secs(policy, attempt).max(retry_after.unwrap_or(0));
         if self.long_started.is_some()
             || self.attempts >= limit
             || Duration::from_secs(delay) >= remaining
@@ -117,6 +110,33 @@ impl RetryBudget {
     }
 }
 
+/// How long attempt number `attempt` (from 1) waits: twice the one before it, up to
+/// the policy's longest, and a little less at random.
+pub(super) fn backoff_secs(policy: &GoalRecoveryConfig, attempt: u32) -> u64 {
+    let base = policy.base_delay_secs.clamp(1, 3600);
+    let cap = policy.max_delay_secs.clamp(base, 3600);
+    let raw = base
+        .saturating_mul(1u64 << attempt.saturating_sub(1).min(16))
+        .min(cap);
+    let jitter = 800 + RandomState::new().hash_one(attempt) % 201;
+    raw.saturating_mul(jitter).div_ceil(1000).max(1)
+}
+
+/// Whether what ended a turn is worth another try later: the provider failed for the
+/// moment, not for good. A quota window has its own wait.
+pub(crate) fn passing_failure(
+    reason: StopReason,
+    retryable: Option<bool>,
+    waits_for_quota: bool,
+) -> bool {
+    match reason {
+        StopReason::Timeout => retryable != Some(false),
+        StopReason::ProviderError => retryable == Some(true),
+        StopReason::RateLimited => retryable == Some(true) && !waits_for_quota,
+        _ => false,
+    }
+}
+
 /// Goal retries must not reinterpret unknown/permanent errors as network trouble.
 /// Exhausted 429 requires authoritative Retry-After; quota/auth/policy never bypass it.
 pub(crate) fn transient_provider_failure(
@@ -125,7 +145,18 @@ pub(crate) fn transient_provider_failure(
     code: Option<&str>,
     retry_after_secs: Option<u64>,
 ) -> bool {
-    if retryable != Some(true)
+    // A reply that had started is not `retryable` — sending the same request again would
+    // repeat it — but what broke it is still the network, and a new round starts from
+    // what was kept.
+    let broken_off = matches!(
+        code,
+        Some(
+            atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE
+                | atomcode_kernel::stream::STREAM_IDLE_TIMEOUT_CODE
+                | atomcode_kernel::stream::OPEN_TIMEOUT_CODE
+        )
+    );
+    if (retryable != Some(true) && !broken_off)
         || status.is_some_and(|s| {
             !(s == 408 || (s == 429 && retry_after_secs.is_some()) || (500..=599).contains(&s))
         })
@@ -198,6 +229,18 @@ mod tests {
                 Some(true),
                 Some(status),
                 None,
+                None
+            ));
+        }
+        // A reply broken off after it had started.
+        for code in [
+            atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE,
+            atomcode_kernel::stream::STREAM_IDLE_TIMEOUT_CODE,
+        ] {
+            assert!(transient_provider_failure(
+                Some(false),
+                None,
+                Some(code),
                 None
             ));
         }

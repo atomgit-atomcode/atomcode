@@ -9,6 +9,7 @@
 //!     assistant/message (emit)
 //!     for each tool call:
 //!       tools/execute   (waterfall)  gate, repair args, run, transform the result
+//!         approval/requested (emit)  the driver was asked, and the call waits
 //!       tool/result     (emit)
 //!     no tool calls -> stop
 //! turn/end
@@ -72,6 +73,9 @@ pub struct ImageLimits {
     pub max_count: Option<usize>,
     /// Send no pictures at all: the provider refused this request's.
     pub none: bool,
+    /// Send no pictures at all: the model does not view any. The loop sets it
+    /// from the provider it is about to call.
+    pub unviewable: bool,
     /// Pictures and encoded bytes the request was sent with.
     pub sent: usize,
     pub sent_bytes: usize,
@@ -257,6 +261,10 @@ pub struct ModelResponse {
     /// reasons the same way again. Seen when an upstream gateway closes a long
     /// request at its own wall-clock limit and reports a plain `stop`.
     pub ended_in_reasoning: bool,
+    /// What the harness says back to this response — "you were cut off, go on". The
+    /// loop logs it right after the response: logged from inside the request it came
+    /// before the answer it is about, and the model read it as said about an older one.
+    pub note_after: Option<String>,
 }
 
 /// A round's tool calls, on their way to being scheduled.
@@ -359,6 +367,11 @@ pub struct StepDecision {
     pub injections: Vec<(String, crate::session::InjectionOrigin)>,
     /// Set by a listener to refuse this input. The turn ends without a step.
     pub rejected: Option<String>,
+    /// Set by a listener the person's stop (`cancel`) overtook while it was
+    /// still deciding about `message`. Nobody has said the words may go in, so
+    /// they are withdrawn like the ones the stop found waiting: not logged,
+    /// their receipt refused.
+    pub withdrawn: bool,
     /// Start a fresh model message series rather than appending to the existing
     /// prefix. A listener that invalidates history (a compactor, a model swap)
     /// sets it so the request header records the break.
@@ -451,6 +464,19 @@ plexus_event!(ToolCallChunk, "assistant/tool-chunk", Emit, ToolChunk);
 plexus_event!(AssistantChunk, "assistant/chunk", Emit, Chunk);
 plexus_event!(AssistantMessage, "assistant/message", Emit, Message);
 plexus_event!(ToolResultEvent, "tool/result", Emit, ToolResult);
+
+plexus_event!(
+    /// An approval has been handed to the driver and the turn is waiting on it.
+    ///
+    /// Observation only: nothing a listener does answers the question. Not
+    /// emitted for a call a grant or Auto mode already settled, so hearing it
+    /// means the driver was really asked. The payload is the request the driver
+    /// got, arguments included, exactly as they will run.
+    ApprovalRequested,
+    "approval/requested",
+    Emit,
+    atomcode_capabilities::tools::ApprovalRequest
+);
 
 /// Ephemeral signal from the delegated-write guard, not a persisted fact.
 /// Deliberately carries no paths, tool arguments or raw refusal text.

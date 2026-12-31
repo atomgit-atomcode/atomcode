@@ -8,37 +8,47 @@
 //! Everything runs as an argument array (never through a shell), in the project
 //! working directory's repository root, with `GIT_TERMINAL_PROMPT=0` — a phone
 //! has no terminal to answer a credential prompt, so a missing credential must
-//! fail the request rather than hang it. `-c credential.helper=store` is passed
-//! explicitly so both the Android build (whose global config already has it) and
-//! a desktop system git read the same `~/.git-credentials` written by
-//! [`crate::git_credentials`].
+//! fail the request rather than hang it. [`CREDENTIAL_HELPER`] is passed
+//! explicitly so both the Android build (whose global config already has git's
+//! `store`) and a desktop system git read the same `~/.git-credentials` written
+//! by [`crate::git_credentials`].
 //!
 //! Tokens and URL userinfo never leave: [`trim_output`] redacts them from any
 //! command output before it reaches a response, and [`redact_url`] does the same
 //! for the remote list.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Json};
+use axum::response::{IntoResponse, Json, Response};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::{json_error, AppState};
 
-/// Local commands (status / stage / unstage / commit / init) are quick.
+/// Local commands (status / stage / unstage / init) are quick.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// A commit runs the repository's hooks, which may lint and test.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Network commands (pull / push / clone) are not.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
+/// Git's `store`, except that it stores nothing. `-c` adds a helper to those the
+/// person configured, and git hands a login that worked to every one of them:
+/// `store` itself would write a token out of the system keychain into
+/// `~/.git-credentials` in plain text.
+const CREDENTIAL_HELPER: &str =
+    "credential.helper=!f() { test \"$1\" = store || git credential-store \"$1\"; }; f";
 /// How much command output a response may carry. Only the tail is kept — that
 /// is where git puts the reason a command failed.
 const MAX_OUTPUT_CHARS: usize = 4000;
 const MAX_DIFF_BYTES: usize = 512 * 1024;
-const CONFLICT_ERROR: &str = "repository has unresolved conflicts";
-const DIFF_STATE_CHANGED: &str = "the path no longer has the requested kind of diff";
+/// Codes the handlers below tell apart; the person reads the sentence instead.
+const CONFLICT_ERROR: &str = "unresolved_conflicts";
+const DIFF_STATE_CHANGED: &str = "diff_state_changed";
 
 /// One changed path, as `git status --porcelain=v1 -z` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -88,17 +98,43 @@ pub struct RepoStatus {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct StatusQuery {
+    session_id: Option<String>,
+}
+
+// Expected paths are comparison values from /git/status, never authority to
+// choose a directory. Older clients can still read status, but a missing
+// precondition cannot authorize a change to the daemon's current project.
+#[derive(Debug, Default, Deserialize)]
+struct RepoTarget {
+    session_id: Option<String>,
+    expected_root: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DirectoryTarget {
+    session_id: Option<String>,
+    expected_working_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct PathsRequest {
+    #[serde(flatten)]
+    target: RepoTarget,
     pub paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CommitRequest {
+    #[serde(flatten)]
+    target: RepoTarget,
     pub message: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RemoteBranchRequest {
+    #[serde(flatten)]
+    target: RepoTarget,
     #[serde(default)]
     pub remote: Option<String>,
     #[serde(default)]
@@ -107,6 +143,8 @@ pub struct RemoteBranchRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct CloneRequest {
+    #[serde(flatten)]
+    target: DirectoryTarget,
     pub url: String,
     #[serde(default)]
     pub dir: Option<String>,
@@ -114,6 +152,8 @@ pub struct CloneRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct DiffQuery {
+    #[serde(flatten)]
+    target: RepoTarget,
     pub path: String,
     pub kind: DiffKind,
 }
@@ -136,18 +176,28 @@ pub struct DiffResult {
     pub truncated: bool,
 }
 
-/// GET /git/status
-pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
+/// GET /git/status[?session_id=…]
+pub(crate) async fn status(
+    State(state): State<AppState>,
+    Query(req): Query<StatusQuery>,
+) -> impl IntoResponse {
+    let cwd = match working_dir(&state, req.session_id.as_deref()).await {
+        Some(cwd) => cwd,
+        None if req.session_id.is_some() => return target_conflict(),
+        // The default project may point at a directory that is not there yet;
+        // keep the old "not a repository" answer instead of a target conflict.
+        None => state.project.read().await.working_dir.clone(),
+    };
     let Some(root) = repo_root(&cwd).await else {
         let error = if git_available().await {
-            "current directory is not a git repository".to_string()
+            t(Msg::WebCurrentDirectoryNotGitRepository).into_owned()
         } else {
-            "git is not installed or cannot be executed in this build".to_string()
+            t(Msg::WebGitNotInstalledCannotExecutedBuild).into_owned()
         };
         return Json(serde_json::json!({
             "success": true,
             "repo": false,
+            "working_dir": cwd,
             "root": serde_json::Value::Null,
             "branch": "",
             "upstream": "",
@@ -164,6 +214,7 @@ pub(crate) async fn status(State(state): State<AppState>) -> impl IntoResponse {
         Ok(status) => Json(serde_json::json!({
             "success": true,
             "repo": true,
+            "working_dir": cwd,
             "root": status.root,
             "branch": status.branch,
             "upstream": status.upstream,
@@ -183,22 +234,29 @@ pub(crate) async fn diff(
     State(state): State<AppState>,
     Query(req): Query<DiffQuery>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     match diff_at(&root, &req.path, req.kind).await {
         Ok(diff) => Json(diff).into_response(),
         Err(error) if error == DIFF_STATE_CHANGED => {
-            json_error(StatusCode::CONFLICT, error).into_response()
+            json_error(StatusCode::CONFLICT, t(Msg::WebGitDiffKindChanged)).into_response()
         }
         Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
     }
 }
 
 /// POST /git/init
-pub(crate) async fn init(State(state): State<AppState>) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
+pub(crate) async fn init(
+    State(state): State<AppState>,
+    req: Option<Json<DirectoryTarget>>,
+) -> impl IntoResponse {
+    let Some(Json(target)) = req else {
+        return target_conflict();
+    };
+    let Some(cwd) = target.checked_dir(&state).await else {
+        return target_conflict();
+    };
     if let Some(root) = repo_root(&cwd).await {
         // Already a repository: report success without re-initialising anything.
         return Json(serde_json::json!({
@@ -208,7 +266,7 @@ pub(crate) async fn init(State(state): State<AppState>) -> impl IntoResponse {
         }))
         .into_response();
     }
-    match run_git(&cwd, &["init"], LOCAL_TIMEOUT).await {
+    match change_git(&cwd, &["init"], LOCAL_TIMEOUT).await {
         Ok(output) => {
             // A repository created in the project directory also contains the
             // session log, which is ours and not the person's work.
@@ -229,9 +287,8 @@ pub(crate) async fn stage(
     State(state): State<AppState>,
     Json(req): Json<PathsRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     let paths = match validated_paths(&req.paths) {
         Ok(paths) => paths,
@@ -239,7 +296,7 @@ pub(crate) async fn stage(
     };
     let mut args = vec!["add".to_string(), "--".to_string()];
     args.extend(paths);
-    match run_git(&root, &args, LOCAL_TIMEOUT).await {
+    match change_git(&root, &args, LOCAL_TIMEOUT).await {
         Ok(output) => Json(serde_json::json!({
             "success": true,
             "output": trim_output(&output),
@@ -254,9 +311,8 @@ pub(crate) async fn unstage(
     State(state): State<AppState>,
     Json(req): Json<PathsRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     let paths = match validated_paths(&req.paths) {
         Ok(paths) => paths,
@@ -277,13 +333,12 @@ pub(crate) async fn commit(
     State(state): State<AppState>,
     Json(req): Json<CommitRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     let message = req.message.trim();
     if message.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "commit message is empty").into_response();
+        return json_error(StatusCode::BAD_REQUEST, t(Msg::WebCommitMessageEmpty)).into_response();
     }
     match commit_at(&root, message).await {
         Ok((output, commit)) => Json(serde_json::json!({
@@ -293,7 +348,7 @@ pub(crate) async fn commit(
         }))
         .into_response(),
         Err(error) if error == CONFLICT_ERROR => {
-            json_error(StatusCode::CONFLICT, error).into_response()
+            json_error(StatusCode::CONFLICT, t(Msg::WebGitUnresolvedConflicts)).into_response()
         }
         Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
     }
@@ -304,9 +359,8 @@ pub(crate) async fn pull(
     State(state): State<AppState>,
     Json(req): Json<RemoteBranchRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     let mut args = vec!["pull".to_string(), "--no-edit".to_string()];
     if let Some(remote) = clean_ref(req.remote.as_deref()) {
@@ -315,7 +369,7 @@ pub(crate) async fn pull(
             args.push(branch);
         }
     }
-    match run_git(&root, &args, NETWORK_TIMEOUT).await {
+    match change_git(&root, &args, NETWORK_TIMEOUT).await {
         Ok(output) => Json(serde_json::json!({
             "success": true,
             "output": trim_output(&output),
@@ -330,9 +384,8 @@ pub(crate) async fn push(
     State(state): State<AppState>,
     Json(req): Json<RemoteBranchRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
-    let Some(root) = repo_root(&cwd).await else {
-        return json_error(StatusCode::BAD_REQUEST, NOT_A_REPO).into_response();
+    let Some(root) = req.target.checked_root(&state).await else {
+        return target_conflict();
     };
     match push_at(&root, req.remote.as_deref(), req.branch.as_deref()).await {
         Ok((output, upstream)) => Json(serde_json::json!({
@@ -350,10 +403,12 @@ pub(crate) async fn clone(
     State(state): State<AppState>,
     Json(req): Json<CloneRequest>,
 ) -> impl IntoResponse {
-    let cwd = working_dir(&state).await;
+    let Some(cwd) = req.target.checked_dir(&state).await else {
+        return target_conflict();
+    };
     let url = req.url.trim();
     if url.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "clone URL is empty").into_response();
+        return json_error(StatusCode::BAD_REQUEST, t(Msg::WebCloneUrlEmpty)).into_response();
     }
     // The destination is a relative path under the project directory — never an
     // absolute one, and never a `..` escape. Empty derives it from the URL.
@@ -363,7 +418,10 @@ pub(crate) async fn clone(
             None => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
-                    format!("clone destination must be a relative path inside the project: {dir}"),
+                    t(Msg::WebCloneDestinationRelativePathInsideProject {
+                        dir: &dir.to_string(),
+                    })
+                    .into_owned(),
                 )
                 .into_response()
             }
@@ -373,9 +431,10 @@ pub(crate) async fn clone(
             None => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
-                    format!(
-                        "cannot derive a destination directory from {url}; pass one explicitly"
-                    ),
+                    t(Msg::WebDeriveDestinationDirectoryPassOneExplicitly {
+                        url: &url.to_string(),
+                    })
+                    .into_owned(),
                 )
                 .into_response()
             }
@@ -385,7 +444,10 @@ pub(crate) async fn clone(
     if target.exists() {
         return json_error(
             StatusCode::BAD_REQUEST,
-            format!("clone destination already exists: {}", dir.display()),
+            t(Msg::WebCloneDestinationAlreadyExists {
+                dir: &dir.display().to_string(),
+            })
+            .into_owned(),
         )
         .into_response();
     }
@@ -395,7 +457,7 @@ pub(crate) async fn clone(
         url.to_string(),
         dir.to_string_lossy().to_string(),
     ];
-    match run_git(&cwd, &args, NETWORK_TIMEOUT).await {
+    match change_git(&cwd, &args, NETWORK_TIMEOUT).await {
         Ok(output) => {
             // Same reason as `init`: cloning *into* the project directory can put
             // the session log inside the new repository.
@@ -412,10 +474,43 @@ pub(crate) async fn clone(
     }
 }
 
-const NOT_A_REPO: &str = "current directory is not a git repository";
+fn target_conflict() -> Response {
+    crate::coded_json_error(
+        StatusCode::CONFLICT,
+        "git_target_changed",
+        t(Msg::WebGitTargetMissingChangedRefreshCheck),
+        false,
+    )
+    .into_response()
+}
 
-async fn working_dir(state: &AppState) -> PathBuf {
-    state.project.read().await.working_dir.clone()
+// Resolve once per request. A concurrent project switch cannot redirect the
+// command after validation: all subprocesses use the returned path directly.
+async fn working_dir(state: &AppState, session: Option<&str>) -> Option<PathBuf> {
+    let dir = match session {
+        Some(id) => crate::workbench::workspace(state, id).await.ok()?.1,
+        None => state.project.read().await.working_dir.clone(),
+    };
+    let dir = tokio::fs::canonicalize(dir).await.ok()?;
+    dir.to_str()?;
+    Some(atomcode_capabilities::pathnorm::strip_verbatim_path(&dir))
+}
+
+impl RepoTarget {
+    async fn checked_root(&self, state: &AppState) -> Option<PathBuf> {
+        let expected = self.expected_root.as_deref()?;
+        let dir = working_dir(state, self.session_id.as_deref()).await?;
+        let root = repo_root(&dir).await?;
+        (root.to_str()? == expected).then_some(root)
+    }
+}
+
+impl DirectoryTarget {
+    async fn checked_dir(&self, state: &AppState) -> Option<PathBuf> {
+        let expected = self.expected_working_dir.as_deref()?;
+        let dir = working_dir(state, self.session_id.as_deref()).await?;
+        (dir.to_str()? == expected).then_some(dir)
+    }
 }
 
 async fn git_available() -> bool {
@@ -434,16 +529,23 @@ async fn git_available() -> bool {
 /// (or git cannot run). Operations then run at the root, so a working directory
 /// that is a subdirectory of the repository still behaves.
 async fn repo_root(dir: &Path) -> Option<PathBuf> {
-    let output = run_git(dir, &["rev-parse", "--show-toplevel"], LOCAL_TIMEOUT)
+    let output = git_output(dir, &["rev-parse", "--show-toplevel"], LOCAL_TIMEOUT)
         .await
         .ok()?;
-    let line = output.lines().next()?.trim();
-    if line.is_empty() {
+    if !output.status.success() {
         return None;
     }
+    // The root is an identity, not human-readable command output. Keep
+    // embedded newlines and spaces, never stderr or lossy UTF-8 replacement.
+    let line = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
+    #[cfg(windows)]
+    let line = line.strip_suffix('\r').unwrap_or(line);
     // Windows git may answer with forward slashes; the path is handed straight
     // back to `current_dir`, which accepts either form.
-    Some(PathBuf::from(line))
+    let root = PathBuf::from(line);
+    root.is_absolute().then_some(root)
 }
 
 /// The session log's root, as this process resolved it.
@@ -490,9 +592,15 @@ async fn ensure_sessions_excluded(root: &Path, sessions: &Path) {
     };
     let pattern = format!("/{}/", relative.to_string_lossy().replace('\\', "/"));
     let exclude = root.join(".git/info/exclude");
-    let current = tokio::fs::read_to_string(&exclude)
-        .await
-        .unwrap_or_default();
+    let current = match tokio::fs::read_to_string(&exclude).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            // It has something in it that a rewrite would lose.
+            tracing::debug!(%error, "cannot read .git/info/exclude for the session exclusion");
+            return;
+        }
+    };
     if current.lines().any(|line| line.trim() == pattern) {
         return;
     }
@@ -522,7 +630,7 @@ async fn status_at(root: &Path) -> Result<RepoStatus, String> {
     // One process for the whole panel: the `##` header carries branch, upstream
     // and ahead/behind; the records carry every path. `-z` keeps paths verbatim
     // (no quoting), so non-ASCII names need no decoding.
-    let raw = run_git(
+    let raw = git_answer(
         root,
         &[
             "status",
@@ -531,14 +639,18 @@ async fn status_at(root: &Path) -> Result<RepoStatus, String> {
             "--branch",
             "--untracked-files=all",
         ],
-        LOCAL_TIMEOUT,
     )
     .await
-    .map_err(|error| format!("git status failed: {error}"))?;
+    .map_err(|error| {
+        t(Msg::WebGitStatusFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let mut status = parse_status(&raw);
     status.repo = true;
     status.root = Some(root.to_string_lossy().to_string());
-    let remotes = run_git(root, &["remote", "-v"], LOCAL_TIMEOUT)
+    let remotes = git_answer(root, &["remote", "-v"])
         .await
         .unwrap_or_default();
     status.remotes = parse_remotes(&remotes);
@@ -546,9 +658,14 @@ async fn status_at(root: &Path) -> Result<RepoStatus, String> {
 }
 
 async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, String> {
-    let relative = safe_relative(path)
+    let relative = inside(path)
         .map(|path| path.to_string_lossy().replace('\\', "/"))
-        .ok_or_else(|| format!("path must be relative and inside the repository: {path}"))?;
+        .ok_or_else(|| {
+            t(Msg::WebPathRelativeInsideRepository {
+                path: &path.to_string(),
+            })
+            .into_owned()
+        })?;
     let status = status_at(root).await?;
     let change = status
         .changes
@@ -578,17 +695,31 @@ async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, 
     }
     if kind == DiffKind::Untracked {
         let target = root.join(&relative);
-        let metadata = std::fs::symlink_metadata(&target)
-            .map_err(|error| format!("cannot inspect untracked file {relative}: {error}"))?;
+        let metadata = std::fs::symlink_metadata(&target).map_err(|error| {
+            t(Msg::WebCannotInspectUntrackedFile {
+                relative: &relative.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         if !metadata.file_type().is_file() {
-            return Err("untracked diff requires a regular file inside the repository".into());
+            return Err(t(Msg::WebUntrackedDiffRequiresRegularFileInside).into());
         }
-        let canonical_root = std::fs::canonicalize(root)
-            .map_err(|error| format!("cannot resolve repository root: {error}"))?;
-        let canonical_target = std::fs::canonicalize(&target)
-            .map_err(|error| format!("cannot resolve untracked file {relative}: {error}"))?;
+        let canonical_root = std::fs::canonicalize(root).map_err(|error| {
+            t(Msg::WebCannotResolveRepositoryRoot {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
+        let canonical_target = std::fs::canonicalize(&target).map_err(|error| {
+            t(Msg::WebCannotResolveUntrackedFile {
+                relative: &relative.to_string(),
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
         if !canonical_target.starts_with(canonical_root) {
-            return Err("untracked file resolves outside the repository".into());
+            return Err(t(Msg::WebUntrackedFileResolvesOutsideRepository).into());
         }
         args.push("--no-index".to_string());
         args.push("--".to_string());
@@ -621,7 +752,10 @@ async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, 
                 message.push_str(&stderr);
             }
             return Err(if message.trim().is_empty() {
-                format!("git diff exited with {status}")
+                t(Msg::WebGitDiffExited {
+                    status: &status.to_string(),
+                })
+                .into_owned()
             } else {
                 trim_output(&message)
             });
@@ -643,13 +777,9 @@ async fn diff_at(root: &Path, path: &str, kind: DiffKind) -> Result<DiffResult, 
 async fn unstage_at(root: &Path, paths: &[String]) -> Result<String, String> {
     // `restore --staged` needs a HEAD to restore from; a repository with no
     // commits has to drop the entry from the index instead.
-    let has_head = run_git(
-        root,
-        &["rev-parse", "--verify", "-q", "HEAD"],
-        LOCAL_TIMEOUT,
-    )
-    .await
-    .is_ok();
+    let has_head = git_answer(root, &["rev-parse", "--verify", "-q", "HEAD"])
+        .await
+        .is_ok();
     let mut args: Vec<String> = if has_head {
         vec!["restore".into(), "--staged".into(), "--".into()]
     } else {
@@ -663,7 +793,7 @@ async fn unstage_at(root: &Path, paths: &[String]) -> Result<String, String> {
         ]
     };
     args.extend(paths.iter().cloned());
-    run_git(root, &args, LOCAL_TIMEOUT).await
+    change_git(root, &args, LOCAL_TIMEOUT).await
 }
 
 async fn commit_at(root: &Path, message: &str) -> Result<(String, String), String> {
@@ -675,8 +805,8 @@ async fn commit_at(root: &Path, message: &str) -> Result<(String, String), Strin
     {
         return Err(CONFLICT_ERROR.into());
     }
-    let output = run_git(root, &["commit", "-m", message], LOCAL_TIMEOUT).await?;
-    let commit = run_git(root, &["rev-parse", "HEAD"], LOCAL_TIMEOUT)
+    let output = change_git(root, &["commit", "-m", message], COMMIT_TIMEOUT).await?;
+    let commit = git_answer(root, &["rev-parse", "HEAD"])
         .await
         .map(|head| head.trim().to_string())
         .unwrap_or_default();
@@ -690,10 +820,9 @@ async fn push_at(
 ) -> Result<(String, String), String> {
     // A branch with no upstream would make a bare `git push` fail with git's
     // essage about push.default; set the upstream while pushing instead.
-    let tracked = run_git(
+    let tracked = git_answer(
         root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        LOCAL_TIMEOUT,
     )
     .await
     .ok()
@@ -719,11 +848,10 @@ async fn push_at(
             args.push(branch);
         }
     }
-    let output = run_git(root, &args, NETWORK_TIMEOUT).await?;
-    let upstream = run_git(
+    let output = change_git(root, &args, NETWORK_TIMEOUT).await?;
+    let upstream = git_answer(
         root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        LOCAL_TIMEOUT,
     )
     .await
     .ok()
@@ -734,25 +862,23 @@ async fn push_at(
 }
 
 async fn first_remote(root: &Path) -> Option<String> {
-    let text = run_git(root, &["remote"], LOCAL_TIMEOUT).await.ok()?;
+    let text = git_answer(root, &["remote"]).await.ok()?;
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_string)
 }
 
-/// Run git with the panel's fixed environment. `Ok` is the raw combined output
-/// (stdout then stderr) — callers that display it pass it through
-/// [`trim_output`]; the status parser needs it untruncated.
-async fn run_git<S: AsRef<std::ffi::OsStr>>(
+/// Run Git with the panel's fixed environment, keeping both streams separate.
+async fn git_output<S: AsRef<std::ffi::OsStr>>(
     cwd: &Path,
     args: &[S],
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<std::process::Output, String> {
     let mut command = Command::new("git");
     command
         .arg("-c")
-        .arg("credential.helper=store")
+        .arg(CREDENTIAL_HELPER)
         .arg("-c")
         .arg("core.quotepath=false")
         .args(args)
@@ -764,20 +890,62 @@ async fn run_git<S: AsRef<std::ffi::OsStr>>(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = command
-        .spawn()
-        .map_err(|error| format!("failed to run git: {error}"))?;
+    // Paths are files' names, not patterns: `app/[id]/page.tsx`. Only for commands
+    // that are given some: git hands this on to the hooks the others run.
+    if args.iter().any(|arg| arg.as_ref() == "--") && args[0].as_ref() != "clone" {
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+    }
+    let child = command.spawn().map_err(|error| {
+        t(Msg::WebFailedRunGit {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(error)) => return Err(format!("failed to run git: {error}")),
+        Ok(Err(error)) => {
+            return Err(t(Msg::WebFailedRunGit {
+                error: &error.to_string(),
+            })
+            .into_owned())
+        }
         Err(_) => {
             let what = args
                 .first()
                 .map(|arg| arg.as_ref().to_string_lossy().to_string())
                 .unwrap_or_default();
-            return Err(format!("git {what} timed out after {}s", timeout.as_secs()));
+            return Err(t(Msg::WebGitTimedOutAfterS {
+                what: &what.to_string(),
+                seconds: &timeout.as_secs().to_string(),
+            })
+            .into_owned());
         }
     };
+    Ok(output)
+}
+
+/// What a command prints for this code to read: its stdout alone. A warning beside
+/// it on stderr would be read as part of the answer, as one more changed file.
+async fn git_answer<S: AsRef<std::ffi::OsStr>>(cwd: &Path, args: &[S]) -> Result<String, String> {
+    let output = git_output(cwd, args, LOCAL_TIMEOUT).await?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        shown(&output)
+    }
+}
+
+/// Run a command whose output is for a person to read.
+async fn run_git<S: AsRef<std::ffi::OsStr>>(
+    cwd: &Path,
+    args: &[S],
+    timeout: Duration,
+) -> Result<String, String> {
+    shown(&git_output(cwd, args, timeout).await?)
+}
+
+/// Both streams together, as a person would see them.
+fn shown(output: &std::process::Output) -> Result<String, String> {
     let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.trim().is_empty() {
@@ -789,10 +957,33 @@ async fn run_git<S: AsRef<std::ffi::OsStr>>(
     if output.status.success() {
         Ok(combined)
     } else if combined.trim().is_empty() {
-        Err(format!("git exited with {}", output.status))
+        Err(t(Msg::WebGitExited {
+            status: &output.status.to_string(),
+        })
+        .into_owned())
     } else {
         Err(trim_output(&combined))
     }
+}
+
+/// Run a command that changes something. It ends by itself and not with the
+/// request: a page that is closed or reloaded meanwhile would have it killed,
+/// leaving `index.lock` and half a checkout behind.
+async fn change_git<S: AsRef<std::ffi::OsStr>>(
+    cwd: &Path,
+    args: &[S],
+    timeout: Duration,
+) -> Result<String, String> {
+    let cwd = cwd.to_path_buf();
+    let args: Vec<std::ffi::OsString> = args.iter().map(|arg| arg.as_ref().to_owned()).collect();
+    tokio::spawn(async move { run_git(&cwd, &args, timeout).await })
+        .await
+        .unwrap_or_else(|error| {
+            Err(t(Msg::WebFailedRunGit {
+                error: &error.to_string(),
+            })
+            .into_owned())
+        })
 }
 
 struct BoundedGitOutput {
@@ -808,11 +999,13 @@ struct BoundedGitOutput {
 async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutput, String> {
     let mut child = Command::new("git")
         .arg("-c")
-        .arg("credential.helper=store")
+        .arg(CREDENTIAL_HELPER)
         .arg("-c")
         .arg("core.quotepath=false")
         .args(args)
         .current_dir(root)
+        // The path is a file's name, not a pattern: `app/[id]/page.tsx`.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
@@ -821,7 +1014,12 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| format!("failed to run git: {error}"))?;
+        .map_err(|error| {
+            t(Msg::WebFailedRunGit {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let execution = async {
@@ -842,10 +1040,10 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
             }
             tokio::select! {
                 status = child.wait(), if result.status.is_none() => {
-                    result.status = Some(status.map_err(|error| format!("failed to wait for git: {error}"))?);
+                    result.status = Some(status.map_err(|error| t(Msg::WebFailedWaitGit { error: &error.to_string() }).into_owned())?);
                 }
                 read = stdout.read(&mut stdout_buffer), if stdout_open => {
-                    let count = read.map_err(|error| format!("failed to read git diff: {error}"))?;
+                    let count = read.map_err(|error| t(Msg::WebFailedReadGitDiff { error: &error.to_string() }).into_owned())?;
                     if count == 0 {
                         stdout_open = false;
                         continue;
@@ -854,13 +1052,13 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
                     let remaining = MAX_DIFF_BYTES.saturating_sub(result.stdout.len() + result.stderr.len());
                     result.stdout.extend_from_slice(&stdout_buffer[..count.min(remaining)]);
                     if seen > MAX_DIFF_BYTES {
-                        child.kill().await.map_err(|error| format!("failed to stop oversized git diff: {error}"))?;
+                        child.kill().await.map_err(|error| t(Msg::WebFailedStopOversizedGitDiff { error: &error.to_string() }).into_owned())?;
                         result.truncated = true;
                         return Ok(result);
                     }
                 }
                 read = stderr.read(&mut stderr_buffer), if stderr_open => {
-                    let count = read.map_err(|error| format!("failed to read git diff error: {error}"))?;
+                    let count = read.map_err(|error| t(Msg::WebFailedReadGitDiffError { error: &error.to_string() }).into_owned())?;
                     if count == 0 {
                         stderr_open = false;
                         continue;
@@ -869,7 +1067,7 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
                     let remaining = MAX_DIFF_BYTES.saturating_sub(result.stdout.len() + result.stderr.len());
                     result.stderr.extend_from_slice(&stderr_buffer[..count.min(remaining)]);
                     if seen > MAX_DIFF_BYTES {
-                        child.kill().await.map_err(|error| format!("failed to stop oversized git diff: {error}"))?;
+                        child.kill().await.map_err(|error| t(Msg::WebFailedStopOversizedGitDiff { error: &error.to_string() }).into_owned())?;
                         result.truncated = true;
                         return Ok(result);
                     }
@@ -881,10 +1079,10 @@ async fn run_git_bounded(root: &Path, args: &[String]) -> Result<BoundedGitOutpu
         Ok(result) => result,
         Err(_) => {
             let _ = child.kill().await;
-            Err(format!(
-                "git diff timed out after {}s",
-                LOCAL_TIMEOUT.as_secs()
-            ))
+            Err(t(Msg::WebGitDiffTimedOutAfterS {
+                seconds: &LOCAL_TIMEOUT.as_secs().to_string(),
+            })
+            .into_owned())
         }
     }
 }
@@ -1028,27 +1226,38 @@ fn parse_remotes(raw: &str) -> Vec<GitRemote> {
 /// to git, which would happily operate outside the repository.
 fn validated_paths(paths: &[String]) -> Result<Vec<String>, String> {
     if paths.is_empty() {
-        return Err("no paths given".to_string());
+        return Err(t(Msg::WebNoPathsGiven).into_owned());
     }
     paths
         .iter()
         .map(|raw| {
-            safe_relative(raw)
+            inside(raw)
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
-                .ok_or_else(|| format!("path must be relative and inside the repository: {raw}"))
+                .ok_or_else(|| {
+                    t(Msg::WebPathRelativeInsideRepository2 {
+                        raw: &raw.to_string(),
+                    })
+                    .into_owned()
+                })
         })
         .collect()
 }
 
+/// A relative path that is safe as an argument of its own.
 fn safe_relative(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
+    if trimmed.starts_with('-') {
         return None;
     }
-    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+    inside(trimmed)
+}
+
+/// A path inside the repository, exactly as it is named; git gets it after `--`.
+fn inside(raw: &str) -> Option<PathBuf> {
+    if raw.trim().is_empty() || raw.as_bytes().get(1) == Some(&b':') {
         return None;
     }
-    let path = Path::new(trimmed);
+    let path = Path::new(raw);
     if path.is_absolute() {
         return None;
     }
@@ -1388,6 +1597,88 @@ mod tests {
         );
     }
 
+    /// What git warns of beside the status is not a file in it. A directory it may
+    /// not read does the same; a linked `.gitignore` does it for root as well.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_warning_of_git_is_not_a_changed_file() {
+        let Some((_dir, root)) = temp_repo().await else {
+            return;
+        };
+        std::fs::write(root.join("-a.txt"), "a\n").expect("write");
+        std::fs::write(root.join("b1.txt"), "b\n").expect("write");
+        std::fs::write(root.join("b[1].txt"), "b\n").expect("write");
+        std::os::unix::fs::symlink("b1.txt", root.join(".gitignore")).expect("link");
+
+        let status = status_at(&root).await.expect("status");
+        let mut paths: Vec<_> = status.changes.iter().map(|c| c.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["-a.txt", ".gitignore", "b1.txt", "b[1].txt"]);
+
+        // Each is staged by its name: neither an option nor a pattern.
+        let named = validated_paths(&["-a.txt".into(), "b[1].txt".into()]).expect("paths");
+        let mut args = vec!["add".to_string(), "--".to_string()];
+        args.extend(named);
+        change_git(&root, &args, LOCAL_TIMEOUT)
+            .await
+            .expect("staged");
+        let status = status_at(&root).await.expect("status");
+        let staged: Vec<_> = status
+            .changes
+            .iter()
+            .filter(|c| c.staged)
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(staged, ["-a.txt", "b[1].txt"]);
+    }
+
+    /// The helper reads what the panel's own login wrote, and writes nothing: a login
+    /// that worked may come out of the person's keychain.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_credential_helper_answers_but_stores_nothing() {
+        use tokio::io::AsyncWriteExt;
+        if !git_available().await {
+            return;
+        }
+        let home = tempfile::tempdir().expect("tempdir");
+        let file = home.path().join(".git-credentials");
+        std::fs::write(&file, "https://alice:first@example.test\n").expect("write");
+        let ask = |action: &'static str, input: &'static str| {
+            let home = home.path().to_path_buf();
+            async move {
+                let mut child = Command::new("git")
+                    .args(["-c", CREDENTIAL_HELPER, "credential", action])
+                    .current_dir(&home)
+                    .env("HOME", &home)
+                    .env("XDG_CONFIG_HOME", home.join("none"))
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("git");
+                let mut stdin = child.stdin.take().expect("stdin");
+                stdin.write_all(input.as_bytes()).await.expect("write");
+                drop(stdin);
+                let output = child.wait_with_output().await.expect("git ran");
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            }
+        };
+        let filled = ask("fill", "protocol=https\nhost=example.test\n\n").await;
+        assert!(filled.contains("password=first"), "{filled}");
+        ask(
+            "approve",
+            "protocol=https\nhost=other.test\nusername=bob\npassword=secret\n\n",
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "https://alice:first@example.test\n"
+        );
+    }
+
     async fn temp_repo() -> Option<(tempfile::TempDir, PathBuf)> {
         if !git_available().await {
             return None;
@@ -1578,7 +1869,7 @@ mod tests {
         let error = commit_at(&root, "must not commit")
             .await
             .expect_err("conflict guard");
-        assert_eq!(error, "repository has unresolved conflicts");
+        assert_eq!(error, CONFLICT_ERROR);
         let diff = diff_at(&root, "a.txt", DiffKind::Conflict)
             .await
             .expect("conflict diff");

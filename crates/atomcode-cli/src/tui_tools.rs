@@ -117,8 +117,19 @@ pub(crate) fn said(error: atomcode_host_api::HostError) -> String {
         HostError::Busy { reason } => tr(SMsg::HostBusy { reason: &reason }).into_owned(),
         HostError::Unavailable => tr(SMsg::HostUnavailable).into_owned(),
         HostError::NotFound => tr(SMsg::HostNotFoundShort).into_owned(),
-        HostError::Failed { message } => message,
-        other => format!("{other:?}"),
+        HostError::SessionInUse { id } => tr(SMsg::HostSessionInUse { id: &id }).into_owned(),
+        HostError::Stale { .. } => tr(SMsg::HostStale).into_owned(),
+        HostError::UndoOutOfRange { .. } | HostError::RewindPointNotFound { .. } => {
+            tr(SMsg::HostNoTurnToGoBackTo).into_owned()
+        }
+        HostError::ProviderUnavailable { reason } => atomcode_tui::commands::no_model(reason),
+        HostError::Failed { message }
+        | HostError::InvalidWorkingDirectory { message }
+        | HostError::CodeRewindUnavailable { message } => message,
+        other => {
+            tracing::warn!(?other, "the host refused without words for it");
+            tr(SMsg::HostUnavailable).into_owned()
+        }
     }
 }
 

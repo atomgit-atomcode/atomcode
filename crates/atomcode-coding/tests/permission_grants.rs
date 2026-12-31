@@ -43,6 +43,7 @@ async fn always_allow_grants_survive_reassembly() {
     let opts = PrepareOptions {
         session: SessionMode::Disabled,
         tools: true,
+        read_only: false,
         skill_dirs: Some(vec![project.path().join("skills")]),
         plugin_skill_dirs: Vec::new(),
         mcp: false,
@@ -56,8 +57,10 @@ async fn always_allow_grants_survive_reassembly() {
         review: false,
         subagents: atomcode_coding::SubagentPolicy::Disabled,
         request_user_input: true,
+        grants: Some(Default::default()),
         rate_limit_source: None,
         front_end: None,
+        restrict_undecided_projects: false,
         review_delegate: None,
         host_plugins: Default::default(),
         prompt_overrides: Default::default(),
@@ -123,21 +126,46 @@ async fn always_allow_grants_survive_reassembly() {
         "Must have prompted for approval in the first run"
     );
     assert!(out_file.exists(), "The file should have been written");
-    std::fs::remove_file(&out_file).unwrap();
 
-    // 2. Re-assembly run: Assemble a new agent using the SAME parts but a NEW provider
-    // (simulating a config reload or model switch).
-    // This time, calling write_file on the same target must NOT prompt again because
-    // the grant should survive in `parts.write_approval_grants`.
-    let provider2 = Arc::new(RecordingProvider::new(vec![
+    // 2. A config reload or model switch builds a new agent on the SAME parts: the
+    // answer still holds.
+    assert!(
+        !asks_to_write(&parts, &cfg, &opts, &out_file).await,
+        "Must NOT prompt for approval in the second run (grant should be remembered)"
+    );
+    assert!(
+        out_file.exists(),
+        "The file should have been written in the second run"
+    );
+
+    // 3. Another runtime of the same session is given the same answers. One that is
+    // not asks for itself.
+    let next = prepare(&cfg, opts.clone()).await.unwrap();
+    assert!(!asks_to_write(&next, &cfg, &opts, &out_file).await);
+    assert!(out_file.exists());
+    let opts = PrepareOptions {
+        grants: None,
+        ..opts
+    };
+    let other = prepare(&cfg, opts.clone()).await.unwrap();
+    assert!(asks_to_write(&other, &cfg, &opts, &out_file).await);
+}
+
+/// Whether writing `file` was asked about. The answer, if it was, is no.
+async fn asks_to_write(
+    parts: &atomcode_coding::CodingParts,
+    cfg: &CodingAgentConfig,
+    opts: &PrepareOptions,
+    file: &std::path::Path,
+) -> bool {
+    let _ = std::fs::remove_file(file);
+    let provider = Arc::new(RecordingProvider::new(vec![
         vec![
             StreamEvent::ToolCall(ToolCall {
                 id: "c2".into(),
                 name: "write_file".into(),
-                arguments: format!(
-                    r#"{{"file_path":{:?},"content":"hello again"}}"#,
-                    out_file_str
-                ),
+                arguments: serde_json::json!({"file_path": file, "content": "hello again"})
+                    .to_string(),
             }),
             StreamEvent::Done { truncated: false },
         ],
@@ -146,34 +174,32 @@ async fn always_allow_grants_survive_reassembly() {
             StreamEvent::Done { truncated: false },
         ],
     ]));
-
-    let mut mounted_h2 = mount_parts(&parts, &cfg, &opts, provider2).await;
-    let h2 = &mut mounted_h2.handle;
-    h2.commands
+    let mut mounted = mount_parts(parts, cfg, opts, provider).await;
+    let handle = &mut mounted.handle;
+    handle
+        .commands
         .send(AgentCommand::SendMessage {
             text: "write outside file again".into(),
             images: vec![],
         })
         .unwrap();
-
-    let mut seen_approval_run2 = false;
-    while let Some(ev) = h2.events.recv().await {
-        match ev {
-            AgentEvent::Request { kind, .. } if kind == "approval" => {
-                seen_approval_run2 = true;
+    let mut asked = false;
+    while let Some(event) = handle.events.recv().await {
+        match event {
+            AgentEvent::Request { id, kind, .. } if kind == "approval" => {
+                asked = true;
+                handle
+                    .commands
+                    .send(AgentCommand::Respond {
+                        id,
+                        value: serde_json::json!({"decision": "deny"}),
+                    })
+                    .unwrap();
             }
             AgentEvent::TurnComplete { .. } => break,
             _ => {}
         }
     }
-    h2.commands.send(AgentCommand::Shutdown).unwrap();
-
-    assert!(
-        !seen_approval_run2,
-        "Must NOT prompt for approval in the second run (grant should be remembered)"
-    );
-    assert!(
-        out_file.exists(),
-        "The file should have been written in the second run"
-    );
+    handle.commands.send(AgentCommand::Shutdown).unwrap();
+    asked
 }

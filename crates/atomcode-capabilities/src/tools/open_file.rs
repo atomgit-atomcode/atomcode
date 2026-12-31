@@ -36,6 +36,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 /// What the person is being shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,214 +131,14 @@ enum OpenStrategy {
     Headless(String),
 }
 
-/// The stock HarmonyOS PC browser, and the ability `aa` starts to show it a URL.
-///
-/// Both come from the system image — the device's own scene board logs the pair as
-/// `MainAbility/com.huawei.hmos.browser/entry/0`. The explicit ability plus the
-/// view-data action is what makes the browser load the page: the bundle-only
-/// implicit form answers `start ability successfully` without ever opening anything
-/// (verified on HarmonyOS PC, see #1680).
-const OHOS_BROWSER_BUNDLE: &str = "com.huawei.hmos.browser";
-const OHOS_BROWSER_ABILITY: &str = "MainAbility";
-const OHOS_BROWSER_ACTION: &str = "ohos.want.action.viewData";
-
-/// The argv that hands `url` to HarmonyOS PC's browser through the device-side
-/// ability manager. One function so the shape is assertable: drop `-a` or `-A`
-/// and `aa` still answers success while the page never loads — a regression no
-/// spawn-level test could catch, which is why the argv is pinned by a test.
-fn ohos_aa_argv(url: &str) -> Vec<String> {
-    vec![
-        "start".into(),
-        "-a".into(),
-        OHOS_BROWSER_ABILITY.into(),
-        "-b".into(),
-        OHOS_BROWSER_BUNDLE.into(),
-        "-A".into(),
-        OHOS_BROWSER_ACTION.into(),
-        "-U".into(),
-        url.into(),
-    ]
-}
-
-/// Which `aa` to invoke. The device ships `/bin/aa` — the real signed ELF — and
-/// `/usr/bin/aa`, a wrapper whose first line is `# aa`, not a shebang, so a bare
-/// `execve` on it dies with ENOEXEC and every call pays the fallback round-trip
-/// before reaching the same binary. Prefer the ELF when it exists as a file;
-/// keep `aa` (PATH) as the default elsewhere. Pure so the choice is testable.
-fn ohos_aa_program(bin_aa_is_file: bool) -> &'static str {
-    if bin_aa_is_file {
-        "/bin/aa"
-    } else {
-        "aa"
-    }
-}
-
-/// Resolve a shell wrapper after an exec failure. ENOENT may mean its shebang
-/// interpreter is missing; ENOEXEC can also mean a text wrapper has no shebang.
-/// Never feed a binary (including one for the wrong CPU) to the shell.
-fn script_path(cmd: &Command, allow_plain_text: bool) -> Option<PathBuf> {
-    use std::io::Read;
-    let program = Path::new(cmd.get_program());
-    let paths: Vec<PathBuf> = if program.components().count() > 1 || program.is_absolute() {
-        vec![program.into()]
-    } else {
-        let path = match cmd.get_envs().find(|(key, _)| *key == "PATH") {
-            Some((_, value)) => value?.to_os_string(),
-            None => std::env::var_os("PATH")?,
-        };
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(program))
-            .collect()
-    };
-    // Match exec's first executable PATH entry, rather than skipping a broken
-    // binary and accidentally running a different wrapper later on PATH.
-    let path = paths.into_iter().find(|path| {
-        let Ok(meta) = path.metadata() else {
-            return false;
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 == 0 {
-                return false;
-            }
-        }
-        true
-    })?;
-    let mut prefix = Vec::new();
-    std::fs::File::open(&path)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut prefix)
-        .ok()?;
-    let text = !prefix.is_empty()
-        && prefix
-            .iter()
-            .all(|byte| !byte.is_ascii_control() || matches!(*byte, b'\n' | b'\r' | b'\t'));
-    (prefix.starts_with(b"#!") || allow_plain_text && text).then_some(path)
-}
-
-/// Copy the env/cwd contract of `cmd` onto a replacement command, so every spawn
-/// path (direct, `sh`-interpreted, PATH retry) behaves identically.
-fn inherit_command_context(cmd: &Command, to: &mut Command) {
-    for (key, value) in cmd.get_envs() {
-        if let Some(value) = value {
-            to.env(key, value);
-        } else {
-            to.env_remove(key);
-        }
-    }
-    if let Some(cwd) = cmd.get_current_dir() {
-        to.current_dir(cwd);
-    }
-}
-
-/// Interpret the verified wrapper itself, rather than exec'ing it again and
-/// consulting the same broken shebang. URL arguments are never shell source.
-fn shell_fallback_command(cmd: &Command, path: &Path) -> Command {
-    let mut sh = Command::new("sh");
-    sh.arg(path).args(cmd.get_args());
-    inherit_command_context(cmd, &mut sh);
-    sh
-}
-
-/// aa is a short-lived request dispatcher. Check its exit status, not just
-/// process creation. File-backed diagnostics avoid pipe-fill and inherited-pipe
-/// hangs; only a bounded prefix is read back into memory.
-fn run_aa(mut cmd: Command, timeout: std::time::Duration) -> Result<(), String> {
-    use std::io::Read;
-    let output = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    let diagnostics = output.reopen().map_err(|e| e.to_string())?;
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(diagnostics.try_clone().map_err(|e| e.to_string())?)
-        .stderr(diagnostics);
-    // Stream reconfiguration and the sh-interpretation fallback are shared by
-    // every failure path below, so a retry behaves like the original attempt:
-    // same diagnostics file, same env/cwd contract.
-    let spawn_streams = |command: &mut Command| -> std::io::Result<std::process::Child> {
-        let diagnostics = output
-            .reopen()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(
-                diagnostics
-                    .try_clone()
-                    .map_err(|e| std::io::Error::other(e.to_string()))?,
-            )
-            .stderr(diagnostics)
-            .spawn()
-    };
-    let script_interpret =
-        |command: &Command, trigger: &std::io::Error| -> Result<std::process::Child, String> {
-            let path = script_path(command, trigger.raw_os_error() == Some(8))
-                .ok_or_else(|| format!("{trigger}: no shell script to interpret"))?;
-            spawn_streams(&mut shell_fallback_command(command, &path)).map_err(|e| e.to_string())
-        };
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        // `ohos_aa_program` picks `/bin/aa` only when it stat's as a file, but it
-        // may still lack the exec bit (EACCES). Retrying the plain PATH `aa`
-        // keeps the selection from being a new failure surface; the retry
-        // inherits the same env/cwd contract. Only EACCES goes here: ENOENT on an
-        // absolute path must keep failing ("a missing command must never turn
-        // into success", pinned by `aa_checks_failures_…`'s missing case), and
-        // ENOEXEC belongs to script_interpret for every program — an absolute #!
-        // script with a missing interpreter relies on it. The retry's own 2|8
-        // re-enters script_interpret: ENOEXEC may be a text wrapper without a
-        // shebang, while binaries and missing commands must remain errors.
-        Err(error)
-            if matches!(error.raw_os_error(), Some(13))
-                && Path::new(cmd.get_program()).is_absolute() =>
-        {
-            let mut via_path = Command::new("aa");
-            via_path.args(cmd.get_args());
-            inherit_command_context(&cmd, &mut via_path);
-            match spawn_streams(&mut via_path) {
-                Ok(child) => child,
-                Err(retry) if matches!(retry.raw_os_error(), Some(2 | 8)) => {
-                    script_interpret(&via_path, &retry)
-                        .map_err(|why| format!("{error}; PATH fallback: {why}"))?
-                }
-                Err(retry) => return Err(format!("{error}; PATH fallback: {retry}")),
-            }
-        }
-        // ENOENT (a `#!` script whose interpreter is missing) and ENOEXEC on any
-        // program: interpret the verified script through `sh` rather than
-        // exec'ing it again into the same error.
-        Err(error) if matches!(error.raw_os_error(), Some(2 | 8)) => {
-            script_interpret(&cmd, &error)?
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                let mut text = String::new();
-                let _ = output
-                    .reopen()
-                    .and_then(|file| file.take(4096).read_to_string(&mut text));
-                return Err(format!("aa exited with {status}: {}", text.trim()));
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20))
-            }
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(match result {
-                    Err(error) => error.to_string(),
-                    _ => "aa timed out while submitting the browser request".into(),
-                });
-            }
-        }
-    }
-}
+// The HarmonyOS `aa` implementation has one home shared with `atomcode-auth`'s
+// OAuth opener and MCP OAuth, so none of them can drift on argv or fallback rules.
+// Tests below keep exercising the shared pieces imported from that single owner.
+#[cfg(test)]
+use atomcode_ohos_browser::{
+    ohos_aa_argv, ohos_aa_program, run_aa, script_path, OHOS_BROWSER_ABILITY, OHOS_BROWSER_ACTION,
+    OHOS_BROWSER_BUNDLE,
+};
 
 /// Pick a strategy from OS + env. Pure (reads env / `/proc/version`, no GUI side effects).
 /// SSH / CI checks come BEFORE OS dispatch: `ssh user@mac` still reports `macos` but a
@@ -600,7 +401,7 @@ impl Tool for OpenFileTool {
         let target = if lower.starts_with("http://") || lower.starts_with("https://") {
             OpenTarget::Url(fp.to_string())
         } else {
-            let path = resolve_path(fp, &ctx.working_dir);
+            let path = local_path(fp, &ctx.working_dir);
             // Strip the Windows `\\?\` verbatim prefix: Explorer doesn't
             // accept extended-length paths, and it would leak into the messages below.
             OpenTarget::Path(crate::pathnorm::canonicalize(&path).unwrap_or(path))
@@ -610,6 +411,161 @@ impl Tool for OpenFileTool {
             Err(message) => err(message),
         }
     }
+}
+
+/// The local path an argument names: a path, or a `file://` URL of one.
+pub(super) fn local_path(arg: &str, working_dir: &Path) -> PathBuf {
+    let arg = arg.trim();
+    let is_file_url = arg
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
+    if !is_file_url {
+        return resolve_path(arg, working_dir);
+    }
+    let path = &arg[7..];
+    let path = path.strip_prefix("localhost").unwrap_or(path);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let decoded = percent_decoded(path);
+    // `file:///C:/x`: the slash in front of the drive is the URL's, not the path's.
+    let path = decoded
+        .strip_prefix('/')
+        .filter(|rest| cfg!(windows) && rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(&decoded);
+    resolve_path(path, working_dir)
+}
+
+/// `%20` and the like as the bytes they stand for. Anything else is left as it is.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |i: usize| (*bytes.get(i)? as char).to_digit(16);
+        match (bytes[at], hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Whether the desktop runs this instead of showing it. Opening a `.command` or a `.bat`
+/// runs it, so a file being in the workspace is no reason to skip the question there.
+fn runs_when_opened(path: &Path) -> bool {
+    const KINDS: &[&str] = &[
+        // macOS
+        "action",
+        "app",
+        "command",
+        "fileloc",
+        "inetloc",
+        "mpkg",
+        "pkg",
+        "prefpane",
+        "scpt",
+        "terminal",
+        "tool",
+        "webloc",
+        "workflow",
+        // Linux
+        "appimage",
+        "desktop",
+        "run",
+        // Windows
+        "appref-ms",
+        "application",
+        "bat",
+        "chm",
+        "cmd",
+        "com",
+        "cpl",
+        "exe",
+        "hta",
+        "js",
+        "jse",
+        "lnk",
+        "msc",
+        "msi",
+        "msp",
+        "pif",
+        "ps1",
+        "reg",
+        "scr",
+        "settingcontent-ms",
+        "url",
+        "vbe",
+        "vbs",
+        "wsf",
+        "wsh",
+        // Anywhere
+        "jar",
+        "sh",
+    ];
+    match path.extension() {
+        Some(kind) => {
+            let kind = kind.to_string_lossy().to_ascii_lowercase();
+            KINDS.contains(&kind.as_str())
+        }
+        // macOS runs an executable without an extension in a terminal.
+        None => is_program(path),
+    }
+}
+
+#[cfg(unix)]
+fn is_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(_path: &Path) -> bool {
+    false
+}
+
+/// How long a launcher is watched for a failure.
+const LAUNCH_WATCH: Duration = Duration::from_secs(2);
+
+/// Start the launcher, and see whether it fails. It hands the file over and exits, so one
+/// that finds no application for it says so at once, and "Opened" would not be true. One
+/// still running after a moment is the viewer itself.
+fn launch(mut cmd: Command, strategy: &OpenStrategy) -> Result<(), String> {
+    let name = strategy_command_name(strategy);
+    // A chatty launcher must not write into the terminal.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Suppress the launcher's own console-window flash (e.g. `explorer.exe`) when
+    // spawned from a console-less daemon; the GUI app it hands off to is unaffected.
+    crate::process_utils::suppress_console_window_sync(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch `{name}`: {e}"))?;
+    // `explorer.exe` exits with 1 when it worked, and `wslview` ends in such a process.
+    let exit_code_tells = !matches!(strategy, OpenStrategy::WindowsStart | OpenStrategy::Wslview);
+    let started = Instant::now();
+    while started.elapsed() < LAUNCH_WATCH {
+        match child.try_wait() {
+            Ok(Some(status)) if exit_code_tells && !status.success() => {
+                return Err(format!(
+                    "`{name}` could not open it ({status}); there may be no application for it"
+                ));
+            }
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    // Waited for, or it stays behind as a zombie for as long as we run.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Open an already-resolved local path with the same cross-platform behavior as
@@ -625,7 +581,7 @@ pub async fn open_local_path(target: &Path) -> Result<String, String> {
 
     let strategy = pick_open_strategy();
     let target_str = target.to_string_lossy().to_string();
-    let mut cmd = match &strategy {
+    let cmd = match &strategy {
         OpenStrategy::MacOpen => {
             let mut c = Command::new("open");
             c.arg(&target_str);
@@ -676,26 +632,14 @@ pub async fn open_local_path(target: &Path) -> Result<String, String> {
         }
     };
 
-    // Detached spawn: the opener hands off to the real GUI app and exits immediately,
-    // so we don't block on the app's lifetime. Stdio null'd so a chatty launcher can't
-    // spew into the terminal.
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // Suppress the launcher's own console-window flash (e.g. `explorer.exe`) when
-    // spawned from a console-less daemon; the GUI app it hands off to is unaffected.
-    crate::process_utils::suppress_console_window_sync(&mut cmd);
-    match cmd.spawn() {
-        Ok(_child) => Ok(format!(
-            "Opened {} via `{}`.",
-            crate::pathnorm::to_display(&target),
-            strategy_command_name(&strategy)
+    let shown = crate::pathnorm::to_display(&target);
+    let name = strategy_command_name(&strategy);
+    match tokio::task::spawn_blocking(move || launch(cmd, &strategy)).await {
+        Ok(Ok(())) => Ok(format!("Opened {shown} via `{name}`.")),
+        Ok(Err(e)) => Err(format!(
+            "open_file: {e}.\n\nFile path for manual viewing:\n  {shown}"
         )),
-        Err(e) => Err(format!(
-            "open_file: failed to launch `{}`: {e}.\n\nFile path for manual viewing:\n  {}",
-            strategy_command_name(&strategy),
-            crate::pathnorm::to_display(&target)
-        )),
+        Err(e) => Err(format!("open_file: {e}")),
     }
 }
 
@@ -716,7 +660,7 @@ pub async fn open_local_url(url: &str) -> Result<String, String> {
 
 fn open_local_url_impl(url: &str) -> Result<String, String> {
     let strategy = pick_open_strategy();
-    let mut cmd = match &strategy {
+    let cmd = match &strategy {
         OpenStrategy::MacOpen => {
             let mut c = Command::new("open");
             c.arg(url);
@@ -750,15 +694,11 @@ fn open_local_url_impl(url: &str) -> Result<String, String> {
             c
         }
         OpenStrategy::OhosAa => {
-            // HarmonyOS PC: hand the URL to the device's own browser through the
-            // device-side ability manager — the argv shape is pinned by
-            // [`ohos_aa_argv`]'s test, because a dropped `-a`/`-A` still "succeeds".
-            // The program skips the `/usr/bin/aa` wrapper (see [`ohos_aa_program`]).
-            let mut c = Command::new(ohos_aa_program(Path::new("/bin/aa").is_file()));
-            for arg in ohos_aa_argv(url) {
-                c.arg(arg);
-            }
-            c
+            // Delegate to the crate's browser entry so this path gets the same
+            // scheme guard, `/bin/aa` choice, argv and 5s `run_aa` timeout.
+            return atomcode_ohos_browser::open_url(url)
+                .map(|()| format!("Submitted browser-open request for `{url}` via `aa`; the page may appear after a few seconds."))
+                .map_err(|error| format!("open_file: {error}.\n\nURL for manual access:\n  {url}"));
         }
         OpenStrategy::Headless(reason) => {
             return Err(format!(
@@ -766,32 +706,13 @@ fn open_local_url_impl(url: &str) -> Result<String, String> {
             ));
         }
     };
-    if matches!(strategy, OpenStrategy::OhosAa) {
-        return run_aa(cmd, std::time::Duration::from_secs(5))
-            .map(|()| format!("Submitted browser-open request for `{url}` via `aa`; the page may appear after a few seconds."))
-            .map_err(|error| format!("open_file: {error}.\n\nURL for manual access:\n  {url}"));
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    crate::process_utils::suppress_console_window_sync(&mut cmd);
-    match cmd.spawn() {
-        Ok(_child) => {
-            let mut message = format!(
-                "Opened URL `{url}` via `{}`.",
-                strategy_command_name(&strategy)
-            );
-            if matches!(&strategy, OpenStrategy::OhosAa) {
-                // The device's ability manager answers before the browser has the page:
-                // on HarmonyOS PC it shows up seconds later, and saying so keeps a caller
-                // from reading the delay as a failure (#1680).
-                message.push_str(" The device's browser shows it a few seconds later.");
-            }
-            Ok(message)
-        }
+    match launch(cmd, &strategy) {
+        Ok(()) => Ok(format!(
+            "Opened URL `{url}` via `{}`.",
+            strategy_command_name(&strategy)
+        )),
         Err(e) => Err(format!(
-            "open_file: failed to launch `{}` to open URL: {e}.\n\nURL for manual access:\n  {url}",
-            strategy_command_name(&strategy),
+            "open_file: {e}.\n\nURL for manual access:\n  {url}"
         )),
     }
 }
@@ -809,8 +730,9 @@ fn open_local_url_impl(url: &str) -> Result<String, String> {
 /// for a Risky open of an in-workspace path).
 ///
 /// It force-[`Allow`](BeforeOutcome::Allow)s an in-workspace `open_file` so the call
-/// bypasses the approval round-trip; any out-of-workspace path falls through
-/// ([`Proceed`](BeforeOutcome::Proceed)) and still prompts. **Register it BEFORE
+/// bypasses the approval round-trip; any out-of-workspace path, and any file the desktop
+/// would run rather than show, falls through ([`Proceed`](BeforeOutcome::Proceed)) and
+/// still prompts. **Register it BEFORE
 /// [`ApprovalMiddleware`]** so its `Allow` short-circuits the `before` chain.
 ///
 /// The workspace boundary is read from the SAME live cwd handle the kernel uses to build
@@ -857,11 +779,11 @@ impl OpenFileWorkspaceGate {
         let Ok(root) = std::fs::canonicalize(working_dir) else {
             return false;
         };
-        let target = resolve_path(&parsed.file_path, working_dir);
+        let target = local_path(fp, working_dir);
         let Ok(canon) = std::fs::canonicalize(&target) else {
             return false; // missing / unreadable file → let approval handle it
         };
-        canon.starts_with(&root)
+        canon.starts_with(&root) && !runs_when_opened(&canon)
     }
 }
 
@@ -1258,6 +1180,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_launcher_that_fails_is_not_reported_as_opened() {
+        let run = |code: &str, strategy: OpenStrategy| {
+            let (shell, flag) = if cfg!(windows) {
+                ("cmd", "/C")
+            } else {
+                ("sh", "-c")
+            };
+            let mut cmd = Command::new(shell);
+            cmd.arg(flag).arg(format!("exit {code}"));
+            launch(cmd, &strategy)
+        };
+        assert_eq!(run("0", OpenStrategy::XdgOpen), Ok(()));
+        let error = run("3", OpenStrategy::XdgOpen).unwrap_err();
+        assert!(error.contains("`xdg-open` could not open it"), "{error}");
+        // Its exit code says nothing.
+        assert_eq!(run("1", OpenStrategy::WindowsStart), Ok(()));
+
+        let missing = Command::new("no-such-launcher-here");
+        let error = launch(missing, &OpenStrategy::MacOpen).unwrap_err();
+        assert!(error.contains("failed to launch `open`"), "{error}");
+    }
+
+    #[test]
+    fn a_file_url_names_a_local_path() {
+        let cwd = tempfile::tempdir().unwrap();
+        let path = cwd.path().join("说明 #1.html");
+        let plain = path.to_string_lossy().replace('\\', "/");
+        let escaped = plain.replace(' ', "%20").replace('#', "%23");
+        let slash = if escaped.starts_with('/') { "" } else { "/" };
+        for url in [
+            format!("file://{slash}{escaped}"),
+            format!(" FILE://localhost{slash}{escaped}#top "),
+        ] {
+            assert_eq!(local_path(&url, cwd.path()), path, "{url}");
+        }
+        // Not URLs: left as they were written.
+        assert_eq!(local_path("a%20b", cwd.path()), cwd.path().join("a%20b"));
+        assert_eq!(percent_decoded("100%/%zz/%e4%bd%a0"), "100%/%zz/你");
+    }
+
     #[tokio::test]
     async fn missing_file_errors() {
         let d = tempfile::tempdir().unwrap();
@@ -1377,6 +1340,40 @@ mod gate_tests {
             BeforeOutcome::Proceed,
             "out-of-workspace open_file must still prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_the_desktop_would_run_is_asked_about() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(d.path()).unwrap();
+        for name in ["run.command", "Setup.BAT", "page.html", "README"] {
+            std::fs::write(cwd.join(name), "x").unwrap();
+        }
+        std::fs::create_dir(cwd.join("Tool.app")).unwrap();
+        let gate = OpenFileWorkspaceGate::pinned(cwd.clone());
+        let allowed = |path: &'static str| {
+            let gate = &gate;
+            async move {
+                let call = open_call(path);
+                gate.authorizes(&call.name, &call.arguments).await
+            }
+        };
+        assert!(allowed("page.html").await);
+        assert!(allowed("README").await);
+        assert!(!allowed("run.command").await);
+        assert!(!allowed("Setup.BAT").await);
+        assert!(!allowed("Tool.app").await);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let program = cwd.join("program");
+            std::fs::write(&program, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!allowed("program").await);
+            // The name it is asked for by does not matter, only what it is.
+            std::os::unix::fs::symlink("run.command", cwd.join("safe.html")).unwrap();
+            assert!(!allowed("safe.html").await);
+        }
     }
 
     #[tokio::test]

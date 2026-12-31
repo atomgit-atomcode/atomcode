@@ -19,7 +19,7 @@ where
         StringOrInt::Int(n) => Ok(n),
         StringOrInt::Str(s) => s
             .parse::<u64>()
-            .map_err(|_| serde::de::Error::custom(format!("not a u64: {s:?}"))),
+            .map_err(|_| serde::de::Error::custom("invalid unsigned integer")),
     }
 }
 
@@ -58,6 +58,17 @@ where
     Ok(project_labels_from_json(&v))
 }
 
+/// A field that is only shown: one of another type than expected, or `null`, is as good
+/// as absent, and no reason to fail the whole answer.
+fn lossy<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct User {
     #[serde(default)]
@@ -70,13 +81,13 @@ pub struct Repo {
     pub name: String,
     #[serde(default)]
     pub full_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lossy")]
     pub description: String,
     #[serde(default)]
     pub html_url: String,
     #[serde(default)]
     pub private: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lossy")]
     pub default_branch: String,
     #[serde(default)]
     pub owner: User,
@@ -108,6 +119,20 @@ pub struct PullRequest {
     pub base: Branch,
     #[serde(default)]
     pub merged: bool,
+    #[serde(default, deserialize_with = "lossy")]
+    pub body: Option<String>,
+    #[serde(default, deserialize_with = "lossy")]
+    pub draft: bool,
+    #[serde(default, deserialize_with = "lossy")]
+    pub mergeable: Option<bool>,
+    #[serde(default, deserialize_with = "de_project_labels")]
+    pub labels: Vec<String>,
+    #[serde(default, deserialize_with = "lossy")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "lossy")]
+    pub updated_at: String,
+    #[serde(default, deserialize_with = "lossy")]
+    pub merged_at: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -124,9 +149,17 @@ pub struct Issue {
     pub html_url: String,
     #[serde(default)]
     pub user: User,
+    #[serde(default, deserialize_with = "de_project_labels")]
+    pub labels: Vec<String>,
+    #[serde(default, deserialize_with = "lossy")]
+    pub comments: Option<u64>,
+    #[serde(default, deserialize_with = "lossy")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "lossy")]
+    pub updated_at: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct Comment {
     #[serde(default, deserialize_with = "de_u64_flex")]
     pub id: u64,
@@ -136,6 +169,16 @@ pub struct Comment {
     pub user: User,
     #[serde(default)]
     pub html_url: String,
+    #[serde(default)]
+    pub discussion_id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub reply: Option<Vec<Comment>>,
+    /// True for a confirmed write with a usable comment ID, including the
+    /// target of an edit. Never trust this flag from the wire.
+    #[serde(skip)]
+    pub id_known: bool,
 }
 
 /// `POST .../tags` (create-tag) response. AtomGit's shape is loose, so every field
@@ -150,12 +193,16 @@ pub struct Tag {
 }
 
 /// `POST .../comments` returns an `id` that AtomGit sends as a string.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct CreatedComment {
     #[serde(default, deserialize_with = "de_u64_flex")]
     pub id: u64,
     #[serde(default)]
     pub html_url: String,
+    /// True for a confirmed write with a usable comment ID, including the
+    /// target of an edit. Never trust this flag from the wire.
+    #[serde(skip)]
+    pub id_known: bool,
 }
 
 #[cfg(test)]

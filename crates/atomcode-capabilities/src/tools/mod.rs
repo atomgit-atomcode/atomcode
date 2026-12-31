@@ -61,13 +61,16 @@ pub(crate) mod office;
 pub mod open_file;
 pub mod output_artifact;
 pub mod parallel_edit;
+pub mod pdf;
 pub mod permission_rules;
 pub mod read;
+mod read_paths;
 pub mod repair;
 pub mod report_finding;
 pub mod request_user_input;
 pub mod search_replace;
 pub mod sensitive_path;
+pub(crate) mod shell_commands;
 pub mod task;
 pub mod todo;
 pub mod todo_sources;
@@ -94,14 +97,12 @@ pub fn is_command_shell_tool(name: &str) -> bool {
 }
 
 #[cfg(feature = "memory")]
-pub use memory::MemoryTool;
+pub use memory::{memory_writes, MemoryTool};
 
 #[cfg(feature = "atomgit")]
 pub use crate::atomgit::push_label_mw::GitPushLabelMiddleware;
 #[cfg(feature = "atomgit")]
-pub use crate::atomgit::{
-    AtomgitClient, AtomgitConfig, LiveTokenProvider, StaticTokenProvider, TokenProvider,
-};
+pub use crate::atomgit::{AtomgitClient, AtomgitConfig, LiveTokenProvider, TokenProvider};
 pub use approval::{
     parse_permission_decision, request_approval_decision, ApprovalMiddleware, ApprovalRequest,
     ApprovalResponse, InMemoryPermissionStore, PermissionDecision, PermissionStore, APPROVAL_KIND,
@@ -512,7 +513,9 @@ pub(crate) use crate::pathutil::is_skip_dir;
 /// otherwise misread as "control".
 pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(8192)];
-    if sample.is_empty() {
+    // Half the bytes of UTF-16 text are zero. Its mark says what it is; whether the rest
+    // holds to that is seen when it is decoded.
+    if sample.is_empty() || encoding::utf16_mark(sample).is_some() {
         return false;
     }
     if sample.contains(&0) {
@@ -915,7 +918,7 @@ mod tests {
             requester: None,
         };
 
-        // First mount: text-only model → read of an image stays the binary-text dead-end.
+        // First mount: text-only model → a read of an image says it cannot be seen.
         let mut reg = ToolRegistry::new();
         register_coding_tools_with_vision(&mut reg, false, &test_dirs());
         let r = reg
@@ -925,7 +928,7 @@ mod tests {
             .execute(r#"{"file_path":"c.jpg"}"#, &ctx)
             .await;
         assert!(
-            r.images.is_empty() && r.content.starts_with("Binary file"),
+            r.images.is_empty() && r.content.contains("cannot view images"),
             "{}",
             r.content
         );

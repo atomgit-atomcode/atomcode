@@ -14,6 +14,7 @@
 //! answer carries one (`AGENTS.md` credential rule). [`list`](list_credentials)
 //! returns hosts and usernames only.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -138,10 +139,7 @@ fn credentials_path() -> anyhow::Result<PathBuf> {
         .or_else(windows_home);
     match home {
         Some(home) => Ok(home.join(".git-credentials")),
-        None => anyhow::bail!(
-            "HOME is not set: git's credential store has no place to live. \
-             Start the daemon with HOME pointing at the product tree."
-        ),
+        None => anyhow::bail!(t(Msg::WebHomeSetGitSCredentialStore)),
     }
 }
 
@@ -175,7 +173,9 @@ fn normalize_scheme(scheme: Option<&str>) -> anyhow::Result<&'static str> {
         None | Some("") | Some("https") => Ok("https"),
         Some("http") => Ok("http"),
         Some(other) => {
-            anyhow::bail!("unsupported scheme {other:?}: give `https` (default) or `http`")
+            anyhow::bail!(t(Msg::WebUnsupportedSchemeGiveHttpsDefaultHttp {
+                value: &format!("{:?}", other)
+            }))
         }
     }
 }
@@ -269,8 +269,12 @@ fn read_lines(path: &Path) -> anyhow::Result<Vec<Line>> {
         Ok(body) => body,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("cannot read {}; it was left untouched", path.display()))
+            return Err(error).with_context(|| {
+                t(Msg::WebCannotReadLeftUntouched {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })
         }
     };
     Ok(body
@@ -353,10 +357,10 @@ fn write_target(path: &Path) -> anyhow::Result<(PathBuf, bool)> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target = std::fs::canonicalize(path).with_context(|| {
-                format!(
-                    "{} is a link to a file that cannot be reached; it was left untouched",
-                    path.display()
-                )
+                t(Msg::WebLinkFileCannotReachedLeftUntouched {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
             })?;
             Ok((target, true))
         }
@@ -438,17 +442,23 @@ fn normalize_host(host: &str) -> anyhow::Result<String> {
             .chars()
             .any(|c| c == '/' || c == '@' || c == '\\' || c.is_whitespace());
     if bad {
-        anyhow::bail!("not a host name: {host:?} (give `atomgit.com`, not a repository URL)");
+        anyhow::bail!(t(Msg::WebHostNameGiveAtomgitComRepository {
+            host: &format!("{:?}", host)
+        }));
     }
     Ok(host)
 }
 
 fn require_single_line(value: &str, what: &str) -> anyhow::Result<String> {
     if value.trim().is_empty() {
-        anyhow::bail!("{what} is empty");
+        anyhow::bail!(t(Msg::WebEmpty {
+            what: &what.to_string()
+        }));
     }
     if value.contains('\n') || value.contains('\r') {
-        anyhow::bail!("{what} must be one line");
+        anyhow::bail!(t(Msg::WebOneLine {
+            what: &what.to_string()
+        }));
     }
     Ok(value.to_string())
 }

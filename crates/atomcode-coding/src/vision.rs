@@ -4,6 +4,7 @@
 //! the prompt, the one-off kernel message, the 30s idle-timeout streaming loop,
 //! and the outcome mapping. Both the CLI and the daemon call `run_vl_caption`.
 
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::message::{ImageContent, Message};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider};
 use atomcode_kernel::stream::StreamEvent;
@@ -87,7 +88,7 @@ impl From<atomcode_kernel::stream::ProviderError> for CaptionError {
         // Rate limits and authentication replays belong to the adapter.
         Self {
             reason: error.http_status.map_or_else(
-                || "request failed".into(),
+                || t(Msg::RunRequestFailed).into(),
                 |status| format!("HTTP {status}"),
             ),
             retryable: error.retryable
@@ -110,7 +111,7 @@ async fn caption_attempt(
         match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
             Err(_) => {
                 return Err(CaptionError {
-                    reason: "no progress for 30s".into(),
+                    reason: t(Msg::RunNoProgressS).into(),
                     retryable: true,
                 })
             }
@@ -123,7 +124,7 @@ async fn caption_attempt(
     let trimmed = buf.trim();
     if trimmed.is_empty() {
         Err(CaptionError {
-            reason: "empty response".into(),
+            reason: t(Msg::RunEmptyResponse).into(),
             retryable: true,
         })
     } else {

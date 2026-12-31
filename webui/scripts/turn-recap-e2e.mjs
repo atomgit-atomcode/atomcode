@@ -184,7 +184,31 @@ try {
     await page.locator('.btn-stop').waitFor({ state: 'hidden' });
     assert.equal(await resume.count(), 0, 'normal completion clears Continue');
 
+    // Both transports must commit text before a diagnostic or terminal, and
+    // must still accept output after a non-terminal error.
+    await start(8);
+    const stream = sync ? live : chat;
+    emit(stream, { type: 'text', content: '\n\n**Partial output**' });
+    emit(stream, { type: 'error', message: 'STILL_WORKING' });
+    emit(stream, { type: 'error', message: 'STILL_WORKING' });
+    const row = page.locator('.timeline-message').filter({ hasText: 'Answer 8' });
+    await row.locator('.notice-error').waitFor();
+    assert.equal(await page.locator('.btn-stop').isVisible(), true);
+    emit(stream, { type: 'text', content: 'More output' });
+    emit(stream, { ...(sync ? { type: 'state', running: false } : { type: 'done', session_id: id }),
+      stop_reason: 'internal_error', message: 'STILL_WORKING' });
+    if (!sync) stream.end();
+    await page.locator('.btn-stop').waitFor({ state: 'hidden' });
+    await row.getByText('More output', { exact: true }).waitFor();
+    assert.equal(await row.locator('strong').textContent(), 'Partial output');
+    assert.match(await row.textContent(), /Partial output.*STILL_WORKING.*More output/s);
+    assert.equal((await row.textContent()).split('STILL_WORKING').length, 2);
+    assert.equal(await row.locator('.msg-copy-btn').count(), 1);
+
     if (sync) {
+      emit(live, { type: 'error', message: 'AFTER_TURN' });
+      await page.locator('.notice-error').filter({ hasText: 'AFTER_TURN' }).waitFor();
+      assert.doesNotMatch(await row.textContent(), /AFTER_TURN/);
       emit(live, { type: 'loop_changed', active: true, round: 1, elapsed_secs: 0, label: 'Fixture' });
       await start(4);
       emit(live, { type: 'loop_changed', active: false, round: 1, elapsed_secs: 120, label: 'Fixture' });
@@ -207,6 +231,24 @@ try {
       assert.equal(await page.getByText('Late recap from the previous session').count(), 0);
     }
 
+    if (!sync) {
+      await start(9);
+      finish(9, 5100);
+      await page.locator('.turn-stats').waitFor({state:'attached'});
+      await input.fill('Early failure');
+      await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === '/chat'), page.locator('.btn-send').click()]);
+      emit(chat, { type: 'error', message: 'EARLY_FAILURE' });
+      chat.end();
+      await page.getByText('EARLY_FAILURE', {exact:true}).waitFor();
+      await page.locator('.btn-stop').waitFor({state:'detached'});
+      assert.equal(await page.locator('.turn-stats').count(),0,'an early failure cannot inherit previous stats');
+      await start(10);
+      emit(chat, { type: 'text', content: '\n\nLast fragment' });
+      chat.end();
+      const disconnected = page.locator('.timeline-message').filter({hasText:'Answer 10'});
+      await disconnected.locator('.notice-error').waitFor();
+      assert.match(await disconnected.textContent(), /Last fragment.*connection dropped/s);
+    }
     assert.deepEqual(errors, []);
     await page.close();
   }

@@ -178,6 +178,48 @@ jobs:
       - name: Cargo.lock has no private dependencies
         run: bash gates/cargo-lock.sh
 
+  source-gates:
+    name: layering + product dir + TUI source gates + baseline archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # BLOCKING. These read source text and manifests only — no toolchain, about
+      # a second each. The TUI gates that need cargo stay in `gates/tui.sh`.
+      # Each `.spec.sh` is that gate's negative control: it proves the gate can
+      # still fail, so a gate that silently stopped matching turns red here.
+      - name: Crate layering
+        run: bash gates/layers.sh
+
+      - name: Product directory name
+        if: ${{ !cancelled() }}
+        run: |
+          bash gates/product-dir.spec.sh
+          bash gates/product-dir.sh
+
+      - name: TUI layering
+        if: ${{ !cancelled() }}
+        run: |
+          bash gates/tui-layers.spec.sh
+          bash gates/tui-layers.sh
+
+      - name: TUI i18n
+        if: ${{ !cancelled() }}
+        run: |
+          bash gates/tui-i18n.spec.sh
+          bash gates/tui-i18n.sh
+
+      # The recorded product baseline, scored again from its archive, and the
+      # negative controls that prove a doctored archive is refused. Offline and
+      # standard library only.
+      - name: Product baseline archive
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -IBS -m unittest discover -s evals/product-p0 -p 'test_*.py'
+          python3 -IBS evals/product-p0/review.py
+
   lint:
     name: fmt (blocking) + clippy (report only)
     runs-on: ubuntu-latest
@@ -240,6 +282,13 @@ jobs:
         run: >-
           cargo nextest run -p atomcode-capabilities --lib
           -E 'test(windows_encoding_tests) | test(windows_powershell_versions) | test(chinese_workspace_paths) | test(encoded_command_preserves) | test(windows_diagnostics)'
+
+      # A plugin's shell hooks must reach Git Bash, not the WSL launcher, and never a
+      # bash.exe that sits in the project. The hooks module is behind `cc-hooks`.
+      - name: Run plugin shell hooks through Git Bash
+        run: >-
+          cargo nextest run -p atomcode-capabilities --features cc-hooks --lib
+          -E 'test(polyglot_batch_files_run) | test(plugin_shell_scripts_run) | test(windows_bash_lookup)'
 
       - name: Check Windows credential ACLs with a restricted reader
         run: >-

@@ -2,11 +2,6 @@ import { prepareRelayPairing, apiFetch, hasRelayPairing, relayPage, UNAUTHORIZED
 import { render } from 'preact';
 import { App } from './app';
 import { SettingsProvider } from './settings';
-// Bundled serif for the landing greeting (close to claude.ai's display serif).
-import '@fontsource/source-serif-4/400.css';
-import '@fontsource/source-serif-4/500.css';
-// KaTeX 数学渲染样式（字体经 Vite 打包进 dist，随二进制嵌入）。
-import 'katex/dist/katex.min.css';
 import './styles/theme.css';
 import './styles/app.css';
 import './index.css';
@@ -14,6 +9,10 @@ import './index.css';
 import { AuthRequired } from './components/AuthRequired';
 import { CompatNotice } from './components/CompatNotice';
 import { GatewayNotice } from './components/GatewayNotice';
+import { ConfigNotice } from './components/ConfigNotice';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { Toasts } from './components/Toasts';
+import { Questions } from './components/Questions';
 import { type WebuiAccess, probeWebuiAccess } from './lib/compat';
 import { createAccessRecovery } from './lib/accessRecovery';
 import { getToken, type ProjectState } from './api';
@@ -128,29 +127,28 @@ function NoticeStack() {
   }, []);
   return (
     <div class="notice-stack" ref={ref}>
-      {/* Both can be true at once (an old WebView *and* an unsigned build); they
-          stack in flow so neither draws on top of the other. */}
+      {/* Several can be true at once (an old WebView *and* an unsigned build);
+          they stack in flow so none draws on top of another. */}
       <CompatNotice />
       <GatewayNotice />
+      <ConfigNotice />
     </div>
   );
 }
 
-// Start the longer relay probe once, inside Root. Don't leave a blank page
-// while a sleeping host or a slow network is being checked.
-if (relayPage) {
-  render(<div class="auth-required" role="status"><span class="history-loading-spinner" /></div>,
-    document.getElementById('app')!);
-}
 const bootstrap = relayPage
   ? prepareRelayPairing().then<WebuiAccess | 'checking'>(() => hasRelayPairing() ? 'checking' : 'denied')
   : probeWebuiAccess(apiFetch, getToken());
 void bootstrap.then((initial) => {
+  const root = document.getElementById('app')!;
+  root.textContent = ''; // the boot screen from index.html
   render(
     <SettingsProvider>
       <NoticeStack />
-      <Root initial={initial} />
+      <ErrorBoundary class="view-failed-page"><Root initial={initial} /></ErrorBoundary>
+      <Toasts />
+      <Questions />
     </SettingsProvider>,
-    document.getElementById('app')!,
+    root,
   );
 });

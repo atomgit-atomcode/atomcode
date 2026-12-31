@@ -1,5 +1,6 @@
 //! One-shot diagnostics using the exact registered model tool, never a second LSP client.
 use anyhow::{bail, Context, Result};
+use atomcode_config::i18n::{t, Msg};
 use clap::{Subcommand, ValueEnum};
 use serde_json::json;
 
@@ -55,15 +56,21 @@ pub async fn run(
     if method.is_some_and(|m| !matches!(m, ProbeMethod::DocumentSymbols))
         && (line.is_none() || col.is_none())
     {
-        bail!("Position queries require --line and --col");
+        bail!(t(Msg::CliPositionQueriesRequireLineCol));
     }
-    let config =
-        atomcode_config::Config::load_strict(config_path).context("load LSP configuration")?;
+    let config = atomcode_config::Config::load_strict(config_path)
+        .context(t(Msg::CliLoadLspConfiguration))?;
+    // Beside the answer, not in it: stdout is one JSON value.
+    for notice in atomcode_config::Config::lsp_option_warnings(config_path) {
+        eprintln!("{}", t(Msg::CliWarning { notice: &notice }));
+    }
     if !config.lsp.enabled {
-        bail!("Local LSP is disabled. Set [lsp] enabled = true before probing.");
+        bail!(t(Msg::CliLocalLspDisabledSetLspEnabled));
     }
-    let mut policy = atomcode_coding::config::lsp_settings_from_config(&config.lsp);
-    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let mut policy = atomcode_coding::config::lsp_settings_from_config(
+        &config.lsp,
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
     if let Some(trace) = trace {
         policy.trace = match trace {
             ProbeTrace::Messages => {
@@ -72,19 +79,15 @@ pub async fn run(
             ProbeTrace::Verbose => atomcode_capabilities::codeintel::lsp_policy::LspTrace::Verbose,
         };
     }
-    policy.config_dir = Some(dirs.user().to_path_buf());
-    policy.trace_file = Some(dirs.user().join("logs/lsp.log"));
-    policy.init_options_off = no_lsp_init_options
-        || std::env::var("ATOMCODE_LSP_INIT_OPTIONS")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("off"));
+    policy.init_options_off |= no_lsp_init_options;
     let mut registry = ToolRegistry::new();
     if !atomcode_capabilities::codeintel::register_lsp_tool(&mut registry, &policy) {
-        bail!("Local LSP is unavailable in this build");
+        bail!(t(Msg::CliLocalLspUnavailableBuild));
     }
     let tool = registry
         .mount(&["lsp"])
         .get("lsp")
-        .context("LSP tool registration failed")?;
+        .context(t(Msg::CliLspToolRegistrationFailed))?;
     let ctx = ToolContext {
         working_dir,
         cancel: Default::default(),
@@ -105,7 +108,7 @@ pub async fn run(
                 .is_some_and(|value| value["status"] == "configured_disabled")
         {
             println!("{}", status.content);
-            bail!("LSP initialization probe failed");
+            bail!(t(Msg::CliLspInitializationProbeFailed));
         }
         let mut output = json!({"connection": serde_json::from_str::<serde_json::Value>(&status.content).unwrap_or(json!(status.content))});
         let mut failed = false;
@@ -131,13 +134,13 @@ pub async fn run(
         }
         println!("{}", serde_json::to_string_pretty(&output)?);
         if failed {
-            bail!("LSP query failed; see probe output");
+            bail!(t(Msg::CliLspQueryFailedSeeProbeOutput));
         }
         Ok(())
     };
     tokio::select! {
         result = work => result,
-        _ = tokio::signal::ctrl_c() => { cancel.cancel(); bail!("LSP probe cancelled"); }
+        _ = tokio::signal::ctrl_c() => { cancel.cancel(); bail!(t(Msg::CliLspProbeCancelled)); }
     }
 }
 

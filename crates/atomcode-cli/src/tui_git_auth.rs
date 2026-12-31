@@ -1,9 +1,10 @@
 //! Human-only SSH credential management. Secret input never enters commands or facts.
 use async_trait::async_trait;
 use atomcode_harness::seams::UiSvc;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::{
-    command::{Command, CommandSet, Outcome},
+    command::{Category, Command, CommandSet, Outcome},
     keymap::Action,
     plugin::{CommandsSvc, RepaintSvc, SecretInputSvc},
     sheet::{List, Piece, Row, Sheet, Tone},
@@ -121,7 +122,7 @@ fn load_registered(
     ctx: &Context,
 ) {
     // One small file; with nothing registered there is nothing to start.
-    if matches!(atomcode_auth::git_ssh::registered_count(root), Ok(0)) {
+    if matches!(atomcode_auth::git_ssh::has_registrations(root), Ok(false)) {
         return;
     }
     let mut held = state.lock().expect("git-auth state poisoned");
@@ -148,7 +149,6 @@ fn load_registered(
         }
         tracing::warn!("registered SSH keys were not loaded at startup");
         if let Some(ui) = ctx.service::<UiSvc>() {
-            use atomcode_i18n::product::{t, Msg};
             ui.say(&t(Msg::GitAuthAutoLoadFailed));
         }
     });
@@ -169,18 +169,17 @@ fn command_path(action: &str, path: &Path) -> String {
         serde_json::to_string(&path.to_string_lossy()).expect("string serializes")
     )
 }
-fn path_arg(args: &str) -> Result<PathBuf, &'static str> {
+fn path_arg(args: &str) -> Result<PathBuf, Msg<'static>> {
     let path = if args.starts_with('"') {
-        serde_json::from_str::<String>(args)
-            .map_err(|_| "密钥路径格式不正确；口令只能在专用隐藏输入框中填写。")?
+        serde_json::from_str::<String>(args).map_err(|_| Msg::GitAuthPathInvalid)?
     } else {
         args.to_owned()
     };
     if path.is_empty() || path.len() > 8192 || path.contains(['\r', '\n', '\0']) {
-        return Err("请输入密钥文件路径，勿在命令参数中输入口令。");
+        return Err(Msg::GitAuthPathMissing);
     }
     let path = if let Some(tail) = path.strip_prefix("~/") {
-        dirs::home_dir().ok_or("无法确定用户主目录")?.join(tail)
+        dirs::home_dir().ok_or(Msg::GitAuthNoHome)?.join(tail)
     } else {
         PathBuf::from(path)
     };
@@ -190,19 +189,17 @@ fn open(title: &str, rows: Vec<Row>, summary: &str) -> Outcome {
     Outcome::Do(Action::OpenSheet(Sheet::list(
         List::new("git-auth", title, rows)
             .summary(vec![Piece::new(summary, Tone::Muted)])
-            .empty(
-                "未发现密钥。可输入 /git-auth remember 后跟密钥文件路径；口令将另开隐藏输入框。",
-            ),
+            .empty(t(Msg::GitAuthNoKeys)),
     )))
 }
-fn menu(root: &Path, busy: bool) -> anyhow::Result<Outcome> {
-    let keys = atomcode_auth::git_ssh::registered_keys(root)?;
+async fn menu(root: &Path, busy: bool) -> anyhow::Result<Outcome> {
+    use atomcode_auth::git_ssh::{registered_keys, RegistrationState};
+    let root = root.to_path_buf();
+    let keys = tokio::task::spawn_blocking(move || registered_keys(&root)).await??;
     let mut rows = vec![
-        Row::new("/git-auth keys", "选择 SSH 密钥并记住口令")
-            .about("隐藏输入；默认遵循系统 agent 生命周期"),
-        Row::new("/git-auth unlock", "加载已登记的密钥")
-            .about("需要已解锁的系统凭据库和可用 agent"),
-        Row::new("/git-auth status", "检查本地认证状态").about("不联网，不验证 push 权限"),
+        Row::new("/git-auth keys", t(Msg::GitAuthRowKeys)).about(t(Msg::GitAuthRowKeysAbout)),
+        Row::new("/git-auth unlock", t(Msg::GitAuthRowUnlock)).about(t(Msg::GitAuthRowUnlockAbout)),
+        Row::new("/git-auth status", t(Msg::GitAuthRowStatus)).about(t(Msg::GitAuthRowStatusAbout)),
     ];
     for key in keys {
         rows.push(
@@ -210,27 +207,30 @@ fn menu(root: &Path, busy: bool) -> anyhow::Result<Outcome> {
                 command_path("key", &key.path),
                 key.path.display().to_string(),
             )
-            .about(if key.active {
-                match key.lifetime_secs {
-                    Some(seconds) => format!("自动加载已启用 · 请求有效期 {} 分钟", seconds / 60),
-                    None => "自动加载已启用 · 遵循系统 agent 生命周期".into(),
-                }
-            } else {
-                "保存/清理未完成 · 自动加载已禁用".into()
+            .about(match key.state {
+                RegistrationState::Active => match key.lifetime_secs {
+                    Some(seconds) => t(Msg::GitAuthKeyLoadsFor {
+                        minutes: seconds / 60,
+                    }),
+                    None => t(Msg::GitAuthKeyLoads),
+                },
+                RegistrationState::PendingCleanup => t(Msg::GitAuthKeyOff),
+                RegistrationState::Missing => t(Msg::GitAuthKeyMissing),
+                RegistrationState::Unavailable => t(Msg::GitAuthKeyUnavailable),
             }),
         );
     }
     if busy {
-        rows.push(Row::new("/git-auth cancel", "请求取消当前操作"));
+        rows.push(Row::new("/git-auth cancel", t(Msg::GitAuthRowCancel)));
     }
     Ok(open(
-        "Git SSH 认证",
+        &t(Msg::GitAuthMenuTitle),
         rows,
-        if busy {
-            "操作进行中。取消或关闭后，已加载的 agent 密钥仍可能有效。"
+        &t(if busy {
+            Msg::GitAuthMenuBusyNote
         } else {
-            "口令仅存系统凭据库。登记状态不代表密钥仍在 agent 中或远端允许 push。"
-        },
+            Msg::GitAuthMenuNote
+        }),
     ))
 }
 fn candidates(directory: &Path) -> Vec<PathBuf> {
@@ -258,9 +258,10 @@ impl CommandSet for GitAuthCommands {
     fn commands(&self) -> Vec<Command> {
         vec![Command::said_taking(
             "git-auth",
-            "[keys|remember 路径|unlock|status|forget 路径|cancel]".into(),
-            "管理 SSH 认证，口令使用专用隐藏输入".into(),
+            t(Msg::CmdCatalogGitAuthUsage),
+            t(Msg::CmdCatalogGitAuth),
         )
+        .with_category(Category::Config)
         .taking_a_secret()]
     }
     async fn run(&self, _: &str, args: &str, ctx: &Context) -> Outcome {
@@ -270,17 +271,38 @@ impl CommandSet for GitAuthCommands {
             .unwrap_or((args.trim(), ""));
         let rest = rest.trim();
         if verb == "cancel" {
-            return Outcome::Said(if cancel(&self.state, false) { "已请求取消。系统调用可能仍在结束，操作也可能已提交；请稍后查看状态。已加载密钥不会自动撤销。" } else { "当前没有认证操作。" }.into());
+            return Outcome::Said(
+                t(if cancel(&self.state, false) {
+                    Msg::GitAuthCancelAsked
+                } else {
+                    Msg::GitAuthNothingRunning
+                })
+                .into_owned(),
+            );
         }
         if verb.is_empty() || verb == "help" {
-            return menu(&self.root, self.state.lock().unwrap().operation.is_some())
-                .unwrap_or_else(|e| Outcome::Refused(format!("认证登记读取失败：{e}")));
+            let busy = self.state.lock().unwrap().operation.is_some();
+            return menu(&self.root, busy).await.unwrap_or_else(|e| {
+                Outcome::Refused(
+                    t(Msg::GitAuthRegistryUnreadable {
+                        error: &e.to_string(),
+                    })
+                    .into_owned(),
+                )
+            });
         }
         if verb == "keys" {
             let paths = dirs::home_dir()
                 .map(|home| candidates(&home.join(".ssh")))
                 .unwrap_or_default();
-            return open("选择 SSH 私钥", paths.iter().map(|path| Row::new(command_path("setup", path), path.display().to_string())).collect(), "仅列出有同名 .pub 的私钥路径，不读取私钥内容。选择后在隐藏输入框填写口令；Esc 取消。");
+            return open(
+                &t(Msg::GitAuthPickKeyTitle),
+                paths
+                    .iter()
+                    .map(|path| Row::new(command_path("setup", path), path.display().to_string()))
+                    .collect(),
+                &t(Msg::GitAuthPickKeyNote),
+            );
         }
         let path = if matches!(
             verb,
@@ -294,20 +316,33 @@ impl CommandSet for GitAuthCommands {
         ) {
             match path_arg(rest) {
                 Ok(path) => Some(path),
-                Err(e) => return Outcome::Refused(e.into()),
+                Err(e) => return Outcome::Refused(t(e).into_owned()),
             }
         } else if rest.is_empty() && matches!(verb, "unlock" | "status") {
             None
         } else {
-            return Outcome::Refused("使用 /git-auth 打开认证面板；不要把口令写在命令中。".into());
+            return Outcome::Refused(t(Msg::GitAuthUsePanel).into_owned());
         };
         if verb == "setup" {
             let path = path.unwrap();
-            return open("选择密钥加载有效期", vec![
-                Row::new(command_path("remember", &path), "遵循系统 agent 生命周期（默认）"),
-                Row::new(command_path("remember-hour", &path), "1 小时"),
-                Row::new(command_path("remember-day", &path), "24 小时"),
-            ], "有效期只限制 agent 中加载的密钥；保存的口令保留到主动忘记。默认不附加 AtomCode 时间限制，可能持续到 agent 退出或手动移除。");
+            return open(
+                &t(Msg::GitAuthLifetimeTitle),
+                vec![
+                    Row::new(
+                        command_path("remember", &path),
+                        t(Msg::GitAuthLifetimeAgent),
+                    ),
+                    Row::new(
+                        command_path("remember-hour", &path),
+                        t(Msg::SpanHours { n: 1 }),
+                    ),
+                    Row::new(
+                        command_path("remember-day", &path),
+                        t(Msg::SpanHours { n: 24 }),
+                    ),
+                ],
+                &t(Msg::GitAuthLifetimeNote),
+            );
         }
         let lifetime = match verb {
             "remember-hour" => Some(3600),
@@ -322,10 +357,10 @@ impl CommandSet for GitAuthCommands {
         if verb == "key" {
             let path = path.unwrap();
             return open(
-                "SSH 密钥操作",
+                &t(Msg::GitAuthKeyTitle),
                 vec![Row::new(
                     command_path("forget", &path),
-                    "忘记口令 / 清理登记记录",
+                    t(Msg::GitAuthKeyForget),
                 )],
                 &path.display().to_string(),
             );
@@ -333,28 +368,29 @@ impl CommandSet for GitAuthCommands {
         if verb == "forget" {
             let path = path.unwrap();
             return open(
-                "确认忘记此密钥的口令？",
+                &t(Msg::GitAuthForgetTitle),
                 vec![
-                    Row::new(command_path("confirm-forget", &path), "确认忘记保存的口令"),
-                    Row::new("/git-auth", "返回"),
+                    Row::new(
+                        command_path("confirm-forget", &path),
+                        t(Msg::GitAuthForgetYes),
+                    ),
+                    Row::new("/git-auth", t(Msg::GitAuthBack)),
                 ],
-                "将禁用自动加载并删除保存的口令；不会删除私钥，也不会移除 agent 中已加载的身份。",
+                &t(Msg::GitAuthForgetNote),
             );
         }
         let ui = match ctx.require::<UiSvc>() {
             Ok(ui) => ui,
-            Err(_) => return Outcome::Refused("当前没有可用界面".into()),
+            Err(_) => return Outcome::Refused(t(Msg::GitAuthNoScreen).into_owned()),
         };
         let secrets = match ctx.require::<SecretInputSvc>() {
             Ok(port) => port,
-            Err(_) => return Outcome::Refused("安全输入不可用".into()),
+            Err(_) => return Outcome::Refused(t(Msg::GitAuthNoHiddenInput).into_owned()),
         };
         let repaint = ctx.service::<RepaintSvc>();
         let mut state = self.state.lock().unwrap();
         if state.operation.is_some() {
-            return Outcome::Refused(
-                "已有认证操作进行中；可使用 /git-auth cancel 请求取消。".into(),
-            );
+            return Outcome::Refused(t(Msg::GitAuthBusy).into_owned());
         }
         state.next += 1;
         let id = state.next;
@@ -370,37 +406,68 @@ impl CommandSet for GitAuthCommands {
         let verb = verb.to_owned();
         let task = tokio::spawn(async move {
             let result: anyhow::Result<String> = async {
-                if verb == "status" { let _flight = flight; return crate::git_auth_cmd::status_text(&root).await; }
+                if verb == "status" {
+                    let _flight = flight;
+                    return crate::git_auth_cmd::status_text(&root).await;
+                }
                 let secret = if verb == "remember" {
-                    let prompt = format!("保存 SSH 口令（Esc 取消）：{}", path.as_ref().unwrap().display());
+                    let prompt = t(Msg::GitAuthAskPassphrase {
+                        key: &path.as_ref().unwrap().display().to_string(),
+                    });
                     let answer = secrets.read(&prompt).await;
                     awaiting_secret.store(false, Ordering::Release);
-                    let Some(answer) = answer else { anyhow::bail!("已取消输入或安全输入正忙；未保存口令"); };
+                    let Some(answer) = answer else {
+                        anyhow::bail!(t(Msg::GitAuthNotEntered));
+                    };
                     Some(answer)
-                } else { None };
+                } else {
+                    None
+                };
                 tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
                     let _flight = flight;
-                    if stopping.load(Ordering::Acquire) { anyhow::bail!("已取消"); }
+                    if stopping.load(Ordering::Acquire) {
+                        anyhow::bail!(t(Msg::GitAuthCancelled));
+                    }
                     match verb.as_str() {
                         "remember" => {
-                            atomcode_auth::git_ssh::remember_cancellable(&root, &path.unwrap(), lifetime, secret.unwrap(), || stopping.load(Ordering::Acquire)).map_err(crate::git_auth_cmd::in_words)?;
-                            Ok("口令已存入系统凭据库，密钥已加载；后续启动会尝试自动加载。".into())
+                            atomcode_auth::git_ssh::remember_cancellable(
+                                &root,
+                                &path.unwrap(),
+                                lifetime,
+                                secret.unwrap(),
+                                || stopping.load(Ordering::Acquire),
+                            )
+                            .map_err(crate::git_auth_cmd::in_words)?;
+                            Ok(t(Msg::GitAuthRemembered).into_owned())
                         }
                         "unlock" => {
-                            let count = atomcode_auth::git_ssh::unlock_registered_cancellable(&root, &std::env::current_exe()?, || stopping.load(Ordering::Acquire))?;
-                            Ok(format!("已加载 {count} 把登记密钥。此结果不代表远端允许 push。"))
+                            let count = atomcode_auth::git_ssh::unlock_registered_cancellable(
+                                &root,
+                                &std::env::current_exe()?,
+                                || stopping.load(Ordering::Acquire),
+                            )?;
+                            Ok(format!(
+                                "{} {}",
+                                t(Msg::GitAuthLoaded { count }),
+                                t(Msg::GitAuthLocalOnly)
+                            ))
                         }
                         "confirm-forget" => {
                             atomcode_auth::git_ssh::forget(&root, &path.unwrap())?;
-                            Ok("已忘记保存的口令并禁用自动加载；agent 中已加载的身份仍需单独移除。".into())
+                            Ok(t(Msg::GitAuthForgotten).into_owned())
                         }
                         _ => unreachable!(),
                     }
-                }).await.map_err(|_| anyhow::anyhow!("认证任务未正常结束；请检查登记与待清理状态"))?
-            }.await;
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!(t(Msg::GitAuthTaskLost)))?
+            }
+            .await;
             match result {
                 Ok(text) => ui.say(&text),
-                Err(error) => ui.say(&format!("Git 认证：{error}")),
+                Err(error) => ui.say(&t(Msg::GitAuthFailed {
+                    error: &error.to_string(),
+                })),
             }
             if let Some(repaint) = repaint {
                 repaint.now();

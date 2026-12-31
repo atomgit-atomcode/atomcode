@@ -11,6 +11,7 @@
 //! request is assembled, and the request is assembled *from* the log
 //! ([`SessionLog::derive_messages`]). There is no second list.
 
+use atomcode_config::i18n::{t, Msg};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -182,8 +183,9 @@ impl PluginAgentLoop {
                 let session = session.clone();
                 // Pictures are judged here, on exactly what is sent: a row may
                 // have rebuilt the request from the log since `image-budget` ran.
-                let mut messages = req.messages.clone();
-                super::image_budget::finalize(&mut messages, &mut req.images);
+                req.images.unviewable = !provider.supports_vision();
+                let messages =
+                    super::image_budget::copy_for_send(&mut req.messages, &mut req.images);
                 let tools = if text_only {
                     Vec::new()
                 } else {
@@ -205,7 +207,7 @@ impl PluginAgentLoop {
                         })
                         .map_err(RequestError::message)?;
                     if retained_bytes > super::spec::allowance(provider.context_window()) {
-                        return Err(RequestError::message("Task specifications exceed the current model's context allowance. Use /spec to unpin messages or choose a larger context model."));
+                        return Err(RequestError::message(t(Msg::SpecTooLargeForModel)));
                     }
                     let remember = options.tool_choice == ToolChoice::Auto
                         && messages.iter().all(|message| message.images.is_empty());
@@ -412,8 +414,9 @@ async fn stream_once(
     first_content: Option<std::time::Duration>,
     loop_retried: &std::sync::atomic::AtomicBool,
 ) -> Result<ModelResponse, RequestError> {
-    use atomcode_kernel::reasoning_loop::{REASONING_LOOP_CODE, RETRY_NOTICE, STOP_NOTICE};
+    use atomcode_kernel::reasoning_loop::REASONING_LOOP_CODE;
     loop {
+        let started = tokio::time::Instant::now();
         let result = stream_attempt(
             provider,
             ctx,
@@ -429,7 +432,20 @@ async fn stream_once(
         .await;
         let discarded = match result {
             Ok(response) => return Ok(response),
-            Err(StreamAttemptError::Request(error)) => return Err(error),
+            Err(StreamAttemptError::Request(error)) => {
+                // Every reissue waits out the whole first-content deadline
+                // again, so what silence costs is bounded across attempts.
+                let silent = error.code.as_deref() == Some(STREAM_IDLE_CODE)
+                    && error.partial.is_none()
+                    && !error.unexecuted_tool_output;
+                if let Some(budget) = options.request_recovery.as_ref().filter(|_| silent) {
+                    let limit = first_content.map_or(SILENT_WAIT_LIMIT, |first| {
+                        SILENT_WAIT_LIMIT.max(first.saturating_mul(2))
+                    });
+                    budget.record_silent_wait(started.elapsed(), limit);
+                }
+                return Err(error);
+            }
             Err(StreamAttemptError::ReasoningLoop(partial)) => partial,
         };
         // Typed detector output, never a provider-supplied code or a generic
@@ -450,37 +466,35 @@ async fn stream_once(
         }) {
             return Err(RequestError {
                 code: Some(atomcode_kernel::provider::REQUEST_RECOVERY_EXHAUSTED_CODE.into()),
-                ..RequestError::message("检测到推理复读，已停止：自动恢复预算已用尽。")
+                ..RequestError::message(t(Msg::ReasoningLoopStopped))
             });
         }
-        let retry = !loop_retried.swap(true, std::sync::atomic::Ordering::SeqCst);
-        let detail = if retry { RETRY_NOTICE } else { STOP_NOTICE };
+        if loop_retried.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // Said by the turn's end, which carries this message.
+            return Err(RequestError {
+                code: Some(REASONING_LOOP_CODE.into()),
+                ..RequestError::message(t(Msg::ReasoningLoopStopped))
+            });
+        }
         crate::session::commit(
             ctx,
             session,
             SessionEvent::Notice {
                 turn,
                 notice: crate::session::NoticeKind::ProviderRetry,
-                detail: detail.into(),
+                detail: t(Msg::ReasoningLoopRetry).into_owned(),
                 retry: None,
             },
         );
-        if !retry {
-            return Err(RequestError {
-                code: Some(REASONING_LOOP_CODE.into()),
-                ..RequestError::message(STOP_NOTICE)
-            });
-        }
         // The caller races this entire operation with cancellation. Each actual
         // attempt still charges options.request_recovery inside stream_attempt.
         tokio::task::yield_now().await;
     }
 }
 
-/// Said when a reply is stopped for repeating itself. The turn ends there: a
-/// background job's completion still starts the next one.
-const REPLY_LOOP_NOTICE: &str =
-    "模型输出陷入重复，已停止本次生成；重复的部分没有保留。可以发送“继续”或换用其他模型。";
+/// How long one request may go without any content, over all its attempts: two
+/// default first-content deadlines, or two of the configured one when longer.
+const SILENT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 enum StreamAttemptError {
     Request(RequestError),
@@ -529,7 +543,9 @@ async fn stream_attempt(
             return Err(RequestError {
                 policy_denied: true,
                 code: Some("turn_request_budget".into()),
-                ..RequestError::message("Member provider request budget exhausted")
+                ..RequestError::message(atomcode_config::i18n::t(
+                    atomcode_config::i18n::Msg::TeamMemberBudgetSpent,
+                ))
             }
             .into());
         }
@@ -648,7 +664,12 @@ async fn stream_attempt(
                         SessionEvent::Notice {
                             turn,
                             notice: crate::session::NoticeKind::OutputLeftCutOff,
-                            detail: REPLY_LOOP_NOTICE.into(),
+                            detail: atomcode_config::i18n::t(
+                                // The turn ends there: a background job's completion
+                                // still starts the next one.
+                                atomcode_config::i18n::Msg::ReplyLoopStopped,
+                            )
+                            .into_owned(),
                             retry: None,
                         },
                     );
@@ -836,10 +857,11 @@ impl PluginAgentLoop {
                 }),
                 _ => None,
             };
-            let folded = match (&claimed.message, step > 0) {
-                (Some(text), true) => Some((text.clone(), claimed.origin.clone())),
-                _ => None,
-            };
+            let folding = step > 0;
+            let taken = claimed
+                .message
+                .as_ref()
+                .map(|text| (text.clone(), claimed.origin.clone()));
             let mut decision = StepDecision {
                 session_id: session.id().to_string(),
                 cancel: turn_stop.clone(),
@@ -851,6 +873,7 @@ impl PluginAgentLoop {
                 images: claimed.images,
                 injections: claimed.injections,
                 rejected: None,
+                withdrawn: false,
                 starts_request_series: step == 0,
             };
 
@@ -873,12 +896,22 @@ impl PluginAgentLoop {
             // — in the conversation, never answered, never handed back. So it is
             // withdrawn like the rest: not logged, its receipt refused, a peer's
             // report kept as a note and its context kept for the next turn.
-            if let (Some((text, origin)), true) = (&folded, agent.cancelled()) {
+            //
+            // The message that opens a turn is committed even then, so a stop
+            // leaves it in the conversation to be taken back — unless a listener
+            // gave up on it because of the stop: a hook that never got to say
+            // whether these words may go to the model has not said they may.
+            let overtaken = (folding || decision.withdrawn) && agent.cancelled();
+            if let (Some((text, origin)), true) = (&taken, overtaken) {
                 if let Some(input) = &answering {
                     agent.ctx().emit::<crate::events::InputWithdrawn>(input);
                 }
                 for (context, from) in std::mem::take(&mut decision.injections) {
-                    agent.note(context, from);
+                    // What the checkout looked like for this input goes with
+                    // it: the next one gets an observation of its own.
+                    if !atomcode_capabilities::worktree_status::is_start_reminder(&context) {
+                        agent.note(context, from);
+                    }
                 }
                 if let Some(peer) = origin.peer_fact(&ctx, false) {
                     agent.note(text.clone(), peer);
@@ -1153,6 +1186,16 @@ impl PluginAgentLoop {
                     meta: Some(meta),
                 },
             );
+            if let Some(text) = response.note_after.clone() {
+                self.commit(
+                    &session,
+                    SessionEvent::Injected {
+                        turn,
+                        text,
+                        origin: InjectionOrigin::Continuation,
+                    },
+                );
+            }
             self.ctx.emit::<AssistantMessage>(&Message::assistant(
                 response.text.clone(),
                 response.tool_calls.clone(),
@@ -1513,6 +1556,7 @@ impl Plugin for AgentLoopPlugin {
             "system-prompt",
             "session-projections",
             "tool-driver",
+            "call-review",
             "stream-recovery-progress",
             "tool-args-repair",
         ]
@@ -1701,7 +1745,7 @@ mod content_deadline_tests {
             "stopped before the output limit, so nothing asks to continue it"
         );
         assert!(log.events().iter().any(|event| matches!(&event.event,
-            SessionEvent::Notice { detail, .. } if detail.contains("重复"))));
+            SessionEvent::Notice { detail, .. } if detail.contains("repeating itself"))));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2029,6 +2073,66 @@ mod content_deadline_tests {
         assert_eq!(response.text, "abcd");
         assert_eq!(began.elapsed(), Duration::from_secs(780));
         assert_eq!(budget.snapshot().attempts, 2);
+    }
+    /// Two whole first-content deadlines are the most a request waits for a
+    /// service that accepts it and then says nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn repeated_silence_spends_the_request_allowance() {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::from_layers(Vec::new()).unwrap(),
+        );
+        let attempt = |budget: &atomcode_kernel::provider::RequestRecoveryBudget,
+                       first: u64,
+                       events: Vec<(u64, StreamEvent)>| {
+            let options = ChatOptions {
+                request_recovery: Some(budget.clone()),
+                ..Default::default()
+            };
+            let context = app.context();
+            async move {
+                stream_once(
+                    &TimedProvider(events),
+                    &context,
+                    &SessionLog::new("silent"),
+                    1,
+                    1,
+                    &[],
+                    &[],
+                    options,
+                    Some(Duration::from_secs(300)),
+                    Some(Duration::from_secs(first)),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .await
+                .unwrap_err()
+            }
+        };
+        let late = || vec![(7200, StreamEvent::TextDelta("late".into()))];
+        let new =
+            || atomcode_kernel::provider::RequestRecoveryBudget::new(6, Duration::from_secs(300));
+        // The default deadline, then a longer configured one: one resend each.
+        for first in [600, 1800] {
+            let budget = new();
+            attempt(&budget, first, late()).await;
+            budget.reserve_wait(Duration::from_secs(3)).unwrap();
+            attempt(&budget, first, late()).await;
+            assert!(budget.reserve_wait(Duration::from_secs(6)).is_err());
+        }
+        // A short deadline keeps every attempt it had.
+        let budget = new();
+        for _ in 0..5 {
+            attempt(&budget, 30, late()).await;
+            budget.reserve_wait(Duration::from_secs(3)).unwrap();
+        }
+        // A reply that broke off partway is not silence.
+        let budget = new();
+        let broken = vec![
+            (1, StreamEvent::TextDelta("a".into())),
+            (7200, StreamEvent::TextDelta("b".into())),
+        ];
+        attempt(&budget, 600, broken).await;
+        assert_eq!(budget.snapshot().silent_wait, Duration::ZERO);
     }
     fn repeating_reasoning() -> Vec<StreamEvent> {
         (0..100)

@@ -71,15 +71,15 @@ pub const INTENT_ARG: &str = "intent";
 const INTENT_PROPERTY: &str = "Purpose of this call.";
 
 /// The convention, said once in the system prompt.
-const INTENT_GUIDE: &str = "Every tool call carries an `intent` argument: one short sentence \
+const INTENT_GUIDE: &str = "Every tool call carries an `intent` argument: one short phrase \
      saying WHY you are making this call — the purpose, not the mechanics, in the language the \
-     person is speaking. It is shown to the person on the call's own line, so give a reason they \
-     would recognise (\"finding where credentials are loaded\", not \"reading a file\"). Fill it \
-     in on every call. This visible tool title is the announcement for a routine action: do not \
-     repeat its purpose in assistant prose immediately before or after the call. Use prose for \
-     new findings, meaningful outcomes, blockers, changed plans, or decisions the person needs \
-     to make. During retries, name the changed condition in the intent instead of repeating \
-     the overall goal; report the cause or a change of approach once when it is useful.";
+     person is speaking. It is the call's title on their screen, often the only line of it they \
+     see, so give a reason they would recognise (\"finding where credentials are loaded\", not \
+     \"reading a file\") and keep it to one line. Fill it in on every call. The title is the \
+     announcement: do not say it again in assistant prose before or after the call. Use prose \
+     for new findings, meaningful outcomes, blockers, changed plans, or decisions the person \
+     needs to make. Each title says what THIS call adds: when you try again, name what changed \
+     instead of repeating the goal, and report the cause or a change of approach once.";
 
 pub struct ToolIntentPlugin;
 

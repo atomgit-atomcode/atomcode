@@ -11,6 +11,7 @@ mod clipboard_mac;
 #[path = "link_pointer.rs"]
 mod link_pointer;
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -149,6 +150,9 @@ pub enum Input {
     Key(KeyPress),
     /// A bracketed paste, delivered whole rather than as N keystrokes.
     Paste(String),
+    /// A continuation chunk of a paste that hit [`BURST_CAP`], preserving its
+    /// trailing newline explicitly rather than relying on a wall-clock window.
+    PasteContinuation(String),
     /// A pointer event at a cell, in the frame's own coordinates.
     Mouse(Click, u16, u16),
     Resize(u16, u16),
@@ -213,6 +217,15 @@ pub trait Surface: Send + Sync {
         crate::caps::Caps::default()
     }
 
+    /// If the first frame used a provisional palette, check once after the
+    /// original query deadline. The input stream owns all subsequent reads.
+    fn probe_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+    fn finish_probe(&self) -> bool {
+        false
+    }
+
     /// Take the pointer, or hand it back to the terminal.
     ///
     /// Runtime rather than launch-time on purpose. Reporting the pointer buys a
@@ -224,6 +237,13 @@ pub trait Surface: Send + Sync {
 
     /// Whether the pointer is currently ours.
     fn mouse(&self) -> bool {
+        false
+    }
+
+    /// Whether it is allowed to be ours may have changed
+    /// ([`crate::caps::mouse_reported`]): give it up, or take it if that is
+    /// what was last asked for. Returns whether it changed hands.
+    fn recheck_mouse(&self) -> bool {
         false
     }
 
@@ -339,6 +359,14 @@ pub trait Surface: Send + Sync {
     /// A surface that has no window ignores it.
     fn set_title(&self, _title: &str) {}
 
+    /// Tell the terminal what this program is doing (OSC 7501). What was said
+    /// is taken back by [`Surface::suspend`] and [`Surface::restore`].
+    fn report_status(&self, _status: crate::program_status::ProgramStatus) {}
+
+    /// Tell a surrounding Herdr the same, and which session to resume
+    /// ([`crate::herdr`]). Taken back by the same two.
+    fn report_agent(&self, _report: crate::herdr::Report) {}
+
     /// Put text on the system clipboard.
     ///
     /// The surface's job because it is the only layer that may talk to the
@@ -366,7 +394,9 @@ pub trait Surface: Send + Sync {
         None
     }
 
-    /// A remote process cannot read the client terminal’s system clipboard.
+    /// Whether the person is at another machine than this one, so that the
+    /// clipboard here is not theirs. A read then answers only from a display
+    /// their connection forwards (`x11_forward`), and `None` otherwise.
     fn remote_clipboard(&self) -> bool {
         false
     }
@@ -472,6 +502,9 @@ pub struct Headless {
     mac_clipboard: std::sync::atomic::AtomicBool,
     /// What the window would have been called. `None` until something names it.
     title: Mutex<Option<String>>,
+    /// Every status reported, in order.
+    statuses: Mutex<Vec<crate::program_status::ProgramStatus>>,
+    agent_reports: Mutex<Vec<crate::herdr::Report>>,
     /// A weak handle back to the `Arc` this lives in, so a consumer holding
     /// `Arc<dyn Surface>` can get the recorder back without downcasting.
     me: Mutex<Option<std::sync::Weak<Headless>>>,
@@ -484,6 +517,8 @@ pub struct Headless {
     /// exactly the way the terminal's is, so a test cannot pass on a pair of
     /// flags that the terminal would never have been put into.
     grab: std::sync::atomic::AtomicBool,
+    /// Whether the mouse was last asked for, allowed or not.
+    wanted: std::sync::atomic::AtomicBool,
     hover: std::sync::atomic::AtomicBool,
     /// Which setting of the mouse tracker this surface last said it was in.
     state: std::sync::atomic::AtomicU8,
@@ -513,8 +548,11 @@ impl Headless {
             clipboard_unresponsive: std::sync::atomic::AtomicBool::new(false),
             mac_clipboard: std::sync::atomic::AtomicBool::new(false),
             title: Mutex::new(None),
+            statuses: Mutex::default(),
+            agent_reports: Mutex::default(),
             me: Mutex::new(None),
             grab: std::sync::atomic::AtomicBool::new(true),
+            wanted: std::sync::atomic::AtomicBool::new(true),
             hover: std::sync::atomic::AtomicBool::new(false),
             state: std::sync::atomic::AtomicU8::new(pointer_state(crate::ansi::Pointer::Buttons)),
             escapes: Mutex::new(Vec::new()),
@@ -528,6 +566,19 @@ impl Headless {
     /// What the window is called, for a criterion about the title.
     pub fn title(&self) -> Option<String> {
         self.title.lock().expect("headless poisoned").clone()
+    }
+
+    /// Every status the terminal was told, oldest first.
+    pub fn statuses(&self) -> Vec<crate::program_status::ProgramStatus> {
+        self.statuses.lock().expect("headless poisoned").clone()
+    }
+
+    /// Every report meant for Herdr, oldest first.
+    pub fn agent_reports(&self) -> Vec<crate::herdr::Report> {
+        self.agent_reports
+            .lock()
+            .expect("headless poisoned")
+            .clone()
     }
 
     /// Model a Mac terminal that keeps Cmd+V for itself. Set before launch.
@@ -772,6 +823,18 @@ impl Surface for Headless {
     fn set_title(&self, title: &str) {
         *self.title.lock().expect("headless poisoned") = Some(title.to_string());
     }
+    fn report_status(&self, status: crate::program_status::ProgramStatus) {
+        self.statuses
+            .lock()
+            .expect("headless poisoned")
+            .push(status);
+    }
+    fn report_agent(&self, report: crate::herdr::Report) {
+        self.agent_reports
+            .lock()
+            .expect("headless poisoned")
+            .push(report);
+    }
     /// The scripted clipboard is one text buffer: a copy writes it and a paste
     /// reads it, so the round trip a person performs works with no clipboard,
     /// and a test can watch either end.
@@ -827,7 +890,8 @@ impl Surface for Headless {
     fn set_mouse(&self, on: bool) {
         use std::sync::atomic::Ordering;
         // Settings updates and explicit toggles share the same effective gate:
-        // a confirmed tmux mouse=off must not be bypassed by a later refresh.
+        // what tmux keeps from us must not be bypassed by a later refresh.
+        self.wanted.store(on, Ordering::SeqCst);
         let on = on && crate::caps::mouse_reported();
         if self.grab.swap(on, Ordering::SeqCst) == on {
             return;
@@ -841,6 +905,11 @@ impl Surface for Headless {
     }
     fn mouse(&self) -> bool {
         self.grab.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn recheck_mouse(&self) -> bool {
+        let before = self.mouse();
+        self.set_mouse(self.wanted.load(std::sync::atomic::Ordering::SeqCst));
+        self.mouse() != before
     }
     fn set_motion(&self, on: bool) {
         use std::sync::atomic::Ordering;
@@ -884,6 +953,8 @@ impl Surface for Headless {
 /// addressable — native scrollback is not. See `docs/adr/0006`.
 pub struct Terminal {
     raw: bool,
+    /// The Herdr pane this screen is in, if it is in one.
+    herdr: Option<crate::herdr::Herdr>,
     /// Which setting the terminal's mouse tracker is on, as this side believes.
     ///
     /// One enum rather than `mouse` and `motion` flags, because the terminal
@@ -899,9 +970,13 @@ pub struct Terminal {
     state: std::sync::atomic::AtomicU8,
     /// Whether the pointer is ours at all.
     grab: std::sync::atomic::AtomicBool,
+    /// Whether the mouse was last asked for, allowed or not.
+    wanted: std::sync::atomic::AtomicBool,
     /// Whether the thing that follows the pointer asked for free motion.
     hover: std::sync::atomic::AtomicBool,
-    caps: crate::caps::Caps,
+    caps: Mutex<crate::caps::Caps>,
+    #[cfg(unix)]
+    pending_probe: Mutex<Option<crossterm::event::PendingCapabilities>>,
     painted: LastPainted,
     startup: Mutex<Option<(std::time::Instant, std::time::Instant)>>,
     link_hover: Mutex<link_pointer::LinkHover>,
@@ -941,7 +1016,7 @@ impl Terminal {
     /// and clipped, which is where the per-frame cost was.
     fn patch(&self, frame: &Frame) -> String {
         let mut last = self.painted.0.lock().expect("last frame poisoned");
-        let next = ansi::Lines::of(frame, self.caps, last.as_ref());
+        let next = ansi::Lines::of(frame, self.caps(), last.as_ref());
         let out = next.patch_from(last.as_ref());
         *last = Some(next);
         out
@@ -1041,9 +1116,7 @@ fn require_console_io(supported: bool) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "Windows interactive mode requires console input and output; this terminal provides pipes. \
-             In MobaXterm, launch with `winpty atomcode.exe` (for a local build: \
-             `winpty ./target/release/atomcode.exe`), or use Windows Terminal.",
+            pt(PMsg::TuiWindowsInteractiveModeRequiresConsoleInput),
         ))
     }
 }
@@ -1053,11 +1126,13 @@ fn require_utf8_code_pages(input: u32, output: u32) -> std::io::Result<()> {
     if input == 65001 && output == 65001 {
         return Ok(());
     }
-    Err(std::io::Error::other(format!(
-        "Could not set Windows console UTF-8 code pages (input {input}, output {output}). \
-         Legacy console paths may alter pasted Unicode characters, including emoji. \
-         Launch with cmd.exe /c \"chcp 65001 >nul & atomcode\" or use Windows Terminal."
-    )))
+    Err(std::io::Error::other(
+        pt(PMsg::TuiSetWindowsConsoleUtfCodePages {
+            input: &input.to_string(),
+            output: &output.to_string(),
+        })
+        .into_owned(),
+    ))
 }
 
 /// Check the input/output transport before launching either Windows screen.
@@ -1300,6 +1375,13 @@ fn starting_pointer(asked: bool, reported: bool) -> (ansi::Pointer, bool) {
     (pointer, mouse)
 }
 
+pub(crate) enum ProbeMode {
+    /// A synchronous caller may read capabilities only once, before drawing.
+    Complete,
+    /// The event loop can repaint, or the caller explicitly reports a snapshot.
+    Provisional,
+}
+
 impl Terminal {
     /// Take the screen. `theme` forces a palette; `None` means ask the terminal
     /// what colour it is and follow the answer. `overrides` is what this build
@@ -1309,6 +1391,15 @@ impl Terminal {
         mouse: bool,
         overrides: crate::caps::Overrides,
     ) -> std::io::Result<Self> {
+        Self::enter_with_probe(theme, mouse, overrides, ProbeMode::Complete)
+    }
+
+    pub(crate) fn enter_with_probe(
+        theme: Option<Theme>,
+        mouse: bool,
+        overrides: crate::caps::Overrides,
+        mode: ProbeMode,
+    ) -> std::io::Result<Self> {
         // The Windows event reader consumes console records, not PTY bytes.
         // Reject a split transport before enabling mouse reports or touching
         // a hidden console's modes. Otherwise reports reach the shell unread.
@@ -1317,9 +1408,9 @@ impl Terminal {
         // Before a single byte is written: a console that will not execute
         // the sequences gets none of them, rather than a screenful of text.
         if !console_speaks_ansi() {
-            return Err(std::io::Error::other(
-                "this console cannot draw escape sequences; use an ANSI-capable terminal (such as Windows Terminal) or run `atomcode webui`",
-            ));
+            return Err(std::io::Error::other(pt(
+                PMsg::TuiConsoleDrawEscapeSequencesUseAnsi,
+            )));
         }
         crate::terminal_modes::take_input()?;
         let mut setup = TerminalSetup {
@@ -1349,10 +1440,8 @@ impl Terminal {
         // used to keep the *asked-for* value while the terminal was told off,
         // so the first re-statement took the mouse back and selection died.
         let link_terminal = link_pointer::detect();
-        let (_, mouse) = starting_pointer(
-            mouse && crate::caps::take_mouse_at_start(),
-            crate::caps::mouse_reported(),
-        );
+        let wanted = mouse && crate::caps::take_mouse_at_start();
+        let (_, mouse) = starting_pointer(wanted, crate::caps::mouse_reported());
         let pointer = ansi::Pointer::from_intents(
             mouse,
             link_terminal != link_pointer::TerminalKind::Unsupported,
@@ -1378,10 +1467,11 @@ impl Terminal {
         // for a terminal that will not answer (some tmux and ssh setups) — and
         // it costs contrast rather than correctness, because the resolver still
         // measures against whatever background the assumption implies.
-        caps.palette = match theme {
-            Some(theme) => Palette::assumed(theme),
-            None => measure_palette(&mut caps),
+        let (palette, _pending) = match theme {
+            Some(theme) => (Palette::assumed(theme), None),
+            None => measure_palette(&mut caps, mode),
         };
+        caps.palette = palette;
         let stderr = take_stderr();
         #[cfg(unix)]
         if let Some(held) = &stderr {
@@ -1390,11 +1480,15 @@ impl Terminal {
         link_pointer::POINTER.configure(link_terminal);
         setup.armed = false;
         Ok(Self {
+            herdr: crate::herdr::Herdr::from_env(),
             raw: true,
             state: std::sync::atomic::AtomicU8::new(pointer_state(pointer)),
             grab: std::sync::atomic::AtomicBool::new(mouse),
+            wanted: std::sync::atomic::AtomicBool::new(wanted),
             hover: std::sync::atomic::AtomicBool::new(false),
-            caps,
+            caps: Mutex::new(caps),
+            #[cfg(unix)]
+            pending_probe: Mutex::new(_pending),
             painted: LastPainted::default(),
             startup: Mutex::new(None),
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
@@ -1609,6 +1703,7 @@ pub fn emergency_restore() {
     let _ = link_pointer::POINTER.restore(&mut out);
     let _ = configure_pointer(&mut out, ansi::Pointer::Terminal);
     let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
+    let _ = out.write_all(crate::program_status::CLEAR.as_bytes());
     // In `/raw` the conversation is on the terminal's own screen and stays
     // there; otherwise the way out the launch's screen needs.
     let leave = if AWAY_FROM_SCREEN.swap(false, Ordering::SeqCst) {
@@ -1690,6 +1785,13 @@ extern "C" fn on_fatal_signal(sig: libc::c_int) {
     // The same one-shot the panic hook and `restore` race for: whoever gets
     // here first gives the screen back, and nobody does it twice.
     if SCREEN_HELD.swap(false, Ordering::SeqCst) {
+        let leave = if AWAY_FROM_SCREEN.swap(false, Ordering::SeqCst) {
+            ansi::LEAVE
+                .strip_suffix(ansi::ALT_SCREEN_OFF)
+                .unwrap_or(ansi::LEAVE)
+        } else {
+            ansi::LEAVE
+        };
         // SAFETY: writes of a fixed byte range to fd 1, and a termios round
         // trip on fd 0. All four calls are async-signal-safe; none of them
         // allocates, locks or unwinds.
@@ -1698,7 +1800,9 @@ extern "C" fn on_fatal_signal(sig: libc::c_int) {
                 link_pointer::POINTER.restore_bytes(),
                 ansi::MOUSE_OFF.as_bytes(),
                 ansi::RESTORE_TITLE.as_bytes(),
-                ansi::LEAVE.as_bytes(),
+                crate::program_status::CLEAR.as_bytes(),
+                ansi::ALT_SCROLL_OFF.as_bytes(),
+                leave.as_bytes(),
             ] {
                 libc::write(libc::STDOUT_FILENO, bytes.as_ptr().cast(), bytes.len());
             }
@@ -1711,6 +1815,9 @@ extern "C" fn on_fatal_signal(sig: libc::c_int) {
             }
         }
     }
+    // The commands still running are in sessions of their own, so neither the
+    // terminal nor this process ending would stop them. Signal-safe as well.
+    atomcode_capabilities::tools::bash::kill_running_commands();
     // Then die of the signal that was sent, rather than of this handler: put
     // the default disposition back and raise it again. Whatever started this
     // process is owed the truth about how it ended — a `kill` that came back
@@ -1842,8 +1949,11 @@ fn give_back_stderr(held: &StderrHeld) {
             let mut err = std::io::stderr();
             let _ = writeln!(
                 err,
-                "{n} bytes went to stderr; kept at {}",
-                held.path.display()
+                "{}",
+                pt(PMsg::TuiBytesWentStderrKept {
+                    n: &n.to_string(),
+                    path: &held.path.display().to_string()
+                })
             );
         }
     }
@@ -2032,23 +2142,23 @@ const CLIPBOARD_IMAGE_LIMIT: std::time::Duration = std::time::Duration::from_sec
 /// Ctrl+V's text fallback right after its picture read, a second Ctrl+V, the
 /// background look on every few keystrokes. Without the pause each of those
 /// waited out its own limit, and the looks left a stuck child behind every time.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const CLIPBOARD_STALL_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// When a clipboard read last ran out of time, for [`CLIPBOARD_STALL_PAUSE`].
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Default)]
-struct StallGate(Mutex<Option<std::time::Instant>>);
+pub(crate) struct StallGate(Mutex<Option<std::time::Instant>>);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl StallGate {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(Mutex::new(None))
     }
-    fn trip(&self, now: std::time::Instant) {
+    pub(crate) fn trip(&self, now: std::time::Instant) {
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
     }
-    fn holding(&self, now: std::time::Instant) -> bool {
+    pub(crate) fn holding(&self, now: std::time::Instant) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2277,11 +2387,8 @@ fn read_raw_cf_dib() -> Option<Vec<u8>> {
 
 /// Read an image off the system clipboard, encoded the way providers want it.
 ///
-/// `arboard::get_image` hands back raw RGBA and no format; every provider
-/// adapter expects an encoded image, and which format is a wire detail each of
-/// them owns. So this is where RGBA becomes a PNG — one place, at the boundary,
-/// rather than the same three lines in three adapters. Everything above sees
-/// `image/png` and base64, which is what the kernel's `ImageContent` promises.
+/// The clipboard supplies RGBA pixels. Normalize them before encoding so a
+/// large screenshot only needs to be encoded at the size we actually send.
 ///
 /// Deliberately only the raw-bytes tier. A clipboard carrying a *path* to an
 /// image (Finder's ⌘C on a file) is a different fact, not a different image,
@@ -2291,42 +2398,11 @@ fn read_clipboard_image() -> Option<atomcode_kernel::message::ImageContent> {
     use base64::Engine as _;
 
     let (width, height, rgba) = clipboard_rgba()?;
-    let png = clipboard_diagnostic("encode_png", || encode_rgba_png(width, height, &rgba))?;
-    // Downscale/re-encode an oversized paste (longest edge > 1568px or > ~1.5 MB) so a
-    // big screenshot can't blow the per-request body — the image is re-sent every turn.
-    // Falls back to the original PNG on any decode failure. See image_normalize.
-    let (media_type, data) = match clipboard_diagnostic("normalize_image", || {
-        atomcode_capabilities::image_normalize::normalize_image_raw(&png)
-    }) {
-        Some((mt, out)) => (mt, base64::engine::general_purpose::STANDARD.encode(out)),
-        None => (
-            "image/png".to_string(),
-            base64::engine::general_purpose::STANDARD.encode(png),
-        ),
-    };
+    let (media_type, bytes) = clipboard_diagnostic("normalize_image", || {
+        atomcode_capabilities::image_normalize::encode_clipboard_rgba(width, height, rgba)
+    })?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(atomcode_kernel::message::ImageContent { media_type, data })
-}
-
-/// RGBA bytes into a PNG stream, or `None` if the buffer does not describe the
-/// pixels it claims to.
-///
-/// The length check is the point: `arboard` has been known to hand back a
-/// buffer that is short for its declared size on some platforms, and a PNG
-/// written from that decodes to garbage — a picture the model is shown and
-/// nobody can explain, which is worse than a paste that refuses.
-fn encode_rgba_png(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 || rgba.len() != width.checked_mul(height)?.checked_mul(4)? {
-        return None;
-    }
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, width as u32, height as u32);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(rgba).ok()?;
-    }
-    Some(out)
 }
 
 /// Read text off the system clipboard.
@@ -2469,23 +2545,15 @@ pub fn probe_report(theme: Option<Theme>) -> String {
     use std::fmt::Write as _;
 
     let mut caps = crate::caps::Caps::detect();
-    let palette = match theme {
-        Some(theme) => Palette::assumed(theme),
+    let (palette, pending) = match theme {
+        Some(theme) => (Palette::assumed(theme), None),
         None => {
             // Only Unix sends queries and needs raw input. Windows reads the
             // console palette directly: raw-mode APIs can touch a hidden
             // console even when the visible terminal is connected by pipes.
             #[cfg(unix)]
             enable_vt_output();
-            #[cfg(unix)]
-            let raw = !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true)
-                && crossterm::terminal::enable_raw_mode().is_ok();
-            let palette = measure_palette(&mut caps);
-            #[cfg(unix)]
-            if raw {
-                let _ = crossterm::terminal::disable_raw_mode();
-            }
-            palette
+            measure_palette(&mut caps, ProbeMode::Provisional)
         }
     };
     caps.palette = palette;
@@ -2507,6 +2575,12 @@ pub fn probe_report(theme: Option<Theme>) -> String {
         "  colours: {:?}   unicode: {}   graphics: {:?}",
         caps.colors, caps.unicode, caps.graphics
     );
+    if pending.is_some() {
+        let _ = writeln!(
+            out,
+            "  Initial results only. Replies may still arrive. The interactive screen keeps listening for up to 200 ms from the query."
+        );
+    }
     #[cfg(windows)]
     {
         for line in win_console::diagnostics() {
@@ -2536,7 +2610,7 @@ pub fn probe_report(theme: Option<Theme>) -> String {
         } else if theme.is_some() {
             "set by ATOMCODE_THEME, --theme or [ui] theme — the terminal was not asked"
         } else {
-            "assumed — the terminal did not answer"
+            "assumed — the terminal did not answer before this report"
         },
         palette.theme()
     );
@@ -2548,7 +2622,8 @@ pub fn probe_report(theme: Option<Theme>) -> String {
         "  foreground: {}",
         match palette.foreground() {
             Some(fg) => format!("{} (answered by the terminal)", hex(fg)),
-            None => "assumed — the terminal did not answer".to_string(),
+            None if theme.is_some() => "assumed — the terminal was not asked".to_string(),
+            None => "assumed — the terminal did not answer before this report".to_string(),
         }
     );
     let _ = writeln!(
@@ -2598,10 +2673,24 @@ fn probes_colours(term_program: Option<&str>) -> bool {
 /// then a dark assumption. A missing slot falls back to xterm's value for it.
 /// None of that is a failure mode: the resolver checks whatever it is given, so
 /// a wrong assumption costs contrast, not correctness.
-fn measure_palette(caps: &mut crate::caps::Caps) -> Palette {
-    let (bg, fg, slots) = query_terminal(caps);
-    palette_from_colours(bg, fg, slots, colorfgbg_theme)
+fn measure_palette(
+    caps: &mut crate::caps::Caps,
+    _mode: ProbeMode,
+) -> (Palette, Option<PendingProbe>) {
+    #[cfg(unix)]
+    let ((bg, fg, slots), pending) = query_terminal(caps, _mode);
+    #[cfg(not(unix))]
+    let ((bg, fg, slots), pending) = (query_terminal(caps), None);
+    (
+        palette_from_colours(bg, fg, slots, colorfgbg_theme),
+        pending,
+    )
 }
+
+#[cfg(unix)]
+type PendingProbe = crossterm::event::PendingCapabilities;
+#[cfg(not(unix))]
+type PendingProbe = ();
 
 fn palette_from_colours(
     bg: Option<Rgb>,
@@ -2652,18 +2741,48 @@ fn theme_from_colorfgbg(raw: &str) -> Option<Theme> {
 /// Replies are parsed by that reader, including those arriving after timeout;
 /// this layer never reads OSC bytes directly or relies on DA1 reply ordering.
 #[cfg(unix)]
-fn query_terminal(caps: &mut crate::caps::Caps) -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
+fn query_terminal(
+    caps: &mut crate::caps::Caps,
+    mode: ProbeMode,
+) -> (
+    (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>),
+    Option<PendingProbe>,
+) {
+    use std::time::Duration;
     if !probes_colours(std::env::var("TERM_PROGRAM").ok().as_deref()) {
-        return (None, None, Vec::new());
+        return Default::default();
     }
+    // The live screen already owns raw mode. A standalone measurement
+    // borrows it only when actually querying, and restores it on every exit.
+    struct RestoreRaw;
+    impl Drop for RestoreRaw {
+        fn drop(&mut self) {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+    let _restore = (!crossterm::terminal::is_raw_mode_enabled().unwrap_or(true)
+        && crossterm::terminal::enable_raw_mode().is_ok())
+    .then(|| RestoreRaw);
     let probe = caps.graphics == crate::caps::Graphics::None && crate::caps::probe_kitty_graphics();
-    let (colors, kitty) =
-        crossterm::event::query_terminal_capabilities(std::time::Duration::from_millis(200), probe)
+    let total = Duration::from_millis(200);
+    let env = crate::caps::terminal_env();
+    let initial = if matches!(mode, ProbeMode::Complete)
+        || env.multiplexed
+        || env.term.starts_with("screen")
+        || env.term.starts_with("tmux")
+        || crate::caps::remote_session()
+    {
+        total
+    } else {
+        Duration::from_millis(65)
+    };
+    let (colors, kitty, pending) =
+        crossterm::event::query_terminal_capabilities_with_idle_timeout(total, initial, probe)
             .unwrap_or_default();
     if probe && kitty {
         caps.graphics = crate::caps::Graphics::Kitty;
     }
-    terminal_colours(colors)
+    (terminal_colours(colors), pending)
 }
 
 /// Map parsed OSC kinds to palette inputs; unanswered colours stay absent.
@@ -2850,12 +2969,47 @@ impl Surface for Terminal {
         changed
     }
     fn caps(&self) -> crate::caps::Caps {
-        self.caps
+        *self.caps.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg(unix)]
+    fn probe_deadline(&self) -> Option<std::time::Instant> {
+        self.pending_probe
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(PendingProbe::deadline)
+    }
+    #[cfg(unix)]
+    fn finish_probe(&self) -> bool {
+        let Some(pending) = self
+            .pending_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        let (colors, kitty) = pending.finish();
+        if colors.is_empty() && !kitty {
+            return false;
+        }
+        let mut caps = self.caps();
+        if kitty {
+            caps.graphics = crate::caps::Graphics::Kitty;
+        }
+        if !colors.is_empty() {
+            let (bg, fg, slots) = terminal_colours(colors);
+            caps.palette = palette_from_colours(bg, fg, slots, colorfgbg_theme);
+        }
+        *self.caps.lock().unwrap_or_else(|e| e.into_inner()) = caps;
+        self.painted.forget();
+        true
     }
     fn set_mouse(&self, on: bool) {
         use std::sync::atomic::Ordering;
         // Apply the same capability/tmux gate as startup and explicit Ctrl+G,
         // including settings refreshes that call the surface directly.
+        self.wanted.store(on, Ordering::SeqCst);
         let on = on && crate::caps::mouse_reported();
         if self.grab.swap(on, Ordering::SeqCst) == on {
             return;
@@ -2875,6 +3029,11 @@ impl Surface for Terminal {
     }
     fn mouse(&self) -> bool {
         self.grab.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn recheck_mouse(&self) -> bool {
+        let before = self.mouse();
+        self.set_mouse(self.wanted.load(std::sync::atomic::Ordering::SeqCst));
+        self.mouse() != before
     }
     /// Turn free motion on or off.
     ///
@@ -2946,7 +3105,7 @@ impl Surface for Terminal {
         self.link_hover.lock().expect("link hover poisoned").clear();
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = configure_pointer(&mut out, ansi::Pointer::Terminal);
-        let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
+        let _ = out.write_all(crate::terminal_image::delete(self.caps().graphics).as_bytes());
         let _ = out.write_all(ansi::transcript_out().as_bytes());
         let _ = out.flush();
         console_wrap(true);
@@ -3002,11 +3161,15 @@ impl Surface for Terminal {
         let Some(mut out) = screen_output() else {
             return false;
         };
+        if let Some(herdr) = &self.herdr {
+            herdr.release();
+        }
         self.link_hover.lock().expect("link hover poisoned").clear();
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = out.write_all(ansi::MOUSE_OFF.as_bytes());
         let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
-        let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
+        let _ = out.write_all(crate::program_status::CLEAR.as_bytes());
+        let _ = out.write_all(crate::terminal_image::delete(self.caps().graphics).as_bytes());
         let _ = out.write_all(ansi::leave().as_bytes());
         let _ = out.flush();
         let _ = crossterm::terminal::disable_raw_mode();
@@ -3043,6 +3206,23 @@ impl Surface for Terminal {
         };
         let _ = out.write_all(crate::ansi::set_title(title).as_bytes());
         let _ = out.flush();
+    }
+    fn report_status(&self, status: crate::program_status::ProgramStatus) {
+        // Herdr is told by name instead. Told both ways, it keeps the name of
+        // whichever came first, and from the sequence that is only "agent".
+        if self.herdr.is_some() {
+            return;
+        }
+        let Some(mut out) = screen_output() else {
+            return;
+        };
+        let _ = out.write_all(status.sequence().as_bytes());
+        let _ = out.flush();
+    }
+    fn report_agent(&self, report: crate::herdr::Report) {
+        if let Some(herdr) = &self.herdr {
+            herdr.report(report);
+        }
     }
     fn copy(&self, text: &str) -> Copied {
         if text.is_empty() {
@@ -3109,6 +3289,9 @@ impl Surface for Terminal {
     }
     fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
         if self.remote_clipboard() {
+            #[cfg(target_os = "linux")]
+            return crate::x11_forward::read(read_clipboard_image);
+            #[cfg(not(target_os = "linux"))]
             return None;
         }
         clipboard_diagnostic("paste_image", read_clipboard_image)
@@ -3118,6 +3301,8 @@ impl Surface for Terminal {
         self.clipboard_unresponsive() || self.image_marks.unavailable()
     }
     fn clipboard_image_mark(&self) -> Option<u64> {
+        // Not through a forwarded display either: this is the look nobody asked
+        // for, and it would carry every screenshot across the network.
         if self.remote_clipboard() {
             return None;
         }
@@ -3139,19 +3324,27 @@ impl Surface for Terminal {
     }
     fn clipboard_text(&self) -> Option<String> {
         if self.remote_clipboard() {
+            #[cfg(target_os = "linux")]
+            return crate::x11_forward::read(read_clipboard_text);
+            #[cfg(not(target_os = "linux"))]
             return None;
         }
         clipboard_diagnostic("paste_text", read_clipboard_text)
     }
     fn restore(&self) {
         if let Some(mut out) = screen_output().filter(|_| !self.showing_transcript()) {
-            let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
+            let _ = out.write_all(crate::terminal_image::delete(self.caps().graphics).as_bytes());
         }
         self.painted.forget();
         // The same path a panic takes, so an ordinary exit and a crash cannot
         // give the screen back two different ways — and so the second caller
         // is a no-op rather than a double `dup2`.
         emergency_restore();
+        // The screen is already back, so the wait is not seen on it. A killed
+        // process skips this; Herdr finds the shell's prompt by itself.
+        if let Some(herdr) = &self.herdr {
+            herdr.release();
+        }
         // Last, so anything it has to report is printed to a terminal that is
         // back in its normal mode.
         if let Some(held) = &self.stderr {
@@ -3268,6 +3461,16 @@ pub const BURST_ACTIVE: std::time::Duration = std::time::Duration::from_millis(4
 /// The most characters gathered into one synthesised paste.
 pub const BURST_CAP: usize = 8192;
 
+/// Whether the terminal's input can carry a paste as one (bracketed paste). On
+/// Windows it is read as console key records, which have no such event: every
+/// paste there arrives as keystrokes, whatever the terminal.
+pub const PASTES_MARKED: bool = !cfg!(windows);
+
+/// Maximum non-newline characters in a single-line run ending with one `\n`
+/// that is treated as fast typing followed by Enter rather than a pasted line
+/// whose next chunk was delayed past [`BURST_ACTIVE`].
+pub const SINGLE_LINE_ENTER_MAX_CHARS: usize = 256;
+
 /// `Some(true)` for a bare ↑ press/repeat, `Some(false)` for a bare ↓, `None` for
 /// anything else — the keys a terminal turns the wheel into (`pump_input`).
 pub fn bare_arrow(event: &crossterm::event::Event) -> Option<bool> {
@@ -3313,20 +3516,51 @@ pub fn burst_char(event: &crossterm::event::Event) -> Option<char> {
 
 /// Whether a run of keystrokes that arrived too fast to be typed is a paste.
 ///
-/// **It has to contain a newline.** That is not a heuristic about what pastes
+/// **It has to be a multi-line run.** That is not a heuristic about what pastes
 /// look like, it is the whole of the damage being prevented: a single-line
-/// paste replayed as keystrokes simply types itself and no harm is done, while
-/// a multi-line one **submits every line as its own message** — the person
-/// pastes twenty lines and sends twenty messages, and there is no undoing that
-/// from the composer.
+/// paste replayed as keystrokes simply types itself and no harm is done — with
+/// one exception: a tab inside the text never types itself (Tab never inserts
+/// one in this composer; the key accepts a completion, moves focus to the
+/// team, cycles the mode), so it can only have come from a paste and lands as
+/// text. A tab at the end of the typed line is different — it is this
+/// composer's own key, and a buffered keystroke batch must land it as that
+/// operation, not swallow it into text. While a multi-line run **submits every
+/// line as its own message** — the person pastes twenty lines and sends twenty
+/// messages, and there is no undoing that from the composer. Likewise, a short
+/// single line ending with one trailing
+/// newline (`"abc\n"`, `"/quit\n"`) is fast typing followed by Enter and must
+/// remain keystrokes so Enter submits instead of inserting a literal newline.
+/// Two shapes arrive the same way and are not typing: an input method
+/// committing a candidate — a lone character plus Enter (`"好\n"`, `"a\n"`),
+/// or any full-width character in the line (`"你好\n"`), which nobody types
+/// fast — where replaying Enter would submit the candidate as a message.
+/// Those stay pastes, which `insert_paste` turns into clean composer text.
+/// Longer single-line chunks also stay protected as pastes in case a slow
+/// multi-line paste paused past [`BURST_ACTIVE`] after a long first line.
 ///
-/// The one false positive worth excluding is an IME: JetBrains' terminal
-/// commits each candidate as a character followed by Enter, which arrives as
-/// exactly this shape. Three or more lines averaging a character each is that
-/// and nothing else — a real paste of three lines has words in them.
-pub fn is_paste_burst(chars: &[char]) -> bool {
+/// The other false positive worth excluding is an IME's run of candidates:
+/// JetBrains' terminal commits each candidate as a character followed by
+/// Enter, so three or more such pairs arrive as lines averaging a character
+/// each — that and nothing else; a real paste of three lines has words in them.
+///
+/// `pastes_marked`: the terminal says itself what is pasted ([`PASTES_MARKED`]),
+/// so a short line and its Enter can only be typing. Where nothing says so, the
+/// two arrive alike, and a line copied whole must not be sent for being pasted:
+/// it lands in the composer, one more Enter from being sent.
+pub fn is_paste_burst(chars: &[char], pastes_marked: bool) -> bool {
     if chars.len() < 2 {
         return false;
+    }
+    // A tab inside the text (followed by anything but the trailing newline) is
+    // pasted text: replaying it would operate on the UI instead of landing the
+    // character. A tab at the end of the line stays the composer's own key and
+    // falls through to the newline rules below.
+    let interior_tab = chars
+        .iter()
+        .enumerate()
+        .any(|(i, c)| *c == '\t' && chars[i + 1..].iter().any(|next| *next != '\n'));
+    if interior_tab {
+        return true;
     }
     let newlines = chars.iter().filter(|c| **c == '\n').count();
     if newlines == 0 || !chars.iter().any(|c| !c.is_whitespace()) {
@@ -3334,8 +3568,33 @@ pub fn is_paste_burst(chars: &[char]) -> bool {
     }
     let lines = newlines + 1;
     let printed = chars.len() - newlines;
+    // A lone character plus Enter is one IME candidate commit (`"好\n"`), and
+    // a full-width character says the same of a longer one (`"你好\n"`):
+    // nobody types full-width text fast. Keep them pastes so `insert_paste`
+    // lands the candidate instead of replaying Enter into a submit. Anything
+    // else longer before the newline is fast typing (a tab inside the text is
+    // already a paste above; a trailing tab stays the composer's own key).
+    // The width scan sits last,
+    // behind the cheap guards: only a strip-exemption candidate pays for it.
+    if pastes_marked
+        && newlines == 1
+        && chars.last() == Some(&'\n')
+        && printed > 1
+        && printed <= SINGLE_LINE_ENTER_MAX_CHARS
+        && !chars[..chars.len() - 1].iter().any(|c| ime_composed(*c))
+    {
+        return false;
+    }
     // Mean of one character per line or less: an IME's candidates, not prose.
     !(lines >= 3 && printed <= lines)
+}
+
+/// Whether an input method composed this character: no keystroke produces a
+/// full-width one, so a fast run with one in it is a commit, not typing.
+/// Unicode width is the authority here, not a table of our own
+/// (`crate::width::the_authority_is_unicode_width_not_our_own_table`).
+fn ime_composed(c: char) -> bool {
+    unicode_width::UnicodeWidthChar::width(c) == Some(2)
 }
 
 /// Only repeat editing/navigation keys. Repeating Enter or a command chord
@@ -3481,8 +3740,8 @@ mod tests {
             let error = require_utf8_code_pages(input, output)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("pasted Unicode") && error.contains("emoji"));
-            assert!(error.contains(&format!("input {input}, output {output}")));
+            assert!(error.contains("UTF-8") && error.contains("Windows Terminal"));
+            assert!(error.contains(&format!("输入 {input}，输出 {output}")));
         }
     }
 
@@ -3667,10 +3926,14 @@ mod tests {
     fn test_terminal(away: bool) -> Terminal {
         Terminal {
             raw: false,
+            herdr: None,
             state: std::sync::atomic::AtomicU8::new(pointer_state(ansi::Pointer::Terminal)),
             grab: std::sync::atomic::AtomicBool::new(false),
+            wanted: std::sync::atomic::AtomicBool::new(false),
             hover: std::sync::atomic::AtomicBool::new(false),
-            caps: crate::caps::Caps::default(),
+            caps: Mutex::new(crate::caps::Caps::default()),
+            #[cfg(unix)]
+            pending_probe: Mutex::new(None),
             painted: LastPainted::default(),
             startup: Mutex::new(None),
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
@@ -4083,24 +4346,138 @@ mod tests {
         assert_eq!(theme((0x00, 0x2b, 0x36)), Theme::Dark);
     }
 
-    /// A run of keystrokes is a paste only when a newline is in it — because a
-    /// newline is the whole of the damage.
+    /// A run of keystrokes is a paste only when a multi-line break is in it —
+    /// because multiple lines are the whole of the damage.
     ///
     /// The reverse is what this really pins: **too eager and a fast typist's
-    /// `hi<Enter>` stops being sent**, which is worse than the bug. So a run
-    /// with no newline is never a paste however long it is, and a single
-    /// keystroke never is either.
+    /// `hi<Enter>` or `/quit<Enter>` stops being sent**, which is worse than
+    /// the bug. So a run with no newline is never a paste however long it is
+    /// (unless it carries a tab inside the text — see
+    /// `a_tab_inside_the_text_is_pasted_a_trailing_tab_stays_the_key`), a
+    /// single keystroke never is either, and a single line followed by one
+    /// trailing newline stays keystrokes so Enter submits.
     #[test]
-    fn a_burst_is_a_paste_only_when_a_newline_is_in_it() {
-        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+    fn a_burst_is_a_paste_only_on_a_multi_line_break() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
         assert!(run("one\ntwo"), "two lines is the case this exists for");
         assert!(run("fn main() {\n    todo!()\n}"), "pasted code");
-        assert!(run("a\n"), "a line and its newline");
+        assert!(
+            run("ab\ncd\n"),
+            "two lines with a trailing newline is still a multi-line paste"
+        );
+        assert!(run("中文\n后文"), "multi-line CJK paste");
 
+        assert!(!run("abc\n"), "single line + trailing newline is Enter");
+        assert!(
+            !run("/quit\n"),
+            "slash command + trailing newline must submit"
+        );
         assert!(!run("hello"), "no newline: typing it does no harm");
         assert!(!run("h"), "one keystroke is a keystroke");
         assert!(!run(""), "nothing is nothing");
         assert!(!run("\n\n"), "whitespace alone carries nothing to paste");
+
+        let at_cap = format!("{}\n", "a".repeat(SINGLE_LINE_ENTER_MAX_CHARS));
+        let over_cap = format!("{}\n", "a".repeat(SINGLE_LINE_ENTER_MAX_CHARS + 1));
+        assert!(!run(&at_cap), "short single line at cap is still Enter");
+        assert!(
+            run(&over_cap),
+            "long single line over cap stays a paste burst to avoid premature submit"
+        );
+    }
+
+    /// Without a mark on pastes a copied line and its newline look like typing;
+    /// they land in the composer rather than being sent.
+    #[test]
+    fn a_single_line_is_a_paste_where_nothing_marks_pastes() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), false);
+        for line in ["git status\n", "/quit\n", "你好\n", "one\ntwo\n"] {
+            assert!(run(line), "{line:?} may be a paste");
+        }
+        assert!(!run("hello") && !run("\n\n") && !run("h"));
+    }
+
+    /// A lone character plus one newline is JetBrains' IME committing a single
+    /// candidate. Replaying its Enter would submit the candidate as a message;
+    /// keeping it a paste lets `insert_paste` turn it into clean composer text,
+    /// same as the multi-candidate runs the IME density rule below protects.
+    #[test]
+    fn a_lone_character_with_trailing_newline_is_an_ime_commit_not_a_submit() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
+        assert!(run("好\n"), "an IME single-candidate commit");
+        assert!(run("a\n"), "the ASCII shape of the same commit");
+        // More than one plain ASCII character before the newline is fast
+        // typing: submit.
+        assert!(!run("ab\n"));
+        assert!(!run("abc\n"));
+    }
+
+    /// A multi-character candidate is committed the same way — the candidate
+    /// followed by Enter — and what says "candidate" is that nobody types
+    /// full-width text fast. Replaying that Enter would send `"你好"` as a
+    /// message; the shape stays a paste so the candidate only lands in the
+    /// composer, as baseline had it.
+    #[test]
+    fn a_full_width_line_with_trailing_newline_is_an_ime_commit_not_a_submit() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
+        assert!(run("你好\n"), "an IME multi-character candidate");
+        assert!(run("ありがとう\n"), "a longer one");
+        assert!(
+            run("abc你\n"),
+            "one composed character anywhere says commit"
+        );
+        // Plain typing before the newline is untouched: submit.
+        assert!(!run("ab\n"));
+        assert!(!run("hello world\n"));
+    }
+
+    /// A tab inside the text is pasted text: Tab never inserts one in this
+    /// composer, so replaying it would operate on the UI instead of landing
+    /// the character. A tab at the end of the typed line is this composer's
+    /// own key — accept the completion, take the suggestion, cycle the mode —
+    /// and a buffered keystroke batch must land it as that operation, not
+    /// swallow it into text.
+    #[test]
+    fn a_tab_inside_the_text_is_pasted_a_trailing_tab_stays_the_key() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
+        assert!(
+            run("foo\tbar\n"),
+            "pasted single line + Enter with a tab inside"
+        );
+        assert!(run("foo\tbar"), "and the newline-free shape");
+        assert!(run("\tfoo\n"), "tab-indented code is pasted text");
+        // A trailing tab is the typed Tab key: accept + Enter must stay
+        // keystrokes, buffered batch or not.
+        assert!(!run("run the\t\n"), "tab-accept + Enter");
+        assert!(!run("\t\n"), "suggestion + Enter");
+        assert!(!run("foo\t"), "tab-accept alone");
+        // Plain typing is untouched: Enter still submits it.
+        assert!(!run("abc\n"));
+        assert!(!run("/quit\n"));
+    }
+
+    #[test]
+    fn a_single_line_with_trailing_newline_is_not_a_paste_burst() {
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
+        for single_line_enter in ["ab\n", "abc\n", "/quit\n", "hello world\n", "abc   \n"] {
+            assert!(
+                !run(single_line_enter),
+                "{single_line_enter:?} is a single line followed by Enter, not a paste"
+            );
+        }
+        for multi_line_paste in [
+            "one\ntwo",
+            "ab\ncd\n",
+            "one\ntwo\n",
+            "fn main() {\n    todo!()\n}",
+            "中文\n后文",
+            "好的\n可以\n没问题\n",
+        ] {
+            assert!(
+                run(multi_line_paste),
+                "{multi_line_paste:?} is a multi-line paste"
+            );
+        }
     }
 
     /// The one false positive worth excluding: an IME that commits each
@@ -4112,7 +4489,7 @@ mod tests {
     /// averaging a character each is nobody's paste.
     #[test]
     fn an_ime_committing_one_character_per_line_is_not_a_paste() {
-        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>());
+        let run = |s: &str| is_paste_burst(&s.chars().collect::<Vec<_>>(), true);
         assert!(!run("好\n的\n吗\n"), "an IME's candidates");
         assert!(!run("a\nb\nc\n"));
         // And the thing it must not take with it: three real lines.

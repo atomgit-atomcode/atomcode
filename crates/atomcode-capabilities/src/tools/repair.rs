@@ -7,6 +7,26 @@
 
 const MAX_REPAIR_BYTES: usize = 512 * 1024;
 
+/// Tools that only look something up, which may run on arguments guessed from
+/// malformed JSON. Anything not named here changes something, or may.
+const LOOKUPS: &[&str] = &[
+    "read_file",
+    "list_directory",
+    "grep",
+    "glob",
+    "web_search",
+    "web_fetch",
+    "fetch_output",
+    "find_references",
+    "list_symbols",
+    "read_symbol",
+    "trace_callees",
+    "trace_callers",
+    "blast_radius",
+    "file_deps",
+    "diagnostics",
+];
+
 /// Normalize tool-call arguments into valid JSON before execution.
 ///
 /// Runs the repair chain: direct parse → repair_json → tool-specific extractor →
@@ -49,7 +69,11 @@ pub fn repair_tool_args(tool_name: &str, args: &str) -> String {
     // Case-insensitive so a model that emits `Edit_File`/`EDIT_FILE` still gets the
     // extractor (the kernel resolves tools strictly today, but the middleware now
     // passes the resolved tool's canonical name — see `RepairToolArgsMiddleware`).
-    if tool_name.eq_ignore_ascii_case("edit_file") {
+    // Cut off before its end, the replacement is half a text, and there is no telling.
+    let ended = pre
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '`')
+        .ends_with('}');
+    if tool_name.eq_ignore_ascii_case("edit_file") && ended {
         if let Some(v) = extract_edit_file_args(&pre) {
             if let Ok(s) = serde_json::to_string(&v) {
                 return s;
@@ -60,15 +84,26 @@ pub fn repair_tool_args(tool_name: &str, args: &str) -> String {
     // leave with unescaped quotes. Reconstruct the tasks array from known keys
     // instead of letting the generic extractor flatten the nested array to a
     // truncated string (which loses every subtask).
-    if tool_name.eq_ignore_ascii_case("task") {
+    if tool_name.eq_ignore_ascii_case("task") && ended {
         if let Some(v) = extract_task_args(&pre) {
             if let Ok(s) = serde_json::to_string(&v) {
                 return s;
             }
         }
     }
-    // Last resort: key-value field extraction. Only return this if it actually
-    // recovered something — an empty object is no better than the original garbage.
+    // Last resort: key-value field extraction. It ends a value at the first quote
+    // that could close it, so `"content": "{"a": 1, …` comes out as valid JSON holding
+    // `{"a": 1`. For a lookup that is a poor query; for a tool that writes or runs
+    // something it is a cut file or half a command, reported as done. Those get the
+    // text as it came, and their error has the model send it again.
+    if !LOOKUPS
+        .iter()
+        .any(|name| tool_name.eq_ignore_ascii_case(name))
+    {
+        return args.to_string();
+    }
+    // Only return this if it actually recovered something — an empty object is no
+    // better than the original garbage.
     let extracted = extract_json_fields(&pre);
     if let Some(obj) = extracted.as_object() {
         if !obj.is_empty() {
@@ -782,7 +817,8 @@ pub fn extract_edit_file_args(raw: &str) -> Option<serde_json::Value> {
     let file_path = fp_val.to_string();
 
     // Extract old_string: everything between "old_string": " and ", "new_string"
-    let old_colon = raw[old_marker..].find(':')?;
+    // Looked for before the next field only: a colon past it is that field's own.
+    let old_colon = raw[old_marker..new_marker].find(':')?;
     let old_start = old_marker + old_colon + 1;
     let old_raw = &raw[old_start..new_marker];
     let old_string = unescape_field_value(old_raw);
@@ -791,7 +827,7 @@ pub fn extract_edit_file_args(raw: &str) -> Option<serde_json::Value> {
     let new_colon = raw[new_marker..].find(':')?;
     let new_start = new_marker + new_colon + 1;
     let new_raw = &raw[new_start..];
-    let new_string = unescape_field_value_end(new_raw);
+    let new_string = unescape_field_value_end(new_raw)?;
 
     if old_string.is_empty() && new_string.is_empty() {
         return None;
@@ -813,21 +849,39 @@ pub fn extract_edit_file_args(raw: &str) -> Option<serde_json::Value> {
 fn unescape_field_value(raw: &str) -> String {
     let t = raw.trim().trim_end_matches(',').trim();
     let inner = if t.starts_with('"') { &t[1..] } else { t };
-    let inner = inner.trim_end_matches('"');
+    // One: the rest of them are the text's own (`x = "a""` closes `x = "a"`).
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
     unescape_json_string_contents(inner)
 }
 
-fn unescape_field_value_end(raw: &str) -> String {
+/// The last value of the call, which has to be closed: by a quote that is not the
+/// text's own (`\"`), then nothing but `replace_all` and the end of the object. A call
+/// cut right after a `}` in the text looks finished, and half of it would be written.
+fn unescape_field_value_end(raw: &str) -> Option<String> {
     let t = raw.trim();
-    let inner = if t.starts_with('"') { &t[1..] } else { t };
-    // Remove trailing "} or ", "replace_all": ... }
-    let end = inner
-        .rfind("\", \"replace_all\"")
-        .or_else(|| inner.rfind("\"}"))
-        .or_else(|| inner.rfind("\"\n}"))
-        .unwrap_or(inner.len());
-    let content = &inner[..end];
-    unescape_json_string_contents(content)
+    let inner = t.strip_prefix('"').unwrap_or(t);
+    let body = inner
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '`')
+        .strip_suffix('}')?
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '}');
+    let text = before_replace_all(body).unwrap_or(body).strip_suffix('"')?;
+    let backslashes = text.len() - text.trim_end_matches('\\').len();
+    (backslashes % 2 == 0).then(|| unescape_json_string_contents(text))
+}
+
+/// `body` without the `, "replace_all": true` it ends in, if it does.
+fn before_replace_all(body: &str) -> Option<&str> {
+    const KEY: &str = "\"replace_all\"";
+    let key = body.rfind(KEY)?;
+    let value = body[key + KEY.len()..].trim_start().strip_prefix(':')?;
+    let value = value.trim().trim_matches('"');
+    if !["true", "false"]
+        .iter()
+        .any(|b| value.eq_ignore_ascii_case(b))
+    {
+        return None;
+    }
+    Some(body[..key].trim_end().strip_suffix(',')?.trim_end())
 }
 
 /// Known `task` subtask fields, in schema-declared order. `description` and
@@ -858,8 +912,9 @@ const TASK_SUBTASK_KEYS: &[&str] = &[
 /// detected by a repeated key rather than by braces (which prose can contain).
 ///
 /// Returns `None` unless at least one subtask has a non-empty `description` AND
-/// `prompt` — so a hopeless payload still surfaces the real parse error to the
-/// model rather than dispatching a garbled subtask.
+/// `prompt`, and the list and every text in it are closed — so a hopeless or cut
+/// payload still surfaces the real parse error to the model rather than dispatching
+/// a garbled subtask or only some of them.
 pub fn extract_task_args(raw: &str) -> Option<serde_json::Value> {
     // Scope to the tasks array so a stray earlier key can't seed a phantom object.
     let region = match raw.find("\"tasks\"") {
@@ -869,6 +924,14 @@ pub fn extract_task_args(raw: &str) -> Option<serde_json::Value> {
         },
         None => raw,
     };
+
+    // Cut off, a list looks finished whenever the last thing in it was a `}`: the
+    // subtasks after it would be lost, and nobody told.
+    let closing = |c: char| c.is_whitespace() || matches!(c, '}' | '`');
+    let list = region.trim_end_matches(closing);
+    if region.starts_with('[') && !list.strip_suffix(']')?.trim_end().ends_with('}') {
+        return None;
+    }
 
     let anchors = find_task_key_anchors(region);
     if anchors.is_empty() {
@@ -894,7 +957,9 @@ pub fn extract_task_args(raw: &str) -> Option<serde_json::Value> {
             if let Some(arr) = parse_scope_slice(slice) {
                 current.insert((*key).to_string(), arr);
             }
-        } else if let Some(s) = parse_task_string_slice(slice) {
+        } else if slice.trim_start().starts_with('"') {
+            // Opened and never closed: the call was cut in this text.
+            let s = parse_task_string_slice(slice)?;
             current.insert((*key).to_string(), serde_json::Value::String(s));
         }
     }
@@ -1016,11 +1081,11 @@ fn find_structural_close_quote(s: &str) -> Option<usize> {
 /// opening `"` and ends at (or before) the next anchor. The closing quote is the
 /// first `"` in structural position, so a trailing field the model appended after
 /// this value (a key not in `TASK_SUBTASK_KEYS`, which leaves no anchor) is not
-/// swallowed. Interior unescaped quotes are preserved as literals; a payload with
-/// no structural close falls back to the last quote.
+/// swallowed. Interior unescaped quotes are preserved as literals; `None` if nothing
+/// closes the value, since what is there is only part of it.
 fn parse_task_string_slice(slice: &str) -> Option<String> {
     let inner = slice.trim_start().strip_prefix('"')?;
-    let close = find_structural_close_quote(inner).or_else(|| inner.rfind('"'))?;
+    let close = find_structural_close_quote(inner)?;
     Some(unescape_json_string_contents(&inner[..close]))
 }
 
@@ -1233,6 +1298,15 @@ mod tests {
         assert!(extract_edit_file_args(input).is_none());
     }
 
+    /// The colon found after `"old_string"` was the next field's, and the value
+    /// between them ran backwards — a panic, on arguments a model garbled.
+    #[test]
+    fn extract_edit_file_field_without_its_colon_is_refused() {
+        let input = r#"{"file_path": "/src/lib.rs", "old_string" "new_string": "say "hi""}"#;
+        assert!(extract_edit_file_args(input).is_none());
+        repair_tool_args("edit_file", input);
+    }
+
     #[test]
     fn extract_edit_file_replace_all_true() {
         let input = r#"{"file_path": "/src/lib.rs", "old_string": "foo", "new_string": "bar", "replace_all": true}"#;
@@ -1305,6 +1379,24 @@ mod tests {
         assert!(extract_task_args(r#"{"tasks":[{"subagent_type":"explore"}]}"#).is_none());
     }
 
+    /// Every one of these ends in `}`, as a whole call does.
+    #[test]
+    fn a_cut_task_call_sends_nobody_off() {
+        for input in [
+            r#"{"tasks":[{"description":"a","prompt":"say "hi""}"#,
+            r#"{"tasks":[{"description":"a","prompt":"say "hi"","scope":["src/**"]}"#,
+            r#"{"tasks":[{"description":"a","prompt":"fill {\"x\"}"#,
+            r#"{"tasks":[{"description":"a","prompt":"go"},{"description":"b","prompt":"see [{\"x\"}]}"#,
+        ] {
+            assert!(extract_task_args(input).is_none(), "{input}");
+            let out = repair_tool_args("task", input);
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_err(),
+                "{out}"
+            );
+        }
+    }
+
     #[test]
     fn extract_task_args_ignores_key_like_words_inside_prose() {
         // "prompt" appears inside the description prose but not in key position.
@@ -1362,6 +1454,131 @@ mod tests {
     }
 
     // --- repair_tool_args tests ---
+
+    /// Quotes the model did not escape end the value early in the last-resort
+    /// extraction. A tool that writes or runs something never sees that result.
+    #[test]
+    fn a_cut_value_reaches_no_tool_that_changes_anything() {
+        for (tool, input) in [
+            (
+                "write_file",
+                r#"{"file_path":"a.json","content":"{"name": "x", "v": 1}"}"#,
+            ),
+            (
+                "write_file",
+                r#"{"file_path":"a.py","content":"print("a", "b")\nprint(1)"}"#,
+            ),
+            (
+                "bash",
+                r#"{"command":"git commit -m "one", then push" && rm -r build"}"#,
+            ),
+            (
+                "search_replace",
+                r#"{"pattern":"a","replacement":"f("x", 1)","path":"src"}"#,
+            ),
+            (
+                "mcp__db__run",
+                r#"{"sql":"delete from t where a = "b", c"}"#,
+            ),
+        ] {
+            assert!(serde_json::from_str::<serde_json::Value>(input).is_err());
+            let out = repair_tool_args(tool, input);
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_err(),
+                "{tool} would run on {out}"
+            );
+        }
+        // A lookup may be guessed at.
+        let out = repair_tool_args("grep", r#"{"pattern":"say "hi" now","path":"src"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["path"], "src");
+    }
+
+    /// The output limit can cut a call anywhere. Whatever comes back as JSON holds each
+    /// value whole or not at all: half a command must not run, nor half a file be written.
+    #[test]
+    fn a_call_cut_anywhere_never_comes_back_with_half_a_value() {
+        // Written out, not built with `json!`: the order of the fields matters here, and
+        // which one `json!` prints depends on what else is in the build.
+        for (tool, whole) in [
+            (
+                "write_file",
+                r#"{"file_path":"src/a.rs","content":"fn a() {\n    b(\"x\", {1});\n}\n"}"#,
+            ),
+            (
+                "write_file",
+                r#"{"content":"fn a() {\n    b(\"x\", {1});\n}\n","file_path":"src/a.rs"}"#,
+            ),
+            (
+                "bash",
+                r#"{"command":"rm -rf build/{a,b} && echo \"done, now\"","timeout":5}"#,
+            ),
+            (
+                "edit_file",
+                r#"{"file_path":"a.rs","old_string":"a {\"b\"}","new_string":"c {\"d\"}\ne {} f"}"#,
+            ),
+            (
+                "edit_file",
+                r#"{"file_path":"a.rs","new_string":"c {\"d\"}\ne {} f","old_string":"a {\"b\"}"}"#,
+            ),
+            (
+                "task",
+                r#"{"tasks":[{"description":"one","prompt":"say {\"a\"} and {b} now"},{"description":"two","prompt":"then {\"c\"} last"}]}"#,
+            ),
+        ] {
+            let args: serde_json::Value = serde_json::from_str(whole).unwrap();
+            for cut in 1..whole.len() {
+                let out = repair_tool_args(tool, &whole[..cut]);
+                let Ok(serde_json::Value::Object(got)) = serde_json::from_str(&out) else {
+                    continue;
+                };
+                for (key, value) in &got {
+                    assert_eq!(
+                        Some(value),
+                        args.get(key),
+                        "{tool} cut to `{}` came back as {out}",
+                        &whole[..cut]
+                    );
+                }
+            }
+        }
+    }
+
+    /// Text that ends in a quote keeps it: with it gone from `old_string` alone, the
+    /// edit put one quote too many into the file.
+    #[test]
+    fn an_edit_of_text_ending_in_a_quote_keeps_the_quote_on_both_sides() {
+        let out = repair_tool_args(
+            "edit_file",
+            r#"{"file_path":"a.py","old_string":"x = "a"","new_string":"x = "b""}"#,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["old_string"], "x = \"a\"");
+        assert_eq!(parsed["new_string"], "x = \"b\"");
+    }
+
+    /// However the end of the call is spaced, `replace_all` and the closing marks are
+    /// the call's, not part of the text put in the file.
+    #[test]
+    fn the_end_of_an_edit_call_is_not_written_into_the_file() {
+        for (end, all) in [
+            ("}", false),
+            (" }", false),
+            ("\n}\n```", false),
+            ("}}", false),
+            (",\"replace_all\":true}", true),
+            (", \"replace_all\": true }", true),
+            (" ,\n  \"replace_all\": \"false\"\n}", false),
+        ] {
+            let input = format!(
+                r#"{{"file_path":"a.py","old_string":"x = "a"","new_string":"x = {{"b"}} + "c""{end}"#
+            );
+            let out = repair_tool_args("edit_file", &input);
+            let parsed: serde_json::Value = serde_json::from_str(&out).expect(&input);
+            assert_eq!(parsed["new_string"], "x = {\"b\"} + \"c\"", "{input}");
+            assert_eq!(parsed["replace_all"], all, "{input}");
+        }
+    }
 
     #[test]
     fn repair_tool_args_passes_valid_json_through() {

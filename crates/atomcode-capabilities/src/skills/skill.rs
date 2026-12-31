@@ -5,6 +5,7 @@
 //! authority to ([`super::authority`]). Otherwise the block stays as it is written: the
 //! model reads it, and running it is then an ordinary, approvable tool call.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -315,7 +316,7 @@ fn expand_shell_injections(
         result.push_str(&substitute(&template[end..range.start]));
         let command = substitute(command);
         if authority.may_run(&command) {
-            result.push_str(&run_shell_command(&command));
+            result.push_str(&run_shell_command(&command, authority.project()));
         } else {
             result.push_str("!`");
             result.push_str(&command);
@@ -327,19 +328,94 @@ fn expand_shell_injections(
     result
 }
 
-fn run_shell_command(cmd: &str) -> String {
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(cmd);
+/// How long one `` !`command` `` may hold up the message it is part of.
+const SNIPPET_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The shell a snippet runs in: on Windows the bash the bash tool uses, which is rarely
+/// on `PATH`, or `cmd.exe` without one.
+fn snippet_shell(cmd: &str) -> Command {
+    #[cfg(windows)]
+    {
+        #[cfg(feature = "tools")]
+        if let Some(bash) = crate::tools::bash::detect_windows_bash() {
+            let mut command = Command::new(bash);
+            command.arg("-c").arg(cmd);
+            return command;
+        }
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("cmd.exe");
+        command.arg("/C").raw_arg(cmd);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(cmd);
+        command
+    }
+}
+
+/// What a snippet printed. A Windows program may write in the console's own encoding.
+fn printed(bytes: &[u8]) -> String {
+    #[cfg(all(windows, feature = "tools"))]
+    return crate::tools::bash::decode_output(bytes);
+    #[cfg(not(all(windows, feature = "tools")))]
+    return String::from_utf8_lossy(bytes).into_owned();
+}
+
+fn run_shell_command(cmd: &str, project: Option<&Path>) -> String {
+    run_shell_command_within(cmd, project, SNIPPET_LIMIT)
+}
+
+fn run_shell_command_within(
+    cmd: &str,
+    project: Option<&Path>,
+    limit: std::time::Duration,
+) -> String {
+    let mut command = snippet_shell(cmd);
+    if let Some(project) = project {
+        command.current_dir(crate::pathnorm::strip_verbatim_path(project));
+    }
     #[cfg(unix)]
     crate::process_utils::apply_utf8_locale_env_sync(&mut command);
     // No console-window flash when run from a console-less daemon (mirrors core's
     // skill runner); no-op off Windows.
     crate::process_utils::suppress_console_window_sync(&mut command);
-    match command.output() {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return format!("[error: {e}]"),
+    };
+    #[cfg(any(unix, windows))]
+    let group = child.id();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait_with_output());
+    });
+    let output = match finished.recv_timeout(limit) {
+        Ok(output) => output,
+        Err(_) => {
+            // SAFETY: `killpg` takes two integers and touches no memory; the command
+            // leads its own group and the thread above has not finished waiting for it.
+            #[cfg(unix)]
+            unsafe {
+                libc::killpg(group as i32, libc::SIGKILL)
+            };
+            #[cfg(windows)]
+            crate::process_utils::taskkill_tree(group);
+            return format!("[stopped: still running after {} s]", limit.as_secs());
+        }
+    };
+    match output {
         Ok(out) => {
-            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut s = printed(&out.stdout);
             if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr = printed(&out.stderr);
                 if !stderr.trim().is_empty() {
                     s.push('\n');
                     s.push_str(stderr.trim());
@@ -437,7 +513,7 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
         value
             .strip_prefix('[')
             .and_then(|v| v.strip_suffix(']'))
-            .ok_or("unclosed allowed-tools list")?
+            .ok_or_else(|| pt(PMsg::CapUnclosedAllowedToolsList))?
     } else {
         value
     };
@@ -465,7 +541,7 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
             ')' => {
                 depth = depth
                     .checked_sub(1)
-                    .ok_or("unbalanced allowed-tools pattern")?;
+                    .ok_or_else(|| pt(PMsg::CapUnbalancedAllowedToolsPattern))?;
                 token.push(ch);
             }
             ch if depth == 0 && (ch == ',' || (!inline_list && ch.is_whitespace())) => {
@@ -473,14 +549,14 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
                     out.push(fm_value(&token));
                     token.clear();
                 } else if inline_list {
-                    return Err("empty allowed-tools list entry".into());
+                    return Err(pt(PMsg::CapEmptyAllowedToolsListEntry).into());
                 }
             }
             _ => token.push(ch),
         }
     }
     if quote.is_some() || depth != 0 {
-        return Err("unclosed allowed-tools pattern or quote".into());
+        return Err(pt(PMsg::CapUnclosedAllowedToolsPatternQuote).into());
     }
     if !token.trim().is_empty() {
         out.push(fm_value(&token));
@@ -500,10 +576,10 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
                 .chars()
                 .any(|ch| ch.is_whitespace() || matches!(ch, '[' | ']' | '\'' | '"'))
         {
-            return Err("allowed-tools list entries must each name one tool or pattern".into());
+            return Err(pt(PMsg::CapAllowedToolsListEntriesEachName).into());
         }
         if entry.contains('(') && !entry.ends_with(')') {
-            return Err("invalid allowed-tools pattern".into());
+            return Err(pt(PMsg::CapInvalidAllowedToolsPattern).into());
         }
     }
     Ok(out)
@@ -550,7 +626,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
             }
             if let Some(value) = entry.strip_prefix("- ") {
                 if value.starts_with('[') {
-                    fm.tools_error = Some("nested allowed-tools lists are not tool names".into());
+                    fm.tools_error = Some(pt(PMsg::CapSkillToolsNested).into_owned());
                     fm.tools_error_line = Some(line_no);
                     continue;
                 }
@@ -560,14 +636,12 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
                             .extend(tools.into_iter().map(|tool| (tool, line_no)));
                     }
                     _ => {
-                        fm.tools_error = Some(
-                            "allowed-tools list entries must each name one tool or pattern".into(),
-                        );
+                        fm.tools_error = Some(pt(PMsg::CapSkillToolsEntryOne).into_owned());
                         fm.tools_error_line = Some(line_no);
                     }
                 }
             } else {
-                fm.tools_error = Some("invalid allowed-tools list entry".into());
+                fm.tools_error = Some(pt(PMsg::CapSkillToolsEntryInvalid).into_owned());
                 fm.tools_error_line = Some(line_no);
             }
             continue;
@@ -592,9 +666,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
             // Both spellings describe one grant. Do not silently choose or merge
             // declarations when a skill supplies the field more than once.
             if tools_seen {
-                fm.tools_error = Some(
-                    "duplicate allowed-tools declaration (including allowed_tools alias)".into(),
-                );
+                fm.tools_error = Some(pt(PMsg::CapSkillToolsDuplicate).into_owned());
                 fm.tools_error_line = Some(line_no);
                 continue;
             }
@@ -612,8 +684,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
         } else if let Some(v) = line.strip_prefix("auto-load:") {
             if fm.auto_load != AutoLoad::Unspecified {
                 fm.auto_load = AutoLoad::Never;
-                fm.auto_load_error =
-                    Some("duplicate auto-load declaration; automatic loading disabled".into());
+                fm.auto_load_error = Some(pt(PMsg::CapSkillAutoLoadDuplicate).into_owned());
                 fm.auto_load_error_line = Some(line_no);
             } else {
                 fm.auto_load = match fm_value(without_yaml_comment(v))
@@ -625,7 +696,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
                     "implementation" => AutoLoad::Implementation,
                     "off" | "never" | "false" => AutoLoad::Never,
                     _ => {
-                        fm.auto_load_error = Some("invalid auto-load value (expected debugging, browser-use, implementation or off); automatic loading disabled".into());
+                        fm.auto_load_error = Some(pt(PMsg::CapSkillAutoLoadInvalid).into_owned());
                         fm.auto_load_error_line = Some(line_no);
                         AutoLoad::Never
                     }
@@ -649,9 +720,12 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
                 "none" => fm.args_requirement = ArgsRequirement::None,
                 "" => {}
                 _ => {
-                    fm.args_error = Some(format!(
-                        "invalid args value `{value}` (expected `required`, `optional`, or `none`)"
-                    ));
+                    fm.args_error = Some(
+                        pt(PMsg::CapInvalidArgsValueExpectedRequiredOptional {
+                            value: &value.to_string(),
+                        })
+                        .into_owned(),
+                    );
                     fm.args_error_line = Some(line_no);
                 }
             }
@@ -731,20 +805,20 @@ fn validate_skill_name(name: &str) -> Result<(), String> {
     // Count Unicode scalar values, not UTF-8 bytes: Chinese names have the
     // same 64-character budget as ASCII names. Keep separators unchanged.
     if name.is_empty() || name.chars().count() > 64 {
-        return Err("skill name must be 1-64 characters".into());
+        return Err(pt(PMsg::CapSkillNameCharacters).into());
     }
     if !name
         .chars()
         .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '/')
     {
-        return Err("skill name has invalid characters".into());
+        return Err(pt(PMsg::CapSkillNameInvalidCharacters).into());
     }
     if name.starts_with(['/', '-'])
         || name.ends_with(['/', '-'])
         || name.contains("//")
         || name.contains("--")
     {
-        return Err("skill name has a bad slash/hyphen position".into());
+        return Err(pt(PMsg::CapSkillNameBadSlashHyphenPosition).into());
     }
     Ok(())
 }
@@ -757,13 +831,24 @@ fn make_name(base: &str, namespace: Option<&str>) -> String {
     }
 }
 
+/// The text of a skill file, without the byte order mark some Windows editors put
+/// in front, which would hide the frontmatter's opening `---`.
+pub(super) fn read_skill_text(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| pt(PMsg::CapSkillNotUtf8).into_owned())?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
 /// Parse a flat `name.md` skill (name = file stem unless overridden in frontmatter).
 pub(crate) fn parse_skill_file(path: &Path, namespace: Option<&str>) -> Result<Parsed, ParseError> {
-    let content = std::fs::read_to_string(path).map_err(|e| ParseError::new(e.to_string()))?;
+    let content = read_skill_text(path).map_err(ParseError::new)?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| ParseError::new("invalid file name"))?;
+        .ok_or_else(|| ParseError::new(pt(PMsg::CapSkillFileNameInvalid)))?;
     build_skill(
         &content,
         stem,
@@ -799,11 +884,11 @@ pub(crate) fn parse_skill_dir(
     skill_md: &Path,
     namespace: Option<&str>,
 ) -> Result<Parsed, ParseError> {
-    let content = std::fs::read_to_string(skill_md).map_err(|e| ParseError::new(e.to_string()))?;
+    let content = read_skill_text(skill_md).map_err(ParseError::new)?;
     let dir_name = skill_dir
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| ParseError::new("invalid directory name"))?;
+        .ok_or_else(|| ParseError::new(pt(PMsg::CapSkillDirNameInvalid)))?;
     build_skill(
         &content,
         unversioned_install_name(dir_name),
@@ -936,7 +1021,7 @@ fn build_skill(
         {
             warnings.push(ParsedWarning::at(
                 fm.display_name_line,
-                "invalid display-name: expected at most 128 visible characters; using skill name",
+                pt(PMsg::CapSkillDisplayNameInvalid),
             ));
             None
         } else {
@@ -1095,6 +1180,47 @@ mod tests {
             content_hash: String::new(),
             authority: SkillAuthority::granted(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snippet_runs_in_the_project_and_not_forever() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("VERSION"), "7").unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        assert_eq!(
+            run_shell_command_within("cat VERSION", Some(project.path()), limit),
+            "7"
+        );
+        // Nothing is typed into it: it reads to the end and goes on.
+        assert_eq!(run_shell_command_within("cat; echo on", None, limit), "on");
+        let started = std::time::Instant::now();
+        let stopped =
+            run_shell_command_within("sleep 30", None, std::time::Duration::from_millis(100));
+        assert!(stopped.starts_with("[stopped"), "{stopped}");
+        assert!(started.elapsed() < limit);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_frontmatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("SKILL.md");
+        std::fs::write(
+            &file,
+            "\u{feff}---\nname: marked\ndescription: d\n---\nbody",
+        )
+        .unwrap();
+        let skill = parse_skill_dir(dir.path(), &file, None).unwrap().skill;
+        assert_eq!((&*skill.name, &*skill.description), ("marked", "d"));
+    }
+
+    #[test]
+    fn a_file_in_another_encoding_is_reported_with_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("SKILL.md");
+        std::fs::write(&file, b"---\ndescription: \xc4\xe3\xba\xc3\n---\nbody").unwrap();
+        let error = parse_skill_dir(dir.path(), &file, None).unwrap_err();
+        assert!(error.message.contains("re-save it as UTF-8"), "{error}");
     }
 
     #[test]

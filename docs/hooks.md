@@ -56,6 +56,35 @@ That's it — the command runs on the matching event.
 The global file always loads. The project file came with the repository, so it
 loads only after you authorize it, and is then added to the global ones.
 
+### Directory trust in the terminal
+
+When you first open a project, check the absolute path before choosing **Trust
+and continue**. Subdirectories share their repository's decision, and so does
+every worktree added from it, `/worktree` included, until you choose otherwise
+there. Trust keeps the usual approval rules for edits and commands. **Open in
+restricted mode** asks for each file change and for each step that starts a
+program: shell commands, background commands, the debugger, opening a file, and
+external agents that may write. A restriction also covers repositories inside
+the project, such as submodules. Esc exits without saving a choice.
+
+Use `/trust` to see the current project and its permissions, `/trust allow` to
+trust it, `/trust revoke` to switch to restricted mode, or `/trust list` to
+list saved choices. The user directory holds these choices in
+`directory_trust.json`. If that file cannot be read, the terminal still opens,
+names the file, and treats projects as restricted until it is repaired. Other
+drivers honor saved restrictions without showing the startup picker. With no
+choice on file they keep their existing approval policies.
+
+In a restricted project, choosing Auto in the terminal with `/auto`,
+`/mode auto` or the mode shortcut temporarily lifts the extra directory
+checks for this session. Leaving Auto, switching projects or starting another
+session restores the saved policy. `/trust revoke` also exits Auto.
+Starting with an Auto flag does not grant this exception.
+
+Project hook files, skill commands and permission rules still need the
+separate review below. MCP servers use `/mcp trust`. Switching directory
+trust leaves those grants unchanged.
+
 ### Authorizing a project's commands
 
 ```bash
@@ -78,13 +107,18 @@ atomcode trust --revoke   # take it back
   Command syntax written inside a Markdown code example stays literal.
   A session warns when it skips shell snippets. Skills that only request tool
   grants use normal tool approval and can be reviewed with `atomcode trust`.
+- It also covers `permissions.allow` in the project's `settings.json` and
+  `settings.local.json` (`.claude/` and `.atomcode/`): until authorized, those rules
+  are left out and the calls ask as usual. `permissions.deny` always applies. A rule
+  you save from an approval prompt authorizes the file it is written to; the choice
+  is not offered while that file has allow rules you have not authorized.
 - A `deny` rule for the shell also holds a skill's snippets, authorized or not.
 
 Each entry:
 
 | Field | Required | Meaning |
 |-------|:--:|---------|
-| `event` | ✅ | One of the 8 events below (PascalCase or snake_case). |
+| `event` | ✅ | One of the events below (PascalCase or snake_case). |
 | `command` | ✅ | The shell command line to run, **in the project directory**. The shell expands variables — see [How the command runs](#how-the-command-runs). |
 | `matcher` | — | Tool-name glob for tool events; `\|`-separated alternatives (e.g. `bash\|edit_file`, `write*`). Omit to match every tool. |
 | `timeout_ms` | — | Per-run timeout (default `10000`). A required approval blocks on timeout or failure. Ordinary hook processing continues. |
@@ -106,8 +140,11 @@ Execution depends on the source:
 Plugin examples: `python3 "${CLAUDE_PLUGIN_ROOT}/hooks/check.py"` or
 `node "${CLAUDE_PLUGIN_ROOT}/hooks/check.js"`. Move pipelines and inline `-e`/`-c`
 programs into scripts. Known Node path-only wrappers are normalized to their
-script entry point. Recognized batch/bash polyglot `.cmd` wrappers run through
-bash with literal arguments; ordinary `.cmd`/`.bat` files remain unsupported.
+script entry point. Batch/bash polyglot `.cmd` wrappers, whose first line starts
+with `: << 'CMDBLOCK'` or `:;`, run through bash with literal arguments; ordinary
+`.cmd`/`.bat` files remain unsupported. On Windows, `sh` and `bash` mean the shell
+from Git for Windows or MSYS2, found on PATH or beside `git`; the WSL `bash.exe` is
+never used, because it cannot open Windows paths.
 Plugin-root placeholders are resolved as paths; arbitrary shell expansion is not
 performed. Invalid plugin configurations are withheld at load and cannot be
 trusted; inspect `atomcode hooks list`, repair the command or disable the plugin.
@@ -159,20 +196,30 @@ on Windows — so pipes, `&&` and quoting work as they would in a terminal.
 
 ## Events
 
-All eight, with the snake_case alias each also accepts:
+All nine, with the snake_case alias each also accepts:
 
 | Event | Alias | Fires | Can affect the flow? |
 |-------|-------|-------|:--:|
 | `PreToolUse` | `pre_tool_use` | before a tool runs | ✅ allow / deny / ask / modify |
 | `PostToolUse` | `post_tool_use` | after a tool succeeds | ✅ block / rewrite output |
 | `PostToolUseFailure` | `post_tool_use_failure` | after a tool **fails** | ✅ block / rewrite output |
+| `PermissionRequest` | `permission_request` | when a tool call is waiting for approval | fire-and-forget |
 | `UserPromptSubmit` | `user_prompt_submit` | on a submitted prompt | ✅ block / inject context |
 | `SessionStart` | `session_start` | when a session begins | inject context |
 | `SessionEnd` | `session_end` | when a session ends | fire-and-forget |
 | `Stop` | `stop` | when a turn stops cleanly | fire-and-forget |
 | `StopFailure` | `stop_failure` | when a turn stops on error | fire-and-forget |
 
-Tool matchers (`matcher`) apply only to the three tool events.
+Tool matchers (`matcher`) apply only to the three tool events and
+`PermissionRequest`.
+
+`PermissionRequest` fires each time an approval is handed to the front end. It
+does not fire for a call that Auto mode, a permission rule or an earlier "always
+allow" lets through. It only notifies: unlike in Claude Code, a decision the hook
+prints is ignored, so a hook cannot approve or deny the call (use `PreToolUse`
+for that). The hook runs alongside the prompt and never delays it. Runs with
+nobody attending (`-p`, scheduled tasks) answer approvals themselves, and the
+event still fires there. There is no event for the answer itself.
 
 ## The stdin payload
 
@@ -182,6 +229,9 @@ The command reads a JSON object on stdin. Fields depend on the event:
   `tool_input` (the parsed argument object), `cwd`
 - **`PostToolUse` / `PostToolUseFailure`** — `session_id`, `hook_event_name`,
   `call_id`, `tool_name`, `tool_response`, `cwd`
+- **`PermissionRequest`** — `session_id`, `hook_event_name`, `call_id`,
+  `tool_name`, `tool_input`, `reason` (why it is being asked, or `null`), `cwd`,
+  `transcript_path`
 - **`UserPromptSubmit`** — `session_id`, `hook_event_name`, `cwd`, `prompt`
 - **`SessionStart` / `SessionEnd`** — `session_id`, `hook_event_name`, `cwd`
 - **`Stop` / `StopFailure`** — `session_id`, `hook_event_name`, `cwd`,
@@ -190,17 +240,45 @@ The command reads a JSON object on stdin. Fields depend on the event:
 > `call_id` correlates a `PreToolUse` with the matching `PostToolUse` /
 > `PostToolUseFailure` of the same call — the only reliable way to pair
 > arguments/result and to tell two concurrent calls of the same tool apart.
-> (A call denied at `PreToolUse` still fires `PostToolUseFailure`, but without a
-> `tool_name`; join it back to the Pre frame by `call_id`.)
+> (A call denied at `PreToolUse` fires no event after it.)
 
 ## The stdout decision
 
-Two things settle a hook's outcome: its **stdout** (the last JSON line) and its
-**exit code**.
+Two things settle a hook's outcome: its **stdout** (all of it when it is one JSON
+object, otherwise the last non-empty line) and its **exit code**.
 
 **Exit code (Claude-Code contract):** `0` = ok; **`2` = a deliberate block**
 (give a reason on stdout/stderr); any other non-zero is a *non-blocking* error —
-the tool proceeds (a broken hook must not wedge the turn).
+the tool proceeds (a broken hook must not wedge the turn). When stdout carries
+JSON that decides nothing, the reason for an exit `2` is read from stderr.
+
+What each event does with stdout:
+
+| Event | JSON fields acted on | Text that is not JSON |
+|-------|----------------------|-----------------------|
+| `PreToolUse` | `action`, `args`, `decision`, `reason`, `hookSpecificOutput.{permissionDecision, permissionDecisionReason, updatedInput}` | ignored (the reason, on exit `2`) |
+| `PostToolUse` / `PostToolUseFailure` | `decision`, `reason`, `hookSpecificOutput.updatedToolOutput` | ignored |
+| `UserPromptSubmit` | `action`, `decision`, `reason`, `hookSpecificOutput.additionalContext` | added to the prompt (the reason, on exit `2`) |
+| `SessionStart` | `hookSpecificOutput.additionalContext` | given to the model as context |
+| `PermissionRequest`, `Stop`, `StopFailure` | none | ignored |
+
+Every event in the table also accepts these two, next to any other field:
+
+- **`systemMessage`** (string) — shown to the person and never sent to the model
+  or saved in the session. It appears as `[hook <event>] …`, with control
+  characters removed and at most 1,000 characters. `SessionStart` hooks run with
+  the first message, so theirs appears then. A message from `Stop` or
+  `StopFailure` can be missed when the front end closes with the turn (`-p`).
+- **`suppressOutput`** (boolean) — accepted for Claude Code compatibility. A
+  hook's stdout is never shown to the person, so there is nothing more to hide.
+  It does not switch the other fields off: a `deny` beside it still denies.
+
+```json
+{"suppressOutput":true}
+{"systemMessage":"hidapi not found. Run /vibekeys-plugin:setup"}
+```
+
+For debug output, write to stderr: it is used only as the reason for an exit `2`.
 
 **stdout JSON** — both an atomcode-native and a CC-compatible shape are accepted:
 
@@ -216,8 +294,7 @@ or the CC shape:
 
 ```json
 {"hookSpecificOutput":{"permissionDecision":"allow|deny|ask",
-  "permissionDecisionReason":"...","updatedInput":{...},
-  "additionalContext":"..."}}
+  "permissionDecisionReason":"...","updatedInput":{...}}}
 ```
 
 `PostToolUse` / `PostToolUseFailure` (block or rewrite the result the model sees):

@@ -1,6 +1,7 @@
 //! Host-local configuration inspection. Never installs or mutates live hooks.
 use super::*;
 use crate::ProductDirs;
+use atomcode_i18n::product::{t, Msg};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -133,6 +134,13 @@ pub fn test_payload(event: HookEvent, cwd: &Path) -> Value {
             value["tool_input"] = json!({"command":"echo hello"});
             value["call_id"] = json!("hook-test");
         }
+        HookEvent::PermissionRequest => {
+            value["transcript_path"] = Value::Null;
+            value["tool_name"] = json!("bash");
+            value["tool_input"] = json!({"command":"echo hello"});
+            value["call_id"] = json!("hook-test");
+            value["reason"] = Value::Null;
+        }
         HookEvent::PostToolUse | HookEvent::PostToolUseFailure => {
             value["tool_name"] = json!("bash");
             value["call_id"] = json!("hook-test");
@@ -172,9 +180,7 @@ async fn test_deadline(
 ) -> Result<Value, String> {
     tokio::time::timeout(Duration::from_secs(30), operation)
         .await
-        .map_err(|_| {
-            "Hook test timed out after 30 seconds / 脚本测试超过 30 秒，已停止等待".to_string()
-        })?
+        .map_err(|_| t(Msg::CapHookTestTimedOutAfterSeconds).into_owned())?
 }
 
 async fn command_inner(cwd: &Path, dirs: &ProductDirs, args: &str) -> Result<Value, String> {
@@ -182,7 +188,12 @@ async fn command_inner(cwd: &Path, dirs: &ProductDirs, args: &str) -> Result<Val
     let directories = dirs.clone();
     let (catalog, rows) = tokio::task::spawn_blocking(move || discover(&project, &directories))
         .await
-        .map_err(|error| format!("hooks inspection failed: {error}"))?;
+        .map_err(|error| {
+            t(Msg::CapHooksInspectionFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()
+        })?;
     let args = args.trim();
     if matches!(args, "" | "list" | "paths") {
         return Ok(catalog);
@@ -193,16 +204,16 @@ async fn command_inner(cwd: &Path, dirs: &ProductDirs, args: &str) -> Result<Val
     let candidate = rows
         .into_iter()
         .find(|row| row.value["id"].as_str() == Some(id.trim()))
-        .ok_or("hook configuration changed or selection not found; reopen /hooks")?;
+        .ok_or_else(|| t(Msg::CapHookConfigurationChangedSelectionFoundReopen))?;
     if action == "show" {
         return Ok(json!({"item":candidate.value}));
     }
     if action != "test" {
-        return Err("unknown hooks action".into());
+        return Err(t(Msg::CapUnknownHooksAction).into());
     }
     let mut config = candidate
         .config
-        .ok_or("disabled, unknown-event or unauthorized project hooks cannot be tested")?;
+        .ok_or_else(|| t(Msg::CapDisabledUnknownEventUnauthorizedProjectHooks))?;
     config.timeout_ms = config.timeout_ms.min(30000);
     let payload = test_payload(config.event, cwd);
     let result = run_hook_for_test(&config, cwd, &payload).await;
@@ -212,7 +223,7 @@ async fn command_inner(cwd: &Path, dirs: &ProductDirs, args: &str) -> Result<Val
             "stdout":out.stdout.chars().take(16000).collect::<String>(),"stderr":out.stderr.chars().take(16000).collect::<String>()}})
         }
         None => {
-            json!({"item":candidate.value,"result":{"completed":false,"exit_code":null,"stdout":"","stderr":"Hook timed out or failed to start / 测试超时或脚本无法启动"}})
+            json!({"item":candidate.value,"result":{"completed":false,"exit_code":null,"stdout":"","stderr":t(Msg::CapHookTimedOutFailedStart)}})
         }
     })
 }

@@ -259,9 +259,9 @@ impl Secrets {
         if slot.is_none() {
             return false;
         }
-        // A pasted newline is the enter the person did not press: everything up
+        // A pasted newline (terminals send `\r` for it) is the enter the person did not press: everything up
         // to it is the password, and the rest is not typed at all.
-        let (text, sends) = match text.split_once('\n') {
+        let (text, sends) = match text.split_once(['\n', '\r']) {
             Some((first, _)) => (first, true),
             None => (text, false),
         };
@@ -437,10 +437,12 @@ mod tests {
         assert!(!secrets.paste("from-the-"), "still open");
         assert_eq!(asking(&secrets).typed, 9);
 
-        let (reply, answered) = oneshot::channel();
-        secrets.ask("password:", reply);
-        assert!(secrets.paste("pw\n"), "the newline is the enter");
-        assert_eq!(answered.await.unwrap().as_deref(), Some("pw"));
+        for pasted in ["pw\n", "pw\r", "pw\r\n"] {
+            let (reply, answered) = oneshot::channel();
+            secrets.ask("password:", reply);
+            assert!(secrets.paste(pasted), "the newline is the enter");
+            assert_eq!(answered.await.unwrap().as_deref(), Some("pw"));
+        }
     }
 
     /// Every other key is swallowed and none of them types anything.

@@ -1,5 +1,6 @@
 //! OAuth token storage and login helpers for remote MCP.
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -44,7 +45,7 @@ fn oauth_client() -> Result<reqwest::blocking::Client> {
         .build()
         // No `Client::new()` fallback — it panics on TLS/resolver init
         // failure and `panic = "abort"` turns that into a process kill.
-        .context("failed to build MCP OAuth HTTP client")
+        .context(t(Msg::CapFailedBuildMcpOauthHttpClient))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,9 +213,12 @@ impl McpTokenStore {
         match &self.backing {
             TokenBacking::File(path) => Ok(load_auth_file(path)?.servers.remove(server_name)),
             TokenBacking::Hosted(store) => {
-                let text = store
-                    .read()
-                    .with_context(|| format!("Failed to read {HOSTED_TOKENS}"))?;
+                let text = store.read().with_context(|| {
+                    t(Msg::CapFailedRead2 {
+                        hosted_tokens: &HOSTED_TOKENS.to_string(),
+                    })
+                    .into_owned()
+                })?;
                 Ok(parse_hosted_tokens(text.as_deref())?
                     .servers
                     .remove(server_name))
@@ -224,11 +228,9 @@ impl McpTokenStore {
 
     pub fn save_token(&self, server_name: &str, token: McpOAuthToken) -> Result<()> {
         match &self.backing {
-            TokenBacking::File(path) => {
-                let mut file = load_auth_file(path)?;
+            TokenBacking::File(path) => update_auth_file(path, |file| {
                 file.servers.insert(server_name.to_string(), token);
-                save_auth_file(path, &file)
-            }
+            }),
             TokenBacking::Hosted(store) => {
                 let mut token = Some(token);
                 store.update(&mut |text| {
@@ -245,10 +247,7 @@ impl McpTokenStore {
     pub fn delete_token(&self, server_name: &str) -> Result<bool> {
         match &self.backing {
             TokenBacking::File(path) => {
-                let mut file = load_auth_file(path)?;
-                let removed = file.servers.remove(server_name).is_some();
-                save_auth_file(path, &file)?;
-                Ok(removed)
+                update_auth_file(path, |file| file.servers.remove(server_name).is_some())
             }
             TokenBacking::Hosted(store) => {
                 let mut removed = false;
@@ -267,15 +266,65 @@ fn load_auth_file(path: &Path) -> Result<McpAuthFile> {
     if !path.exists() {
         return Ok(McpAuthFile::default());
     }
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("Invalid {}", path.display()))
+    let text = std::fs::read_to_string(path).with_context(|| {
+        t(Msg::CapFailedRead3 {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
+    toml::from_str(&text).with_context(|| {
+        t(Msg::CapInvalid {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })
+}
+
+/// Read, change and write under one lock: two servers refreshing at once would
+/// otherwise each write the file without the other's new token.
+fn update_auth_file<T>(path: &Path, change: impl FnOnce(&mut McpAuthFile) -> T) -> Result<T> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| {
+            t(Msg::CapFailedOpenLock {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
+    match lock.lock() {
+        // Some network file systems have no locks; the write is still atomic.
+        Err(error) if error.kind() != std::io::ErrorKind::Unsupported => {
+            return Err(error).with_context(|| {
+                t(Msg::CapFailedLock {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            });
+        }
+        _ => {}
+    }
+    let mut file = load_auth_file(path)?;
+    let changed = change(&mut file);
+    save_auth_file(path, &file)?;
+    Ok(changed)
 }
 
 fn save_auth_file(path: &Path, file: &McpAuthFile) -> Result<()> {
     let text = serialize_tokens(file)?;
-    crate::fs::atomic_write(path, text.as_bytes(), 0o600)
-        .with_context(|| format!("Failed to write {}", path.display()))
+    crate::fs::atomic_write(path, text.as_bytes(), 0o600).with_context(|| {
+        t(Msg::CapFailedWrite {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })
 }
 
 fn parse_hosted_tokens(text: Option<&str>) -> Result<McpAuthFile> {
@@ -286,7 +335,7 @@ fn parse_hosted_tokens(text: Option<&str>) -> Result<McpAuthFile> {
 }
 
 fn serialize_tokens(file: &McpAuthFile) -> Result<String> {
-    toml::to_string_pretty(file).context("Failed to serialize MCP auth")
+    toml::to_string_pretty(file).context(t(Msg::CapFailedSerializeMcpAuth))
 }
 
 pub fn token_is_expired(token: &McpOAuthToken) -> bool {
@@ -304,22 +353,19 @@ pub fn refresh_mcp_oauth_token(
     store: &McpTokenStore,
 ) -> Result<McpOAuthToken> {
     let Some(refresh_token) = token.refresh_token.as_deref() else {
-        bail!(
-            "MCP server {} OAuth token is expired and has no refresh token",
-            server_name
-        );
+        bail!(t(Msg::CapMcpServerOauthTokenExpiredRefresh {
+            server_name: &server_name.to_string()
+        }));
     };
     let Some(token_endpoint) = token.token_endpoint.as_deref() else {
-        bail!(
-            "MCP server {} OAuth token is expired and has no saved token endpoint",
-            server_name
-        );
+        bail!(t(Msg::CapMcpServerOauthTokenExpiredSaved {
+            server_name: &server_name.to_string()
+        }));
     };
     let Some(client_id) = token.client_id.as_deref() else {
-        bail!(
-            "MCP server {} OAuth token is expired and has no saved client id",
-            server_name
-        );
+        bail!(t(Msg::CapMcpServerOauthTokenExpiredSaved2 {
+            server_name: &server_name.to_string()
+        }));
     };
 
     let client_secret = token
@@ -344,13 +390,15 @@ pub fn refresh_mcp_oauth_token(
         .header("Accept", "application/json")
         .form(&form)
         .send()
-        .context("Failed to refresh MCP OAuth token")?;
+        .context(t(Msg::CapFailedRefreshMcpOauthToken))?;
     if !resp.status().is_success() {
-        bail!("MCP OAuth refresh failed: HTTP {}", resp.status());
+        bail!(t(Msg::CapMcpOauthRefreshFailedHttp {
+            status: &resp.status().to_string()
+        }));
     }
     let refreshed: TokenResponse = resp
         .json()
-        .context("Failed to parse MCP OAuth refresh response")?;
+        .context(t(Msg::CapFailedParseMcpOauthRefreshResponse))?;
     let mut new_token = token_from_response(
         refreshed,
         token.provider.clone(),
@@ -451,16 +499,14 @@ fn login_mcp_oauth_with(
             ..
         } => (url.as_str(), auth.clone()),
         McpTransportConfig::Http { .. } => {
-            bail!(
-                "MCP server '{}' is HTTP but does not use OAuth auth",
-                server.name
-            )
+            bail!(t(Msg::CapMcpServerHttpUseOauthAuth {
+                name: &server.name.to_string()
+            }))
         }
         McpTransportConfig::Stdio { .. } => {
-            bail!(
-                "MCP server '{}' uses stdio; OAuth login only applies to HTTP MCP servers",
-                server.name
-            )
+            bail!(t(Msg::CapMcpServerUsesStdioOauthLogin {
+                name: &server.name.to_string()
+            }))
         }
     };
 
@@ -521,7 +567,7 @@ fn login_mcp_oauth_with(
     };
 
     let mut authorize_url = Url::parse(&discovered.metadata.authorization_endpoint)
-        .context("Invalid OAuth authorization endpoint")?;
+        .context(t(Msg::CapInvalidOauthAuthorizationEndpoint))?;
     authorize_url
         .query_pairs_mut()
         .append_pair("response_type", "code")
@@ -552,7 +598,7 @@ fn login_mcp_oauth_with(
     }
     let (code, returned_state) = await_oauth_callback(listener, stop)?;
     if returned_state != state {
-        bail!("OAuth state mismatch");
+        bail!(t(Msg::CapOauthStateMismatch));
     }
 
     let mut form = vec![
@@ -577,13 +623,15 @@ fn login_mcp_oauth_with(
         .header("Accept", "application/json")
         .form(&form)
         .send()
-        .context("Failed to exchange MCP OAuth code")?;
+        .context(t(Msg::CapFailedExchangeMcpOauthCode))?;
     if !resp.status().is_success() {
-        bail!("MCP OAuth token exchange failed: HTTP {}", resp.status());
+        bail!(t(Msg::CapMcpOauthTokenExchangeFailedHttp {
+            status: &resp.status().to_string()
+        }));
     }
     let token: TokenResponse = resp
         .json()
-        .context("Failed to parse MCP OAuth token response")?;
+        .context(t(Msg::CapFailedParseMcpOauthTokenResponse))?;
     let token = token_from_response(
         token,
         auth.provider.unwrap_or_else(|| server.name.clone()),
@@ -628,24 +676,18 @@ fn login_github_oauth_with(
     announce: &dyn Fn(McpOAuthStep<'_>),
 ) -> Result<McpOAuthToken> {
     if client_id.trim().is_empty() {
-        bail!("GitHub OAuth client id is required");
+        bail!(t(Msg::CapGithubOauthClientIdRequired));
     }
     let Some(client_secret_env) = client_secret_env else {
-        bail!(
-            "GitHub MCP OAuth (the bring-your-own GitHub OAuth App flow) requires \
-             --client-secret-env or auth.client_secret_env in mcp.json.\n\
-             If '{server_name}' is a standard remote MCP server (most are), you probably \
-             don't need this flow at all: drop --provider/--client-id (and the `provider`/\
-             `client_id` fields in mcp.json) and run `atomcode mcp login {server_name}` — it \
-             auto-discovers OAuth (RFC 9728/8414) and registers a client dynamically \
-             (RFC 7591), no client secret needed."
-        );
+        bail!(t(Msg::CapGithubMcpOauthBringYourOwn {
+            server_name: &server_name.to_string()
+        }));
     };
     let client_secret = std::env::var(client_secret_env).with_context(|| {
-        format!(
-            "GitHub MCP OAuth client secret environment variable {} is not set",
-            client_secret_env
-        )
+        t(Msg::CapGithubMcpOauthClientSecretEnvironment {
+            client_secret_env: &client_secret_env.to_string(),
+        })
+        .into_owned()
     })?;
 
     let (redirect_uri, listener) = bind_callback_listener()?;
@@ -670,7 +712,7 @@ fn login_github_oauth_with(
 
     let (code, returned_state) = await_oauth_callback(listener, stop)?;
     if returned_state != state {
-        bail!("OAuth state mismatch");
+        bail!(t(Msg::CapOauthStateMismatch));
     }
 
     announce(McpOAuthStep::Asking {
@@ -687,13 +729,15 @@ fn login_github_oauth_with(
             ("redirect_uri", &redirect_uri),
         ])
         .send()
-        .context("Failed to exchange GitHub OAuth code")?;
+        .context(t(Msg::CapFailedExchangeGithubOauthCode))?;
     if !resp.status().is_success() {
-        bail!("GitHub OAuth token exchange failed: HTTP {}", resp.status());
+        bail!(t(Msg::CapGithubOauthTokenExchangeFailedHttp {
+            status: &resp.status().to_string()
+        }));
     }
     let token: TokenResponse = resp
         .json()
-        .context("Failed to parse GitHub OAuth token response")?;
+        .context(t(Msg::CapFailedParseGithubOauthTokenResponse))?;
     let token = token_from_response(
         token,
         "github".to_string(),
@@ -732,8 +776,13 @@ impl Unreached {
     /// serving the `.well-known` document is exactly what the list is for.
     fn of(error: reqwest::Error, what: &str, url: &str) -> Self {
         let reached = !is_unreachable(&error);
-        let error =
-            anyhow::Error::new(error).context(format!("MCP OAuth {what} request failed for {url}"));
+        let error = anyhow::Error::new(error).context(
+            t(Msg::CapMcpOauthRequestFailed {
+                what: &what.to_string(),
+                url: &url.to_string(),
+            })
+            .into_owned(),
+        );
         if reached {
             Self::Missing(error)
         } else {
@@ -768,10 +817,10 @@ fn host_of(url: &str) -> String {
 /// their connection, or the proxy this process is told to use.
 fn unreachable_advice(url: &str) -> String {
     let host = host_of(url);
-    format!(
-        "Could not reach {host}: the network looks unreachable from here, or this host \
-         needs a proxy (set HTTPS_PROXY, or ATOMCODE_PROXY_MODE=no_proxy to stop using one)"
-    )
+    t(Msg::CapReachNetworkLooksUnreachableHereHost {
+        host: &host.to_string(),
+    })
+    .into_owned()
 }
 
 /// Try candidate URLs in order until one produces the document.
@@ -794,8 +843,11 @@ fn walk_candidates<T>(
             Err(Unreached::Unreachable(error)) => return Err(error),
         }
     }
-    Err(last_missing
-        .unwrap_or_else(|| anyhow::anyhow!("MCP OAuth: no {what} URL candidate to try")))
+    Err(last_missing.unwrap_or_else(|| {
+        anyhow::anyhow!(t(Msg::CapMcpOauthNoUrlCandidateTry {
+            what: &what.to_string()
+        }))
+    }))
 }
 
 fn discover_oauth_metadata(
@@ -822,9 +874,10 @@ fn discover_oauth_metadata(
                 .and_then(|r| r.json::<ProtectedResourceMetadata>())
                 .map_err(|error| Unreached::of(error, "resource metadata", url))
         })?;
-    let auth_server = prm.authorization_servers.first().ok_or_else(|| {
-        anyhow::anyhow!("MCP OAuth resource metadata has no authorization_servers")
-    })?;
+    let auth_server = prm
+        .authorization_servers
+        .first()
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapMcpOauthResourceMetadataAuthorizationServers)))?;
     let metadata = fetch_authorization_server_metadata(client, auth_server)?;
     Ok(DiscoveredOAuth {
         metadata,
@@ -892,7 +945,9 @@ fn discover_resource_metadata_urls(
 
     let candidates = well_known_metadata_urls(mcp_url, "oauth-protected-resource");
     if candidates.is_empty() {
-        bail!("Invalid MCP server URL: {mcp_url}");
+        bail!(t(Msg::CapInvalidMcpServerUrl {
+            mcp_url: &mcp_url.to_string()
+        }));
     }
     Ok(candidates)
 }
@@ -985,20 +1040,25 @@ fn client_id_advice(server: &McpServerConfig, user_dir: &Path) -> String {
         "\"auth\": {{ \"type\": \"oauth\", \"client_id\": \"<client id>\", \
          \"client_secret_env\": \"<variable holding the client secret, if one was issued>\" }}"
     );
-    let register = "Register an OAuth app with the provider first, with the callback URL \
-                    http://127.0.0.1/callback (any port is used on the loopback address).";
+    let register = t(Msg::CapRegisterOauthAppProviderFirstCallback);
     match server.source {
-        McpConfigSource::User => format!(
-            "{register}\nThen add its client id to \"{name}\" in {}:\n{entry}",
-            user_dir.join("mcp.json").display()
-        ),
-        McpConfigSource::Project => format!(
-            "{register}\nThen add its client id to \"{name}\" in .mcp.json at the project root:\n{entry}"
-        ),
-        McpConfigSource::Driver => format!(
-            "\"{name}\" was supplied by the client that started this session, not read from \
-             a file: that client has to include a pre-registered auth.client_id for it."
-        ),
+        McpConfigSource::User => t(Msg::CapAddClientId {
+            register: &register.to_string(),
+            name: &name.to_string(),
+            user_dir: &user_dir.join("mcp.json").display().to_string(),
+            entry: &entry.to_string(),
+        })
+        .into_owned(),
+        McpConfigSource::Project => t(Msg::CapAddClientIdMcpJsonProject {
+            register: &register.to_string(),
+            name: &name.to_string(),
+            entry: &entry.to_string(),
+        })
+        .into_owned(),
+        McpConfigSource::Driver => t(Msg::CapSuppliedClientStartedSessionReadFile {
+            name: &name.to_string(),
+        })
+        .into_owned(),
     }
 }
 
@@ -1010,12 +1070,10 @@ fn register_oauth_client(
     user_dir: &Path,
 ) -> Result<ClientRegistrationResponse> {
     let Some(registration_endpoint) = metadata.registration_endpoint.as_deref() else {
-        bail!(
-            "MCP OAuth for \"{}\" needs a pre-registered client_id: its authorization server \
-             does not support dynamic client registration (RFC 7591).\n{}",
-            server.name,
-            client_id_advice(server, user_dir)
-        );
+        bail!(t(Msg::CapMcpOauthNeedsPreRegisteredClient {
+            name: &server.name.to_string(),
+            user_dir: &client_id_advice(server, user_dir).to_string()
+        }));
     };
     let resp = client
         .post(registration_endpoint)
@@ -1028,22 +1086,25 @@ fn register_oauth_client(
             "token_endpoint_auth_method": "none"
         }))
         .send()
-        .context("Failed to dynamically register MCP OAuth client")?;
+        .context(t(Msg::CapFailedDynamicallyRegisterMcpOauthClient))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::UNAUTHORIZED {
-            bail!(
-                "MCP OAuth dynamic client registration for \"{}\" failed: HTTP {status} — \
-                 the authorization server rejected the request.\n{}\nResponse: {body}",
-                server.name,
-                client_id_advice(server, user_dir)
-            );
+            bail!(t(Msg::CapMcpOauthDynamicClientRegistrationFailed {
+                name: &server.name.to_string(),
+                status: &status.to_string(),
+                user_dir: &client_id_advice(server, user_dir).to_string(),
+                body: &body.to_string()
+            }));
         }
-        bail!("MCP OAuth dynamic client registration failed: HTTP {status}\nResponse: {body}");
+        bail!(t(Msg::CapMcpOauthDynamicClientRegistrationFailed2 {
+            status: &status.to_string(),
+            body: &body.to_string()
+        }));
     }
     resp.json()
-        .context("Failed to parse MCP OAuth dynamic client registration response")
+        .context(t(Msg::CapFailedParseMcpOauthDynamicClient))
 }
 
 fn token_from_response(
@@ -1072,7 +1133,7 @@ fn token_from_response(
 
 fn bind_callback_listener() -> Result<(String, TcpListener)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
-        .context("Failed to bind local OAuth callback listener")?;
+        .context(t(Msg::CapFailedBindLocalOauthCallbackListener))?;
     let port = listener.local_addr()?.port();
     Ok((format!("http://127.0.0.1:{}/callback", port), listener))
 }
@@ -1088,12 +1149,12 @@ fn accept_callback(listener: &TcpListener, stop: Option<&McpOAuthLoginStop>) -> 
     let Some(stop) = stop else {
         let (stream, _) = listener
             .accept()
-            .context("Failed to accept OAuth callback")?;
+            .context(t(Msg::CapFailedAcceptOauthCallback))?;
         return Ok(stream);
     };
     listener
         .set_nonblocking(true)
-        .context("Failed to poll the OAuth callback listener")?;
+        .context(t(Msg::CapFailedPollOauthCallbackListener))?;
     let deadline = Instant::now() + stop.timeout;
     loop {
         match listener.accept() {
@@ -1102,25 +1163,24 @@ fn accept_callback(listener: &TcpListener, stop: Option<&McpOAuthLoginStop>) -> 
                 // platforms; the read below wants to block, with a bound.
                 stream
                     .set_nonblocking(false)
-                    .context("Failed to read OAuth callback")?;
+                    .context(t(Msg::CapFailedReadOauthCallback))?;
                 stream
                     .set_read_timeout(Some(stop.timeout.min(Duration::from_secs(30))))
-                    .context("Failed to read OAuth callback")?;
+                    .context(t(Msg::CapFailedReadOauthCallback))?;
                 return Ok(stream);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if stop.cancel.load(Ordering::Acquire) {
-                    bail!("MCP OAuth login was cancelled before the browser came back");
+                    bail!(t(Msg::CapMcpOauthLoginCancelledBeforeBrowser));
                 }
                 if Instant::now() >= deadline {
-                    bail!(
-                        "MCP OAuth login timed out after {}s waiting for the browser",
-                        stop.timeout.as_secs()
-                    );
+                    bail!(t(Msg::CapMcpOauthLoginTimedOutAfter {
+                        seconds: &stop.timeout.as_secs().to_string()
+                    }));
                 }
                 std::thread::sleep(CALLBACK_POLL);
             }
-            Err(error) => return Err(error).context("Failed to accept OAuth callback"),
+            Err(error) => return Err(error).context(t(Msg::CapFailedAcceptOauthCallback)),
         }
     }
 }
@@ -1133,27 +1193,27 @@ fn await_oauth_callback(
     let mut buf = [0_u8; 4096];
     let n = stream
         .read(&mut buf)
-        .context("Failed to read OAuth callback")?;
+        .context(t(Msg::CapFailedReadOauthCallback))?;
     let req = String::from_utf8_lossy(&buf[..n]);
     let path = req
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
-        .ok_or_else(|| anyhow::anyhow!("Invalid OAuth callback request"))?;
-    let url =
-        Url::parse(&format!("http://127.0.0.1{}", path)).context("Invalid OAuth callback URL")?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapInvalidOauthCallbackRequest)))?;
+    let url = Url::parse(&format!("http://127.0.0.1{}", path))
+        .context(t(Msg::CapInvalidOauthCallbackUrl))?;
     let code = url
         .query_pairs()
         .find(|(k, _)| k == "code")
         .map(|(_, v)| v.into_owned())
-        .ok_or_else(|| anyhow::anyhow!("OAuth callback did not include code"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapOauthCallbackNotIncludeCode)))?;
     let state = url
         .query_pairs()
         .find(|(k, _)| k == "state")
         .map(|(_, v)| v.into_owned())
-        .ok_or_else(|| anyhow::anyhow!("OAuth callback did not include state"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CapOauthCallbackNotIncludeState)))?;
 
-    let body = "Authorization complete. You can close this tab.";
+    let body = t(Msg::CapAuthorizationCompleteYouCloseTab);
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
         body.len(), body
@@ -1208,7 +1268,7 @@ fn open_browser(_url: &str) -> Result<()> {
     // owned by the Kotlin shell. The caller has already announced the URL through
     // `McpOAuthStep::WaitingForBrowser`, so the person can open it from the UI —
     // saying so is better than a spawn error for a binary that never existed.
-    anyhow::bail!("Android: open the authorization URL shown above in a browser")
+    anyhow::bail!(t(Msg::CapAndroidOpenAuthorizationUrlShownAbove))
 }
 
 #[cfg(target_os = "macos")]
@@ -1216,22 +1276,31 @@ fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("open")
         .arg(url)
         .spawn()
-        .context("Failed to open browser")?;
+        .context(t(Msg::AuthFailedOpenBrowser))?;
     Ok(())
+}
+
+// HarmonyOS has `target_os = "linux"` and no `xdg-open`: reach the device browser
+// via `aa` through the same helper `open_local_url` uses (MCP OAuth runs on a
+// blocking worker, so `open_url`'s bounded wait is safe here).
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+fn open_browser(url: &str) -> Result<()> {
+    atomcode_ohos_browser::open_url(url).map_err(anyhow::Error::msg)
 }
 
 // Termux ships `xdg-open` (termux-tools), handing the URL to Android. Not on
 // Android itself: this product runs inside an app process, which cannot launch
-// another app's activity — that path is the `target_os = "android"` arm above,
-// and keeping both would define `open_browser` twice on Android (E0428).
-#[cfg(target_os = "linux")]
+// another app's activity — that path is the `target_os = "android"` arm above.
+// HarmonyOS is excluded for the `open_browser` arm above (`not(target_env = "ohos")`),
+// so no two arms are ever defined on one target (E0428).
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("xdg-open")
         .arg(url)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .context("Failed to open browser")?;
+        .context(t(Msg::AuthFailedOpenBrowser))?;
     Ok(())
 }
 
@@ -1242,7 +1311,7 @@ fn open_browser(url: &str) -> Result<()> {
     // the MCP server's OAuth metadata (remote-controlled).
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        anyhow::bail!("refusing to open a non-web authorization URL");
+        anyhow::bail!(t(Msg::AuthRefusingOpenNonWebAuthorizationUrl));
     }
     // No cmd.exe, no `start`: a quoted URL there is still shell text — a `"` in
     // the metadata ends the quote and the remainder is parsed as arguments, and
@@ -1263,7 +1332,9 @@ fn open_browser(url: &str) -> Result<()> {
     };
     // An instance handle above 32 is success; anything lower is an SE_ERR_* code.
     if result <= 32 {
-        anyhow::bail!("could not open the browser: ShellExecuteW returned {result}");
+        anyhow::bail!(t(Msg::CapNotOpenBrowserShellexecutewReturned {
+            result: &result.to_string()
+        }));
     }
     Ok(())
 }
@@ -1436,6 +1507,44 @@ mod tests {
             parse_www_authenticate_resource_metadata(header).as_deref(),
             Some("https://mcp.example.com/.well-known/oauth-protected-resource")
         );
+    }
+
+    /// Servers that refresh at the same moment each keep the other's new token.
+    #[test]
+    fn tokens_saved_at_the_same_time_all_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_auth.toml");
+        let token = |access: String| McpOAuthToken {
+            provider: "p".into(),
+            issuer: None,
+            token_type: "Bearer".into(),
+            access_token: access,
+            refresh_token: None,
+            expires_at: None,
+            scopes: Vec::new(),
+            resource: None,
+            client_id: None,
+            client_secret_env: None,
+            token_endpoint: None,
+        };
+        std::thread::scope(|scope| {
+            for server in 0..8 {
+                let (path, token) = (path.clone(), &token);
+                scope.spawn(move || {
+                    let store = McpTokenStore::new(path);
+                    for round in 0..10 {
+                        store
+                            .save_token(&format!("s{server}"), token(format!("{round}")))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let store = McpTokenStore::new(path);
+        for server in 0..8 {
+            let saved = store.load_token(&format!("s{server}")).unwrap().unwrap();
+            assert_eq!(saved.access_token, "9");
+        }
     }
 
     #[test]

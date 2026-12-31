@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.2</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">Home</a>
@@ -58,12 +58,14 @@
 <a class="sl" href="./subagents.html"><i>Sa</i><span>Subagents</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
 <a class="sl" href="./skills.html"><i>Sk</i><span>Skills</span></a>
+<a class="sl" href="./hooks.html"><i>Hk</i><span>Hooks</span></a>
 <a class="sl" href="./mcp.html"><i>Mc</i><span>MCP</span></a>
 <a class="sl" href="./plugins.html"><i>Pl</i><span>Plugins</span></a>
 <a class="sl on" href="./memory.html" aria-current="page"><i>Me</i><span>Memory</span></a>
 <a class="sl" href="./project-instructions.html"><i>Pi</i><span>Project instructions</span></a>
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>Remote access</span></a>
+<a class="sl" href="./acp.html"><i>Ed</i><span>Editors (ACP)</span></a>
 </div>
 <div class="sg" style="--sc:var(--ph)"><div class="sg-t">Help</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>FAQ</span></a>
@@ -76,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Persistent Memory</b><em>3 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Persistent Memory</b><em>4 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="persistent-memory">Persistent Memory</h1>
       <p class="lede">Use <code>/remember</code> to capture stray preferences, conventions, and commands. AtomCode injects them into the system prompt on every turn. It complements <a href="./project-instructions.html"><code>.atomcode.md</code> project instructions</a>: instructions are for full specs; memory is for the "oh, I should tell it about that" facts.</p>
@@ -89,7 +91,7 @@
         <tbody>
           <tr><td><code>/remember &lt;content&gt;</code></td><td>Record an entry in <strong>project</strong> memory (default scope, bound to the current working directory)</td></tr>
           <tr><td><code>/remember --global &lt;content&gt;</code></td><td>Record an entry in <strong>global</strong> memory (shared across all projects)</td></tr>
-          <tr><td><code>/forget &lt;keyword&gt;</code></td><td>Delete every entry in global + project memory matching the keyword (case-insensitive); the output lists what got removed</td></tr>
+          <tr><td><code>/forget &lt;keyword&gt;</code></td><td>Delete every entry matching the keyword (case-insensitive) in this project's memory, including the machine-only <code>local</code> file, and list what was removed; global memory is left alone — use <code>/forget --global &lt;keyword&gt;</code> for that</td></tr>
           <tr><td><code>/memory</code></td><td>Show all active memory entries, grouped under <code>[Global]</code> / <code>[Project]</code>, with disk paths</td></tr>
         </tbody>
       </table></div>
@@ -104,7 +106,9 @@
           <tr><td>Project</td><td><code>&lt;project_root&gt;/.atomcode/memory.md</code></td></tr>
         </tbody>
       </table></div>
-      <p>The format is plain Markdown — one entry per <code>- </code>-prefixed list item. Use <code>/remember</code> or hand-edit; AtomCode rereads on the next turn. <strong>Lines not starting with <code>- </code> are ignored</strong>, so feel free to add comments, blank lines, or grouping headings without affecting entries.</p>
+      <p>The format is plain Markdown — one entry per <code>- </code>-prefixed list item. Use <code>/remember</code> or hand-edit; the first message of a new session carries what the file holds then; a session already under way is not updated. <strong>Lines not starting with <code>- </code> are ignored</strong>, so feel free to add comments, blank lines, or grouping headings without affecting entries.</p>
+
+      <p>The model can record things too. Writing to this project's memory does not interrupt you; writing to global memory, or deleting anything, asks you first. In plan mode it changes no memory.</p>
 
       <h2 id="how-the-model-uses-memory">How the model "uses" memory</h2>
       <p>At session start, AtomCode merges <strong>global + project memory</strong> through the coding runtime memory hook (<code>crates/atomcode-coding/src/parts.rs</code>), formatted as:</p>
@@ -153,8 +157,8 @@ The user has asked you to remember these facts and preferences:
 
       <h3 id="4-cleaning-up-stale-memories">4. Cleaning up stale memories</h3>
       <pre><code>&gt; /forget npm run check
-  [project] - use npm run check for type-checking (not npm run typecheck)
-  (removed 1 matching entry)
+  Deleted 1 memory entry:
+  - [project] use npm run check for type-checking (not npm run typecheck)
 
 &gt; /memory
   [Global] (/Users/alice/.atomcode/memory.md)

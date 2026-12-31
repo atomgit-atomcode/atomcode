@@ -67,7 +67,7 @@ const server = createServer(async (req, res) => {
   }
   if (path === '/live/message' || path === '/chat') {
     chatSubmissions.push(path);
-    return json({ accepted: false });
+    return json({ accepted: true });
   }
   if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
   if (path === '/config') return json({ providers: [], notifications: { enabled: false } });
@@ -145,7 +145,7 @@ try {
     assert.equal(await elapsed.textContent(), '1h 1m 35s');
     await page.clock.runFor(2200);
     assert.equal(await elapsed.textContent(), '1h 1m 35s');
-    assert.equal(await pause.isDisabled(), true);
+    assert.deepEqual(await bar.getByRole('button').allTextContents(), ['Resume', 'Delete']);
     assert.deepEqual(requests.at(-1), { session_id: first.id, control_id: goalId, action: 'pause' });
 
     rejectAction = true;
@@ -182,6 +182,39 @@ try {
       await input.fill('/goal check the release');
       await input.press('Enter');
       await bar.getByText('check the release', { exact: true }).waitFor();
+
+      // Nobody typed a goal's rounds, so nothing but the running state opens them.
+      const round = { ...running, control_id: 'a5b0c5b2-3f0e-4c3e-9d65-0a4c2f6c8d11', condition: 'check the release', round: 0 };
+      publishGoal(round);
+      publish({ type: 'state', running: true });
+      publish({ type: 'text', content: 'First round' });
+      await page.getByText('First round', { exact: true }).waitFor();
+      publishGoal({ ...round, round: 1, recovery: { kind: 'evaluator', attempt: 0, max_attempts: 3, retry_in_secs: 0 } });
+      publish({ type: 'state', running: true });
+      publish({ type: 'text', content: 'Second round' });
+      await page.getByText('Second round', { exact: true }).waitFor();
+      assert.equal(await page.locator('.goal-recovery-status').count(), 0, 'an ordinary check is no warning');
+      await input.press('Escape');
+      await bar.getByRole('status').filter({ hasText: 'Goal paused' }).waitFor();
+      assert.deepEqual(requests.at(-1), { session_id: second.id, control_id: round.control_id, action: 'pause' }, 'Escape keeps the goal');
+      const resume = bar.getByRole('button', { name: 'Resume', exact: true });
+      assert.equal(await resume.isDisabled(), true, 'the round is still stopping');
+      publish({ type: 'state', running: false, stop_reason: 'cancelled' });
+      await input.fill('Half a thought');
+      await resume.click();
+      await page.waitForFunction(() => document.querySelector('.message-input')?.value === 'Half a thought');
+      assert.deepEqual(chatSubmissions.splice(0), ['/live/message'], 'Resume sends one message');
+      await input.fill('');
+      publish({ type: 'state', running: true });
+      publishGoal({ ...round, round: 1 });
+      publishGoal({ ...round, round: 1, active: false, phase: 'satisfied', terminal: 'met', last_reason: 'All tests pass' });
+      const met = page.getByText('Goal achieved: All tests pass', { exact: true });
+      await met.waitFor();
+      assert.ok((await met.boundingBox()).y > (await page.getByText('Second round', { exact: true }).boundingBox()).y, 'said after the reply');
+      publish({ type: 'state', running: false });
+      await page.locator('.btn-stop').waitFor({ state: 'detached' });
+      publishGoal({ ...running, condition: 'check the release' });
+      await bar.waitFor();
       await input.fill('/goal clear');
       await input.press('Enter');
       await bar.waitFor({ state: 'hidden' });

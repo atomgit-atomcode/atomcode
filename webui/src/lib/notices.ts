@@ -9,7 +9,7 @@
 
 export interface NoticeMessageLike {
   role: string;
-  parts: { kind: string; text?: string }[];
+  parts: { kind: string; text?: string; reason?: string }[];
 }
 
 /** Is `text` already present in the trailing run of notice rows?
@@ -21,13 +21,14 @@ export function isDuplicateTrailingNotice(
   messages: NoticeMessageLike[],
   text: string,
   insertBeforeBusyAssistant: boolean,
+  reason?: string,
 ): boolean {
   const scanEnd = insertBeforeBusyAssistant ? messages.length - 1 : messages.length;
   for (let i = scanEnd - 1; i >= 0; i--) {
     const m = messages[i];
     const isNotice = m.role === 'system' && m.parts.some((p) => p.kind === 'notice');
     if (!isNotice) break; // real content ends the trailing run
-    if (m.parts.some((p) => p.kind === 'notice' && p.text === text)) return true;
+    if (m.parts.some((p) => p.kind === 'notice' && (p.text === text || (reason && p.reason?.trim() === reason)))) return true;
   }
   return false;
 }

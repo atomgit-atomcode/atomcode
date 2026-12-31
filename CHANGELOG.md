@@ -22,6 +22,69 @@
   英文界面读它，某个版本没有英文节时显示这里的中文节。Issues 只写在这份里，英文界面也显示这里的。
 -->
 
+## v5.3.2 (2026-12-30)
+
+### 概览
+
+这一版的重点是安全、可恢复和长任务的稳定。首次打开项目会先问是否信任，项目自带的放行规则须授权才生效；命令超时后转到后台继续跑，排队的消息和写到一半的回复在意外退出后可以找回。网页端整体改版，终端新增 `/btw` 旁问；搜索、代码审查、调用关系、MCP 和子代理也修复了一批遗漏和误报。
+
+### 更新内容
+
+- **不打断主任务，临时追问一句**：终端输入 `/btw <问题>` 或 `/side <问题>`，模型参考当前对话在临时面板里回答，不调用工具，问答也不写入会话（#1934）。
+- **打开项目先选是否信任**：在终端首次打开项目时选择信任或受限；受限项目里执行命令、调试和修改文件每次都要确认，可用 `/trust` 更改。项目自带的 `permissions.allow` 须用 `atomcode trust` 授权后才生效，`deny` 规则始终有效（#1861）。
+- **命令超时后转到后台继续跑**：到时限的命令不再被停掉，已有输出保留，结束后自动告诉模型；可在 `/work` 里停止，退出 AtomCode 时一并停止（#1692）。
+- **网页端改版**：侧栏、对话、输入框和设置重新设计；执行过程默认收成一行；工作区改为标签页，支持目录树、按文件名搜索和代码着色。新增「会话信息」和 MCP、技能管理页，图片可以直接拖入；鼠标停在右侧对话导航上，会预览那一轮的提问、时间和回复。
+- **网页端更快更稳**：页面压缩传输并缓存，长回复输出更流畅；发送失败、新建对话或换目录时，没发出去的消息退回输入框；同时等待的多个审批互不影响；窗口较小时打开长对话，不再偶尔停在中间。
+- **终端更顺手**：按下回车后消息立刻显示，`Esc` 停止时不再等 hooks 和 Git 检查；对话右侧可以按提问快速跳转（`Alt+↑` / `Alt+↓`），缩放窗口时保留阅读位置（#1458）；右键和中键也能粘贴剪贴板里的截图（#1938）；SSH 开了 X11 转发（`ssh -Y`）时恢复直接粘贴图片，其他远程会话会提示先上传图片，再用 `/paste <路径>`；失败的命令标红并写出退出码，后台任务和待办写明做到哪一步；tmux 窗口只有一个窗格时，不用设置就能用滚轮；支持 OSC 7501 的终端和 Herdr 可以显示运行状态。
+- **启动、搜索和长会话更快**：终端启动、`/resume`、回退和压缩的等待缩短（#1915）；`grep` 同时读取多个文件，查调用关系时只重新分析改过的文件。
+- **排队消息和写到一半的回复能找回**：崩溃、关闭窗口或 `/quit` 后重新打开会话，没轮到的消息列为待确认草稿（#1935），已保存的部分回复会恢复，并说明哪些工具结果未知。旧恢复工具留下的会话重新可见（#1343），空会话不再占用历史保留名额（#1928）。
+- **回退更可靠**：`/rewind` 先列出你手动改过的文件，确认后才撤掉；改过 `.gitignore`、设置了换行符转换或一次改动几千个文件时也能正确还原；撤销对话时任务清单一起退回。
+- **长任务不再半途停下**：上下文快满时先总结较早的对话，保留刚读到的内容，小窗口模型不再直接报错；回复中途断开会自动接着生成；清单没做完时会继续，输入“继续”也会接着原来的计划（#1929）；登录服务短暂不可用时不再中断请求（#1920）。
+- **压缩摘要可以指定模型**：在 `config.toml` 的 `[compaction]` 里设置 `summary_model`，由另一个模型写摘要；它不可用时改由当前模型完成。
+- **历史和记忆更可靠**：历史超过 512 MB 的项目仍可跨会话回忆（#1915）；个别会话日志损坏时跳过并注明，不再让整个项目都搜不了（#1937）；再次记住已过期的内容时，会说明它已过期、没有生效（#1936）。
+- **磁盘占用不再越用越大**：自动清理中断留下的快照残留，在 Git worktree 里不再为每个会话复制一份项目；完整工具输出按时间和总量清理，日志在运行中也会轮转。
+- **PDF 和图片**：`read_file` 直接读取 PDF 并标出页码，扫描页等不可靠的内容会注明；照片方向和透明背景保持正确，过大的 MCP 截图自动压缩，超大图片不再让会话停住。
+- **搜索和编辑更准确**：`grep` 支持跨行查找、按文件名筛选和 GBK 文件，按名字跳过的目录会列出来；编辑保持原有的缩进、换行符和编码，支持 UTF-16；只写了一半的修改不再执行。
+- **调用关系不再漏掉或连错**：能识别箭头函数、JSX、Java 构造函数、C/C++ 调用和 Rust 宏里的调用；标准库方法不再连到项目里的同名函数。
+- **代码审查更完整**：一并审查还没 `git add` 的新文件，可能含密钥的只列名字；和分支比较时从分叉处算起；大改动分批审查，没审完的会写明原因。
+- **MCP 更稳定，权限更细**：支持分页返回和长任务；会话过期、启动时网络不通或停止任务后会自动恢复连接，工具有变化时自动更新；权限可以按服务写（`mcp__服务名`），服务换了程序会重新询问。
+- **子代理和团队**：委派给 Codex、Claude Code 时可以指定模型、推理强度和时限；只读的 Claude Code 子代理不再运行项目自带的 hooks 和 MCP 服务；团队成员没拿到 MCP 工具时会说明原因（#1931）。
+- **插件和 hooks**：新增 `PermissionRequest` 事件（#1327），hook 可以用 `systemMessage` 直接给你发提示（#1331）；安装插件后 `/reload` 立即生效；网页端、`-p` 和定时任务也能使用插件命令；Windows 上的 bash hook 能正常运行。
+- **命令行和编辑器接入**：`atomcode -p --read-only` 只读取项目来回答；公开 `atomcode acp` 并附接入文档（#1399），编辑器里也能撤销对话、修改待办、使用插件和 hooks；VS Code 插件优先使用同版本的全局 AtomCode（#1666）。
+- **模型兼容**：适配 Opus 5.5、Sonnet 5.5 及更新的 Claude 模型，改进 OpenAI Chat Completions 和 Responses 接口的兼容；切换模型后子任务不再用错模型；自动重试和出错原因说得更清楚。
+- **审批更少打扰，也更安全**：先 `cd` 再读、用 `for` 逐个读文件的命令，读的都是工作区里的文件时不再询问；审批框写明命令是读还是写工作区外的文件；读取系统目录里的文件可以始终允许；放行了 `rm` 后，删除 `.env`、密钥等文件仍会询问；`deny` 规则同样管住后台命令；`sudo`、`ssh` 密码输错可以重新输入。
+- **AtomGit 工具更完整**：列表按要求的数量翻页并可筛选；可以回复 PR 里指定的讨论（#1930）；登录失效时自动刷新后重试。
+- **定时任务和循环更可靠**：定时任务能找到 PATH 里的工具，Windows 用电池时也会运行，不再补跑创建之前的时间；`/goal`、`/loop` 遇到模型服务临时出错会稍后再试。
+- **安装、卸载和配置更安全**：安装或升级中断时保留原来的程序，Windows 安装脚本会校验下载内容；卸载只删自己的文件；编辑服务商时不再丢掉 `config.toml` 里内联写法的账户（#1879）；`[lsp.servers.*]` 里拼错的选项名会提示（#1942）；`config.toml` 里没生效的配置，网页端也会在顶部说明。
+- **网页服务和远程访问**：用 `--no-auth` 启动、只监听本机的服务，不再回答以其他域名发来的请求；远程访问启动失败时说明原因（#1933）；请求诊断文件会遮盖密钥并自动清理。
+- **报错看得懂，提示更少**：模型服务报错先说原因和该怎么办，再附原始错误；会话被占用、保存失败等不再出现内部术语；网页端一次失败只提示一次。已经自动处理好的、不影响使用的提示不再出现；项目规则和插件 hooks 未授权只在第一次和有变化时提示。
+- **上下文用量更准**：压缩、撤销、中途停止或重新打开会话后，终端和网页端显示同一个剩余量；模型服务没有报告用量时不再写成 0。在终端里撤销或回退后，打开着同一会话的网页会跟着更新。
+- **界面语言统一**：中英文不再混用，命令帮助、报错和命令输出都跟随所选语言，编辑器插件跟随 IDE 的语言。
+- **升级后请留意**：以前保存到项目里的放行规则需要用 `atomcode trust` 授权一次；想让命令到时限就停止，在 `/config` 把「命令超时后」设为 kill；`atomcode -p` 因限流没完成时返回非 0 退出码；网页端切换的模式会存为默认模式（Auto 除外）；`atomcode uninstall --purge` 会连对话记录一起删除。
+
+### Issues
+
+本节收录 [v5.3.2 里程碑](https://atomgit.com/atomgit_atomcode/atomcode/milestones/56)下的全部 issue，不区分状态与标签。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。
+
+- [#1327 [hook] 补齐 PermissionRequest 事件，让插件能感知"等待用户审批"状态](https://atomgit.com/atomgit_atomcode/atomcode/issues/1327)
+- [#1331 [hook] stdout 协议补齐 suppressOutput / systemMessage，让插件能控制输出可见性](https://atomgit.com/atomgit_atomcode/atomcode/issues/1331)
+- [#1343 [bug] 会话目录扫描遇未知 ImportKind / 缺失 source_sha256 时静默丢弃会话（原 PR #810 容错修复）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1343)
+- [#1399 [Feature] 公开并文档化隐藏的 `atomcode acp`（ACP server）子命令，以便 cc-connect 等客户端接入](https://atomgit.com/atomgit_atomcode/atomcode/issues/1399)
+- [#1666 [Feature][VSCode] 插件自带独立 daemon 二进制，与全局 atomcode 版本漂移并互相顶掉；建议改为「全局唯一 atomcode 的调用者」，缺失时引导安装](https://atomgit.com/atomgit_atomcode/atomcode/issues/1666)
+- [#1692 feat(bash): 长命令超时自动转后台 + monitor 监听输出叫醒 agent](https://atomgit.com/atomgit_atomcode/atomcode/issues/1692)
+- [#1861 [安全][设计讨论] 项目级 hooks / skills / 权限规则缺少统一信任门](https://atomgit.com/atomgit_atomcode/atomcode/issues/1861)
+- [#1879 Code Review: `atomcode-config` crate (endpoints, changelog, provider_edit, provider_book, mode_models, provider_headers, distribution, lsp_registry, document)](https://atomgit.com/atomgit_atomcode/atomcode/issues/1879)
+- [#1915 [Perf] 会话持久化性能：P1 events_to_become、P2 剩余全量投影与 P4 recall 流式读取合并跟进](https://atomgit.com/atomgit_atomcode/atomcode/issues/1915)
+- [#1920 [Refactor] AuthInfo token 生命周期与 SSH 注册状态显式化（#1887 C1/C3，优先）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1920)
+- [#1928 [Discussion] 全空会话记录（0 消息 0 回合）的处置策略：存量清理还是源头不生成？](https://atomgit.com/atomgit_atomcode/atomcode/issues/1928)
+- [#1931 [Feature] 为子代理/团队成员开放指定 MCP 工具与 PowerShell 权限，支持短上下文桌面任务委托](https://atomgit.com/atomgit_atomcode/atomcode/issues/1931)
+- [#1933 [Bug] atomcode-relay-client 要求 GLIBC ≥ 2.33，Alibaba Cloud Linux 8（glibc 2.32）等 Enterprise Linux 8 系上 WebUI 手机扫码（官方中继）不可用](https://atomgit.com/atomgit_atomcode/atomcode/issues/1933)
+- [#1934 [Feature] 希望增加类似 opencode /btw 的并发旁路提问功能](https://atomgit.com/atomgit_atomcode/atomcode/issues/1934)
+- [#1935 [Harness][消息排队] 进程异常退出后，已确认入队但尚未执行的消息无法从原会话找回](https://atomgit.com/atomgit_atomcode/atomcode/issues/1935)
+- [#1936 [Harness][长期记忆] 对已过期的同内容记忆再次执行 remember，提示已记住但仍未注入](https://atomgit.com/atomgit_atomcode/atomcode/issues/1936)
+- [#1937 [Harness][会话检索] 单个会话日志损坏会导致整个项目的跨会话 recall 失败](https://atomgit.com/atomgit_atomcode/atomcode/issues/1937)
+- [#1938 [共创大赛][Bug]Ubuntu系统截图无法直接从剪贴板粘贴](https://atomgit.com/atomgit_atomcode/atomcode/issues/1938)
+
 ## v5.3.1 (2026-12-24)
 
 ### 概览

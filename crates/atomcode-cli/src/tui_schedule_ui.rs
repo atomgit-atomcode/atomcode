@@ -1,6 +1,7 @@
 //! Keyboard-first management over the shared automation service.
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_config::schedule::{Schedule, ScheduleTask};
 use atomcode_i18n::screen::{t as tr, Msg};
 use atomcode_plexus::Context;
@@ -9,7 +10,7 @@ use atomcode_schedule::{
     Definition, RunEvent,
 };
 use atomcode_tui::{
-    command::{Command, CommandSet, Outcome},
+    command::{Category, Command, CommandSet, Outcome},
     keymap::Action,
     overlay::Choice,
     plugin::AgentClientSvc,
@@ -61,7 +62,8 @@ impl CommandSet for ScheduleCommands {
             "schedule",
             "[new | task]".into(),
             tr(Msg::AutomationManage).into(),
-        )]
+        )
+        .with_category(Category::Task)]
     }
     fn hidden(&self) -> Vec<Command> {
         vec![Command::said(
@@ -107,11 +109,11 @@ impl ScheduleCommands {
                         entry
                             .next_run
                             .map(|n| {
-                                format!(
-                                    "Estimated next: {} · {}",
-                                    super::tui_schedule::when(n.at),
-                                    n.time_zone
-                                )
+                                pt(PMsg::CliEstimatedNext {
+                                    at: &super::tui_schedule::when(n.at).to_string(),
+                                    time_zone: &n.time_zone.to_string(),
+                                })
+                                .into_owned()
                             })
                             .unwrap_or_default(),
                     ])
@@ -122,16 +124,18 @@ impl ScheduleCommands {
             let client = ctx
                 .require::<AgentClientSvc>()
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            let control = client.control().context("host control unavailable")?;
+            let control = client
+                .control()
+                .context(pt(PMsg::CliHostControlUnavailable))?;
             let reply = control
                 .call(atomcode_host_api::HostCommand::Context {
                     session: client.root(),
                     prompt: false,
                 })
                 .await
-                .map_err(|e| anyhow::anyhow!(format!("{e:?}")))?;
+                .map_err(|e| anyhow::anyhow!(crate::tui_tools::said(e)))?;
             let atomcode_host_api::HostReply::Context { working_dir, .. } = reply else {
-                anyhow::bail!("working directory unavailable");
+                anyhow::bail!(pt(PMsg::CliWorkingDirectoryUnavailable));
             };
             let task = serde_json::from_value(serde_json::json!({
                 "id": uuid::Uuid::new_v4().to_string(), "title":tr(Msg::AutomationNewName), "prompt":"", "cwd":working_dir,
@@ -187,14 +191,21 @@ impl ScheduleCommands {
                     match event {
                         RunEvent::Session { session_id, at, .. } => rows.push(Row::new(
                             format!("resume {session_id}"),
-                            format!("{} · Open session", super::tui_schedule::when(at)),
+                            pt(PMsg::CliOpenSession {
+                                at: &super::tui_schedule::when(at).to_string(),
+                            })
+                            .into_owned(),
                         )),
                         RunEvent::Started {
                             run_id, at, prompt, ..
                         } => rows.push(
                             Row::new(
                                 route("history", &task.id),
-                                format!("{} · Started · {run_id}", super::tui_schedule::when(at)),
+                                pt(PMsg::CliScheduleStarted {
+                                    at: &super::tui_schedule::when(at).to_string(),
+                                    run: &run_id,
+                                })
+                                .into_owned(),
                             )
                             .preview(vec![prompt]),
                         ),
@@ -203,7 +214,11 @@ impl ScheduleCommands {
                         } => rows.push(
                             Row::new(
                                 route("history", &task.id),
-                                format!("{} · {status}", super::tui_schedule::when(at)),
+                                format!(
+                                    "{} · {}",
+                                    super::tui_schedule::when(at),
+                                    pt(PMsg::ScheduleStatusWord { code: &status })
+                                ),
                             )
                             .preview(error.into_iter().collect()),
                         ),
@@ -225,7 +240,10 @@ impl ScheduleCommands {
                         task.prompt.clone(),
                         task.title.clone(),
                         task.cwd.clone(),
-                        format!("Permissions: {} · Default host model", task.permission_mode),
+                        pt(PMsg::CliPermissionsDefaultHostModel {
+                            permission_mode: &task.permission_mode.to_string(),
+                        })
+                        .into_owned(),
                     ]),
                     Row::new(
                         format!("{} {}", route("toggle", &task.id), definition.revision),
@@ -366,11 +384,12 @@ impl ScheduleCommands {
                     "hourly" => tr(Msg::AutomationHourly),
                     _ => tr(Msg::AutomationInterval),
                 };
-                let mode = if answer("mode").as_deref() == Some("accept_edits") {
-                    tr(Msg::AutomationAllowEdits)
-                } else {
-                    tr(Msg::AutomationReadOnly)
-                };
+                let mode = answer("mode").unwrap_or_else(|| preview.permission_mode.clone());
+                let mode = tr(match mode.as_str() {
+                    "auto" => Msg::AutomationAuto,
+                    "accept_edits" => Msg::AutomationAllowEdits,
+                    _ => Msg::AutomationReadOnly,
+                });
                 wizard.say(vec![
                     format!(
                         "{}: {}",
@@ -403,9 +422,9 @@ impl ScheduleCommands {
             .lock()
             .expect("task editor poisoned")
             .clone()
-            .context("No task editor is open")?;
+            .context(pt(PMsg::CliTaskEditorOpen))?;
         if editor.token != token {
-            anyhow::bail!("task editor was replaced");
+            anyhow::bail!(pt(PMsg::CliTaskEditorReplaced));
         }
         let mutation = editor_mutation(editor)?;
         let token = token.to_string();
@@ -428,7 +447,7 @@ impl ScheduleCommands {
 
 fn editor_mutation(editor: Editor) -> Result<Mutation> {
     if editor.wizard.answers().last().map(|(id, _)| id.as_str()) != Some("confirm") {
-        anyhow::bail!("task editor was not confirmed");
+        anyhow::bail!(pt(PMsg::CliTaskEditorNotConfirmed));
     }
     let answers = editor.wizard.answers();
     let answer = |id: &str| {
@@ -439,7 +458,7 @@ fn editor_mutation(editor: Editor) -> Result<Mutation> {
             .filter(|v| !v.trim().is_empty())
     };
     let mutation = if editor.deleting {
-        let original = editor.original.context("missing task revision")?;
+        let original = editor.original.context(pt(PMsg::CliMissingTaskRevision))?;
         Mutation::Delete {
             id: editor.task.id,
             expected: original.revision,
@@ -452,7 +471,7 @@ fn editor_mutation(editor: Editor) -> Result<Mutation> {
         if let Some(prompt) = answer("prompt") {
             task.prompt = prompt;
         }
-        let rule = answer("rule").context("repeat rule missing")?;
+        let rule = answer("rule").context(pt(PMsg::CliRepeatRuleMissing))?;
         let value = answer("time").or_else(|| match (&task.schedule, rule.as_str()) {
             (Schedule::Daily { time }, "daily") => Some(time.clone()),
             (Schedule::Weekly { weekday, time }, "weekly") => Some(format!("{weekday}@{time}")),
@@ -462,10 +481,10 @@ fn editor_mutation(editor: Editor) -> Result<Mutation> {
         task.schedule = match rule.as_str() {
             "hourly" => Schedule::Hourly,
             "daily" => Schedule::Daily {
-                time: value.context("daily time is required")?,
+                time: value.context(pt(PMsg::CliDailyTimeRequired))?,
             },
             "weekly" => {
-                let value = value.context("weekly day and time required")?;
+                let value = value.context(pt(PMsg::CliWeeklyDayTimeRequired))?;
                 let (day, time) = value.split_once('@').context("expected N@HH:MM")?;
                 Schedule::Weekly {
                     weekday: day.parse()?,
@@ -473,11 +492,11 @@ fn editor_mutation(editor: Editor) -> Result<Mutation> {
                 }
             }
             "interval" => Schedule::Interval {
-                every_minutes: value.context("interval required")?.parse()?,
+                every_minutes: value.context(pt(PMsg::CliIntervalRequired))?.parse()?,
             },
-            _ => anyhow::bail!("unknown repeat rule"),
+            _ => anyhow::bail!(pt(PMsg::CliUnknownRepeatRule)),
         };
-        task.permission_mode = answer("mode").context("permission mode missing")?;
+        task.permission_mode = answer("mode").context(pt(PMsg::CliPermissionModeMissing))?;
         atomcode_schedule::timing::validate(&task)?;
         match editor.original {
             Some(original) => Mutation::Update {

@@ -14,3 +14,9 @@
 
 (enum_declaration
   name: (identifier) @name) @definition
+
+(record_declaration
+  name: (identifier) @name) @definition
+
+(compact_constructor_declaration
+  name: (identifier) @name) @definition

@@ -7,9 +7,10 @@ import { InputArea } from './components/InputArea';
 import { TodoPanel } from './components/TodoPanel';
 import { SessionList } from './components/SessionList';
 import { ImageLightbox } from './components/ImageLightbox';
-import { I18nProvider } from './i18n';
+import { I18nProvider, useI18n } from './i18n';
 
 function ChatApp() {
+  const { t } = useI18n();
   const { state, dispatch } = useChatContext();
   const hasMessages = state.messages.length > 0 || state.isGenerating;
 
@@ -34,7 +35,7 @@ function ChatApp() {
             <span>{state.persistenceWarning}</span>
             <button
               type="button"
-              aria-label="Dismiss"
+              aria-label={t('input.dismiss')}
               onClick={() => dispatch({ type: 'SET_PERSISTENCE_WARNING' })}
             >
               ×

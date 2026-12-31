@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="目录" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.2</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>搜索文档…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">官网</a>
@@ -58,12 +58,14 @@
 <a class="sl" href="./subagents.html"><i>Sa</i><span>子代理</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>权限审批</span></a>
 <a class="sl" href="./skills.html"><i>Sk</i><span>Skills 扩展</span></a>
+<a class="sl" href="./hooks.html"><i>Hk</i><span>Hooks 钩子</span></a>
 <a class="sl" href="./mcp.html"><i>Mc</i><span>MCP 集成</span></a>
 <a class="sl" href="./plugins.html"><i>Pl</i><span>Plugin 系统</span></a>
 <a class="sl" href="./memory.html"><i>Me</i><span>永久记忆</span></a>
 <a class="sl" href="./project-instructions.html"><i>Pi</i><span>项目指令文件</span></a>
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI 界面</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>远程访问指南</span></a>
+<a class="sl" href="./acp.html"><i>Ed</i><span>编辑器接入（ACP）</span></a>
 </div>
 <div class="sg" style="--sc:var(--ph)"><div class="sg-t">问题</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>常见问题</span></a>
@@ -180,7 +182,7 @@
       <p>当工具结果太长时，AtomCode 会在界面中显示稳定的摘要，并把完整内容保存到当前会话。模型可通过 <code>fetch_output</code> 分页读取后续内容，因此“输出已截断”不代表结果丢失；删除会话时对应的完整输出也会一并清理。</p>
 
       <h2 id="禁用特定工具">禁用特定工具</h2>
-      <p>在 TUI 中用 <code>/toolbox</code> 查看当前会话的工具。用 <code>/toolbox off &lt;名称或模式&gt;</code> 关闭匹配项，用 <code>/toolbox on &lt;名称或模式&gt;</code> 恢复。Headless 运行需要关闭整个模型工具目录时使用 <code>--no-tools</code>。</p>
+      <p>在 TUI 中用 <code>/toolbox</code> 查看当前会话的工具。用 <code>/toolbox off &lt;名称或模式&gt;</code> 关闭匹配项，用 <code>/toolbox on &lt;名称或模式&gt;</code> 恢复。Headless 运行需要关闭整个模型工具目录时使用 <code>--no-tools</code>，只保留读取项目的工具时使用 <code>--read-only</code>。</p>
 
       <h2 id="下一步">下一步</h2>
       <ul>

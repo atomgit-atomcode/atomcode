@@ -17,16 +17,9 @@
 use atomcode_config::distribution::{HOME_ENV, WEBUI_PORT};
 use atomcode_i18n::product::{t, Msg};
 use atomcode_schedule::login_agent::{self, AgentSpec};
-use atomcode_schedule::os::InstallState;
+use atomcode_schedule::os::{InstallState, PASSED_ENV};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// Environment the service starts with, besides [`HOME_ENV`] (always set to
-/// the product directory the installer used). A login agent on macOS/Linux
-/// gets a bare `PATH`, which would leave the agent's shell without the user's
-/// tools. Proxy variables are left out on purpose: they may carry
-/// credentials, and the agent definition is a world-readable file.
-const PASSED_ENV: &[&str] = &["PATH", "LANG", "LC_ALL"];
 
 /// How long a server gets to exit on `/shutdown` before it is killed. An open
 /// event stream keeps a daemon alive after it stopped listening.
@@ -548,7 +541,7 @@ fn place_binary() -> anyhow::Result<PathBuf> {
     }
     let dir = target
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("service directory has no parent"))?;
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::CliServiceDirectoryNoParent)))?;
     std::fs::create_dir_all(dir)?;
     let staged = dir.join(if cfg!(windows) {
         "atomcode.new.exe"

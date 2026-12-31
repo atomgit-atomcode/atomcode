@@ -4,6 +4,7 @@
 //! the root `package.json`, and never unpacks or loads the package. Results are
 //! streamed because a full shared-storage scan can take a while on a phone.
 
+use atomcode_config::i18n::{t, Msg};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -96,7 +97,10 @@ fn discover(root: &Path, emit: &mut dyn FnMut(DiscoveryEvent) -> bool) {
 fn discover_with_limit(root: &Path, limit: usize, emit: &mut dyn FnMut(DiscoveryEvent) -> bool) {
     if !root.is_dir() {
         let _ = emit(DiscoveryEvent::Error {
-            message: format!("discovery root is not a directory: {}", root.display()),
+            message: t(Msg::WebDiscoveryRootNotDirectory {
+                root: &root.display().to_string(),
+            })
+            .into_owned(),
         });
         return;
     }

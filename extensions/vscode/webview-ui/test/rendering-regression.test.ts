@@ -1,3 +1,4 @@
+import { normalizeReasoningOrder } from '../src/state/blocks';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,7 +18,9 @@ import {
   openFileMessageFromVscodeUri,
   parseVscodeFileUri,
 } from '../src/components/vscodeFileLinks';
+import { createTranslator } from '../src/i18n';
 import { formatToolDuration } from '../src/utils/format';
+import { rateLimitText } from '../src/utils/rateLimit';
 import { shouldShowIdleNotice } from '../src/utils/streamStatus';
 
 /** Windows checkouts are CRLF; the source-text assertions below are written against LF. */
@@ -103,25 +106,33 @@ function testRateLimitedStatusBlockIsUpdatedInPlace() {
   let state = startAssistantState();
   state = chatReducer(state, {
     type: 'STREAM_RATE_LIMITED',
-    message: 'rate limited',
-    retryAfterSeconds: 3,
-    attempt: 1,
-    maxAttempts: 5,
+    notice: { resetAtDisplay: '', resetLabel: '', secsUntilReset: 3, autoResuming: true },
   });
   state = chatReducer(state, {
     type: 'STREAM_RATE_LIMITED',
-    message: 'rate limited again',
-    retryAfterSeconds: 1,
-    attempt: 2,
-    maxAttempts: 5,
+    notice: { resetAtDisplay: '', resetLabel: '', secsUntilReset: 1, autoResuming: true },
   });
 
   const message = state.messages[0];
   assert.deepEqual(message.blocks?.map((block) => block.type), ['status']);
   assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.kind : undefined, 'rate_limited');
-  assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.message : undefined, 'rate limited again');
-  assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.retryAfterSeconds : undefined, 1);
-  assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.attempt : undefined, 2);
+  assert.equal(message.blocks?.[0].type === 'status' ? message.blocks[0].status.rateLimit?.secsUntilReset : undefined, 1);
+}
+
+function testRateLimitTextSaysWhetherTheTurnResumesByItself() {
+  const zh = createTranslator('zh-CN');
+  const none = { resetAtDisplay: '', resetLabel: '' };
+  assert.equal(rateLimitText({ ...none, secsUntilReset: 12, autoResuming: true }, zh), '触发限流，12 秒后重试…');
+  assert.equal(rateLimitText({ ...none, autoResuming: true }, zh), '触发限流，稍后自动重试…');
+  assert.equal(
+    rateLimitText({ resetAtDisplay: '18:09', resetLabel: '当前窗口结束即重置额度（每 5 小时一个窗口）', secsUntilReset: 7200, autoResuming: false }, zh),
+    '5 小时窗口已用尽 · 约 18:09 恢复',
+  );
+  // An external model's 429 is not a plan quota: show its own reason, claim no window.
+  assert.equal(
+    rateLimitText({ ...none, secsUntilReset: 90, autoResuming: false, serverMessage: ' 余额不足 ' }, zh),
+    '触发限流，已暂停 · 余额不足 · 约 1m 后恢复',
+  );
 }
 
 function testDoneMarksRunningToolsIncompleteWithoutResult() {
@@ -559,25 +570,25 @@ function testHistoryMissingImagePlaceholderIsPreserved() {
 }
 
 function testHistoryRawVisionPreprocessTextDisplaysOriginalUserInput() {
-  const state = chatReducer({
-    ...initialState,
-    messages: [],
-    queuedMessages: [],
-  }, {
-    type: 'LOAD_SESSION_MESSAGES',
-    messages: [{
-      role: 'user',
-      content: [
-        '识别图片内容',
-        '',
-        '[图片内容（由 AtomGit-Qwen-Qwen3-VL-8B-Instruct 识别）]',
-        '这是一张应用程序图标。',
-      ].join('\n'),
-    }],
-  });
+  // A session keeps the marker in the language that wrote it.
+  for (const marker of [
+    '[图片内容（由 AtomGit-Qwen-Qwen3-VL-8B-Instruct 识别）]\n这是一张应用程序图标。',
+    '[图片识别失败]',
+    '[what is in the picture, read by AtomGit-Qwen-Qwen3-VL-8B-Instruct]\nAn application icon.',
+    '[the picture could not be read]',
+  ]) {
+    const state = chatReducer({
+      ...initialState,
+      messages: [],
+      queuedMessages: [],
+    }, {
+      type: 'LOAD_SESSION_MESSAGES',
+      messages: [{ role: 'user', content: `识别图片内容\n\n${marker}` }],
+    });
 
-  assert.equal(state.messages[0].text, '识别图片内容');
-  assert.equal(state.messages[0].images?.[0]?.missing, true);
+    assert.equal(state.messages[0].text, '识别图片内容', marker);
+    assert.equal(state.messages[0].images?.[0]?.missing, true, marker);
+  }
 }
 
 function testHistorySyntheticUserMessagesAreHidden() {
@@ -1413,6 +1424,7 @@ testLogoutRequiresSetupOnlyForLoginDependentProvider();
 testToolDurationFormattingUsesMillisecondsBelowOneSecond();
 testWarningAddsStatusBlockToStreamingAssistantMessage();
 testRateLimitedStatusBlockIsUpdatedInPlace();
+testRateLimitTextSaysWhetherTheTurnResumesByItself();
 testDoneMarksRunningToolsIncompleteWithoutResult();
 testRateLimitedTerminalShowsPreservedResumableMessage();
 testResumeStreamingReplayIsIdempotent();
@@ -1507,3 +1519,84 @@ function testPermissionResolvedElsewhereIsPutAway() {
   assert.equal(status(chatReducer(resolved, { type: 'PERMISSION_RESPONSE_RESULT', id: 'call', approvalId: 'token', success: false, expired: true })), 'resolved');
 }
 testPermissionResolvedElsewhereIsPutAway();
+
+function testLateStreamingReasoningIsPlacedBeforeRoundAnswer() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '最终回答' });
+  // A late reasoning chunk (old daemon / retried stream) must not append
+  // behind the answer in the live streaming message.
+  state = chatReducer(state, { type: 'APPEND_REASONING', content: '迟到的思考' });
+  state = chatReducer(state, { type: 'APPEND_REASONING', content: '继续' });
+
+  const message = state.messages[0];
+  assert.deepEqual(message.blocks?.map((block) => block.type), ['reasoning', 'text']);
+  const reasoning = message.blocks?.[0];
+  const answer = message.blocks?.[1];
+  assert.equal(reasoning?.type === 'reasoning' ? reasoning.content : undefined, '迟到的思考继续');
+  assert.equal(answer?.type === 'text' ? answer.content : undefined, '最终回答');
+  assert.equal(reasoning?.round, 0);
+  assert.equal(answer?.round, 0);
+
+  // The same block order after generation settles must keep the answer visible.
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+  const grouped = groupTurnBlocks(state.messages);
+  assert.deepEqual(grouped.answerTextParts, ['最终回答']);
+  assert.deepEqual(grouped.processBlocks.map((item) => item.block.type), ['reasoning']);
+}
+
+function testReasoningAfterToolResultOpensNextRound() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '先看文件' });
+  state = chatReducer(state, { type: 'TOOL_BATCH_START', calls: [{ id: 't1', name: 'read_file', args: '{}' }] });
+  state = chatReducer(state, { type: 'TOOL_RESULT', id: 't1', name: 'read_file', output: 'ok', success: true, durationMs: 1 });
+  state = chatReducer(state, { type: 'APPEND_REASONING', content: '再想一步' });
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '最终回答' });
+
+  const message = state.messages[0];
+  assert.deepEqual(message.blocks?.map((block) => block.type), ['text', 'tool', 'reasoning', 'text']);
+  assert.deepEqual(message.blocks?.map((block) => block.round ?? null), [0, 0, 1, 1]);
+
+  const grouped = groupTurnBlocks(state.messages);
+  assert.deepEqual(grouped.answerTextParts, ['最终回答']);
+  assert.deepEqual(
+    grouped.processBlocks.map((item) => item.block.type),
+    ['text', 'tool', 'reasoning'],
+  );
+}
+testLateStreamingReasoningIsPlacedBeforeRoundAnswer();
+testReasoningAfterToolResultOpensNextRound();
+
+function testMidThinkTurnEndsWithoutReorderingReasoning() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_REASONING', content: '只想到一半' });
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+  const message = state.messages[0];
+  assert.deepEqual(message.blocks?.map((block) => block.type), ['reasoning']);
+  assert.equal(message.blocks?.[0].type === 'reasoning' ? message.blocks[0].content : undefined, '只想到一半');
+}
+testMidThinkTurnEndsWithoutReorderingReasoning();
+
+function testConsecutiveLateReasoningKeepsArrivalOrder() {
+  const blocks = normalizeReasoningOrder([
+    { id: 'r0', round: 0, type: 'reasoning', content: 'before' },
+    { id: 'answer', round: 0, type: 'text', content: 'answer' },
+    { id: 'a', round: 0, type: 'reasoning', content: 'A' },
+    { id: 'b', round: 0, type: 'reasoning', content: 'B' },
+    { id: 'next', round: 1, type: 'reasoning', content: 'next' },
+  ], 'm');
+  assert.deepEqual(blocks.map(b => 'content' in b && b.content), ['beforeAB', 'answer', 'next']);
+}
+testConsecutiveLateReasoningKeepsArrivalOrder();
+
+function testNativeReasoningWinsOverPartialStream() {
+  const state = chatReducer(initialState, {
+    type: 'LOAD_SESSION_MESSAGES',
+    messages: [
+      { role: 'user', content: 'task' },
+      { role: 'assistant', content: 'answer', reasoning: 'early + late' },
+    ],
+    restoredReasoning: [{ index: 1, content: 'early' }],
+  });
+  assert.deepEqual(state.messages[1].blocks?.map(b => 'content' in b && b.content), ['early + late', 'answer']);
+}
+testNativeReasoningWinsOverPartialStream();

@@ -1,4 +1,7 @@
 import { ModalOverlay } from './ModalOverlay';
+import { WorkingMark } from './Loading';
+import { SettingRow, SettingsNav } from './SettingsShell';
+import { CloseIcon } from './icons';
 import { ModeModelsDialog } from './ModeModelsDialog';
 import { invalidateSkills } from '../skills';
 import { headerBody, headerProblem, type HeaderRow } from "../lib/providerHeaders";
@@ -50,6 +53,8 @@ import {
   providerHost,
   formatTokens,
   apiKeyProblem,
+  providerConnection,
+  providerOrigin,
   validBaseUrl,
   switchConnectionUrl,
   ReasoningDraft,
@@ -70,6 +75,7 @@ const ERROR_CODES = new Set([
   'invalid_id',
   'id_required',
   'unknown_provider',
+  'connection_changed',
   'write_failed',
   'invalid_effort',
   'legacy_display_name',
@@ -141,6 +147,10 @@ function modelsOf(config: ConfigInfo, account: ProviderAccountInfo): ProviderInf
 
 export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   const [modeSettings, setModeSettings] = useState(false);
+  // Typed into the open form since it was opened. The section list sits right
+  // beside the form, so a stray click there must not throw the draft away.
+  const edited = useRef(false);
+  const [leave, setLeave] = useState<(() => void) | null>(null);
   const { t } = useSettings();
   const [config, setConfig] = useState<ConfigInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -217,7 +227,19 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
     await reload(true);
   }
 
-  const toggle = (next: Panel) => setPanel((cur) => (samePanel(cur, next) ? null : next));
+  // Before anything can be typed into the form just opened, not a frame later.
+  useLayoutEffect(() => { edited.current = false; }, [panel]);
+  /** An edited form is not dropped without asking. */
+  const mayLeave = (proceed: () => void) => {
+    if (!panel || !edited.current) return true;
+    setLeave(() => proceed);
+    return false;
+  };
+
+  const toggle = (next: Panel) => {
+    const go = () => setPanel((cur) => (samePanel(cur, next) ? null : next));
+    if (mayLeave(go)) go();
+  };
 
   const accounts = useMemo(() => {
     if (!config) return [];
@@ -232,30 +254,21 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <>
-      <ModalOverlay>
-        <div class="modal-card model-config-modal">
+      <ModalOverlay class="settings-overlay">
+        <div class="modal-card settings-shell model-config-modal">
           <div class="modal-header">
-            <span>⚙</span>
             <h3>{t('settings.menuModel')}</h3>
-            <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>
-              ×
+            <button class="ghost-btn modal-close" onClick={() => { if (mayLeave(onClose)) onClose(); }} aria-label={t('settings.close')}>
+              <CloseIcon />
             </button>
           </div>
+          <SettingsNav current="model" onClose={onClose} onLeave={mayLeave} />
           <div class="modal-body">
-            <div class="model-config-page">
+            <div class="model-config-page" onInput={() => { edited.current = true; }}
+              // A change made with a button raises no input event.
+              onClick={(e) => { if ((e.target as Element).closest('.custom-select-option, [data-edits]')) edited.current = true; }}>
               {modeSettings && <ModeModelsDialog onClose={() => setModeSettings(false)} />}
-              <button class="provider-action-btn" type="button" onClick={() => setModeSettings(true)}>{t('modeBindings.title')}</button>
-              <div class="model-config-intro">
-                <div>
-                  <h4>{t('settings.modelsTitle')}</h4>
-                  <p>{t('providers.intro')}</p>
-                </div>
-                {config && (
-                  <code class="model-config-path" title={config.path}>
-                    {config.path}
-                  </code>
-                )}
-              </div>
+              <p class="model-config-intro">{t('providers.intro')}{accounts.some((a) => a.managed) && ' ' + t('providers.managedHint')}</p>
               {loadError && (
                 <div class="modal-error">
                   {t('settings.loadFailed')}: {loadError}
@@ -266,16 +279,9 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                   {actionError}
                 </div>
               )}
-              {!config && !loadError && <div class="modal-loading">{t('settings.loading')}</div>}
+              {!config && !loadError && <div class="modal-loading" role="status"><WorkingMark />{t('settings.loading')}</div>}
               {config && (
                 <>
-                  {config.vision_preprocessor_status !== undefined && (
-                    <VisionPreprocessor config={config} onSaved={(result) => setConfig((current) => current ? {
-                      ...current,
-                      vision_preprocessor_provider: result.vision_preprocessor_provider,
-                      vision_preprocessor_status: result.vision_preprocessor_status,
-                    } : result)} />
-                  )}
                   <div class="provider-list account-list">
                     {accounts.map((account) => (
                       <AccountCard
@@ -294,7 +300,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                         onProbe={() => void probe(account.id, modelsOf(config, account)[0]?.name)}
                         onApplyFix={(url) =>
                           void act(async () => {
-                            await editAccount(account.id, { base_url: url });
+                            await editAccount(account, { base_url: url });
                             void probe(account.id, modelsOf(config, account)[0]?.name);
                           })
                         }
@@ -324,17 +330,31 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                       }}
                     />
                   ) : (
-                    <button class="model-provider-add" type="button" onClick={() => setPanel({ kind: 'add' })}>
+                    <button class="model-provider-add" type="button" onClick={() => toggle({ kind: 'add' })}>
                       <span>＋</span>
                       <span>{t('providers.addProvider')}</span>
                     </button>
                   )}
+                  <SettingRow title={t('modeBindings.title')} hint={t('modeBindings.hint')}>
+                    <button class="btn" type="button" onClick={() => setModeSettings(true)}>{t('modeBindings.open')}</button>
+                  </SettingRow>
+                  {config.vision_preprocessor_status !== undefined && (
+                    <VisionPreprocessor config={config} onSaved={(result) => setConfig((current) => current ? {
+                      ...current,
+                      vision_preprocessor_provider: result.vision_preprocessor_provider,
+                      vision_preprocessor_status: result.vision_preprocessor_status,
+                    } : result)} />
+                  )}
+                  <p class="model-config-path">{t('settings.configFile')} <code title={config.path}>{config.path}</code></p>
                 </>
               )}
             </div>
           </div>
         </div>
       </ModalOverlay>
+      {leave && <ConfirmDialog title={t('settings.leaveTitle')} body={t('settings.leaveBody')} danger={false}
+        confirmLabel={t('settings.leaveConfirm')} cancelLabel={t('settings.leaveCancel')}
+        onConfirm={leave} onClose={() => setLeave(null)} />}
       {confirm && (
         <ConfirmDialog
           title={confirm.kind === 'account' ? t('providers.deleteAccountTitle') : t('settings.deleteTitle')}
@@ -406,7 +426,7 @@ function AccountCard({
   const label = account.label ?? account.id;
   const editable = !account.managed;
   return (
-    <div class={'provider-card account-card' + (models.some((m) => m.is_default) ? ' default' : '')}>
+    <section class="account-card" aria-label={label}>
       <div class="provider-card-head">
         <div class="provider-identity">
           <span class="provider-name">{label}</span>
@@ -438,12 +458,12 @@ function AccountCard({
       </div>
       <div class="provider-card-body">
         {account.base_url && <code title={account.base_url}>{account.base_url}</code>}
-        {account.managed && <span>{t('providers.managedHint')}</span>}
         {account.legacy && !account.managed && <span>{t('providers.legacyHint')}</span>}
-        <ProbeLine probe={probe} onProbe={account.probeable && editable ? onProbe : undefined} onApplyFix={onApplyFix} />
+        <ProbeLine probe={probe} endpoint={account.base_url} onProbe={account.probeable && editable ? onProbe : undefined} onApplyFix={onApplyFix} />
       </div>
       {samePanel(panel, { kind: 'account', id: account.id }) && (
-        <AccountEditor account={account} modelCount={models.length} onCancel={onClosePanel} onSaved={() => onSaved(models[0]?.name)} />
+        <AccountEditor key={JSON.stringify([account.provider, account.base_url, account.has_api_key])}
+          account={account} modelCount={models.length} onCancel={onClosePanel} onSaved={() => onSaved(models[0]?.name)} />
       )}
       {samePanel(panel, { kind: 'models', id: account.id }) && (
         <AddModelsPanel
@@ -459,33 +479,33 @@ function AccountCard({
         {models.map((m) => (
           <div key={m.name} class="account-model">
             <div class="account-model-row">
-              <span class="account-model-name">{m.display_name || m.model}</span>
-              {m.display_name && <code>{m.model}</code>}
-              {m.context_window ? <span class="account-model-meta">{formatTokens(m.context_window)}</span> : null}
-              {m.supports_vision && <span class="account-model-meta">{t('providers.vision')}</span>}
-              {(m.reasoning_effort || (m.reasoning_effort_levels?.length ?? 0) > 0) && (
-                <span class="account-model-meta" title={(m.reasoning_effort_levels ?? []).join(' / ')}>
-                  {t('providers.reasoning')} {m.reasoning_effort ?? (m.reasoning_effort_levels ?? []).join('/')}
-                </span>
-              )}
-              {m.is_default && <span class="provider-default-badge">{t('settings.default')}</span>}
-              <div class="provider-card-actions">
-                {!m.is_default && (
-                  <button class="provider-action-btn" type="button" onClick={() => onDefault(m.name)}>
-                    {t('settings.setAsDefault')}
+              <button
+                class="account-model-pick"
+                type="button"
+                aria-pressed={m.is_default}
+                title={t(m.is_default ? 'settings.default' : 'settings.setAsDefault')}
+                onClick={() => { if (!m.is_default) onDefault(m.name); }}
+              >
+                <span class="account-model-dot" aria-hidden="true" />
+                <span class="account-model-name">{m.display_name || m.model}</span>
+                {m.display_name && <code>{m.model}</code>}
+                {m.is_default && <span class="account-model-default">{t('settings.default')}</span>}
+              </button>
+              {editable && !m.managed && (
+                <div class="account-model-actions">
+                  <button class="link-btn" type="button" onClick={() => onToggle({ kind: 'model', id: m.name })}>
+                    {t('settings.edit')}
                   </button>
-                )}
-                {editable && !m.managed && (
-                  <>
-                    <button class="provider-action-btn" type="button" onClick={() => onToggle({ kind: 'model', id: m.name })}>
-                      {t('settings.edit')}
-                    </button>
-                    <button class="provider-action-btn danger" type="button" onClick={() => onDeleteModel(m)}>
-                      {t('settings.delete')}
-                    </button>
-                  </>
-                )}
-              </div>
+                  <button class="link-btn danger" type="button" onClick={() => onDeleteModel(m)}>
+                    {t('settings.delete')}
+                  </button>
+                </div>
+              )}
+              <span class="account-model-facts">
+                {m.supports_vision && <span>{t('providers.vision')}</span>}
+                <ReasoningFact model={m} />
+                {m.context_window ? <span class="account-model-window">{formatTokens(m.context_window)}</span> : null}
+              </span>
             </div>
             {samePanel(panel, { kind: 'model', id: m.name }) && (
               <ModelEditor
@@ -499,17 +519,28 @@ function AccountCard({
           </div>
         ))}
       </div>
-    </div>
+    </section>
   );
+}
+
+/** The level in use, or the range on offer; every level is in the tooltip. */
+function ReasoningFact({ model }: { model: ProviderInfo }) {
+  const { t } = useSettings();
+  const levels = model.reasoning_effort_levels ?? [];
+  const shown = model.reasoning_effort ?? (levels.length > 1 ? `${levels[0]}–${levels[levels.length - 1]}` : levels[0]);
+  if (!shown) return null;
+  return <span title={levels.join(' / ')}>{t('providers.reasoning')} {shown}</span>;
 }
 
 /** The last connectivity check, said once under the account. */
 function ProbeLine({
   probe,
+  endpoint,
   onProbe,
   onApplyFix,
 }: {
   probe?: ProbeState;
+  endpoint?: string;
   onProbe?: () => void;
   onApplyFix: (url: string) => void;
 }) {
@@ -527,7 +558,7 @@ function ProbeLine({
   return (
     <span class={'probe-line ' + (probe.ok ? 'ok' : 'nok')} role="status">
       {probe.ok ? `✓ ${t('providers.probeOk')}` : probe.message}
-      {probe.fix && (
+      {probe.fix && endpoint && validBaseUrl(endpoint) && providerOrigin(probe.fix) === providerOrigin(endpoint) && (
         <button class="link-btn" type="button" onClick={() => onApplyFix(probe.fix as string)}>
           {t('providers.probeApplyFix', { url: probe.fix })}
         </button>
@@ -579,7 +610,7 @@ function HeaderRows({ rows, onChange }: { rows: HeaderRow[]; onChange: (rows: He
         aria-label={t('providers.headerValue')} placeholder={row.stored ? t('providers.apiKeyKeep') : t('providers.headerValue')}
         autocomplete="new-password" spellcheck={false}
         onInput={(e) => onChange(rows.map((r, n) => n === i ? { ...r, value: e.currentTarget.value } : r))} />
-      <button class="btn" type="button" aria-label={t('providers.removeHeader')} onClick={() => onChange(rows.filter((_, n) => n !== i))}>×</button>
+      <button class="btn" type="button" data-edits aria-label={t('providers.removeHeader')} onClick={() => onChange(rows.filter((_, n) => n !== i))}>×</button>
     </div>)}
     <button class="link-btn" type="button" onClick={() => onChange([...rows, { name: '', value: '' }])}>+ {t('providers.addHeader')}</button>
     {headerProblem(rows) && <span class="form-blocker" role="alert">{t('providers.headersInvalid')}</span>}
@@ -616,23 +647,16 @@ function AddProviderCard({
   const connection = connections.find((option) => option.type === presetProtocol) ?? connections[0];
   const selectedType = connection?.type ?? chosen?.type;
   const defaultEndpoint = connection?.base_urls[0] ?? chosen?.default_base_url;
-  // A local Ollama takes no key: one typed before switching to it is hidden,
-  // so it is neither judged nor sent.
-  const keyless = selectedType === 'ollama';
-  const draft = keyless ? { ...typed, apiKey: '' } : typed;
+  const endpoint = typed.baseUrl.trim() || defaultEndpoint || '';
+  const { draft, request } = providerConnection(typed, endpoint, selectedType ?? 'openai');
   const takenIds = (config.provider_accounts ?? []).map((a) => a.id);
   const blocker = firstBlocker(draft, {
     takenIds,
     hasDefaultEndpoint: !!defaultEndpoint,
-    requiresKey: mode === 'preset' && !!chosen?.requires_api_key && chosen?.type !== 'ollama' && Object.keys(headerBody(draft.headers ?? [])).length === 0,
+    requiresKey: mode === 'preset' && !!chosen?.requires_api_key && selectedType !== 'ollama' && Object.keys(request.headers).length === 0,
   });
-  const endpoint = draft.baseUrl.trim() || defaultEndpoint || '';
-  const discoveryRequest = useMemo(() => ({
-    type: selectedType ?? 'openai',
-    base_url: endpoint,
-    api_key: draft.apiKey.trim() || undefined,
-    headers: headerBody(draft.headers ?? []),
-  }), [selectedType, endpoint, draft.apiKey, draft.headers]);
+  // Editing model rows must not restart an automatic discovery.
+  const discoveryRequest = useMemo(() => request, [selectedType, endpoint, draft.apiKey, draft.headers]);
 
   async function submit() {
     if (blocker || saving || headerProblem(draft.headers ?? [])) return;
@@ -644,9 +668,9 @@ function AddProviderCard({
         provider: draft.provider,
         protocol: connection?.type,
         display_name: draft.displayName.trim() || undefined,
-        base_url: connection ? endpoint : draft.baseUrl.trim() || undefined,
-        api_key: draft.apiKey.trim() || undefined,
-        headers: headerBody(draft.headers ?? []),
+        base_url: request.base_url,
+        api_key: request.api_key,
+        headers: request.headers,
         models: draft.models.map(modelBody),
         set_default: setDefault,
       });
@@ -682,17 +706,18 @@ function AddProviderCard({
       <div class="add-model-field">
         <label class="add-model-label">{mode === 'preset' ? t('providers.vendor') : t('providers.protocol')}</label>
         <Select
+          label={mode === 'preset' ? t('providers.vendor') : t('providers.protocol')}
           value={draft.provider}
           options={choices.map((p) => {
             const host = providerHost(p.default_base_url);
             return { value: p.id, label: host ? `${p.display_name} · ${host}` : p.display_name };
           })}
           onChange={(v) => {
-            const address = typed.baseUrl.trim().replace(/\/+$/, '');
+            const address = draft.baseUrl.trim().replace(/\/+$/, '');
             const knownAddress = !address || address === chosen?.default_base_url
               || connections.some((option) => option.base_urls.includes(address));
             if (mode === 'preset') setPresetProtocol('');
-            setDraft({ ...typed, provider: v, baseUrl: knownAddress ? '' : typed.baseUrl, models: [emptyModelDraft()] });
+            setDraft({ ...draft, provider: v, baseUrl: knownAddress ? '' : draft.baseUrl, models: [emptyModelDraft()] });
           }}
         />
       </div>
@@ -701,6 +726,7 @@ function AddProviderCard({
         <div class="add-model-field">
           <label class="add-model-label">{t('providers.protocol')}</label>
           <Select
+            label={t('providers.protocol')}
             value={selectedType ?? ''}
             options={connections.map((option) => ({ value: option.type, label: option.type === 'anthropic' ? 'Anthropic' : 'OpenAI' }))}
             onChange={(type) => {
@@ -708,7 +734,7 @@ function AddProviderCard({
               const next = connections.find((option) => option.type === type);
               if (!next || !connection) return;
               setPresetProtocol(type);
-              setDraft({ ...typed, baseUrl: switchConnectionUrl(endpoint, connection.base_urls, next.base_urls), models: [emptyModelDraft()] });
+              setDraft({ ...draft, baseUrl: switchConnectionUrl(endpoint, connection.base_urls, next.base_urls), models: [emptyModelDraft()] });
             }}
           />
           <span class="field-hint">{t('providers.protocolEndpointHint')}</span>
@@ -732,7 +758,7 @@ function AddProviderCard({
             placeholder="my-gateway"
             value={draft.id}
             aria-label={t('providers.accountId')}
-            onInput={(e) => setDraft({ ...typed, id: (e.target as HTMLInputElement).value })}
+            onInput={(e) => setDraft({ ...draft, id: (e.target as HTMLInputElement).value })}
           />
           <span class="field-hint">{t('providers.accountIdHint')}</span>
         </div>
@@ -747,24 +773,24 @@ function AddProviderCard({
           placeholder={defaultEndpoint ?? (selectedType === 'anthropic' ? 'https://gateway.example' : 'https://gateway.example/v1')}
           aria-label={t('providers.baseUrl')}
           value={mode === 'preset' ? endpoint : draft.baseUrl}
-          onInput={(e) => setDraft({ ...typed, baseUrl: (e.target as HTMLInputElement).value })}
+          onInput={(e) => setDraft({ ...draft, baseUrl: (e.target as HTMLInputElement).value })}
         />
       </div>
 
       <div class="add-model-field">
         <label class="add-model-label">{t('providers.apiKey')}</label>
-        {chosen?.type === 'ollama' ? (
+        {selectedType === 'ollama' ? (
           <span class="field-hint">{t('providers.apiKeyNone')}</span>
         ) : (
           <KeyInput
             value={draft.apiKey}
-            onInput={(v) => setDraft({ ...typed, apiKey: v })}
+            onInput={(v) => setDraft({ ...draft, apiKey: v })}
             placeholder={t('providers.apiKeyOptional')}
           />
         )}
       </div>
 
-      <HeaderRows rows={draft.headers ?? []} onChange={(headers) => setDraft({ ...typed, headers })} />
+      <HeaderRows rows={draft.headers ?? []} onChange={(headers) => setDraft({ ...draft, headers })} />
 
       <details class="add-provider-advanced">
         <summary>{t('providers.advanced')}</summary>
@@ -778,7 +804,7 @@ function AddProviderCard({
             value={draft.displayName}
             placeholder={chosen?.display_name ?? ''}
             aria-label={t('providers.displayName')}
-            onInput={(e) => setDraft({ ...typed, displayName: (e.target as HTMLInputElement).value })}
+            onInput={(e) => setDraft({ ...draft, displayName: (e.target as HTMLInputElement).value })}
           />
         </div>
       </details>
@@ -787,9 +813,9 @@ function AddProviderCard({
         key={`${mode}:${draft.provider}:${selectedType}`}
         rows={draft.models}
         levels={levelsOf(config)}
-        setRows={(models) => setDraft({ ...typed, models })}
+        setRows={(models) => setDraft({ ...draft, models })}
         discoveryIdentity={discoveryRequest}
-        autoDiscover={chosen?.type === 'ollama'}
+        autoDiscover={selectedType === 'ollama'}
         discover={
           chosen?.discoverable !== false && endpoint && validBaseUrl(endpoint) && !apiKeyProblem(draft.apiKey) && !headerProblem(draft.headers ?? [])
             ? () => discoverProviderModels(discoveryRequest)
@@ -958,6 +984,7 @@ function ModelRowsEditor({
               onInput={(e) => update(i, { maxTokens: (e.target as HTMLInputElement).value })}
             />
             <Select
+              label={t('providers.vision')}
               value={row.vision === null ? 'auto' : row.vision ? 'on' : 'off'}
               options={[
                 { value: 'auto', label: t('providers.visionAuto') },
@@ -977,6 +1004,7 @@ function ModelRowsEditor({
             <button
               class="provider-action-btn danger"
               type="button"
+              data-edits
               disabled={rows.length === 1}
               onClick={() => {
                 setRows(rows.filter((_, j) => j !== i));
@@ -1084,6 +1112,7 @@ function ReasoningFields({
           <div class="reasoning-row">
             <span class="add-model-label">{t('providers.reasoningDefault')}</span>
             <Select
+              label={t('providers.reasoningDefault')}
               value={value.effort ?? ''}
               options={[
                 { value: '', label: t('providers.reasoningDefaultAuto') },
@@ -1197,6 +1226,7 @@ function ModelPicker({
           <button
             class="btn btn-primary"
             type="button"
+            data-edits
             disabled={selected.length === 0}
             onClick={() => onAdd(models.filter((m) => selected.includes(m.id)))}
           >
@@ -1225,23 +1255,33 @@ function AccountEditor({
   const [baseUrl, setBaseUrl] = useState(account.base_url ?? '');
   const [apiKey, setApiKey] = useState('');
   const [headers, setHeaders] = useState<HeaderRow[]>(() => (account.header_names ?? []).map((name) => ({ name, value: '', stored: true })));
+  const [reuseSaved, setReuseSaved] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const local = account.type === 'ollama';
   const keyProblem = apiKeyProblem(apiKey);
   const urlBad = baseUrl.trim() !== '' && !validBaseUrl(baseUrl);
+  // PATCH keeps an omitted key and null header values. A save can immediately
+  // trigger a probe, so reusing these values at a new origin needs consent.
+  const origin = providerOrigin(baseUrl);
+  const moved = baseUrl.trim() !== (account.base_url ?? '').trim()
+    && (!origin || origin !== providerOrigin(account.base_url ?? ''));
+  const needsConsent = moved && ((account.has_api_key && !apiKey.trim())
+    || headers.some((row) => row.stored && !row.value));
   const blocker = keyProblem
     ? t(`providers.block.key_${keyProblem}` as MsgKey)
     : urlBad
       ? t('providers.block.base_url')
       : null;
 
+  const disabled = !!blocker || saving || headerProblem(headers) || (needsConsent && !reuseSaved);
+
   async function save() {
-    if (blocker || saving || headerProblem(headers)) return;
+    if (disabled) return;
     setSaving(true);
     setError(null);
     try {
-      await editAccount(account.id, {
+      await editAccount(account, {
         ...(account.legacy ? {} : { display_name: displayName.trim() }),
         base_url: baseUrl.trim(),
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
@@ -1279,7 +1319,15 @@ function AccountEditor({
           spellcheck={false}
           aria-label={t('providers.baseUrl')}
           value={baseUrl}
-          onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
+          onInput={(e) => {
+            const next = e.currentTarget.value;
+            if (!origin || providerOrigin(next) !== origin) {
+              setApiKey('');
+              setHeaders(headers.filter((row) => row.stored).map((row) => ({ ...row, value: '' })));
+              setReuseSaved(false);
+            }
+            setBaseUrl(next);
+          }}
         />
       </div>
       {!local && (
@@ -1293,6 +1341,12 @@ function AccountEditor({
         </div>
       )}
       <HeaderRows rows={headers} onChange={setHeaders} />
+      {needsConsent && !urlBad && (
+        <label class="field-row">
+          <input type="checkbox" checked={reuseSaved} onChange={(e) => setReuseSaved(e.currentTarget.checked)} />
+          <span>{t('providers.reuseSaved', { target: origin ?? t('providers.defaultEndpoint') })}</span>
+        </label>
+      )}
       {error && (
         <div class="modal-error" role="alert">
           {error}
@@ -1303,7 +1357,7 @@ function AccountEditor({
         <button class="btn" type="button" onClick={onCancel} disabled={saving}>
           {t('common.cancel')}
         </button>
-        <button class="btn btn-primary" type="button" disabled={!!blocker || saving || headerProblem(headers)} onClick={() => void save()}>
+        <button class="btn btn-primary" type="button" disabled={disabled} onClick={() => void save()}>
           {saving ? t('providers.saving') : t('providers.save')}
         </button>
       </div>
@@ -1497,6 +1551,7 @@ function ModelEditor({
           onInput={(e) => setMaxTokens((e.target as HTMLInputElement).value)}
         />
         <Select
+          label={t('providers.vision')}
           value={vision}
           options={[
             { value: 'auto', label: t('providers.visionAuto') },
@@ -1511,6 +1566,7 @@ function ModelEditor({
       <div class="reasoning-row">
         <span class="add-model-label">{t('providers.reasoningHistory')}</span>
         <Select
+          label={t('providers.reasoningHistory')}
           value={history}
           options={[
             { value: '', label: t('providers.reasoningHistoryAuto') },

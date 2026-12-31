@@ -552,10 +552,13 @@ impl View for Team {
         )
     }
 
-    /// The spinner needs frames. The same cadence as the status line, for the
-    /// same reason: an idle screen renders identically, so nothing repaints.
-    fn tick() -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_millis(110))
+    /// A row at work has a running time, and the registry it is read from says
+    /// nothing when a second passes.
+    fn tick(state: &State, moment: &Moment) -> Option<std::time::Duration> {
+        rows(state, moment)
+            .iter()
+            .any(|row| row.state == Shown::Working)
+            .then_some(crate::module::SPINNER_FRAME)
     }
 }
 

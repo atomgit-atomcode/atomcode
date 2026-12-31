@@ -29,6 +29,7 @@
 //! corporate environments, on systems without git, etc.
 
 use atomcode_config::config::Config;
+use atomcode_i18n::product::{t, Msg};
 
 use super::installer::{install, list_installed};
 use super::marketplace::{add_marketplace, list_marketplaces, update_marketplace};
@@ -124,13 +125,7 @@ pub fn run_startup_hooks(config: &Config, dirs: &ProductDirs) -> Vec<PluginJobEv
     // git on PATH (common on macOS GUI-launched processes that don't inherit
     // the user's shell profile).
     if super::marketplace::find_git().is_err() {
-        log_to_file(
-            dirs,
-            "⚠ git is not installed or not on PATH. \
-             Plugin marketplace auto-install and auto-update are disabled. \
-             Install git (e.g. `xcode-select --install` on macOS, \
-             `sudo apt install git` on Ubuntu) and restart AtomCode.",
-        );
+        log_to_file(dirs, &t(Msg::CapGitInstalledPathPluginMarketplaceAuto));
         events.push(PluginJobEvent::GitNotFound);
         return events;
     }
@@ -272,11 +267,11 @@ fn maybe_install_default_skills(dirs: &ProductDirs) -> Vec<PluginJobEvent> {
                 let plugins = info.plugins.clone();
                 log_to_file(
                     dirs,
-                    &format!(
-                        "✓ Auto-installed plugin marketplace `{}` (commit {}).",
-                        mp_name,
-                        short_commit(&info.git_commit)
-                    ),
+                    &t(Msg::CapAutoInstalledPluginMarketplaceCommit {
+                        mp_name: &mp_name.to_string(),
+                        git_commit: &short_commit(&info.git_commit).to_string(),
+                    })
+                    .into_owned(),
                 );
                 events.push(PluginJobEvent::MarketplaceAdded(info));
                 if should_auto_install(url) {
@@ -308,10 +303,11 @@ fn maybe_install_default_skills(dirs: &ProductDirs) -> Vec<PluginJobEvent> {
 /// stderr), so anything after it would be dropped. Keeping the hint on line 1
 /// guarantees the user still sees how to recover.
 fn auto_install_failure_msg(url: &str, err: &anyhow::Error) -> String {
-    format!(
-        "marketplace `{url}` not installed yet — run \
-         `/plugin marketplace add {url}` when ready. Cause: {err:#}"
-    )
+    t(Msg::CapMarketplaceInstalledYetRunPluginMarketplace {
+        url: &url.to_string(),
+        error: &format!("{:#}", err),
+    })
+    .into_owned()
 }
 
 /// Install each plugin from a marketplace's manifest. Failures for
@@ -328,10 +324,12 @@ fn install_plugins_from_marketplace(
             Ok(pi) => {
                 log_to_file(
                     dirs,
-                    &format!(
-                        "  ✓ Installed plugin `{}@{}` from marketplace `{mp_name}`.",
-                        pi.plugin, pi.marketplace
-                    ),
+                    &t(Msg::CapInstalledPluginMarketplace {
+                        plugin: &pi.plugin.to_string(),
+                        marketplace: &pi.marketplace.to_string(),
+                        mp_name: &mp_name.to_string(),
+                    })
+                    .into_owned(),
                 );
                 events.push(PluginJobEvent::PluginInstalled(pi));
             }
@@ -339,7 +337,12 @@ fn install_plugins_from_marketplace(
                 // AlreadyInstalledError is benign — the plugin was
                 // registered during an earlier bootstrap attempt (e.g.
                 // re-run after deleting the marker).
-                let msg = format!("auto-install of plugin `{plugin}@{mp_name}` failed: {e:#}");
+                let msg = t(Msg::CapAutoInstallPluginFailed {
+                    plugin: &plugin.to_string(),
+                    mp_name: &mp_name.to_string(),
+                    error: &format!("{:#}", e),
+                })
+                .into_owned();
                 log_to_file(dirs, &format!("  ⚠ {msg}"));
                 events.push(PluginJobEvent::Failed {
                     op: "auto-install-plugin".into(),
@@ -364,7 +367,10 @@ fn refresh_installed_marketplaces(dirs: &ProductDirs) -> Vec<PluginJobEvent> {
     let list = match list_marketplaces(dirs) {
         Ok(l) => l,
         Err(e) => {
-            let msg = format!("could not enumerate marketplaces for auto-update: {e:#}");
+            let msg = t(Msg::CapNotEnumerateMarketplacesAutoUpdate {
+                error: &format!("{:#}", e),
+            })
+            .into_owned();
             log_to_file(dirs, &format!("⚠ {msg}"));
             events.push(PluginJobEvent::Failed {
                 op: "auto-update".into(),
@@ -386,12 +392,12 @@ fn refresh_installed_marketplaces(dirs: &ProductDirs) -> Vec<PluginJobEvent> {
                     let plugins = info.plugins.clone();
                     log_to_file(
                         dirs,
-                        &format!(
-                            "✓ Updated marketplace `{}` ({} → {}).",
-                            entry.name,
-                            short_commit(&entry.git_commit),
-                            short_commit(&info.git_commit)
-                        ),
+                        &t(Msg::CapUpdatedMarketplace {
+                            name: &entry.name.to_string(),
+                            git_commit: &short_commit(&entry.git_commit).to_string(),
+                            git_commit2: &short_commit(&info.git_commit).to_string(),
+                        })
+                        .into_owned(),
                     );
                     events.push(PluginJobEvent::MarketplaceUpdated(info));
                     if is_auto {
@@ -423,10 +429,11 @@ fn refresh_installed_marketplaces(dirs: &ProductDirs) -> Vec<PluginJobEvent> {
                 // near-identical "sync skipped" warnings (issue #1368).
                 log_to_file(
                     dirs,
-                    &format!(
-                        "⚠ auto-update of marketplace `{}` failed: {e:#}",
-                        entry.name
-                    ),
+                    &t(Msg::CapAutoUpdateMarketplaceFailed {
+                        name: &entry.name.to_string(),
+                        error: &format!("{:#}", e),
+                    })
+                    .into_owned(),
                 );
                 failures.push((entry.name.clone(), format!("{e:#}")));
             }
@@ -450,19 +457,27 @@ fn refresh_installed_marketplaces(dirs: &ProductDirs) -> Vec<PluginJobEvent> {
 fn collapse_auto_update_failures(failures: &[(String, String)]) -> Option<String> {
     match failures {
         [] => None,
-        [(name, reason)] => Some(format!(
-            "auto-update of marketplace `{name}` failed: {reason}"
-        )),
+        [(name, reason)] => Some(
+            t(Msg::CapAutoUpdateMarketplaceFailed2 {
+                name: &name.to_string(),
+                reason: &reason.to_string(),
+            })
+            .into_owned(),
+        ),
         [(_, first_reason), ..] => {
             let names = failures
                 .iter()
                 .map(|(name, _)| format!("`{name}`"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            Some(format!(
-                "auto-update skipped for {} marketplaces ({names}) — {first_reason} (see log for details)",
-                failures.len()
-            ))
+            Some(
+                t(Msg::CapAutoUpdateSkippedMarketplacesSeeLog {
+                    failures: &failures.len().to_string(),
+                    names: &names.to_string(),
+                    first_reason: &first_reason.to_string(),
+                })
+                .into_owned(),
+            )
         }
     }
 }

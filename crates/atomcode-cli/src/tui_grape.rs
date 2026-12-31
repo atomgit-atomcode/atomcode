@@ -1,9 +1,10 @@
 //! Human-only Grape controls. Authentication stays in the launcher, off the UI loop.
 use async_trait::async_trait;
 use atomcode_harness::seams::UiSvc;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::{
-    command::{Command, CommandSet, Outcome},
+    command::{Category, Command, CommandSet, Outcome},
     plugin::{CommandsSvc, RepaintSvc},
 };
 use serde_json::Value;
@@ -69,7 +70,7 @@ enum Action {
     Cancel,
     Help,
 }
-fn action(args: &str, connected: bool) -> Result<Action, &'static str> {
+fn action(args: &str, connected: bool) -> Result<Action, Msg<'static>> {
     let parts: Vec<_> = args.split_whitespace().collect();
     match parts.as_slice() {
         [] if connected => Ok(Action::Status),
@@ -79,7 +80,7 @@ fn action(args: &str, connected: bool) -> Result<Action, &'static str> {
         ["disconnect"] => Ok(Action::Disconnect),
         ["cancel"] => Ok(Action::Cancel),
         ["help"] => Ok(Action::Help),
-        _ => Err("用法：/grape [connect [HTTPS地址]|status|disconnect|cancel|help]"),
+        _ => Err(Msg::GrapeUsage),
     }
 }
 #[async_trait]
@@ -91,19 +92,20 @@ impl CommandSet for GrapeCommands {
         vec![Command::said_taking(
             "grape",
             "[connect|status|disconnect|cancel]".into(),
-            "连接 Grape 云端，查询账号与授权状态".into(),
-        )]
+            t(Msg::CmdCatalogGrape),
+        )
+        .with_category(Category::Config)]
     }
     async fn run(&self, _: &str, args: &str, ctx: &Context) -> Outcome {
         // Parse cancel/help without opening the credential store or waiting for network I/O.
         if args.trim() == "cancel" {
             return Outcome::Said(
-                if cancel(&self.active) {
-                    "已请求取消 Grape 授权，正在结束当前请求。"
+                t(if cancel(&self.active) {
+                    Msg::GrapeCancelAsked
                 } else {
-                    "当前没有 Grape 操作。"
-                }
-                .into(),
+                    Msg::GrapeNothingRunning
+                })
+                .into_owned(),
             );
         }
         let ui = match ctx.require::<UiSvc>() {
@@ -113,9 +115,7 @@ impl CommandSet for GrapeCommands {
         let repaint = ctx.service::<RepaintSvc>();
         let mut slot = self.active.lock().expect("grape flow poisoned");
         if slot.is_some() {
-            return Outcome::Refused(
-                "Grape 操作正在进行；使用 /grape cancel 取消授权等待。".into(),
-            );
+            return Outcome::Refused(t(Msg::GrapeBusy).into_owned());
         }
         let stop = Arc::new(AtomicBool::new(false));
         *slot = Some(stop.clone());
@@ -136,22 +136,30 @@ impl CommandSet for GrapeCommands {
                 } else {
                     false
                 };
-                match action(&args, connected).map_err(anyhow::Error::msg)? {
+                match action(&args, connected).map_err(|usage| anyhow::anyhow!(t(usage)))? {
                     Action::Status => say(&crate::grape_connect::status(&path)?),
-                    Action::Help => say("/grape：连接官方云端或查看已连接账号\n/grape connect [HTTPS地址]：授权连接\n/grape status：本地状态\n/grape disconnect：撤销授权\n/grape cancel：取消等待\n云端内测申请：https://www.grapedev.cn/app/（GitCode 登录）"),
-                    Action::Cancel => {},
-                    Action::Connect(server) => crate::grape_connect::connect(&path, &server, false, &say, &|| stop.load(Ordering::Acquire))?,
+                    Action::Help => say(&t(Msg::GrapeHelp {
+                        app: atomcode_auth::grape::CLOUD_APP,
+                    })),
+                    Action::Cancel => {}
+                    Action::Connect(server) => {
+                        crate::grape_connect::connect(&path, &server, false, &say, &|| {
+                            stop.load(Ordering::Acquire)
+                        })?
+                    }
                     Action::Disconnect => {
                         crate::grape_connect::online()?;
                         let _lease = atomcode_auth::grape::lease(&path)?;
                         atomcode_auth::grape::disconnect(&path)?;
-                        say("Grape 已断开连接。");
+                        say(&t(Msg::GrapeDisconnected));
                     }
                 }
                 Ok(())
             })();
             if let Err(error) = result {
-                say(&format!("Grape：{error}"));
+                say(&t(Msg::GrapeFailed {
+                    error: &error.to_string(),
+                }));
             }
             active.lock().expect("grape flow poisoned").take();
         });

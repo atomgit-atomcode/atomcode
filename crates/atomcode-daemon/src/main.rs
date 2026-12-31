@@ -11,6 +11,7 @@
 // daemon will attempt to re-attach to the parent console for stderr output.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use atomcode_config::i18n::{t, Msg};
 use atomcode_daemon::{run_standalone_server, ServerOpts};
 use atomcode_telemetry::{CliOverride, SessionMode};
 
@@ -176,10 +177,13 @@ async fn main() {
     let (webui_tokens, daemon_token_file) =
         atomcode_daemon::resolve_daemon_auth(no_auth, std::env::var("ATOMCODE_DAEMON_TOKEN").ok());
     if no_auth {
-        eprintln!(
-            "WARNING: daemon authentication is disabled; all API endpoints are accessible without a token"
-        );
+        eprintln!("{}", t(Msg::CliWarningDaemonAuthenticationDisabledAllApi));
     }
+
+    // SIGTERM and Ctrl+C stop the server in order. Losing the terminal ends the
+    // process at once, and its commands with it.
+    #[cfg(unix)]
+    atomcode_capabilities::tools::bash::kill_commands_on(&[libc::SIGHUP]);
 
     if let Err(e) = run_standalone_server(ServerOpts {
         host,
@@ -201,7 +205,12 @@ async fn main() {
     })
     .await
     {
-        eprintln!("Fatal: daemon server error: {e:#}");
+        eprintln!(
+            "{}",
+            t(Msg::CliFatalDaemonServerError {
+                error: &format!("{:#}", e)
+            })
+        );
         std::process::exit(1);
     }
 }

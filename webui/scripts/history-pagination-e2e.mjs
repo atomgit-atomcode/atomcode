@@ -76,10 +76,64 @@ try {
   await page.addInitScript(()=>{localStorage.setItem('atomcode.sidebar.view.v1','flat');localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1');});
   const base = `http://127.0.0.1:${server.address().port}`;
   const history = await browser.newPage({viewport:{width:1200,height:900}});
-  await history.addInitScript(()=>localStorage.setItem('atomcode.onboarding.done','1'));
-  await history.goto(`${base}/?session=${id}`);
+  history.on('pageerror',e=>errors.push(e.message));
+  await history.addInitScript(()=>{
+    localStorage.setItem('atomcode.sidebar.view.v1','flat');
+    localStorage.setItem('atomcode.lang','en');
+    localStorage.setItem('atomcode.onboarding.done','1');
+  });
+  // Metadata, empty history, unavailable history and a failed refresh are
+  // separate states. Retrying never submits a draft or repeats discovery.
+  let releaseMetadata;
+  const metadataReady = new Promise(resolve=>releaseMetadata=resolve);
+  await history.route('**/sessions/resolve/**',async route=>{await metadataReady;await route.continue();});
+  const reads = [];
+  const commands = [];
+  history.on('request',request=>{
+    const path = new URL(request.url()).pathname;
+    if (['/chat/active','/chat','/live/message','/live/switch_session'].includes(path)) commands.push(path);
+  });
+  let fail = true;
+  await history.route(`**/projects/fixture/sessions/${id}?recent=true`,route=>{
+    reads.push(route.request().method());
+    return fail ? route.fulfill({status:500,json:{error:'offline'}}) : route.continue();
+  });
+  await history.route(`**/projects/fixture/sessions/${browse.id}?recent=true`,route=>
+    route.fulfill({json:{...browse,messages:[]}}));
+  await history.goto(`${base}/?session=${id}`,{waitUntil:'domcontentloaded'});
+  await history.getByRole('status',{name:'Loading session details…'}).waitFor();
+  assert.equal(await history.locator('.chat-landing').count(),0);
+  releaseMetadata();
+  const failure = history.locator('.initial-history-error');
+  await failure.getByText('Could not load the conversation. Please retry.').waitFor();
+  assert.equal(await failure.getAttribute('role'),'alert');
+  assert.equal(await history.locator('.chat-landing').count(),0);
+  await history.locator('.message-input').fill('KEEP THIS DRAFT');
+  fail = false;
+  await failure.getByRole('button',{name:'Retry',exact:true}).click();
+  await history.getByText('PAGE_ANSWER_24',{exact:true}).waitFor();
+  assert.equal(await history.locator('.message-input').inputValue(),'KEEP THIS DRAFT');
+  assert.deepEqual(reads,['GET','GET']);
+  assert.deepEqual(commands,['/chat/active']);
+  await history.locator('.message-input').fill('');
   await history.locator('.todo-progress-head').click();
   await history.locator('.todo-progress-list').getByText(retainedTodos[0].content,{exact:true}).waitFor();
+  const select = name => history.locator('.session-item-main').filter({hasText:name}).click();
+  await select(browse.name);
+  await history.locator('.chat-landing').waitFor();
+  assert.equal(await failure.count(),0);
+  fail = true;
+  await select(meta.name);
+  await failure.getByText('Could not refresh the conversation. Showing cached messages.').waitFor();
+  assert.equal(await failure.getAttribute('role'),'status');
+  await history.getByText('PAGE_ANSWER_24',{exact:true}).waitFor();
+  fail = false;
+  const refreshed = history.waitForResponse(response=>response.url().includes(`/sessions/${id}?recent=true`) && response.ok());
+  await failure.getByRole('button',{name:'Refresh history',exact:true}).click();
+  await refreshed;
+  await failure.waitFor({state:'detached'});
+  assert.deepEqual(reads,['GET','GET','GET','GET']);
+  assert.deepEqual(commands,['/chat/active','/chat/active','/chat/active']);
   await history.close();
 
   await page.goto(`${base}/?sync=1&session=${id}`);
@@ -121,6 +175,26 @@ try {
   await input.fill('IME_DRAFT');
   await input.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',isComposing:true,bubbles:true,cancelable:true})));
   assert.equal(await input.inputValue(),'IME_DRAFT');
+  const draftMeasurements = await input.evaluate(async el=>{
+    const measure = Object.getOwnPropertyDescriptor(Element.prototype,'scrollHeight').get;
+    let reads = 0;
+    Object.defineProperty(el,'scrollHeight',{configurable:true,get(){reads++;return measure.call(this);}});
+    const commit = async (value,composing)=>{
+      el.value = value;
+      reads = 0;
+      el.dispatchEvent(new InputEvent('input',{bubbles:true,isComposing:composing,inputType:'insertCompositionText'}));
+      const measured = reads;
+      await new Promise(requestAnimationFrame);
+      return [measured,el.value];
+    };
+    try {
+      el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+      const draft = await commit('IME_DRAFTzhong',true);
+      el.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'中'}));
+      return [draft,await commit('IME_DRAFT中',false)];
+    } finally {delete el.scrollHeight;}
+  });
+  assert.deepEqual(draftMeasurements,[[1,'IME_DRAFTzhong'],[1,'IME_DRAFT中']],'one resize per input preserves IME drafts and commits');
   await input.fill('/mo');
   await page.locator('.slash-popover').waitFor();
   await input.press('ArrowUp');assert.equal(await input.inputValue(),'/mo');

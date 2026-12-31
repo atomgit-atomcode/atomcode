@@ -10,6 +10,7 @@
 //! control need it, and neither should have to depend on the other to ask.
 
 use crate::config::Config;
+use crate::i18n::{t, Msg};
 use sha2::{Digest, Sha256};
 
 /// The fingerprint of the configuration `provider_name` names, as configured
@@ -17,16 +18,34 @@ use sha2::{Digest, Sha256};
 /// compare equal to another fingerprint of nothing.
 pub fn provider_fingerprint(config: &Config, provider_name: &str) -> Result<String, String> {
     if !config.selection_exists(provider_name) {
-        return Err(format!("provider {provider_name:?} not found"));
+        return Err(t(Msg::ConfigProviderNotFound {
+            provider_name: &format!("{:?}", provider_name),
+        })
+        .into_owned());
     }
     let mut normalized = config.clone();
     normalized.default_provider = provider_name.to_string();
-    // Serialize through Value so map keys are canonicalized before hashing;
-    // Config contains HashMaps whose iteration order differs across processes.
-    let canonical = serde_json::to_value(&normalized)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
-    let bytes = serde_json::to_vec(&canonical)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
+    // Startup defaults are not part of what a provider means: choosing a
+    // different default model or execution mode must not make a running
+    // binding look stale and reload it over the same provider configuration.
+    normalized.default_model = None;
+    normalized.permissions.default_mode = None;
+    // Config contains HashMaps whose iteration order differs from one load to
+    // the next. A Value alone does not settle it: a dependency can turn on
+    // `serde_json/preserve_order`, and then it keeps that order.
+    let mut canonical = serde_json::to_value(&normalized).map_err(|error| {
+        t(Msg::ConfigSerializeProviderConfigurationFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
+    canonical.sort_all_objects();
+    let bytes = serde_json::to_vec(&canonical).map_err(|error| {
+        t(Msg::ConfigSerializeProviderConfigurationFailed {
+            error: &error.to_string(),
+        })
+        .into_owned()
+    })?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
@@ -81,6 +100,21 @@ mod tests {
     /// This is the other half of the contract: a hash that never changed would
     /// make the daemon's "has the provider configuration changed?" question
     /// always answer no, and a binding would keep serving a stale provider.
+    #[test]
+    fn startup_defaults_do_not_change_a_provider_fingerprint() {
+        let config = configured();
+        let before = provider_fingerprint(&config, "p").unwrap();
+
+        let mut changed = config.clone();
+        changed.default_model = Some("m".into());
+        changed.permissions.default_mode = Some(crate::config::DefaultExecutionMode::Plan);
+        assert_eq!(
+            before,
+            provider_fingerprint(&changed, "p").unwrap(),
+            "saving a startup default must not make the running provider stale"
+        );
+    }
+
     #[test]
     fn a_changed_configuration_has_a_different_fingerprint() {
         let config = configured();

@@ -515,7 +515,7 @@ async fn live_pause_and_final_drain_retain_observed_work_without_double_counting
     commands.recv().await.unwrap();
     observe_work(&events, &mut output, 100, 10).await;
     let report = handle.goal_report().await.unwrap();
-    assert!(report.contains("工具调用：1 · tokens：110"), "{report}");
+    assert!(report.contains("Tool calls: 1 · tokens: 110"), "{report}");
     handle.pause_goal().await.unwrap();
     assert!(matches!(commands.recv().await, Some(AgentCommand::Cancel)));
     assert!(matches!(
@@ -541,7 +541,7 @@ async fn live_pause_and_final_drain_retain_observed_work_without_double_counting
         Some(CodingRuntimeEvent::TurnFinished(_))
     ) {}
     let report = handle.goal_report().await.unwrap();
-    assert!(report.contains("工具调用：2 · tokens：330"), "{report}");
+    assert!(report.contains("Tool calls: 2 · tokens: 330"), "{report}");
     // Unrelated agent work while the retained goal is idle must not be charged.
     observe_work(&events, &mut output, 999, 1).await;
     assert_eq!(handle.goal_report().await.unwrap(), report);
@@ -554,7 +554,7 @@ async fn live_pause_and_final_drain_retain_observed_work_without_double_counting
         Some(CodingRuntimeEvent::TurnFinished(_))
     ) {}
     let report = handle.goal_report().await.unwrap();
-    assert!(report.contains("工具调用：3 · tokens：660"), "{report}");
+    assert!(report.contains("Tool calls: 3 · tokens: 660"), "{report}");
     handle.shutdown().await.unwrap();
 }
 
@@ -567,7 +567,7 @@ async fn cancelling_keeps_already_observed_statistics_in_the_terminal_report() {
     observe_work(&events, &mut output, 100, 10).await;
     handle.cancel().await.unwrap();
     let report = handle.goal_report().await.unwrap();
-    assert!(report.contains("工具调用：1 · tokens：110"), "{report}");
+    assert!(report.contains("Tool calls: 1 · tokens: 110"), "{report}");
     handle.shutdown().await.unwrap();
 }
 

@@ -29,6 +29,11 @@
 //! once more without them. Nothing is remembered about a refusal: which picture
 //! it was is not said, and another model may take it.
 //!
+//! A model that views no pictures gets none, and is told so. The adapters drop
+//! them for such a model too, but without a word: a screenshot an MCP tool took
+//! became an empty message after a result that says it holds an image, and the
+//! model was left to guess what was on it.
+//!
 //! And a deployment can cap how *many* pictures one request carries: vLLM
 //! started with `--limit-mm-per-prompt image=1` answers `400 … At most 1
 //! image(s) may be provided in one prompt`. The first picture of a session
@@ -43,8 +48,8 @@
 //! bound a configured one and give up on a refusal — but the person meeting
 //! this limit is the one who did not know to configure it.
 //!
-//! All of it is judged where the request is sent ([`finalize`], called by the
-//! agent loop on a copy of the final messages), not here: a row nearer the
+//! All of it is judged where the request is sent ([`copy_for_send`], called by the
+//! agent loop on the final messages), not here: a row nearer the
 //! provider may rebuild the request from the log — compaction does — and would
 //! bring every left-out picture back. This row only sets the limits for each
 //! attempt and reads back what was sent. Like the budget, only the request
@@ -78,6 +83,12 @@ a format the model service does not accept — tell the user, and do not read it
 pub const IMAGE_WITHHELD: &str = "[an image was left out of this request: the model service \
 refused the images in it]";
 
+/// What stands where a picture was left out for a model that views none.
+pub const IMAGE_UNVIEWABLE: &str = "[an image was left out of this request: the current model \
+cannot view images. Do not guess what it shows. Work from the text you have or a tool that \
+returns text, or tell the user that switching to a model that accepts images will let you \
+see it]";
+
 /// How many images are left out at a time.
 ///
 /// The cut moves in steps, not image by image: a request that drops one more
@@ -98,6 +109,10 @@ pub fn keep_within(messages: &mut Vec<Message>, budget: usize) -> usize {
         .iter()
         .flat_map(|m| m.images.iter().map(|image| image.data.len()))
         .collect();
+    drop_oldest(messages, byte_cut(&sizes, budget), IMAGE_LEFT_OUT)
+}
+
+fn byte_cut(sizes: &[usize], budget: usize) -> usize {
     let total: usize = sizes.iter().sum();
     if total <= budget {
         return 0;
@@ -105,32 +120,21 @@ pub fn keep_within(messages: &mut Vec<Message>, budget: usize) -> usize {
     // The fewest oldest that have to go for the rest to fit…
     let mut over = total - budget;
     let mut fewest: usize = 0;
-    for size in &sizes {
+    for size in sizes {
         if over == 0 {
             break;
         }
         over = over.saturating_sub(*size);
         fewest += 1;
     }
-    // …rounded up to a whole step, so the cut stays put while pictures arrive.
-    let left_out = fewest.div_ceil(STEP).saturating_mul(STEP).min(sizes.len());
-
-    let mut to_drop = left_out;
-    let mut notes = Vec::new();
-    for (index, message) in messages.iter_mut().enumerate() {
-        if to_drop == 0 {
-            break;
-        }
-        if message.images.is_empty() {
-            continue;
-        }
-        let dropped = to_drop.min(message.images.len());
-        message.images.drain(..dropped);
-        to_drop -= dropped;
-        notes.push((index, counted(IMAGE_LEFT_OUT, dropped)));
+    // …rounded up to a whole step, so the cut stays put while pictures arrive. Not
+    // where that takes the newest too, the one the person just sent.
+    let stepped = fewest.div_ceil(STEP).saturating_mul(STEP);
+    if stepped < sizes.len() {
+        stepped
+    } else {
+        fewest
     }
-    say(messages, notes);
-    left_out
 }
 
 /// Leave the oldest images out of `messages` until at most `max` are left,
@@ -142,11 +146,18 @@ pub fn keep_within(messages: &mut Vec<Message>, budget: usize) -> usize {
 /// picture is always kept.
 pub fn keep_newest(messages: &mut Vec<Message>, max: usize) -> usize {
     let total: usize = messages.iter().map(|m| m.images.len()).sum();
+    drop_oldest(messages, count_cut(total, max), IMAGE_OVER_COUNT)
+}
+
+fn count_cut(total: usize, max: usize) -> usize {
     if total <= max {
         return 0;
     }
     let step = STEP.min(max).max(1);
-    let left_out = (total - max).div_ceil(step).saturating_mul(step).min(total);
+    (total - max).div_ceil(step).saturating_mul(step).min(total)
+}
+
+fn drop_oldest(messages: &mut Vec<Message>, left_out: usize, note: &str) -> usize {
     let mut to_drop = left_out;
     let mut notes = Vec::new();
     for (index, message) in messages.iter_mut().enumerate() {
@@ -159,7 +170,7 @@ pub fn keep_newest(messages: &mut Vec<Message>, max: usize) -> usize {
         let dropped = to_drop.min(message.images.len());
         message.images.drain(..dropped);
         to_drop -= dropped;
-        notes.push((index, counted(IMAGE_OVER_COUNT, dropped)));
+        notes.push((index, counted(note, dropped)));
     }
     say(messages, notes);
     left_out
@@ -198,14 +209,15 @@ fn say(messages: &mut Vec<Message>, notes: Vec<(usize, String)>) {
 
 /// A request the provider refused for its size — the body, not the context.
 fn too_large(error: &RequestError) -> bool {
-    if error.http_status == Some(413) {
+    // The code names our own check of the size, whatever words it comes with.
+    let code = error.code.as_deref().unwrap_or_default();
+    if error.http_status == Some(413) || code.contains("body_too_large") {
         return true;
     }
     let text = error.message.to_ascii_lowercase();
     text.contains("body_too_large")
         || text.contains("payload too large")
         || text.contains("request entity too large")
-        || error.message.contains("请求体超过")
 }
 
 /// Nothing came back before the failure — no text, no reasoning, no tool call
@@ -366,93 +378,133 @@ fn leave_out(
     say(messages, notes);
 }
 
-/// What a picture really is — its media type, or `None` when it does not
-/// decode — by [`fingerprint`]. Pure data about bytes, so one table serves
-/// every agent and model; each picture is decoded once.
-fn decoded() -> &'static Mutex<HashMap<u64, Option<&'static str>>> {
-    static DECODED: OnceLock<Mutex<HashMap<u64, Option<&'static str>>>> = OnceLock::new();
-    DECODED.get_or_init(Default::default)
+// Only verdicts, never image data. A direct-mapped cache has a hard size
+// limit and collisions between slots merely cause a fresh decode.
+const CACHE_SLOTS: usize = 1024;
+type Verdict = Option<&'static str>;
+type Slot = Option<(u64, Verdict)>;
+
+fn media_type(image: &ImageContent) -> Verdict {
+    static CACHE: OnceLock<Mutex<Vec<Slot>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(vec![None; CACHE_SLOTS]));
+    let key = fingerprint(image);
+    let index = key as usize % CACHE_SLOTS;
+    let entry = cache.lock().unwrap_or_else(|e| e.into_inner())[index];
+    if let Some((known, verdict)) = entry {
+        if known == key {
+            return verdict;
+        }
+    }
+    let verdict = atomcode_capabilities::image_normalize::base64_image_media_type(&image.data);
+    cache.lock().unwrap_or_else(|e| e.into_inner())[index] = Some((key, verdict));
+    verdict
 }
 
-/// What each picture in `messages` really is, decoding the ones not seen
-/// before outside the lock, so one request is not held up behind another.
-fn media_types(messages: &[Message]) -> HashMap<u64, Option<&'static str>> {
-    let prints: Vec<(u64, &ImageContent)> = messages
-        .iter()
-        .flat_map(|m| &m.images)
-        .map(|image| (fingerprint(image), image))
-        .collect();
-    let mut verdicts = HashMap::new();
-    {
-        let known = decoded().lock().unwrap_or_else(|e| e.into_inner());
-        for (print, _) in &prints {
-            if let Some(verdict) = known.get(print) {
-                verdicts.insert(*print, *verdict);
+/// Whether the request goes out without any picture, whatever they are.
+fn withheld(limits: &ImageLimits) -> bool {
+    limits.none || limits.unviewable
+}
+
+// Decide before copying payloads. Broken images consume neither byte nor count budget.
+struct ImagePlan {
+    types: Vec<Verdict>,
+    bytes_cut: usize,
+    count_cut: usize,
+}
+
+impl ImagePlan {
+    fn new(messages: &[Message], limits: &ImageLimits) -> Self {
+        let mut sizes = Vec::new();
+        let mut types = Vec::new();
+        if !withheld(limits) {
+            for image in messages.iter().flat_map(|m| &m.images) {
+                let verdict = media_type(image);
+                if verdict.is_some() {
+                    sizes.push(image.data.len());
+                }
+                types.push(verdict);
             }
         }
-    }
-    let mut fresh = Vec::new();
-    for (print, image) in prints {
-        if let std::collections::hash_map::Entry::Vacant(slot) = verdicts.entry(print) {
-            let verdict =
-                atomcode_capabilities::image_normalize::base64_image_media_type(&image.data);
-            slot.insert(verdict);
-            fresh.push((print, verdict));
+        let bytes_cut = limits.max_bytes.map_or(0, |max| byte_cut(&sizes, max));
+        let count_cut = limits
+            .max_count
+            .map_or(0, |max| count_cut(sizes.len() - bytes_cut, max));
+        Self {
+            types,
+            bytes_cut,
+            count_cut,
         }
     }
-    if !fresh.is_empty() {
-        decoded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(fresh);
-    }
-    verdicts
-}
 
-/// Make `messages` — a copy of what is about to be sent — fit `limits`: no
-/// picture that does not decode (each kept one named by its bytes), then the
-/// budget, or no pictures at all when the provider refused them. Records in
-/// `limits` what is left to send.
-///
-/// The broken ones go first, so they take no room a good one could have had.
-pub fn finalize(messages: &mut Vec<Message>, limits: &mut ImageLimits) {
-    if messages.iter().all(|m| m.images.is_empty()) {
-        limits.sent = 0;
-        limits.sent_bytes = 0;
-        return;
-    }
-    if limits.none {
-        leave_out(messages, IMAGE_WITHHELD, |_| false);
-    } else {
-        let verdicts = media_types(messages);
-        let mut broken = 0;
-        leave_out(messages, IMAGE_REFUSED, |image| {
-            match verdicts.get(&fingerprint(image)).copied().flatten() {
-                Some(media_type) => {
-                    if image.media_type != media_type {
-                        image.media_type = media_type.to_string();
+    fn apply(self, messages: &mut Vec<Message>, limits: &mut ImageLimits) {
+        if limits.unviewable {
+            leave_out(messages, IMAGE_UNVIEWABLE, |_| false);
+        } else if limits.none {
+            leave_out(messages, IMAGE_WITHHELD, |_| false);
+        } else if !self.types.is_empty() {
+            let mut types = self.types.into_iter();
+            let mut broken = 0;
+            leave_out(messages, IMAGE_REFUSED, |image| {
+                if let Some(mime) = types.next().expect("one verdict per image") {
+                    if image.media_type != mime {
+                        image.media_type = mime.into();
                     }
                     true
-                }
-                None => {
+                } else {
                     broken += 1;
                     false
                 }
+            });
+            if broken > 0 {
+                tracing::warn!(broken, "images that do not decode left out of the request");
             }
-        });
-        if broken > 0 {
-            tracing::warn!(broken, "images that do not decode left out of the request");
+            drop_oldest(messages, self.bytes_cut, IMAGE_LEFT_OUT);
+            drop_oldest(messages, self.count_cut, IMAGE_OVER_COUNT);
         }
-        if let Some(budget) = limits.max_bytes {
-            keep_within(messages, budget);
-        }
-        if let Some(max) = limits.max_count {
-            keep_newest(messages, max);
-        }
+        let sent = messages.iter().flat_map(|m| &m.images);
+        limits.sent = sent.clone().count();
+        limits.sent_bytes = sent.map(|image| image.data.len()).sum();
     }
-    let sent = messages.iter().flat_map(|m| &m.images);
-    limits.sent = sent.clone().count();
-    limits.sent_bytes = sent.map(|image| image.data.len()).sum();
+}
+
+/// Apply the provider limits to an already owned request.
+pub fn finalize(messages: &mut Vec<Message>, limits: &mut ImageLimits) {
+    ImagePlan::new(messages, limits).apply(messages, limits);
+}
+
+/// Preserve the retry input. Only copy bytes for images the provider will see.
+/// Empty slots preserve positions for the same omission notes as `finalize`.
+pub(super) fn copy_for_send(messages: &mut [Message], limits: &mut ImageLimits) -> Vec<Message> {
+    let plan = ImagePlan::new(messages, limits);
+    let mut types = plan.types.iter();
+    let mut skip = plan.bytes_cut + plan.count_cut;
+    let mut sent = Vec::with_capacity(messages.len());
+    for message in messages {
+        if message.images.is_empty() {
+            sent.push(message.clone());
+            continue;
+        }
+        let images = std::mem::take(&mut message.images);
+        let mut copy = message.clone();
+        message.images = images;
+        for image in &message.images {
+            let valid = !withheld(limits) && types.next().expect("one verdict per image").is_some();
+            if valid && skip == 0 {
+                copy.images.push(image.clone());
+            } else {
+                if valid {
+                    skip -= 1;
+                }
+                copy.images.push(ImageContent {
+                    media_type: String::new(),
+                    data: String::new(),
+                });
+            }
+        }
+        sent.push(copy);
+    }
+    plan.apply(&mut sent, limits);
+    sent
 }
 
 struct ImageBudget {
@@ -613,6 +665,53 @@ mod tests {
     }
 
     #[test]
+    fn sending_only_survivors_preserves_retry_input_and_omission_notes() {
+        let original = vec![
+            carrying("first", vec![picture(50), decodable(96)]),
+            carrying("next", (1..=7).map(|i| decodable(96 + i * 4)).collect()),
+        ];
+        for none in [true, false] {
+            let mut limits = ImageLimits {
+                none,
+                max_bytes: Some(750),
+                max_count: Some(1),
+                ..Default::default()
+            };
+            let mut expected = original.clone();
+            finalize(&mut expected, &mut limits);
+            let mut input = original.clone();
+            let sent = copy_for_send(&mut input, &mut limits);
+            assert_eq!(input, original);
+            assert_eq!(sent, expected);
+            assert_eq!(limits.sent, usize::from(!none));
+            assert_eq!(limits.sent_bytes, if none { 0 } else { 124 });
+        }
+    }
+
+    /// What a tool's screenshot becomes for a text-only model: the message that
+    /// carried it says so instead of going out empty.
+    #[test]
+    fn a_model_that_views_no_images_is_told_one_was_left_out() {
+        let mut messages = vec![
+            carrying("", vec![decodable(96)]),
+            carrying("two", vec![decodable(96), picture(50)]),
+            Message::user("none"),
+        ];
+        let original = messages.clone();
+        let mut limits = ImageLimits {
+            unviewable: true,
+            ..Default::default()
+        };
+        let sent = copy_for_send(&mut messages, &mut limits);
+        assert_eq!(messages, original, "a later model may view them");
+        assert_eq!(images_in(&sent), 0);
+        assert_eq!(sent[0].text, IMAGE_UNVIEWABLE);
+        assert_eq!(sent[1].text, format!("two\n\n{IMAGE_UNVIEWABLE} (×2)"));
+        assert_eq!(sent[2], original[2]);
+        assert_eq!((limits.sent, limits.sent_bytes), (0, 0));
+    }
+
+    #[test]
     fn the_oldest_pictures_are_left_out_first_and_said_so() {
         let mut messages: Vec<Message> = (0..6)
             .map(|n| carrying(&format!("frame {n}"), vec![picture(4)]))
@@ -645,14 +744,16 @@ mod tests {
     #[test]
     fn within_one_message_the_oldest_go_first() {
         let mut messages = vec![carrying("two", vec![picture(5), picture(5)])];
-        assert_eq!(keep_within(&mut messages, 6), 2, "a step takes both");
-        assert!(messages[0].images.is_empty());
-        assert!(
-            messages[0].text.starts_with("two\n\n"),
-            "{}",
-            messages[0].text
+        assert_eq!(
+            keep_within(&mut messages, 6),
+            1,
+            "a whole step would take the newest too"
         );
-        assert!(messages[0].text.ends_with("(×2)"), "{}", messages[0].text);
+        assert_eq!(messages[0].images.len(), 1);
+        assert_eq!(messages[0].text, format!("two\n\n{IMAGE_LEFT_OUT}"));
+        // One that is too large by itself still goes.
+        assert_eq!(keep_within(&mut messages, 4), 1);
+        assert!(messages[0].images.is_empty());
     }
 
     #[test]
@@ -1162,6 +1263,9 @@ mod tests {
         let mut by_status = RequestError::message("whatever");
         by_status.http_status = Some(413);
         assert!(too_large(&by_status));
+        let mut by_code = RequestError::message("whatever");
+        by_code.code = Some("request_body_too_large".into());
+        assert!(too_large(&by_code));
         assert!(too_large(&RequestError::message(
             "HTTP 413: [ATOMCODE_BODY_TOO_LARGE] 请求体超过 20MB 限制"
         )));

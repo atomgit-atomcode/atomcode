@@ -450,6 +450,9 @@ impl ApplyPatchTool {
                 return Err(json!({"status":"failed","file":target.path,"error":error,"restored_or_unchanged":restored,"uncertain":uncertain,"not_attempted":record.targets[i+1..].iter().map(|t| &t.path).collect::<Vec<_>>(),"retry":"verify current states first; never blindly reapply"}).to_string());
             }
         }
+        for (target, path) in record.targets.iter().zip(&paths) {
+            super::git_index::note_write(path, &target.after);
+        }
         for (target, path) in record.targets.iter().zip(&paths).take(8) {
             if let (Ok(before), Ok(after)) = (
                 std::str::from_utf8(&target.before),
@@ -575,8 +578,28 @@ mod tests {
             std::fs::read_to_string(dir.path().join("f0")).unwrap(),
             before[0]
         );
-        let applied = applier.execute(&args.to_string(), &ctx).await;
+        // The commit review is told about every file, and only about a real write.
+        let written = super::super::git_index::WrittenFiles::default();
+        written.track(applier.execute(&dry.to_string(), &ctx)).await;
+        assert!(written.files().is_empty());
+        let applied = written
+            .track(applier.execute(&args.to_string(), &ctx))
+            .await;
         assert!(!applied.is_error, "{}", applied.content);
+        let root = crate::pathnorm::canonicalize(dir.path()).unwrap();
+        let mut seen = written.files();
+        seen.sort();
+        assert_eq!(
+            seen,
+            after
+                .iter()
+                .enumerate()
+                .map(|(i, text)| (
+                    root.join(format!("f{i}")),
+                    super::super::git_index::digest(text.as_bytes())
+                ))
+                .collect::<Vec<_>>()
+        );
         for (i, text) in after.iter().enumerate() {
             assert_eq!(
                 std::fs::read_to_string(dir.path().join(format!("f{i}"))).unwrap(),

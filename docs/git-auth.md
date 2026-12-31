@@ -13,6 +13,17 @@ atomcode git-auth status --json
 
 The check runs `ssh-add -l` and queries Git credential-helper setting names. Each probe has a five-second deadline. It discards key identities, configuration names/values and error output, and never contacts a remote or invokes a credential helper. It does not prove push access: a helper declaration can be empty/reset or scoped to another remote, and loaded keys can be wrong, expired or require confirmation. A missing `SSH_AUTH_SOCK` is informational; Windows can use its agent service without this variable.
 
+For saved SSH registrations, `status` also runs a read-only local check with a shared five-second deadline. The JSON counts are mutually exclusive.
+
+| Field | Meaning |
+| --- | --- |
+| `registered_keys` | The OS store confirmed a saved credential. This does not verify the passphrase or agent access. |
+| `pending_cleanup` | Automatic loading is disabled until cleanup completes. |
+| `missing_credentials` | The store confirmed that the credential is missing. Use `forget` and then `remember` to register the key again. |
+| `unavailable_credentials` | The check failed or timed out. Check the OS store and try again. This includes ambiguous missing or locked entries on Linux. |
+
+The check never changes the registration index or asks to unlock the OS store. On Linux, if `secret-tool` cannot read a credential, AtomCode can use the system `gdbus` client to confirm that both the locked and unlocked item lists are empty. If the result is inconclusive, it keeps the registration.
+
 ## Prepare before leaving
 
 In an external terminal, connect to your existing SSH agent and load the intended key (for example, `ssh-add -t 8h ~/.ssh/id_ed25519` on OpenSSH versions supporting key lifetimes). Enter the passphrase there. Start AtomCode from an environment that can access the same agent. A daemon, service or container can have a different environment and user; a successful check in your desktop terminal does not establish its access.
@@ -68,7 +79,7 @@ This is an interface/data-flow guarantee, not OS isolation from arbitrary same-u
 atomcode git-auth forget --key ~/.ssh/id_ed25519
 ```
 
-Forget first disables automatic loading, then removes the OS-store entry. Failed deletion leaves a disabled cleanup record so the command can be retried; `status` reports such records. Use the original absolute path if the key was removed or replaced. Already-loaded identities remain usable in each agent until removed or expired. For immediate revocation remove that identity from every relevant agent; AtomCode never runs `ssh-add -D` or deletes unrelated keys.
+Forget first disables automatic loading, then removes the OS-store entry. An interrupted save or failed deletion leaves a disabled cleanup record. Startup, `git-auth unlock` and the next `remember` retry cleanup for records owned by this profile. If cleanup still fails, the record remains disabled and visible in `status`. You can retry `forget` explicitly. Use the original absolute path if the key was removed or replaced. Already-loaded identities remain usable in each agent until removed or expired. For immediate revocation remove that identity from every relevant agent; AtomCode never runs `ssh-add -D` or deletes unrelated keys.
 
 Choosing credential removal during uninstall also attempts OS-store cleanup. If cleanup fails, the registration index is retained and the failure is reported instead of silently leaving an untracked credential. The saved key itself is never deleted. Registration/loading failures or cancellation can leave a successfully loaded identity in the agent for its requested lifetime even when persistent setup fails; the error reports this partial outcome.
 

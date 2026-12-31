@@ -99,9 +99,19 @@ pub(crate) fn render_sheet(sheet: &Sheet, moment: &Moment, width: u16, height: u
     let width = width as usize;
     let arrows_used_for_scrolling =
         moment.mouse_handed_back && crate::ansi::alternate_scroll_enabled();
+    let panel_has_the_keys = moment.panel_has_the_keys();
     layout(sheet, width, height)
         .into_iter()
-        .map(|row| draw(sheet, row, moment.caps, width, arrows_used_for_scrolling))
+        .map(|row| match row {
+            // The keys below would go to the other panel: saying them here
+            // makes a person press ⏎ or esc at a question that never hears it.
+            Row::Legend if panel_has_the_keys => Line::styled(
+                format!("  {}", t(Msg::AskLegendPanelFirst)),
+                theme::fg(Role::Warning),
+            )
+            .truncate(width),
+            row => draw(sheet, row, moment.caps, width, arrows_used_for_scrolling),
+        })
         .collect()
 }
 
@@ -288,6 +298,15 @@ fn question_rows(
                 text: about.tool.clone(),
                 role: Role::Accent,
             });
+            if let Some(reason) = &asked.review_reason {
+                let room = h.saturating_sub(rows.len() + slots.len() + 4);
+                for text in crate::ask::textwrap(reason, body).into_iter().take(room) {
+                    rows.push(Row::Text {
+                        text,
+                        role: Role::Warning,
+                    });
+                }
+            }
             // Keep room for the answers, their blank, the legend and the panel's
             // foot — `slots.len() + 3`, one row each, counted once — so a long
             // command (a heredoc) WRAPS into what is left rather than shoving

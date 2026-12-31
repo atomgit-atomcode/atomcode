@@ -25,7 +25,9 @@ use async_trait::async_trait;
 // `/fs/search`, which is what the webui `@` picker asks — see `Tui::files`.
 use atomcode_capabilities::file_index::FileIndex;
 use atomcode_harness::seams::{UiSvc, UserInterface};
-use atomcode_host_api::{HostCommand, HostConnection, HostControl, HostEvent, HostReply};
+use atomcode_host_api::{
+    HostCommand, HostConnection, HostControl, HostEvent, HostReply, SideAnswer,
+};
 use atomcode_kernel::agent::{AgentDescription, AgentStatus};
 use atomcode_kernel::event::{AgentCommand, AgentEvent, CommandId, RequestId};
 use atomcode_kernel::session::{Committed, LoggedEvent, SeqNo};
@@ -38,10 +40,10 @@ use crate::host::{default_layout, Host};
 use crate::keymap::{Action, Keys};
 use crate::module::Modules;
 use crate::moment::Timestamp;
-use crate::surface::{Headless, Input, Surface, Terminal};
+use crate::surface::{Headless, Input, ProbeMode, Surface, Terminal};
 
 plexus_service!(SurfaceSvc => dyn Surface, "surface", Seam, "Where a frame is painted");
-plexus_service!(ProductDirsSvc => atomcode_capabilities::ProductDirs, "tui-product-dirs", Seam, "Where the product keeps its data: the image cache and the askpass socket live under it");
+plexus_service!(ProductDirsSvc => atomcode_capabilities::ProductDirs, "tui-product-dirs", Seam, "Where the product keeps its data: the askpass socket and the sessions live under it");
 plexus_service!(ModulesSvc => Modules, "tui-modules", Core, "Mounted stream producers and view modules");
 // The region tree, as a service, because every panel that puts itself on screen
 // when it mounts needs it. Before it was a field on `Host` reachable only from
@@ -218,6 +220,17 @@ pub struct AgentClient {
     /// panel, and a later explicit switch has to be able to take it back.
     auto_use: Mutex<AutoUse>,
     auto_use_requests: AtomicU64,
+    listed_rewind: Mutex<Option<ListedRewind>>,
+}
+
+/// The files a typed `/rewind` was last refused over, as the person saw them listed. What
+/// they type to go on anyway answers for this list, and for this rewind only.
+pub(crate) struct ListedRewind {
+    pub session: String,
+    pub turn: u64,
+    pub scope: atomcode_kernel::session::RewindScope,
+    /// The host's `seen` for the list.
+    pub seen: String,
 }
 
 /// Where the one add-and-use stands ([`AgentClient::claim_auto_use`]).
@@ -268,6 +281,8 @@ struct Views {
 
 // A session switch discards Views. A late receipt must still be identifiable
 // so it cannot fall through to ordinary command output on the new screen.
+/// What every id this screen sends under begins with.
+const RECEIPT: &str = "tui-";
 const POLICY_RECEIPT: &str = "tui-policy-";
 
 struct PolicyInvocation {
@@ -348,6 +363,25 @@ impl AgentClient {
     /// The session this screen follows — the lead, when there is a team.
     pub fn root(&self) -> String {
         self.view.lock().expect("client poisoned").root.clone()
+    }
+
+    pub(crate) fn listed_rewind(&self, listed: ListedRewind) {
+        *self.listed_rewind.lock().expect("client poisoned") = Some(listed);
+    }
+
+    /// Consume the previous typed preview. A different request invalidates it too.
+    pub(crate) fn take_rewind_confirmation(
+        &self,
+        session: &str,
+        turn: u64,
+        scope: atomcode_kernel::session::RewindScope,
+    ) -> Option<String> {
+        self.listed_rewind
+            .lock()
+            .expect("client poisoned")
+            .take()
+            .filter(|it| it.session == session && it.turn == turn && it.scope == scope)
+            .map(|it| it.seen)
     }
 
     /// The last fact of the session this screen follows — what a host command
@@ -610,6 +644,15 @@ impl AgentClient {
             .is_some_and(|view| !view.outstanding.is_empty())
     }
 
+    /// Whether the message sent under `receipt` is one no turn has taken yet, and
+    /// nobody has refused.
+    fn awaits(&self, receipt: &str) -> bool {
+        let views = self.view.lock().expect("client poisoned");
+        views
+            .screen()
+            .is_some_and(|view| view.outstanding.contains(receipt))
+    }
+
     /// Nothing sent to the agent on screen is still waiting for a turn, and it
     /// says it is idle.
     pub fn settled(&self) -> bool {
@@ -641,7 +684,7 @@ impl AgentClient {
     /// A fresh receipt, for a message this screen sends some other way than
     /// [`Self::send`] (`/queue`).
     pub fn receipt(&self) -> CommandId {
-        format!("tui-{}", self.receipts.fetch_add(1, Ordering::SeqCst))
+        format!("{RECEIPT}{}", self.receipts.fetch_add(1, Ordering::SeqCst))
     }
 
     /// Say something to the agent on screen.
@@ -664,7 +707,7 @@ impl AgentClient {
         images: Vec<atomcode_kernel::message::ImageContent>,
         context: Vec<String>,
     ) -> CommandId {
-        let id = format!("tui-{}", self.receipts.fetch_add(1, Ordering::SeqCst));
+        let id = format!("{RECEIPT}{}", self.receipts.fetch_add(1, Ordering::SeqCst));
         let inner = match context.is_empty() {
             true => AgentCommand::SendMessage { text, images },
             false => AgentCommand::SendMessageWithContext {
@@ -764,7 +807,7 @@ impl AgentClient {
         {
             return;
         }
-        let id = format!("tui-{}", self.receipts.fetch_add(1, Ordering::SeqCst));
+        let id = format!("{RECEIPT}{}", self.receipts.fetch_add(1, Ordering::SeqCst));
         let session = self.session();
         if crate::commands::catalog_command_starts_turn(
             &self.described().map(|d| d.commands).unwrap_or_default(),
@@ -1077,14 +1120,7 @@ impl AgentClient {
         if view.high.is_some_and(|h| committed.seq <= h) {
             return false;
         }
-        if matches!(
-            committed.event,
-            atomcode_kernel::session::SessionEvent::Rewound { .. }
-                | atomcode_kernel::session::SessionEvent::Interrupted { undone: true, .. }
-                | atomcode_kernel::session::SessionEvent::Compacted { .. }
-                | atomcode_kernel::session::SessionEvent::MessagesRewritten { .. }
-                | atomcode_kernel::session::SessionEvent::ToolResultsStubbed { .. }
-        ) {
+        if takes_history_out(&committed.event) {
             // The log is append-only. Rebase the omitted range only after this
             // view observed the mutation; a response based on the earlier
             // revision is discarded. Current undo markers are applied after
@@ -1159,6 +1195,20 @@ impl AgentClient {
     }
 }
 
+/// Whether `event` takes something out of the conversation rather than adding to
+/// it: what was read of it before is of more than is left.
+fn takes_history_out(event: &atomcode_kernel::session::SessionEvent) -> bool {
+    use atomcode_kernel::session::SessionEvent as E;
+    matches!(
+        event,
+        E::Rewound { .. }
+            | E::Interrupted { undone: true, .. }
+            | E::Compacted { .. }
+            | E::MessagesRewritten { .. }
+            | E::ToolResultsStubbed { .. }
+    )
+}
+
 /// Put `picked`, a row of the `@` menu, in place of the `@…` token under the
 /// caret. See [`Tui::complete_path`]. False when the caret is not in one.
 ///
@@ -1196,7 +1246,7 @@ fn same_mention_after_edit(previous: &str, current: &str) -> bool {
         .find_map(|((index, left), right)| (left != right).then_some(index))
         .unwrap_or(shorter.len());
     let edit_len = longer.len() - shorter.len();
-    longer.get(edit_start + edit_len..) == Some(&shorter[edit_start..])
+    longer.get(edit_start + edit_len..) == shorter.get(edit_start..)
 }
 
 /// What follows a leading skill marker while a skill is being named.
@@ -1309,6 +1359,30 @@ const OPENING_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_secs(
 const MULTI_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 const RESUME_PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// Ask the store for the selected session's preview, once the cursor has settled.
+fn show_resume_preview(
+    host: Arc<Host>,
+    port: Arc<dyn crate::resume::Resume>,
+    keys: Option<mpsc::UnboundedSender<Wake>>,
+) {
+    let Some((id, request)) = host.resume_preview_wanted() else {
+        return;
+    };
+    let ready = tokio::time::Instant::now() + RESUME_PREVIEW_DELAY;
+    tokio::spawn(async move {
+        tokio::time::sleep_until(ready).await;
+        if !host.resume_preview_is_current(&id, request) {
+            return;
+        }
+        let lines = port.preview(&id).await.unwrap_or_default();
+        if host.show_resume_preview(&id, request, lines) {
+            if let Some(keys) = keys {
+                let _ = keys.send(Wake::Fact);
+            }
+        }
+    });
+}
+
 /// The ways out of a policy intervention, as a person reads them.
 ///
 /// The intervention's own list, in its order: the kernel says which apply, and
@@ -1408,6 +1482,10 @@ async fn answer_prompts(
     }
 }
 
+/// How often a screen on which nothing moves is still looked at: the mouse mode
+/// said again, the branch and the date read, the allowance asked for when due.
+pub const IDLE_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The least time between two questions about the allowance.
 ///
 /// The question costs a round trip on the account, so it is asked after a
@@ -1423,6 +1501,122 @@ pub const ALLOWANCE_EVERY: std::time::Duration = std::time::Duration::from_secs(
 
 /// Give slow host replies time to land beyond one polling interval.
 const ALLOWANCE_HOST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Figures older than this are re-asked in full when the Usage/Stats page is
+/// (re)opened: the spend figures do update on reopen, just not on every open.
+/// The heartbeat re-ask ([`Self::refresh_usage_if_visible`]) is throttled by
+/// [`ALLOWANCE_EVERY`] and rides the visible page, so this TTL only governs the
+/// unthrottled reopen path — a person moving onto the page is owed a figure
+/// that is not minutes stale.
+const USAGE_FIGURES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// What re-opening the Usage page owes, decided by the freshness of the figures
+/// it already holds. [`ReopenPlan::Ride`] keeps them (the heavy 60-day
+/// aggregation is not spent again on a figure nobody's question changed);
+/// [`ReopenPlan::Full`] re-fires the full ask. A page with no stamp, a stamp past
+/// [`USAGE_FIGURES_TTL`], or a RECORDED FAILURE on either side is never left to
+/// ride — a person who asked for the page is owed the part that is missing. A
+/// page that carries figures, or the host's "does not meter" statement (no
+/// figures and no failure), is complete and rides when fresh: "not counted" is a
+/// statement about the host, not a gap to re-fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReopenPlan {
+    /// The held figures are fresh and complete; re-opening re-asks nothing.
+    Ride,
+    /// The held figures are stale, absent, or carry a recorded failure; re-fire
+    /// the full ask.
+    Full,
+}
+
+/// The four scalars read off a Usage page — the mapping BOTH callers share (the
+/// production path under the moment lock, and the unit-test surface below). ONE
+/// function means the mapping cannot drift between them: the test pins the same
+/// code production runs, so a field rename or a changed `.is_none()` in one path
+/// fails the test instead of silently splitting the two. The third scalar
+/// (`has_stats`, "spend figures are on the page") is part of this pinned mapping
+/// and the test surface, though [`reopen_decision`] no longer branches on it —
+/// the failure gates plus freshness decide every reachable page shape.
+fn usage_page_reopen_scalars(
+    page: Option<&crate::settings::UsagePage>,
+) -> (Option<tokio::time::Instant>, bool, bool, bool) {
+    match page {
+        Some(page) => (
+            page.fetched_at,
+            page.unavailable.is_none(),
+            page.stats.is_some(),
+            page.stats_unavailable.is_none(),
+        ),
+        None => (None, false, false, false),
+    }
+}
+
+/// The reopen freshness contract, extracted so it has a unit-testable surface.
+/// The fetch moment rides inside the page's `fetched_at` stamp — only a
+/// successful answer stamps it, so a stamp older than [`USAGE_FIGURES_TTL`] (or
+/// a page with no stamp at all) cannot ride. Test-only: the production path
+/// reads the four scalars under the moment lock and calls [`reopen_decision`]
+/// directly (avoiding a 60-day-stats clone); this page-reader is the unit-test
+/// surface over the same contract, and it shares [`usage_page_reopen_scalars`]
+/// with production so the mapping is one code path, not two that can drift. Gated
+/// to test builds to keep the non-test build free of a dead-code warning.
+#[cfg(test)]
+fn reopen_usage_plan(
+    page: Option<&crate::settings::UsagePage>,
+    now: tokio::time::Instant,
+) -> ReopenPlan {
+    // The mapping returns four scalars; the decision judges three (`has_stats`
+    // is part of the pinned mapping but the decision no longer branches on it).
+    let (stamp, windows_answered, _has_stats, stats_answered) = usage_page_reopen_scalars(page);
+    reopen_decision(stamp, windows_answered, stats_answered, now)
+}
+
+/// The decision the page-reader reduces to: the three scalars the contract
+/// actually judges. Split out so a caller that already holds the page under a
+/// lock can decide WITHOUT cloning the 60-day stats — the scalars are `Copy`
+/// or cheap `Option`s, so reading them under the lock costs nothing the full
+/// page copy costs on every tab move.
+fn reopen_decision(
+    fetched_at: Option<tokio::time::Instant>,
+    windows_answered: bool,
+    stats_answered: bool,
+    now: tokio::time::Instant,
+) -> ReopenPlan {
+    // Freshness compares elapsed time against the TTL. `Instant::duration_since`
+    // panics only when its argument is AFTER self, and `fetched_at` is in the
+    // past by construction (it was stamped when the answer landed) — so the
+    // production path can never panic here. The test seam builds its stale
+    // case by passing a FUTURE `now` instead of subtracting a TTL from the
+    // stamp: `Instant` has no checked subtraction, and a subtraction near the
+    // clock's epoch would panic on a low-uptime machine, so no subtraction is
+    // done anywhere. A stamp that is somehow NOT in the past (a clock anomaly)
+    // reads as fresh, which is the same safe direction as the old comparison.
+    let fresh = fetched_at.is_some_and(|at| now.duration_since(at) < USAGE_FIGURES_TTL);
+    // Both sides of the answer are judged, because the host contract fails them
+    // independently: a recorded failure on EITHER side is owed a re-ask even
+    // while fresh, because the missing figure is exactly what the person is
+    // looking for. The failure records are read first and stand on their own:
+    //   `windows_answered` = no `unavailable` recorded on the windows side
+    //   `stats_answered`   = no `stats_unavailable` recorded on the spend side
+    //   `has_stats`        = spend figures ARE on the page
+    //
+    // A recorded failure on either side re-fires even while old figures sit on
+    // the page — the old `has_stats || stats_answered` let stale figures mask a
+    // spend-side failure, which is exactly the figure the person is owed. Ride
+    // then requires fresh AND the spend side complete: figures present
+    // (`has_stats`) or the host's "does not meter" statement (spend answered
+    // with no figures and no failure). "Not counted" is a statement, not a gap,
+    // and rides; "could not fetch" re-fires.
+    if !windows_answered || !stats_answered {
+        return ReopenPlan::Full;
+    }
+    // Past the failure gates the spend side is complete — it carries figures or
+    // is the host's not-metered statement — so only freshness decides.
+    if fresh {
+        ReopenPlan::Ride
+    } else {
+        ReopenPlan::Full
+    }
+}
 
 /// Drops an ask's in-flight count whenever its spawned task ends — landed,
 /// failed, superseded or timed out — so the next beat may ask again whatever
@@ -1486,6 +1680,13 @@ pub const HISTORY_MOST: u32 = 200;
 /// without ever showing it: coalescing is a reason not to redraw each wake, not
 /// a reason never to redraw.
 const COALESCE_LIMIT: usize = 256;
+
+/// The least time between two frames that only what the agent does asks for.
+///
+/// A reply arrives in more pieces a second than a person can see, each with the queue
+/// empty behind it, and each was a whole frame: composed, compared, written. What the
+/// person does — a key, a wheel, a resize — is drawn at once.
+const FRAME_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
 
 /// How long the tip row holds "the connection check failed". Longer than an
 /// ordinary notice: it arrives seconds after the save, on its own, and is the one
@@ -1629,6 +1830,9 @@ pub(crate) struct SwitchResult {
 }
 
 enum Wake {
+    ProbeFinished,
+    /// tmux was asked again whether the mouse may be ours.
+    TmuxMouse,
     ResumeList {
         request: u64,
         session: String,
@@ -1646,6 +1850,8 @@ enum Wake {
         message: String,
     },
     Fact,
+    /// A frame held back by [`FRAME_EVERY`] may be drawn now.
+    Frame,
     ProviderModelsEnriched {
         original: crate::providers::Step,
         drafts: Vec<crate::providers::ModelDraft>,
@@ -1709,6 +1915,8 @@ enum Wake {
 struct Row {
     #[serde(default)]
     scrollbar: crate::moment::ScrollbarMode,
+    #[serde(default)]
+    turn_rail: bool,
     #[serde(default = "default_diff_wrap")]
     wrap_diff: bool,
     /// A holiday decoration to show whatever the date, for looking at it.
@@ -1723,6 +1931,7 @@ impl Default for Row {
     fn default() -> Self {
         Self {
             scrollbar: Default::default(),
+            turn_rail: false,
             wrap_diff: true,
             festive: None,
         }
@@ -1980,6 +2189,9 @@ impl SessionSuggestion {
         let mut candidates: Vec<_> = SessionManager::scan_catalog(root)
             .entries
             .into_iter()
+            // `reference::available` carries the `has_conversation` bar (issue
+            // #1832) so every front end's `@` candidate list asks the same
+            // question; reads still revalidate at submit.
             .filter(reference::available)
             .map(|entry| Self {
                 entry,
@@ -2074,10 +2286,6 @@ pub struct Tui {
     /// Once per screen: the account stays out until the window turns over, and a
     /// line that came back every turn would be one more thing to read past.
     allowance_nudged: Arc<AtomicBool>,
-    /// Whether "this turn's reasoning is hidden — ctrl-o" has been said. Once
-    /// per screen, for the reason `allowance_nudged` is: it is news the first
-    /// time, and after that it is one more line to read past.
-    reasoning_hinted: AtomicBool,
     /// When the Usage page was last asked about.
     ///
     /// Two askers, one throttle: a person opening the page (or switching onto
@@ -2127,6 +2335,9 @@ pub struct Tui {
     /// Where the button went down, so a release can tell a click from a drag.
     pressed_at: Mutex<Option<(u16, u16)>>,
     scroll_drag: Mutex<Option<crate::scrollbar::Drag>>,
+    /// A press went to a prompt tick; what follows until its release is not a
+    /// selection.
+    rail_press: std::sync::atomic::AtomicBool,
     copy_worker: Mutex<Option<std::sync::mpsc::SyncSender<(String, String, String)>>>,
     /// The newest turn a message this screen sent was taken by
     /// (`AgentEvent::Accepted`): a report folded into that turn is not what
@@ -2163,6 +2374,8 @@ pub struct Tui {
     /// What this screen last told the terminal the window is called, so a
     /// frame that changes nothing writes nothing.
     named: Mutex<Option<String>>,
+    /// What it last told the terminal this program is doing.
+    status: Mutex<crate::program_status::Tracker>,
     /// Private previews keyed by exact content, independent of attachment numbers.
     /// Retained files are removed when the TUI drops them.
     image_files: Mutex<
@@ -2205,7 +2418,10 @@ struct PendingBackgroundSwitch {
 #[async_trait]
 impl UserInterface for Tui {
     fn describe(&self) -> String {
-        format!("full-screen terminal on {}", self.surface.describe())
+        pt(PMsg::TuiFullScreenTerminal {
+            describe: &self.surface.describe().to_string(),
+        })
+        .into_owned()
     }
 
     /// Run a slash command the way a person typing it would — the screen's own
@@ -2252,7 +2468,7 @@ impl UserInterface for Tui {
         } = ctx
             .service::<ConnectionSvc>()
             .and_then(|slot| slot.take())
-            .ok_or("no connection to an agent: the launcher provides `agent-connection`")?;
+            .ok_or_else(|| pt(PMsg::TuiConnectionAgentLauncherProvidesAgentConnection))?;
         let client = self.client.clone();
         let mut host_events = control.subscribe();
         // Kept before the connection takes it: the one question asked of the
@@ -2356,6 +2572,12 @@ impl UserInterface for Tui {
         let dirs = ctx.service::<ProductDirsSvc>();
         if let Some(dirs) = dirs.as_ref() {
             let _ = self.host.dirs.set((**dirs).clone());
+            // Every picture ever sent was also kept in here, up to 1.5 MB each, by
+            // versions that never read one back: a session keeps its own.
+            let unread = dirs.user().join("image-cache");
+            let _ = std::thread::Builder::new()
+                .name("image-cache-retention".into())
+                .spawn(move || std::fs::remove_dir_all(unread));
         }
         #[cfg(unix)]
         let _askpass = dirs.as_ref().and_then(|dirs| {
@@ -2396,7 +2618,7 @@ impl UserInterface for Tui {
             .and_then(|notices| notices.welcome_note.clone());
         let launcher_note_pending = welcome_note.is_some();
         let native_mouse_notice = (!self.surface.mouse()).then(|| {
-            t(if crate::tmux_mouse::disabled() {
+            t(if crate::tmux_mouse::left_to_terminal() {
                 Msg::MouseDisabledByTmux
             } else if !crate::caps::mouse_reported() {
                 Msg::MouseUnreportedAtStart
@@ -2468,6 +2690,30 @@ impl UserInterface for Tui {
         // its opening prefix when the model becomes known; later pages always
         // go below that prefix, independent of event arrival order.
         let mut owes_opening = true;
+        // Panes are split and closed, and `mouse` flipped, while we run. A
+        // split also resizes this pane, which asks at once: the drag that
+        // selects in the new pane should not have to wait for the next beat.
+        let ask_tmux = Arc::new(tokio::sync::Notify::new());
+        if crate::tmux_mouse::inside() {
+            let (wake, ask) = (wake_tx.clone(), ask_tmux.clone());
+            let mut known = crate::tmux_mouse::left_to_terminal();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(TMUX_MOUSE_EVERY) => {}
+                        _ = ask.notified() => {}
+                    }
+                    let Ok(left) = tokio::task::spawn_blocking(crate::tmux_mouse::refresh).await
+                    else {
+                        break;
+                    };
+                    let changed = std::mem::replace(&mut known, left) != left;
+                    if wake.is_closed() || (changed && wake.send(Wake::TmuxMouse).is_err()) {
+                        break;
+                    }
+                }
+            });
+        }
         let mut setup_opening: Option<crate::module::Opening> = None;
 
         // Input comes from the surface when it has its own — that is what a
@@ -2475,6 +2721,13 @@ impl UserInterface for Tui {
         let keys_tx = wake_tx.clone();
         let presented_approval = Arc::new(Mutex::new(None));
         let input_approval = presented_approval.clone();
+        if let Some(deadline) = self.surface.probe_deadline() {
+            let tx = wake_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline.into()).await;
+                let _ = tx.send(Wake::ProbeFinished);
+            });
+        }
         let reader = match self.surface.take_input() {
             Some(mut scripted) => tokio::spawn(async move {
                 while let Some(input) = scripted.recv().await {
@@ -2501,12 +2754,6 @@ impl UserInterface for Tui {
                 })
             }
         };
-        // Keep the existing transient hint too; the welcome carries the durable
-        // startup explanation even when another tip replaces this one.
-        if let Some(tip) = native_mouse_notice {
-            self.host.say_for(tip, false, MOUSE_NOTICE_MS * 2);
-        }
-
         // Before anything is typed: would a turn be taken at all?
         //
         // The gap this closes: this front end used to find out that there is no
@@ -2593,15 +2840,17 @@ impl UserInterface for Tui {
             let host = self.host.clone();
             let keys = wake_tx.clone();
             tokio::spawn(async move {
-                let Ok(HostReply::Mode { mode }) =
-                    control.call(HostCommand::Mode { session }).await
+                let Ok(HostReply::Mode {
+                    mode,
+                    temporary_project_access,
+                }) = control.call(HostCommand::Mode { session }).await
                 else {
                     return;
                 };
                 // Through the same filter the pushed news takes: what arrived
                 // is about the session this screen follows, and `took_mode` is
                 // where that is decided.
-                if took_mode(&host.moment, &announced, mode) {
+                if took_mode(&host.moment, &announced, mode, temporary_project_access) {
                     let _ = keys.send(Wake::Fact);
                 }
             });
@@ -2636,6 +2885,13 @@ impl UserInterface for Tui {
         let mut replay: std::collections::VecDeque<Wake> = std::collections::VecDeque::new();
         // Wakes answered since that frame. See [`COALESCE_LIMIT`].
         let mut coalesced = 0usize;
+        // When the last frame was painted, and whether the next may not wait.
+        let mut painted_at: Option<tokio::time::Instant> = None;
+        let mut at_once = true;
+        // When the spinner last moved. The next beat is counted from here and not from
+        // the last wake: while a reply streams there is always a wake in between, and
+        // the spinner stood still for as long as text kept coming.
+        let mut last_beat = tokio::time::Instant::now();
         let mut painted_size = self.surface.size();
         let mut approval_on_screen = None;
         let mut frame = 0;
@@ -2670,12 +2926,8 @@ impl UserInterface for Tui {
             // This is a request to the terminal, not a redraw: it changes what
             // the terminal *sends*, not what is on the screen, which is why it
             // is not folded into `stale`.
-            self.surface.set_motion(
-                self.host.context_menu_open()
-                    || self.host.menu_open()
-                    || self.host.asks.is_waiting()
-                    || self.team_on_screen(),
-            );
+            self.ask_for_motion();
+            stale |= self.sync_pointer();
             // The conversation's first word, asked for here and once.
             //
             // Ahead of the paint below rather than inside it: an opening is the
@@ -2821,7 +3073,15 @@ impl UserInterface for Tui {
                     stale |= self.on_event(event);
                 }
             }
-            if stale && !client.replaying() && (coalesced >= COALESCE_LIMIT || wake.is_empty()) {
+            let frame_wait = painted_at
+                .filter(|_| !at_once)
+                .map(|at| FRAME_EVERY.saturating_sub(at.elapsed()))
+                .filter(|left| !left.is_zero());
+            if stale
+                && !client.replaying()
+                && frame_wait.is_none()
+                && (coalesced >= COALESCE_LIMIT || wake.is_empty())
+            {
                 // The reading the frame about to be painted is drawn from. Facts
                 // absorb against whatever the last one was — a frame at most out
                 // of date, and the only reading available between commits.
@@ -2849,7 +3109,12 @@ impl UserInterface for Tui {
                     self.pour_bg_question();
                 }
                 was_ready = ready;
-                painted_size = self.surface.size();
+                // Resize events may arrive before the terminal reports its new size.
+                let size = self.surface.size();
+                if size != painted_size {
+                    self.host.reanchor_after_resize(painted_size, size);
+                    painted_size = size;
+                }
                 last_menu_hover = None;
                 let (approval, composer) = self.paint(painted_size);
                 frame += 1;
@@ -2861,6 +3126,11 @@ impl UserInterface for Tui {
                 *presented_approval.lock().expect("approval poisoned") = approval_on_screen;
                 stale = false;
                 coalesced = 0;
+                at_once = false;
+                painted_at = Some(tokio::time::Instant::now());
+                // The prompt ticks exist once they are painted, and the loop
+                // may now sleep for a while.
+                self.ask_for_motion();
             }
             // A drag held at the conversation's edge needs a beat of its own:
             // the terminal sends nothing while the pointer is still.
@@ -2874,11 +3144,20 @@ impl UserInterface for Tui {
                 .is_some();
             edge_due = held.then(|| edge_due.unwrap_or(now + EDGE_SCROLL_EVERY));
             let edge = edge_due.map(|due| due.saturating_duration_since(now));
-            let tick = self.host.modules.tick();
-            let mut timer = match (tick, edge) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let beat = (last_beat + self.next_look()).saturating_duration_since(now);
+            let mut timer = beat;
+            let frame_wait = frame_wait.filter(|_| stale);
+            if let Some(left) = frame_wait {
+                timer = timer.min(left);
+            }
+            if !opening_notices.is_empty() || !opening_events.is_empty() {
+                // Held back for up to `OPENING_NOTICE_WAIT`, which only a wake
+                // finds has passed.
+                timer = timer.min(crate::module::SPINNER_FRAME);
+            }
+            if let Some(left) = edge {
+                timer = timer.min(left);
+            }
             if let Some(until) = self
                 .host
                 .moment
@@ -2887,18 +3166,21 @@ impl UserInterface for Tui {
                 .scrollbar_until
             {
                 let left = until.saturating_duration_since(now);
-                timer = Some(timer.map_or(left, |t| t.min(left)));
+                timer = timer.min(left);
+            }
+            if let Some(until) = self.host.moment.read().expect("moment poisoned").rail_until {
+                timer = timer.min(until.saturating_duration_since(now));
             }
             let clipboard_due = {
                 let m = self.host.moment.read().expect("moment poisoned");
                 if let Some(left) = crate::terminal_image::next_change(m.mascot_started, m.now) {
-                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                    timer = timer.min(left);
                 }
                 let panel = m
                     .festive_since
                     .and_then(|since| crate::festive::next_frame(m.now.0.saturating_sub(since.0)));
                 for left in [m.next_welcome_frame(), panel].into_iter().flatten() {
-                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                    timer = timer.min(left);
                 }
                 // Terminal.app and iTerm2 can keep focus throughout a screenshot
                 // and send nothing on Cmd+V. Check metadata on the existing
@@ -2914,23 +3196,25 @@ impl UserInterface for Tui {
                 self.look_at_clipboard(false);
             }
             if self.host.mcp_needs_poll() {
-                let every = std::time::Duration::from_secs(1);
-                timer = Some(timer.map_or(every, |t| t.min(every)));
+                timer = timer.min(std::time::Duration::from_secs(1));
             }
             let woke = match replay.pop_front() {
                 Some(again) => again,
                 // Due already: the queue kept the loop busy past the beat.
                 None if edge.is_some_and(|left| left.is_zero()) => Wake::EdgeScroll,
-                None => match timer {
-                    Some(every) => match tokio::time::timeout(every, wake.recv()).await {
-                        Ok(Some(w)) => w,
-                        Ok(None) => Wake::Closed,
-                        Err(_) if edge == Some(every) => Wake::EdgeScroll,
-                        Err(_) => Wake::Tick,
-                    },
-                    None => wake.recv().await.unwrap_or(Wake::Closed),
+                None if beat.is_zero() => Wake::Tick,
+                None => match tokio::time::timeout(timer, wake.recv()).await {
+                    Ok(Some(w)) => w,
+                    Ok(None) => Wake::Closed,
+                    Err(_) if edge == Some(timer) => Wake::EdgeScroll,
+                    Err(_) if frame_wait == Some(timer) && timer < beat => Wake::Frame,
+                    Err(_) => Wake::Tick,
                 },
             };
+            // What woke the loop happened now, and the last frame may be a whole
+            // `IDLE_LOOK` old: a notice said at that frame's reading would leave
+            // that much too soon.
+            clock.stamp(&mut self.host.moment.write().expect("moment poisoned"));
             let (woke, input_approval, input_receipt) = match woke {
                 Wake::InputOverApproval(input, receipt) => {
                     let approval =
@@ -2939,6 +3223,9 @@ impl UserInterface for Tui {
                 }
                 other => (other, None, None),
             };
+            if matches!(woke, Wake::Input(Input::Resize(..) | Input::Focus(_))) {
+                ask_tmux.notify_one();
+            }
             if matches!(woke, Wake::EdgeScroll) {
                 edge_due = None;
             }
@@ -2959,6 +3246,7 @@ impl UserInterface for Tui {
                     }
                     Wake::Input(
                         Input::Paste(_)
+                        | Input::PasteContinuation(_)
                         | Input::Mouse(..)
                         | Input::ArrowBurst { .. }
                         | Input::Focus(_),
@@ -2972,6 +3260,7 @@ impl UserInterface for Tui {
                     Input::Resize(..) | Input::Key(_) | Input::Focus(false)
                 ) {
                     *self.scroll_drag.lock().expect("scroll drag poisoned") = None;
+                    stale |= self.leave_turn_rail();
                 }
                 stale |= self.surface.observe_input_with_repaint(input);
             }
@@ -3006,7 +3295,9 @@ impl UserInterface for Tui {
                 _ => {}
             }
             let closed = matches!(woke, Wake::Closed | Wake::TerminalInputFailed(_));
+            at_once |= matches!(woke, Wake::Input(_) | Wake::EdgeScroll | Wake::Closed);
             match woke {
+                Wake::Frame => {}
                 Wake::InputOverApproval(..) => unreachable!("input was normalized"),
                 Wake::Closed => quit = true,
                 Wake::TerminalInputFailed(error) => {
@@ -3049,6 +3340,13 @@ impl UserInterface for Tui {
                         && self.host.finish_resume_list(request, result)
                     {
                         self.fetch_resume_preview();
+                        stale = true;
+                    }
+                }
+                Wake::ProbeFinished => {
+                    if self.surface.finish_probe() {
+                        self.host.moment.write().expect("moment poisoned").caps =
+                            self.surface.caps();
                         stale = true;
                     }
                 }
@@ -3098,9 +3396,12 @@ impl UserInterface for Tui {
                 Wake::Event(event) => stale |= self.on_event(event),
                 // The host put another session in place of this one: draw that
                 // one, from its first fact, in a stream of its own.
-                Wake::Host(HostEvent::SessionChanged { session, .. }) => {
+                Wake::Host(HostEvent::SessionChanged { session, previous }) => {
                     *self.scroll_drag.lock().expect("scroll drag poisoned") = None;
-                    if session != client.root() {
+                    // The same session named twice was opened again from its
+                    // log: what is drawn may include what was never stored.
+                    let reopened = previous.as_ref() == Some(&session);
+                    if session != client.root() || reopened {
                         self.background_switching.store(0, Ordering::SeqCst);
                         let team_return = self
                             .pending_background_switch
@@ -3115,6 +3416,7 @@ impl UserInterface for Tui {
                         self.away_this_turn.store(false, Ordering::SeqCst);
                         self.last_reply.lock().expect("reply poisoned").clear();
                         self.members.clear();
+                        self.retire_usage_requests();
                         self.host.switch_session();
                         // `/cd` is a new session somewhere else: the status row,
                         // the welcome and the shell rows follow it there — asked
@@ -3123,6 +3425,7 @@ impl UserInterface for Tui {
                             self.host.set_session_dir(&dir);
                         }
                         client.follow_switched(&session);
+                        self.refresh_usage_page_if_stale();
                         {
                             let mut m = self.host.moment.write().expect("moment poisoned");
                             m.lead = session.clone();
@@ -3135,13 +3438,21 @@ impl UserInterface for Tui {
                         // This runtime may have changed mode while it was in the
                         // background, when its host events were not forwarded.
                         if let Some(control) = client.control() {
-                            if let Ok(HostReply::Mode { mode }) = control
+                            if let Ok(HostReply::Mode {
+                                mode,
+                                temporary_project_access,
+                            }) = control
                                 .call(HostCommand::Mode {
                                     session: session.clone(),
                                 })
                                 .await
                             {
-                                took_mode(&self.host.moment, &session, mode);
+                                took_mode(
+                                    &self.host.moment,
+                                    &session,
+                                    mode,
+                                    temporary_project_access,
+                                );
                             }
                         }
                         // The session that arrives owes its own first word.
@@ -3153,10 +3464,6 @@ impl UserInterface for Tui {
                         // and nothing else asks.
                         owes_opening = true;
                         setup_opening = None;
-                        self.host.say(
-                            t(Msg::SwitchedToSession { session: &session }).into_owned(),
-                            false,
-                        );
                     }
                     stale = true;
                 }
@@ -3220,7 +3527,27 @@ impl UserInterface for Tui {
                     }
                 }
                 Wake::Host(HostEvent::ModeChanged { session, mode }) => {
-                    stale |= took_mode(&self.host.moment, &session, Some(mode));
+                    // Startup and inherited Auto need not lift directory review.
+                    let temporary = if mode == atomcode_host_api::Mode::Auto {
+                        if let Some(control) = client.control() {
+                            matches!(
+                                control
+                                    .call(HostCommand::Mode {
+                                        session: session.clone()
+                                    })
+                                    .await,
+                                Ok(HostReply::Mode {
+                                    mode: Some(atomcode_host_api::Mode::Auto),
+                                    temporary_project_access: true
+                                })
+                            )
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    stale |= took_mode(&self.host.moment, &session, Some(mode), temporary);
                 }
                 // What waits to run after the turn (issue #1909). The lead's
                 // queue: members have none of their own.
@@ -3350,13 +3677,33 @@ impl UserInterface for Tui {
                     stale = true;
                 }
                 Wake::PullBgQuestion => self.pour_bg_question(),
+                Wake::TmuxMouse => {
+                    if self.surface.recheck_mouse() {
+                        let why = if self.surface.mouse() {
+                            Msg::MouseTaken
+                        } else {
+                            self.end_drags();
+                            Msg::MouseDisabledByTmux
+                        };
+                        self.host
+                            .say_for(t(why).into_owned(), false, MOUSE_NOTICE_MS);
+                        stale = true;
+                    }
+                }
                 Wake::Tick => {
+                    last_beat = tokio::time::Instant::now();
                     {
                         let mut m = self.host.moment.write().expect("moment poisoned");
                         if m.scrollbar_until
                             .is_some_and(|t| t <= tokio::time::Instant::now())
                         {
                             m.scrollbar_until = None;
+                        }
+                        if m.rail_until
+                            .is_some_and(|t| t <= tokio::time::Instant::now())
+                        {
+                            m.rail_until = None;
+                            m.rail_pointer = None;
                         }
                         m.tick = m.tick.wrapping_add(1);
                     }
@@ -3460,6 +3807,7 @@ impl UserInterface for Tui {
                     stale = true;
                 }
                 Wake::Input(Input::Resize(..)) => {
+                    self.host.rewind_resized();
                     // A resize is the terminal reflowing its own screen under
                     // us, and the repaint diff skips a row whose bytes did not
                     // change — so a screen the terminal rewrapped would stay
@@ -3477,9 +3825,6 @@ impl UserInterface for Tui {
                 // history — in the alternate screen that history is the shell's,
                 // so a wheel the terminal keeps would scroll the wrong thing.
                 Wake::Input(Input::Mouse(click, x, y)) => {
-                    if matches!(click, Click::Press | Click::Release) {
-                        clock.stamp(&mut self.host.moment.write().expect("moment poisoned"));
-                    }
                     // A shift-press is a press in everything but what it does
                     // to a held selection, which is decided where a press
                     // becomes a selection gesture (below).
@@ -3490,6 +3835,7 @@ impl UserInterface for Tui {
                         click
                     };
                     use crate::surface::Click;
+                    stale |= self.pointer_arrived();
                     // The middle button pastes into the composer, wherever it is
                     // pressed — a terminal's own gesture, which taking the mouse
                     // took from it. A menu that is up is put away first: the
@@ -3585,6 +3931,12 @@ impl UserInterface for Tui {
                             continue;
                         }
                     }
+                    if matches!(click, Click::Hover) {
+                        stale |= self.turn_rail_hover(x, y);
+                    } else if self.turn_rail_input(click, x, y, &client) {
+                        stale = true;
+                        continue;
+                    }
                     if self.scrollbar_input(click, x, y) {
                         stale = true;
                         continue;
@@ -3673,21 +4025,13 @@ impl UserInterface for Tui {
                             // labels.
                             if self.host.settings_open() {
                                 if let Some(tab) = self.host.settings_tab_at(x, y) {
-                                    let was_on = self
-                                        .host
-                                        .moment
-                                        .read()
-                                        .expect("moment poisoned")
-                                        .settings_panel
-                                        .as_ref()
-                                        .map(|panel| panel.tab);
                                     let _ = self.host.show_settings_tab(tab);
                                     // A click on the Usage tab is a person
                                     // asking for the page, the same as the
                                     // key: the figures on it come from a host
                                     // this screen has not asked since the page
                                     // was last left.
-                                    self.entered_usage_tab(was_on);
+                                    self.refresh_usage_page_if_stale();
                                     stale = true;
                                     continue;
                                 }
@@ -4082,7 +4426,9 @@ impl UserInterface for Tui {
                 // draft, which is history, and which becomes a `UserMessage`
                 // fact the moment it is sent. A password manager's paste is how
                 // most people answer a prompt like this.
-                Wake::Input(Input::Paste(text)) if self.host.secret_waiting() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.secret_waiting() =>
+                {
                     self.host.secret_paste(&text);
                     stale = true;
                 }
@@ -4090,11 +4436,15 @@ impl UserInterface for Tui {
                     quit = self.act(Action::Paste(text), &client);
                     stale = true;
                 }
+                Wake::Input(Input::PasteContinuation(text)) if self.host.sheet_open() => {
+                    quit = self.act(Action::PasteContinuation(text), &client);
+                    stale = true;
+                }
                 // A paste while a question is up is the question's, like every
                 // key: words for its typing row when one is lit, and nothing
                 // otherwise — the composer is off screen, so falling through
                 // would be typing into something nobody can see.
-                Wake::Input(Input::Paste(text))
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
                     if self.host.asks.is_waiting() && self.panel_mounted() =>
                 {
                     stale |= self.host.ask_paste(&text);
@@ -4102,36 +4452,63 @@ impl UserInterface for Tui {
                 // A paste while the providers panel is up belongs to the field
                 // it is working in: the composer is off screen, so falling
                 // through would be typing into something nobody can see.
-                Wake::Input(Input::Paste(text)) if self.host.settings_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.settings_open() =>
+                {
                     let mut moment = self.host.moment.write().expect("moment poisoned");
                     if let Some(panel) = moment.settings_panel.as_mut() {
                         stale |= crate::settings::paste(panel, &text);
                     }
                 }
-                Wake::Input(Input::Paste(text)) if self.host.providers_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.providers_open() =>
+                {
                     stale |= self.host.providers_paste(&zeroize::Zeroizing::new(text));
                 }
                 // And a paste while the plugins panel is up: a marketplace
                 // address is exactly the thing that arrives by paste, and
                 // falling through would put it in a composer nobody can see.
-                Wake::Input(Input::Paste(text)) if self.host.plugins_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.plugins_open() =>
+                {
                     stale |= self.host.plugins_paste(&text);
                 }
                 // And a paste while the tools panel is up: a tool name is
                 // exactly the thing that arrives by paste.
-                Wake::Input(Input::Paste(text)) if self.host.tools_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.tools_open() =>
+                {
                     stale |= self.host.tools_paste(&text);
                 }
                 // And a paste while the MCP panel is up, on the same terms: a
                 // server name is exactly the thing that arrives by paste, and
                 // falling through would put it in a composer nobody can see.
-                Wake::Input(Input::Paste(text)) if self.host.mcp_open() => {
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.mcp_open() =>
+                {
                     stale |= self.host.mcp_paste(&text);
                 }
-                Wake::Input(Input::Paste(_))
+                // And while the background or the resume panel is up, on the terms
+                // their keys have below: an error to look into and a session's
+                // title both arrive by paste.
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.bg_open() && !self.host.asks.is_waiting() =>
+                {
+                    stale |= self.host.bg_paste(&text);
+                }
+                Wake::Input(Input::Paste(text) | Input::PasteContinuation(text))
+                    if self.host.resume_open() =>
+                {
+                    stale |= self.host.resume_paste(&text);
+                }
+                Wake::Input(Input::Paste(_) | Input::PasteContinuation(_))
                     if model_setup.as_ref().is_some_and(|setup| setup.required()) => {}
                 Wake::Input(Input::Paste(text)) => {
                     quit = self.act(Action::Paste(text), &client);
+                    stale = true;
+                }
+                Wake::Input(Input::PasteContinuation(text)) => {
+                    quit = self.act(Action::PasteContinuation(text), &client);
                     stale = true;
                 }
                 // A password a blocked process is waiting on has the keyboard
@@ -4501,6 +4878,18 @@ impl UserInterface for Tui {
         // member used to stop only that member and then sit out the whole
         // timeout for a lead that was never asked. Quitting stops them all.
         let lead_busy = !client.root_settled();
+        if lead_busy {
+            // Not a stop the person asked for: a stop hands `/queue` lines back
+            // to the composer, and this one is closing. Said first, so the
+            // session keeps them for the next time it is opened.
+            if let Some(control) = client.control() {
+                let keep = atomcode_host_api::HostCommand::KeepQueue {
+                    session: client.root(),
+                };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), control.call(keep))
+                    .await;
+            }
+        }
         if lead_busy || !client.settled() {
             client.cancel_all();
         }
@@ -4522,7 +4911,10 @@ impl UserInterface for Tui {
         events_pump.abort();
         self.host.overlays.close_all();
         let result = match terminal_input_error {
-            Some(error) => Err(format!("terminal input failed: {error}")),
+            Some(error) => Err(pt(PMsg::TuiTerminalInputFailed {
+                error: &error.to_string(),
+            })
+            .into_owned()),
             None => Ok(()),
         };
         self.surface.restore();
@@ -4756,6 +5148,142 @@ impl Tui {
         }
     }
 
+    /// Every cell the pointer crosses, for as long as something follows it.
+    fn ask_for_motion(&self) {
+        self.surface.set_motion(
+            self.host.context_menu_open()
+                || self.host.menu_open()
+                || self.host.asks.is_waiting()
+                || self.team_on_screen()
+                || self.host.turn_rail_shown(),
+        );
+    }
+
+    /// Keep the moment's idea of the mouse in step with the surface. Whether
+    /// anything on screen follows from the change.
+    fn sync_pointer(&self) -> bool {
+        let owned = self.surface.mouse();
+        if self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .pointer_owned
+            == owned
+        {
+            return false;
+        }
+        // The gutter comes and goes with the mouse, so the text rewraps: a
+        // reader in the history keeps their place.
+        let size = self.surface.size();
+        self.host.reanchor(size, size, |m| {
+            m.pointer_owned = owned;
+            m.pointer_seen = false;
+            m.rail_pointer = None;
+            m.rail_until = None;
+        });
+        self.host.moment.read().expect("moment poisoned").turn_rail
+    }
+
+    /// A mouse event arrived, so this terminal really sends them.
+    fn pointer_arrived(&self) -> bool {
+        if self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .pointer_seen
+        {
+            return false;
+        }
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.pointer_seen = true;
+        m.turn_rail
+    }
+
+    /// Follow the pointer over the prompt ticks. A frame is owed only when it
+    /// reaches another tick or leaves them.
+    fn turn_rail_hover(&self, x: u16, y: u16) -> bool {
+        let over = self.host.turn_rail_at(x, y).is_some();
+        let was = self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .rail_pointer;
+        if !over && was.is_none() {
+            return false;
+        }
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.rail_pointer = over.then_some((x, y));
+        m.rail_until = over.then(|| tokio::time::Instant::now() + crate::turn_rail::PREVIEW_FOR);
+        was.map(|(_, y)| y) != m.rail_pointer.map(|(_, y)| y)
+    }
+
+    fn leave_turn_rail(&self) -> bool {
+        if self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .rail_pointer
+            .is_none()
+        {
+            return false;
+        }
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.rail_pointer = None;
+        m.rail_until = None;
+        true
+    }
+
+    /// A press on a tick goes to its prompt, and the preview is put away.
+    fn turn_rail_input(
+        &self,
+        click: crate::surface::Click,
+        x: u16,
+        y: u16,
+        client: &AgentClient,
+    ) -> bool {
+        use crate::surface::Click;
+        match click {
+            Click::Press => {
+                self.rail_press.store(false, Ordering::SeqCst);
+                let Some(id) = self.host.turn_rail_at(x, y) else {
+                    return false;
+                };
+                self.rail_press.store(true, Ordering::SeqCst);
+                *self.pressed_at.lock().expect("press poisoned") = None;
+                *self.extend_on_release.lock().expect("extend poisoned") = None;
+                self.leave_turn_rail();
+                let mut m = self.host.moment.write().expect("moment poisoned");
+                m.selection = None;
+                m.stream_selection = None;
+                if let Some(scroll) = self.host.prompt_scroll(id, &m) {
+                    self.scroll_to(&mut m, scroll, client);
+                }
+                true
+            }
+            Click::Drag => self.rail_press.load(Ordering::SeqCst),
+            Click::Release => self.rail_press.swap(false, Ordering::SeqCst),
+            _ => false,
+        }
+    }
+
+    /// Go to a scroll offset, asking for older history near its start.
+    fn scroll_to(&self, m: &mut crate::moment::Moment, scroll: usize, client: &AgentClient) {
+        m.edge_scroll = None;
+        crate::scrollbar::touch(m);
+        // Moved first: how much history is measured follows the position, and a
+        // limit taken from the old one could fall short of where this goes.
+        m.scroll = crate::moment::ScrollPos(scroll);
+        let max = self.host.scroll_limit(self.surface.size(), m);
+        m.scroll.0 = scroll.min(max);
+        if m.scroll.0 > 0 && m.scroll.0.saturating_add(40) >= max {
+            client.request_older();
+        }
+    }
+
     fn scrollbar_input(&self, click: crate::surface::Click, x: u16, y: u16) -> bool {
         use crate::surface::Click;
         let mut held = self.scroll_drag.lock().expect("scroll drag poisoned");
@@ -4800,6 +5328,15 @@ impl Tui {
             }
             _ => false,
         }
+    }
+
+    /// The mouse was handed back: the release of a drag under way will never be
+    /// reported, so what waits for it stops here. A selection stays.
+    fn end_drags(&self) {
+        *self.scroll_drag.lock().expect("scroll drag poisoned") = None;
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.edge_scroll = None;
+        m.scrollbar_dragging = false;
     }
 
     /// Carry a conversation selection's head to the pointer, scrolling the
@@ -4911,6 +5448,7 @@ impl Tui {
 
     fn paint(&self, size: (u16, u16)) -> (Option<crate::ask::PresentedApproval>, bool) {
         self.name_the_window();
+        self.report_status();
         // Where the pointer is, for the status row's marker: the surface is the
         // one that knows, and every way it changes (ctrl+g, `[ui] mouse`, the
         // terminal taking it back and it being taken again) ends in a paint.
@@ -4983,6 +5521,64 @@ impl Tui {
         }
         self.surface.set_title(&wanted);
         *said = Some(wanted);
+    }
+
+    /// Tell the terminal what the lead conversation is doing, when that changed.
+    ///
+    /// Beside [`Self::name_the_window`] and not read off its light: the light can
+    /// be turned off, follows whichever conversation is on screen, and has no
+    /// word for work that has just finished.
+    fn report_status(&self) {
+        use crate::program_status::{Need, Now};
+        // Taken before the moment, for the reason `name_the_window` gives.
+        let waiting = if self.host.secret_waiting() {
+            Some(Need::Auth)
+        } else {
+            self.host.asks.current().map(|asked| {
+                if asked.is_tool_approval() {
+                    Need::Permission
+                } else {
+                    Need::Question
+                }
+            })
+        };
+        let m = self.host.moment.read().expect("moment poisoned");
+        let goal = m
+            .autonomy_samples
+            .get(&m.lead)
+            .map(|(running, _)| running)
+            .filter(|running| running.kind == "goal");
+        let goal_paused = goal.is_some_and(|g| g.paused.is_some() && !g.recovering);
+        let goal_on = goal.is_some() && !goal_paused;
+        let on_lead = m.viewing == m.lead;
+        let busy = if on_lead {
+            // A `/compact` by hand is work without a turn.
+            m.turn_in_flight() || m.turn_open || m.compacting_since.is_some()
+        } else {
+            matches!(
+                self.client.status_of(&m.lead),
+                Some(AgentStatus::Working | AgentStatus::Stopping)
+            )
+        };
+        let now = Now {
+            waiting,
+            working: busy || goal_on,
+            between_turns: on_lead && !m.turn_open && !goal_on,
+            queued: m.runtime_queue.iter().any(|item| !item.recovered),
+            goal_paused,
+            on_record: on_lead && (m.turn_started.is_some() || m.last_turn_stop.is_some()),
+        };
+        let mut status = self.status.lock().expect("status poisoned");
+        let changed = status.update(&m.lead, now);
+        let agent = status.update_agent();
+        drop(status);
+        drop(m);
+        if let Some(status) = changed {
+            self.surface.report_status(status);
+        }
+        if let Some(report) = agent {
+            self.surface.report_agent(report);
+        }
     }
 
     /// The session's members, as their events have told them, onto the moment.
@@ -6267,24 +6863,8 @@ impl Tui {
         let Some(port) = ctx.service::<crate::plugin::ResumeSvc>() else {
             return;
         };
-        let Some((id, request)) = self.host.resume_preview_wanted() else {
-            return;
-        };
-        let ready = tokio::time::Instant::now() + RESUME_PREVIEW_DELAY;
-        let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
-        tokio::spawn(async move {
-            tokio::time::sleep_until(ready).await;
-            if !host.resume_preview_is_current(&id, request) {
-                return;
-            }
-            let lines = port.preview(&id).await.unwrap_or_default();
-            if host.show_resume_preview(&id, request, lines) {
-                if let Some(keys) = keys {
-                    let _ = keys.send(Wake::Fact);
-                }
-            }
-        });
+        show_resume_preview(self.host.clone(), port, keys);
     }
 
     /// 把一个后台会话问询提到前台来：按需取回它的载荷与那个会话的日志尾巴，照屏幕上
@@ -6567,6 +7147,47 @@ impl Tui {
             self.say(&t(Msg::NoHost));
             return;
         };
+        let mut args = text.split_whitespace();
+        if let Some(option @ ("--send" | "--discard")) = args.next() {
+            let receipt = args
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+                .filter(|_| args.next().is_none())
+                .and_then(|index| {
+                    self.host
+                        .moment
+                        .read()
+                        .expect("moment poisoned")
+                        .runtime_queue
+                        .iter()
+                        .filter(|item| item.recovered)
+                        .nth(index)
+                        .map(|item| item.receipt.clone())
+                });
+            let Some(receipt) = receipt else {
+                self.say(&t(Msg::QueueDraftUsage));
+                return;
+            };
+            let command = atomcode_host_api::HostCommand::QueueDraft {
+                session: self.client.root(),
+                receipt,
+                discard: option == "--discard",
+            };
+            let host = self.host.clone();
+            tokio::spawn(async move {
+                if let Err(error) = control.call(command).await {
+                    host.say(
+                        t(Msg::QueueRefused {
+                            reason: &format!("{error:?}"),
+                        })
+                        .into_owned(),
+                        true,
+                    );
+                }
+            });
+            return;
+        }
         let images = self.images_in(&text);
         let receipt = self.client.receipt();
         self.host.add_queued_after_turn(&receipt, &text);
@@ -6628,7 +7249,11 @@ impl Tui {
                 .filter_map(|n| m.attachments.image_at(n).cloned())
                 .collect::<Vec<_>>()
         };
-        Some(self.client.send(text, images))
+        let id = self.client.send(text.clone(), images);
+        if self.host.echoing().is_none() {
+            self.host.open_echo(&id, text);
+        }
+        Some(id)
     }
 
     /// Settle the lines the runtime withdrew: sent again, each on its own, after
@@ -6690,18 +7315,18 @@ impl Tui {
             let head = std::mem::take(&mut m.handed_back_head);
             // Whole lines only: a draft that merely begins with the same words
             // is the person's own, not what was handed back.
-            let still_there = !head.is_empty()
-                && m.input
-                    .strip_prefix(head.as_str())
-                    .is_some_and(|after| after.is_empty() || after.starts_with('\n'));
-            let (head, rest) = if still_there {
-                let rest = m.input[head.len()..]
-                    .strip_prefix('\n')
-                    .unwrap_or_default()
-                    .to_string();
-                (format!("{head}\n{restored}"), rest)
-            } else {
-                (restored, m.input.clone())
+            let still_there = m
+                .input
+                .strip_prefix(head.as_str())
+                .filter(|_| !head.is_empty())
+                .and_then(|after| match after {
+                    "" => Some(""),
+                    _ => after.strip_prefix('\n'),
+                })
+                .map(str::to_string);
+            let (head, rest) = match still_there {
+                Some(rest) => (format!("{head}\n{restored}"), rest),
+                None => (restored, m.input.clone()),
             };
             m.input = if rest.is_empty() {
                 head.clone()
@@ -6909,6 +7534,8 @@ impl Tui {
             let said = match port.delete(&id).await {
                 Ok(()) => {
                     host.forget_resume(&id);
+                    // The row under the cursor is another session now.
+                    show_resume_preview(host.clone(), port, keys.clone());
                     t(Msg::ResumeDeleted { id: &id }).into_owned()
                 }
                 Err(why) => t(Msg::ResumeDeleteFailed { why: &why }).into_owned(),
@@ -6929,7 +7556,12 @@ impl Tui {
     /// it, because the next thing to do is still in there.
     fn apply_rewind_step(&self, step: crate::rewind::Step) {
         use crate::rewind::Step;
-        let Step::Go { turn, scope } = step else {
+        let Step::Go {
+            turn,
+            scope,
+            agreed,
+        } = step
+        else {
             return;
         };
         let Some(ctx) = self.ctx.lock().expect("ctx poisoned").clone() else {
@@ -6946,7 +7578,7 @@ impl Tui {
         let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
         tokio::spawn(async move {
-            let done = port.rewind(turn, scope).await;
+            let done = port.rewind(turn, scope, agreed).await;
             // The panel first: whatever happened, that trip is over.
             host.rewind_busy(None);
             match done {
@@ -6967,7 +7599,13 @@ impl Tui {
                         }
                     }
                 }
-                Err(why) => {
+                Err(crate::rewind::Undelivered::OtherEdits { files, seen }) => {
+                    host.rewind_other_edits(files, seen);
+                }
+                Err(crate::rewind::Undelivered::Expired) => {
+                    host.rewind_note(Some(t(Msg::RewindConfirmationExpired).into_owned()));
+                }
+                Err(crate::rewind::Undelivered::Failed(why)) => {
                     host.rewind_note(Some(crate::rewind::failure(&why)));
                 }
             }
@@ -7377,6 +8015,81 @@ impl Tui {
         });
     }
 
+    /// The conversation on screen just lost some of its history. No request has
+    /// measured what is left, so the status row would stand at the old reading
+    /// until the next answer: ask the host what the log says.
+    ///
+    /// Only the lead's: it is the one the host answers for. A member compacts in
+    /// the middle of its own turn, and its next request reports at once.
+    fn ask_what_is_left(&self) {
+        /// An undo is on record before the runtime has finished moving to it,
+        /// and it answers no question in between.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_millis(50);
+        const TRIES: usize = 60;
+        let session = self.client.session();
+        if session != self.client.root() {
+            return;
+        }
+        let ask = {
+            let mut m = self.host.moment.write().expect("moment poisoned");
+            m.ctx_asks = m.ctx_asks.wrapping_add(1);
+            m.ctx_asks
+        };
+        let host = self.host.clone();
+        // `true` when it is on the row; an ask since, a request's own report or
+        // another conversation makes the answer out of date.
+        let show = move |used: u32| {
+            let mut m = host.moment.write().expect("moment poisoned");
+            let current = m.ctx_asks == ask;
+            if current {
+                m.ctx_left = Some(used);
+            }
+            current
+        };
+        // With nobody to ask, or a host with no agent to read it off, what this
+        // screen was sent is all there is to go by.
+        let client = self.client.clone();
+        let sent_here = move || client.with_events(atomcode_kernel::session::context_tokens);
+        let ctx = self.ctx.lock().expect("ctx poisoned").clone();
+        let (Some(ctx), Some(control)) = (ctx, self.client.control()) else {
+            show(sent_here());
+            return;
+        };
+        let repaint = ctx.service::<RepaintSvc>();
+        let draw = move || {
+            if let Some(repaint) = &repaint {
+                repaint.now();
+            }
+        };
+        let host = self.host.clone();
+        tokio::spawn(async move {
+            for _ in 0..TRIES {
+                // A stored conversation is drawn fact by fact, old compactions
+                // included, and the requests after them have reported since.
+                if host.moment.read().expect("moment poisoned").ctx_asks != ask {
+                    return;
+                }
+                let asked = control.call(HostCommand::Context {
+                    session: session.clone(),
+                    prompt: false,
+                });
+                match asked.await {
+                    Ok(HostReply::Context { used, .. }) if used > 0 => {
+                        if show(used) {
+                            draw();
+                        }
+                        return;
+                    }
+                    Ok(_) => break,
+                    Err(_) => tokio::time::sleep(PATIENCE).await,
+                }
+            }
+            if show(sent_here()) {
+                draw();
+            }
+        });
+    }
+
     /// Bring in what was typed into this project's other sessions, once.
     ///
     /// **Older than everything this session has**, so it goes in front: the
@@ -7454,6 +8167,25 @@ impl Tui {
                 repaint.now();
             }
         });
+    }
+
+    /// How long the loop may sleep before it draws again by itself: a frame while
+    /// something moves, until a notice runs out, or [`IDLE_LOOK`].
+    fn next_look(&self) -> std::time::Duration {
+        let m = self.host.moment.read().expect("moment poisoned");
+        let notice = m
+            .notice
+            .as_ref()
+            .filter(|notice| notice.is_live(m.now))
+            .map(|notice| std::time::Duration::from_millis(notice.until.0.saturating_sub(m.now.0)));
+        [
+            self.host.modules.tick(&m),
+            self.host.overlays.current().and_then(|up| up.tick()),
+            notice,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(IDLE_LOOK, std::time::Duration::min)
     }
 
     /// The idle beat: the account may have refreshed mid-window while nobody
@@ -7749,36 +8481,45 @@ impl Tui {
             else {
                 return;
             };
-            if usage_generation.load(Ordering::SeqCst) != generation
-                || client.session() != addressed
-            {
+            if client.session() != addressed {
                 return;
             }
-            host.moment.write().expect("moment poisoned").usage =
-                Some(crate::settings::UsagePage {
-                    context,
-                    windows,
-                    plan,
-                    stats,
-                    unavailable,
-                    stats_unavailable,
-                });
+            // Serialize the generation check and write with cache invalidation.
+            let mut moment = host.moment.write().expect("moment poisoned");
+            if usage_generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            moment.usage = Some(crate::settings::UsagePage {
+                context,
+                windows,
+                plan,
+                stats,
+                unavailable,
+                stats_unavailable,
+                fetched_at: Some(tokio::time::Instant::now()),
+            });
+            drop(moment);
             if let Some(repaint) = repaint {
                 repaint.now();
             }
         });
     }
 
-    /// Is somebody looking at the page whose figures come from the host?
-    ///
-    /// The same visibility the draw uses, for the same reason the badge's idle
-    /// beat reads it: the panel is up **and** it is on the Usage tab. A figure
-    /// nobody is on costs a round trip for nothing.
+    /// Invalidate pending replies before clearing the page, even if it is hidden.
+    fn retire_usage_requests(&self) {
+        self.usage_generation.fetch_add(1, Ordering::SeqCst);
+        *self.usage_checked.lock().expect("usage poisoned") = None;
+    }
+
+    /// Usage and Stats draw from the same full host reply.
     fn usage_page_visible(&self) -> bool {
         let m = self.host.moment.read().expect("moment poisoned");
-        m.settings_panel
-            .as_ref()
-            .is_some_and(|panel| panel.tab == crate::settings::Tab::Usage)
+        m.settings_panel.as_ref().is_some_and(|panel| {
+            matches!(
+                panel.tab,
+                crate::settings::Tab::Usage | crate::settings::Tab::Stats
+            )
+        })
     }
 
     /// Re-ask what the Usage page shows, while somebody is on that page.
@@ -7819,11 +8560,55 @@ impl Tui {
     /// Bring the Usage page's figures in when somebody just moved onto it.
     ///
     /// The page is left alone while it is off screen, so a person arriving from
-    /// another tab is owed an answer — unthrottled, because they asked for the
-    /// page rather than it merely being up.
-    fn entered_usage_tab(&self, was: Option<crate::settings::Tab>) {
-        if was != Some(crate::settings::Tab::Usage) && self.usage_page_visible() {
-            self.fetch_usage();
+    /// another tab is owed an answer. How much is owed is a freshness question:
+    /// figures the page already holds and that are still inside
+    /// [`USAGE_FIGURES_TTL`] ride as they are — the heavy 60-day aggregation is
+    /// not spent again on a figure nobody's question changed — while anything
+    /// stale, missing or only partially answered re-fires the full ask. The
+    /// contract lives in [`reopen_usage_plan`] so it has a unit-testable
+    /// surface; unthrottled either way, because the person asked for the page
+    /// rather than it merely being up.
+    fn refresh_usage_page_if_stale(&self) {
+        if !self.usage_page_visible() {
+            return;
+        }
+        // Already on the Usage tab is NOT a no-op: the freshness contract still
+        // judges it. An explicit `/usage` (or a toggle that lands here) is the
+        // person asking for the page, so a stale or incomplete page is re-asked
+        // even though they never left it — riding only when the figures are
+        // genuinely fresh and complete. The early-return used to skip the
+        // contract entirely, which turned `/usage` on the Usage tab into a no-op.
+        self.ask_usage_if_stale();
+    }
+
+    /// Re-fire the full Usage ask when the held figures are stale, missing, or
+    /// only partially answered; ride when they are fresh and complete.
+    ///
+    /// Reads the four scalars the contract judges under the moment lock instead
+    /// of cloning the whole page: the page carries the 60-day stats
+    /// (models/daily/series), and cloning it to decide spends that copy for
+    /// nothing — [`reopen_decision`] takes the scalars.
+    fn ask_usage_if_stale(&self) {
+        // The shared mapping returns four scalars; the decision judges three
+        // (`has_stats` is part of the pinned page->scalar mapping but the ride
+        // decision no longer branches on it — the failure gates plus freshness
+        // decide every reachable page shape). Destructure all four so the
+        // mapping stays one code path with the test surface, and pass the three.
+        let (stamp, windows_answered, _has_stats, stats_answered) = {
+            let m = self.host.moment.read().expect("moment poisoned");
+            // The SAME mapping the unit-test surface uses, so the two cannot
+            // drift: a field rename or a changed `.is_none()` here fails the
+            // pure-function test instead of silently splitting the paths.
+            usage_page_reopen_scalars(m.usage.as_ref())
+        };
+        match reopen_decision(
+            stamp,
+            windows_answered,
+            stats_answered,
+            tokio::time::Instant::now(),
+        ) {
+            ReopenPlan::Ride => {}
+            ReopenPlan::Full => self.fetch_usage(),
         }
     }
 
@@ -7837,19 +8622,13 @@ impl Tui {
     ///
     /// **True when a frame is owed.**
     fn run_settings_key(&self, press: crate::surface::KeyPress) -> bool {
-        // Which page the panel was on, before the key had its way: a person
-        // moving onto the Usage tab asked for the figures on it, and the page
-        // was left alone while it was off screen.
-        let was_on = self
-            .host
-            .moment
-            .read()
-            .expect("moment poisoned")
-            .settings_panel
-            .as_ref()
-            .map(|panel| panel.tab);
+        // Entering either tab checks freshness. Scrolling or moving between
+        // the two consumers must leave a slow request in flight.
+        let was_on_usage = self.usage_page_visible();
         let (changed, asked) = self.host.settings_key(press);
-        self.entered_usage_tab(was_on);
+        if changed && !was_on_usage && self.usage_page_visible() {
+            self.refresh_usage_page_if_stale();
+        }
         if let Some(step) = asked {
             let done = match &step {
                 crate::settings::Step::Set { id, value } => self.apply_setting(id, value),
@@ -8068,7 +8847,9 @@ impl Tui {
         // that would settle it belongs to the view being left, and this screen
         // will not see it.
         let stopped = self.host.take_stopped();
+        self.retire_usage_requests();
         self.host.switch_view();
+        self.refresh_usage_page_if_stale();
         self.hand_back(stopped);
         let seed = self
             .client
@@ -8107,6 +8888,18 @@ impl Tui {
         // — the start was dropped while a member was on screen, not undone.
         m.turn_open = session == self.client.root() && activity.is_some();
         drop(m);
+        // Drawn from what it was sent, with nothing after the last undo or
+        // compaction to say what that left.
+        let unread = known
+            .iter()
+            .rev()
+            .take_while(|logged| {
+                !matches!(&logged.event, atomcode_kernel::session::SessionEvent::Usage { usage, .. } if usage.prompt > 0)
+            })
+            .any(|logged| takes_history_out(&logged.event));
+        if unread {
+            self.ask_what_is_left();
+        }
         // A goal of this session's that ended while another was on screen.
         flush_held_goal_end(&self.host);
         true
@@ -8270,6 +9063,86 @@ impl Tui {
             }
         }
         false
+    }
+
+    fn ask_side_question(&self, session: String, question: String) {
+        use crate::sheet::{Doc, DocTab, Piece, Sheet, Tone};
+        if self.client.session() != session {
+            return;
+        }
+        let Some(control) = self.client.control() else {
+            self.say_refused(&t(Msg::NoHost));
+            return;
+        };
+        let Some(keys) = self.wake.lock().expect("wake poisoned").clone() else {
+            return;
+        };
+        let title = vec![
+            Piece::new(t(Msg::BtwTitle), Tone::Muted),
+            Piece::new(
+                format!(
+                    "  {}",
+                    crate::text::for_screen(
+                        &question.split_whitespace().collect::<Vec<_>>().join(" ")
+                    )
+                ),
+                Tone::Plain,
+            ),
+        ];
+        let panel = move |text: String| {
+            Sheet::doc(Doc::new("btw", title.clone(), vec![DocTab::new("", text)]))
+        };
+        let Some(token) = self
+            .host
+            .open_pending_sheet(panel(t(Msg::BtwWaiting).into_owned()))
+        else {
+            self.say_refused(&t(Msg::NoSheetPanel));
+            return;
+        };
+        let host = self.host.clone();
+        let asked = format!("/btw {question}");
+        tokio::spawn(async move {
+            // Closing or replacing this sheet drops only the side request.
+            let result = tokio::select! {
+                result = control.call(HostCommand::SideQuestion { session, question }) => result,
+                _ = keys.closed() => return,
+                _ = async {
+                    while host.sheet_pending(token) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                } => return,
+            };
+            let failed = match result {
+                Ok(HostReply::SideAnswer {
+                    answer: SideAnswer::Answered { text },
+                }) => {
+                    if host.settle_sheet_pick(token, Some(panel(text))) {
+                        let _ = keys.send(Wake::Fact);
+                    }
+                    return;
+                }
+                Ok(HostReply::SideAnswer {
+                    answer: SideAnswer::Failed { message },
+                }) => crate::provider_notice::advice(&message),
+                Ok(HostReply::SideAnswer {
+                    answer: SideAnswer::TimedOut,
+                }) => t(Msg::BtwTimedOut).into_owned(),
+                // The host cannot take commands while it reloads, and an answer
+                // that a reload overtook is dropped the same way.
+                Err(atomcode_host_api::HostError::Unavailable) => t(Msg::BtwReloading).into_owned(),
+                Err(error) => crate::commands::refusal(error),
+                _ => t(Msg::BtwUnavailable).into_owned(),
+            };
+            // The question is in no history, so it goes back on the line.
+            let text = if host.put_back_side_question(token, &asked) {
+                format!("{failed}\n\n{}", t(Msg::BtwPutBack))
+            } else {
+                failed
+            };
+            if host.settle_sheet_pick(token, Some(panel(text))) {
+                let _ = keys.send(Wake::Fact);
+            }
+        });
     }
 
     /// Ask for a `※ recap:` under the turn that just ended, when it is one a
@@ -8711,7 +9584,24 @@ impl Tui {
             _ => false,
         };
         let settled = self.settle_asks(&event);
+        let turn_moved = {
+            let mut status = self.status.lock().expect("status poisoned");
+            match &event {
+                AgentEvent::TurnStarted { .. } => status.turn_started(),
+                AgentEvent::TurnComplete { reason, .. } => status.turn_ended(*reason),
+                _ => {}
+            }
+            matches!(
+                event,
+                AgentEvent::TurnComplete { .. } | AgentEvent::StatusChanged { .. }
+            )
+        };
         let changed = self.on_event_drawn(event);
+        // Not left to the next frame: while a member is on screen the lead's
+        // turn can end without drawing one.
+        if turn_moved {
+            self.report_status();
+        }
         if replay_ended {
             self.host.moment.write().expect("moment poisoned").scroll =
                 crate::moment::ScrollPos::BOTTOM;
@@ -8731,7 +9621,10 @@ impl Tui {
                     ..
                 } = &committed.event
                 {
-                    self.members.used(&committed.session, meta.used_tokens);
+                    // Zero is a provider that did not say, not an empty context.
+                    if meta.used_tokens > 0 {
+                        self.members.used(&committed.session, meta.used_tokens);
+                    }
                 }
                 if !self.client.keep(&committed) {
                     return false;
@@ -8759,6 +9652,9 @@ impl Tui {
                         | atomcode_kernel::session::SessionEvent::Interrupted { .. }
                 ) {
                     self.mark_undone();
+                }
+                if takes_history_out(&committed.event) {
+                    self.ask_what_is_left();
                 }
                 // The other road a stopped turn ends on (see `Moment::retract`),
                 // and the one that names it: the runtime's `TurnComplete` does
@@ -8797,6 +9693,8 @@ impl Tui {
                     atomcode_kernel::session::SessionEvent::UserMessage { .. }
                 ) {
                     self.host.stop_recognizing();
+                    // The permanent line is on screen: the echo hands over to it.
+                    self.host.clear_echo();
                 }
                 let person_coming = |turn: u64| {
                     self.client.sent_and_waiting()
@@ -8872,6 +9770,11 @@ impl Tui {
                         || moment.model != model
                         || moment.effort != effort
                         || moment.member_cwd != member_cwd;
+                    // A login may change accounts without changing the model name.
+                    let cleared_usage = refresh_allowance && moment.usage.take().is_some();
+                    if refresh_allowance {
+                        self.retire_usage_requests();
+                    }
                     let cleared_allowance = refresh_allowance
                         && (moment.allowance.take().is_some()
                             | !std::mem::take(&mut moment.quota).is_empty());
@@ -8893,9 +9796,10 @@ impl Tui {
                     moment.model = model;
                     moment.effort = effort;
                     moment.member_cwd = member_cwd;
-                    changed || cleared_allowance
+                    changed || cleared_allowance || cleared_usage
                 };
                 if refresh_allowance {
+                    self.refresh_usage_page_if_stale();
                     *self.allowance_checked.lock().expect("allowance poisoned") = None;
                     self.allowance_nudged.store(false, Ordering::SeqCst);
                     self.check_allowance(false, false);
@@ -8942,6 +9846,7 @@ impl Tui {
                     self.host.echo_command(&line);
                 }
                 self.client.answered(&command);
+                let echoed = self.host.refuse_echo(&command);
                 // A queued line already handed back when its view was left
                 // mid-stop (`Host::take_stopped`): this is the refusal that was
                 // expected, not news.
@@ -8977,6 +9882,24 @@ impl Tui {
                     }
                     return true;
                 }
+                // Sent from somewhere else — a synced web page — and stopped
+                // before the model had it. It goes back to whoever wrote it.
+                if matches!(error, atomcode_kernel::event::CommandError::NotRunning)
+                    && !command.starts_with(RECEIPT)
+                {
+                    return false;
+                }
+                // The one the stopped turn was still taking in: it is in no list
+                // of waiting lines, and never got into the conversation.
+                if let (Some(text), atomcode_kernel::event::CommandError::NotRunning) =
+                    (&echoed, &error)
+                {
+                    if self.host.moment.read().expect("moment poisoned").stopping {
+                        self.host.stop_recognizing();
+                        self.take_back(text.clone());
+                        return true;
+                    }
+                }
                 // A rejected send is not still waiting in the model inbox.
                 // Restore the text belonging to this receipt, not the most
                 // recent send when several messages were submitted in a row.
@@ -8991,8 +9914,9 @@ impl Tui {
                 {
                     let mut m = self.host.moment.write().expect("moment poisoned");
                     if m.input.is_empty() {
-                        if let Some(sent) =
-                            rejected_text.or_else(|| m.last_sent.as_deref().cloned())
+                        if let Some(sent) = rejected_text
+                            .or(echoed)
+                            .or_else(|| m.last_sent.as_deref().cloned())
                         {
                             m.input = sent;
                             m.caret = m.input.len();
@@ -9041,24 +9965,6 @@ impl Tui {
             }
             AgentEvent::ToolProgress { call_id, message } => {
                 self.host.tool_progress(&call_id, &message)
-            }
-            AgentEvent::StreamRecovery {
-                attempt,
-                max_attempts,
-                recovered,
-            } => {
-                use crate::i18n::product::{t as product_t, Msg as ProductMsg};
-                let message = product_t(if recovered {
-                    ProductMsg::StreamRecoverySucceeded
-                } else {
-                    ProductMsg::StreamRecoveryRunning {
-                        attempt,
-                        max_attempts,
-                    }
-                })
-                .into_owned();
-                self.host.say_for(message, false, 6_000);
-                true
             }
             AgentEvent::Invoked {
                 id, output, failed, ..
@@ -9292,7 +10198,12 @@ impl Tui {
                 self.away_this_turn
                     .store(!self.focused.load(Ordering::SeqCst), Ordering::SeqCst);
                 self.last_reply.lock().expect("reply poisoned").clear();
-                self.host.arm_working()
+                let cleared = self.host.arm_working();
+                // Unless that message is on screen already, as its echo: then
+                // the line has nothing to wait for, and what runs before the
+                // message is logged is work the person can see and stop.
+                let raised = self.host.echoing().is_some() && self.host.settle_working();
+                cleared || raised
             }
             // A cancel (whoever asked for it) or a failure can end the turn with
             // words still in the inbox — nothing folded them, and no `Steered` is
@@ -9362,19 +10273,6 @@ impl Tui {
                         // not see begin.
                         *self.turn_began.lock().expect("turn poisoned") = None;
                     }
-                    // The turn thought, and it is off the screen with no lid to
-                    // say so: tell the person the key, once. On the tip row, not
-                    // in the conversation — it is a hint about the screen, not
-                    // something that happened in the session, and a `●` line in
-                    // the transcript read as one more thing the agent said. Held
-                    // longer than a "saved": it arrives as the turn ends, when
-                    // the eyes are on the answer.
-                    if self.host.last_turn_reasoning_hidden()
-                        && !self.reasoning_hinted.swap(true, Ordering::Relaxed)
-                    {
-                        self.host
-                            .say_for(t(Msg::ReasoningHiddenHint).into_owned(), false, 10_000);
-                    }
                 }
                 // A turn just spent some of the allowance, so this is the
                 // moment the figure changed. Rate-limited inside.
@@ -9436,30 +10334,16 @@ impl Tui {
                 diagnostic,
                 trigger,
                 committed,
-                bytes_before,
-                bytes_after,
                 ..
             } => {
                 let _ = self.host.stop_compacting();
                 if let Some(reason) = diagnostic {
                     self.say(&atomcode_i18n::product::format_compaction_diagnostic(
                         reason.code(),
-                        bytes_before,
-                        bytes_after,
                         committed,
                     ));
                 }
                 if committed {
-                    // The window just emptied, and no request has reported it yet:
-                    // hand the sizes to the status row so its reading scales down
-                    // at once instead of standing at the pre-fold figure until the
-                    // next answer. The row lets go of it by itself when a real
-                    // reading arrives — see `modules::status`.
-                    self.host
-                        .moment
-                        .write()
-                        .expect("moment poisoned")
-                        .note_fold(bytes_before, bytes_after);
                     // Automatic cleanup also arrives as Compacted. Genuine
                     // summary folds already have their own transcript notice.
                     if diagnostic.is_none()
@@ -9562,8 +10446,35 @@ impl Tui {
     /// writes it has to hold the reading still across the change. That is
     /// [`Host::set_activity`]'s job, and keeping it there is what stops this
     /// route and the fact route from pinning separately.
+    ///
+    /// Nothing running and nobody to answer for the message: its echo goes with
+    /// the claim. One still on its way keeps it — the turn that ended was the one
+    /// before (a line `Ctrl+X` sent again goes out as that turn ends).
     fn set_activity(&self, activity: crate::moment::Activity) -> bool {
-        self.host.set_activity(activity)
+        let changed = self.host.set_activity(activity);
+        let orphaned = activity == crate::moment::Activity::Idle
+            && self
+                .host
+                .echoing()
+                .is_some_and(|receipt| !self.client.awaits(&receipt));
+        (orphaned && self.host.clear_echo()) || changed
+    }
+
+    /// Words a stop took back before they were let into the conversation: into
+    /// the composer, unless Escape has put them there already.
+    fn take_back(&self, text: String) {
+        // Escape's own undo is off with it: the log has no message to undo.
+        let retract = self
+            .host
+            .moment
+            .write()
+            .expect("moment poisoned")
+            .retract
+            .take();
+        if retract.is_none() {
+            self.hand_back(vec![text]);
+        }
+        self.host.took_back(self.host.screen_epoch());
     }
 
     /// Ask the agent on screen to stop, and say so only if it has something to
@@ -9800,10 +10711,8 @@ impl Tui {
     /// front end.
     ///
     /// The change goes out as the command a person would type, so the key, the
-    /// word and `/mode` are one implementation — delivered without the prose,
-    /// the mode shows on the status row (`run_command_quietly`). Unless the
-    /// person took the mode off that row: then the key would change what is
-    /// allowed with nothing on screen saying so, and `/mode`'s own line says it.
+    /// word and `/mode` are one implementation. Keep the notice when the
+    /// shortcut lifts directory review or the mode badge is hidden.
     fn cycle_mode(&self) -> bool {
         // A mode the host has not reported cannot be stepped from: the next one
         // is the *following* mode, and guessing `ask` as the starting point would
@@ -9811,22 +10720,103 @@ impl Tui {
         // Nothing happens instead, which is the honest answer — and the update
         // that carries the mode is already on its way (`HostCommand::Mode` asked
         // at startup, `ModeChanged` after).
-        let Some(mode) = self.host.moment.read().expect("moment poisoned").mode else {
-            return false;
+        let (next, quiet) = {
+            let moment = self.host.moment.read().expect("moment poisoned");
+            let Some(mode) = moment.mode else {
+                return false;
+            };
+            let next = mode.next();
+            let lifts_review =
+                next == atomcode_host_api::Mode::Auto && moment.project_trusted == Some(false);
+            (
+                next,
+                moment.footer.shows(crate::footer::Field::Mode) && !lifts_review,
+            )
         };
-        let line = format!("/mode {}", crate::commands::mode_word(mode.next()));
-        let shown = self
-            .host
-            .moment
-            .read()
-            .expect("moment poisoned")
-            .footer
-            .shows(crate::footer::Field::Mode);
-        if shown {
+        let line = format!("/mode {}", crate::commands::mode_word(next));
+        if quiet {
             self.run_command_quietly(&line);
         } else {
             self.spawn_command(&line, false, false, false);
         }
+        false
+    }
+
+    /// Shared paste insertion path for `Action::Paste` and `Action::PasteContinuation`.
+    ///
+    /// **Call it with the `host.moment` write lock released.** Probing the
+    /// paste as a file path (`image_for_paste` → `image_from_path`) may read
+    /// and decode an image up to `MAX_PATH_IMAGE_BYTES`, and holding the write
+    /// lock across that read would freeze every reader of the moment for its
+    /// whole duration — the background look and every agent event.
+    ///
+    /// A continuation chunk (`continued`) is a slice of a text paste split at
+    /// [`crate::surface::BURST_CAP`], never an empty-clipboard paste: it skips
+    /// the image probe below so a blank slice lands as the whitespace it
+    /// carries instead of becoming a clipboard image attachment.
+    fn apply_paste(&self, text: String, continued: bool, client: &AgentClient) -> bool {
+        // A pasted image-*file* path is an attachment intent, not prose:
+        // WeChat/iTerm2 save the clipboard image to a temp file and paste
+        // its path, and Finder drag/copy types the path (or a `file://`
+        // URL). Load the bytes now and drop in an `[Image #N]` marker
+        // instead of leaving the raw path in the composer. A blank paste
+        // can recover a clipboard image. A terminal that sends nothing
+        // for Cmd+V never enters this branch — and a continuation chunk is
+        // text by definition, so it never probes at all: a blank chunk must
+        // stay whitespace, not become a clipboard screenshot.
+        let image = if continued {
+            None
+        } else {
+            crate::attach::image_for_paste(&text, self.surface.as_ref())
+        };
+        if let Some(image) = image {
+            // Only a conversation with no model at all has nowhere to put a
+            // picture; a text-only model has the runtime caption it (a
+            // configured or auto-detected VL helper) or say so on send.
+            if let Err(reason) = images_reach_the_model(client) {
+                self.say_refused(&reason);
+                return false;
+            }
+            // Only a clipboard paste answers the hint. Read the mark
+            // outside the lock so a later look recognizes this image.
+            let off_the_clipboard = text.trim().is_empty();
+            let mark = if off_the_clipboard {
+                self.surface.clipboard_image_mark()
+            } else {
+                None
+            };
+            let mut m = self.host.moment.write().expect("moment poisoned");
+            m.insert_image(image);
+            if off_the_clipboard {
+                m.clip.taken(mark);
+                m.clipboard_hint = false;
+            }
+        } else if !continued && text.is_empty() && self.surface.clipboard_unresponsive() {
+            // The empty paste was a picture's door and the picture's
+            // owner never answered: say so, rather than nothing at all.
+            self.say_refused(&t(Msg::ClipboardUnresponsive));
+            return false;
+        } else if !continued && text.is_empty() && self.surface.remote_clipboard() {
+            // The same door over SSH: a terminal asked to paste a picture has
+            // no text to send, and an empty paste is all that arrives.
+            self.say_clipboard_is_remote();
+            return false;
+        } else {
+            // A big block folds into a `[Pasted #N …]` marker rather than
+            // filling the composer; the body is put back at submit
+            // (`expand_pastes`). Paste the same block again to expand it.
+            let clean = sanitize_paste(&text);
+            let mut m = self.host.moment.write().expect("moment poisoned");
+            let now = m.now;
+            if continued {
+                m.insert_paste_continuation(&clean, now);
+            } else {
+                m.insert_paste(&clean, now);
+            }
+        }
+        // The line changed, so the slash menu may need to change with it —
+        // the same refresh the fall-through path gives every line edit.
+        self.refresh_menu();
         false
     }
 
@@ -9844,7 +10834,9 @@ impl Tui {
             action
         };
         let mut m = self.host.moment.write().expect("moment poisoned");
-        if let (Action::Paste(text), Some(sheet)) = (&action, m.sheet.as_mut()) {
+        if let (Action::Paste(text) | Action::PasteContinuation(text), Some(sheet)) =
+            (&action, m.sheet.as_mut())
+        {
             if let crate::sheet::Page::List(list) = &mut sheet.page {
                 let filter = crate::text::one_line(&crate::text::for_buffer(text));
                 if !filter.is_empty() {
@@ -9933,7 +10925,10 @@ impl Tui {
         let kept_by_scroll = m.stream_selection.is_some()
             && matches!(
                 action,
-                Action::Scroll(_) | Action::PageScroll(_) | Action::ScrollToBottom
+                Action::Scroll(_)
+                    | Action::PageScroll(_)
+                    | Action::ScrollToBottom
+                    | Action::StepPrompt(_)
             );
         if !kept_by_scroll
             && !matches!(
@@ -9968,9 +10963,11 @@ impl Tui {
             | Action::DeleteWord
             | Action::DeleteToStart
             | Action::DeleteToEnd => m.completion_held = true,
-            Action::Insert(_) | Action::Paste(_) | Action::Submit | Action::Clear => {
-                m.completion_held = false
-            }
+            Action::Insert(_)
+            | Action::Paste(_)
+            | Action::PasteContinuation(_)
+            | Action::Submit
+            | Action::Clear => m.completion_held = false,
             _ => {}
         }
         // The renderer hides the suggestion while a draft is present. Editing
@@ -10003,6 +11000,7 @@ impl Tui {
                 | Action::Clear
                 | Action::DeleteWord
                 | Action::Paste(_)
+                | Action::PasteContinuation(_)
                 | Action::AttachImage
         ) {
             m.history_at = None;
@@ -10014,8 +11012,10 @@ impl Tui {
                 // Continuation works even when the terminal cannot distinguish
                 // modified Enter keys. Only the slash immediately before the
                 // caret is consumed; text after the caret stays in place.
-                let at = m.caret.min(m.input.len());
-                if m.input[..at].ends_with('\\') {
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let continued = m.input[..at].ends_with('\\');
+                if continued {
                     m.input.replace_range(at - 1..at, "\n");
                     m.caret = at;
                     m.history_at = None;
@@ -10129,7 +11129,10 @@ impl Tui {
                 // no gap to fill, and `Steered` will never come to close a panel
                 // that was opened for it.
                 self.host.sending(&text);
-                let steering = {
+                // One sent just before is on its way into a turn: this one waits
+                // behind it, and is listed as waiting.
+                let behind = self.host.echoing().is_some();
+                let steering = behind || {
                     let m = self.host.moment.read().expect("moment poisoned");
                     m.turn_in_flight()
                         || matches!(
@@ -10142,15 +11145,6 @@ impl Tui {
                 // turn's first fact arrives, so the screen is not blank meanwhile.
                 let recognizing =
                     !images.is_empty() && client.described().is_some_and(|d| !d.supports_vision);
-                // Persist the sent images to the content-addressed cache so a
-                // later arrow-up (or a resumed session) can re-attach their bytes
-                // instead of a bare marker. Best-effort, off the moment lock; the
-                // bytes are already normalised, so nothing here re-inflates.
-                if let Some(dir) = self.host.image_cache() {
-                    for image in &images {
-                        crate::image_cache::write(&dir, image);
-                    }
-                }
                 // 人在本地跑过的那几条,跟这一句一起过去 —— 取走,不重发。
                 let context = std::mem::take(
                     &mut self
@@ -10163,11 +11157,14 @@ impl Tui {
                 let id = client.send_with(text.clone(), images, context);
                 if recognizing {
                     self.host.start_recognizing();
-                    // Put the message in the conversation now, in flow, rather
-                    // than leaving the screen with only the bottom `正在识别图片`
-                    // strip for the seconds recognition takes. Taken down when the
-                    // real, logged user line arrives (`Host::clear_echo`).
-                    self.host.open_echo(text.clone());
+                }
+                // Put the message in the conversation now, in flow, rather than
+                // leaving the screen with an emptied composer until the message
+                // is logged: Git is asked about the checkout first, hooks read
+                // it, a picture is recognised. Taken down when the real, logged
+                // user line arrives (`Host::clear_echo`).
+                if !behind && (recognizing || !steering) {
+                    self.host.open_echo(&id, text.clone());
                 }
                 if steering {
                     self.host.add_steering(&id, &text);
@@ -10189,7 +11186,7 @@ impl Tui {
                 return false;
             }
             Action::Insert(c) => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
                 if c == '!' && m.input.is_empty() {
                     m.input.push_str("! ");
                     m.caret = m.input.len();
@@ -10231,7 +11228,7 @@ impl Tui {
                     // The character the caret is ON, which is the one after it in
                     // byte order. Walk to the next boundary rather than assuming
                     // one byte: a `中` is three.
-                    let at = m.caret.min(m.input.len());
+                    let at = crate::text::snap(&m.input, m.caret);
                     if at < m.input.len() {
                         let mut end = at + 1;
                         while end < m.input.len() && !m.input.is_char_boundary(end) {
@@ -10243,7 +11240,8 @@ impl Tui {
                 }
             }
             Action::DeleteToEnd => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
                 let end = m.input[at..].find('\n').map_or(m.input.len(), |n| {
                     if n == 0 {
                         at + 1
@@ -10255,7 +11253,8 @@ impl Tui {
                 m.caret = at;
             }
             Action::DeleteToStart => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
                 let start = m.input[..at].rfind('\n').map_or(0, |n| n + 1);
                 m.input.replace_range(start..at, "");
                 m.caret = start;
@@ -10308,7 +11307,7 @@ impl Tui {
                 return false;
             }
             Action::DeleteWord => {
-                let caret = m.caret;
+                let caret = crate::text::snap(&m.input, m.caret);
                 let from = crate::text::step_word(&m.input, caret, false);
                 // With the caret inside an `[Image #N]`, the whole marker goes:
                 // stopping at the caret would leave its `7]` tail as text.
@@ -10379,11 +11378,17 @@ impl Tui {
                     m.caret = at;
                 }
             }
-            Action::CaretHome => m.caret = m.input[..m.caret].rfind('\n').map_or(0, |n| n + 1),
+            Action::CaretHome => {
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let line = m.input[..at].rfind('\n').map_or(0, |n| n + 1);
+                m.caret = line;
+            }
             Action::CaretEnd => {
-                m.caret += m.input[m.caret..]
-                    .find('\n')
-                    .unwrap_or(m.input.len() - m.caret)
+                let at = crate::text::snap(&m.input, m.caret);
+                #[allow(clippy::string_slice, reason = "`at` comes from `snap`")]
+                let end = m.input[at..].find('\n').map_or(m.input.len(), |n| at + n);
+                m.caret = end;
             }
 
             // Inside the text they move the caret; at its edge they hand over
@@ -10447,70 +11452,21 @@ impl Tui {
                 }
             }
             Action::Paste(text) => {
-                // Release the moment lock before probing the paste as a file path:
-                // `image_from_path` may read and decode a file up to
-                // `MAX_PATH_IMAGE_BYTES`, and holding the write lock across that
-                // would freeze every reader of the moment for the whole read.
+                // Lock released before `apply_paste`: it may read and decode
+                // an image file (see its doc).
                 drop(m);
-                // A pasted image-*file* path is an attachment intent, not prose:
-                // WeChat/iTerm2 save the clipboard image to a temp file and paste
-                // its path, and Finder drag/copy types the path (or a `file://`
-                // URL). Load the bytes now and drop in an `[Image #N]` marker
-                // instead of leaving the raw path in the composer. A blank paste
-                // can recover a clipboard image. A terminal that sends nothing
-                // for Cmd+V never enters this branch.
-                if let Some(image) = crate::attach::image_for_paste(&text, self.surface.as_ref()) {
-                    // Only a conversation with no model at all has nowhere to put a
-                    // picture; a text-only model has the runtime caption it (a
-                    // configured or auto-detected VL helper) or say so on send.
-                    if let Err(reason) = images_reach_the_model(client) {
-                        self.say_refused(&reason);
-                        return false;
-                    }
-                    // Only a clipboard paste answers the hint. Read the mark
-                    // outside the lock so a later look recognizes this image.
-                    let off_the_clipboard = text.trim().is_empty();
-                    let mark = if off_the_clipboard {
-                        self.surface.clipboard_image_mark()
-                    } else {
-                        None
-                    };
-                    let mut m = self.host.moment.write().expect("moment poisoned");
-                    m.insert_image(image);
-                    if off_the_clipboard {
-                        m.clip.taken(mark);
-                        m.clipboard_hint = false;
-                    }
-                } else if text.is_empty() && self.surface.clipboard_unresponsive() {
-                    // The empty paste was a picture's door and the picture's
-                    // owner never answered: say so, rather than nothing at all.
-                    self.say_refused(&t(Msg::ClipboardUnresponsive));
-                    return false;
-                } else {
-                    // A big block folds into a `[Pasted #N …]` marker rather than
-                    // filling the composer; the body is put back at submit
-                    // (`expand_pastes`). Paste the same block again to expand it.
-                    let clean = sanitize_paste(&text);
-                    let mut m = self.host.moment.write().expect("moment poisoned");
-                    let now = m.now;
-                    m.insert_paste(&clean, now);
-                }
-                // The line changed, so the slash menu may need to change with it —
-                // the same refresh the fall-through path gives every line edit.
-                self.refresh_menu();
-                return false;
+                return self.apply_paste(text, false, client);
+            }
+            Action::PasteContinuation(text) => {
+                // Lock released before `apply_paste` for the same reason.
+                drop(m);
+                return self.apply_paste(text, true, client);
             }
             Action::AttachImage => {
                 // The clipboard is read with the moment unlocked: a read copies
                 // a picture's pixels out and encodes them, and the background
                 // look and every agent event wait on this lock meanwhile.
                 drop(m);
-                // Ctrl+V is a paste attempt, not evidence of an image. SSH has
-                // no access to the client's clipboard; keep this guidance on
-                // the replaceable tip row instead of appending red errors.
-                if self.surface.remote_clipboard() {
-                    return self.paste_clipboard_text(client);
-                }
                 // Read first, mutate second: a clipboard with no image in it
                 // must leave the composer exactly as it was, and "exactly as it
                 // was" is easier to keep true when nothing was touched yet.
@@ -10520,43 +11476,26 @@ impl Tui {
                 // one that passes it on (most Linux terminals, MobaXterm) left
                 // a person pasting text with the key they always paste with
                 // told 「剪贴板里没有图片」.
-                let Some(image) = self.surface.clipboard_image() else {
+                let Some(image) = self.ask_clipboard(|s| s.clipboard_image()) else {
                     if self
-                        .surface
-                        .clipboard_text()
+                        .ask_clipboard(|s| s.clipboard_text())
                         .is_some_and(|text| !text.is_empty())
                     {
                         return self.paste_clipboard_text(client);
+                    }
+                    if self.surface.remote_clipboard() {
+                        self.say_clipboard_is_remote();
+                        return false;
                     }
                     let why = if self.surface.clipboard_unresponsive() {
                         Msg::ClipboardUnresponsive
                     } else {
                         Msg::ClipboardHasNoImage
                     };
-                    self.say_refused(&t(no_clipboard_picture(
-                        why,
-                        self.surface.remote_clipboard(),
-                    )));
+                    self.say_refused(&t(no_clipboard_picture(why)));
                     return false;
                 };
-                // Refused only when there is no model at all; a text-only model
-                // has the runtime caption the image (a configured or auto-detected
-                // VL helper) or report on send that it could not.
-                if let Err(reason) = images_reach_the_model(client) {
-                    self.say_refused(&reason);
-                    return false;
-                }
-                // Read with the picture, which is where it is still the same
-                // picture: the look on the next keystroke has to recognize what
-                // was just taken instead of reading it as a new one.
-                let mark = self.surface.clipboard_image_mark();
-                let mut m = self.host.moment.write().expect("moment poisoned");
-                m.insert_image(image);
-                // The offer is answered.
-                m.clip.taken(mark);
-                m.clipboard_hint = false;
-                drop(m);
-                self.refresh_menu();
+                self.attach_clipboard_image(image, client);
                 return false;
             }
             // `/paste`, from the clipboard or from a named file. A picture
@@ -10565,13 +11504,16 @@ impl Tui {
             Action::PasteFrom(from) => {
                 drop(m);
                 let found = match from.as_deref() {
-                    None => crate::attach::from_clipboard(self.surface.as_ref()).ok_or_else(|| {
-                        t(no_clipboard_picture(
-                            Msg::ClipboardHasNothing,
-                            self.surface.remote_clipboard(),
-                        ))
-                        .into_owned()
-                    }),
+                    None => self
+                        .ask_clipboard(crate::attach::from_clipboard)
+                        .ok_or_else(|| {
+                            let why = if self.surface.remote_clipboard() {
+                                Msg::ClipboardRemote
+                            } else {
+                                no_clipboard_picture(Msg::ClipboardHasNothing)
+                            };
+                            t(why).into_owned()
+                        }),
                     // Already placed by the command: `client.root()` here is
                     // the session id, not a directory to resolve against.
                     Some(path) => {
@@ -10673,6 +11615,13 @@ impl Tui {
                 m.scroll = crate::moment::ScrollPos(next.clamp(0, max as i64) as usize);
                 if by < 0 && m.scroll.0.saturating_add(40) >= max {
                     client.request_older();
+                }
+            }
+            Action::StepPrompt(by) => {
+                match self.host.step_prompt(by < 0, &m) {
+                    Some(scroll) => self.scroll_to(&mut m, scroll, client),
+                    // Already at the oldest one loaded.
+                    None => client.request_older(),
                 }
             }
             Action::ScrollToBottom => {
@@ -10861,6 +11810,7 @@ impl Tui {
                 if self.surface.suspend() {
                     // The shell named the window while it had it; say ours again.
                     *self.named.lock().expect("named poisoned") = None;
+                    self.status.lock().expect("status poisoned").forget_sent();
                 } else {
                     self.host
                         .say(t(Msg::SuspendUnsupported).into_owned(), false);
@@ -10872,7 +11822,7 @@ impl Tui {
                 // Nothing to take on a terminal that reports no mouse: taking it
                 // would only stop the terminal's own selection.
                 if !self.surface.mouse() && !crate::caps::mouse_reported() {
-                    let why = if crate::tmux_mouse::disabled() {
+                    let why = if crate::tmux_mouse::left_to_terminal() {
                         Msg::MouseDisabledByTmux
                     } else {
                         Msg::MouseUnreported
@@ -10883,6 +11833,9 @@ impl Tui {
                 }
                 let on = !self.surface.mouse();
                 self.surface.set_mouse(on);
+                if !on {
+                    self.end_drags();
+                }
                 let text = if on {
                     t(Msg::MouseTaken).into_owned()
                 } else if single_arrow_scroll_enabled() {
@@ -10922,12 +11875,17 @@ impl Tui {
             Action::ToggleSettings => {
                 drop(m);
                 let _ = self.host.toggle_settings();
-                // The rows are read when the panel opens, not once at start-up:
-                // a file edited behind the screen's back is whatever the file
-                // says, and a list frozen at launch would quietly lie.
+                // `toggle` closes an open panel; opening a closed one lands it on
+                // `Panel::new()`'s default tab (Config), never a remembered tab —
+                // so a Usage page is never what this branch opens onto. The rows
+                // are read when the panel opens, not once at start-up: a file
+                // edited behind the screen's back is whatever the file says, and
+                // a list frozen at launch would quietly lie. The Usage-page
+                // freshness judgment for an arrival on the page is made by
+                // `OpenStatus | OpenUsage` (which land on the requested tab), not
+                // here.
                 if self.host.settings_open() {
                     self.refresh_settings();
-                    self.fetch_usage();
                     self.fetch_status();
                 }
                 return false;
@@ -10942,15 +11900,18 @@ impl Tui {
                 drop(m);
                 self.host.open_settings_on(tab);
                 self.refresh_settings();
-                self.fetch_usage();
+                self.refresh_usage_page_if_stale();
                 self.fetch_status();
                 return false;
             }
             Action::OpenSetting(id) => {
+                // Same freshness-gated entry: `/config <id>` opens the panel on
+                // whatever tab it lands, and a Usage page there is owed the same
+                // freshness judgment as any other arrival.
                 drop(m);
                 self.host.open_settings_for(id);
                 self.refresh_settings();
-                self.fetch_usage();
+                self.refresh_usage_page_if_stale();
                 self.fetch_status();
                 return false;
             }
@@ -11090,6 +12051,11 @@ impl Tui {
             Action::QueueAfterTurn(text) => {
                 drop(m);
                 self.queue_after_turn(text);
+                return false;
+            }
+            Action::SideQuestion { session, question } => {
+                drop(m);
+                self.ask_side_question(session, question);
                 return false;
             }
             // `/agents`, `/cd`, `/diff`, `/view`: a list to pick from or text to
@@ -11364,7 +12330,7 @@ impl Tui {
                 return false;
             }
             Action::Newline => {
-                let at = m.caret.min(m.input.len());
+                let at = crate::text::snap(&m.input, m.caret);
                 m.input.insert(at, '\n');
                 m.caret = at + 1;
                 m.history_at = None;
@@ -11663,11 +12629,29 @@ impl Tui {
                 };
                 rows.push(
                     crate::menu::Item::new(reference.spelling(label), label)
+                        // Order matters under the row's right-edge truncation: the
+                        // turn count is short and fixed, the directory is the long
+                        // variable part. Count before directory so a narrow terminal
+                        // cuts the directory, not the column this adds.
                         .about(format!(
-                            "{} · {}",
+                            "{}{} · {}",
                             chrono::DateTime::from_timestamp_millis(e.updated_at_ms)
                                 .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                                 .unwrap_or_default(),
+                            // The index counts no turn for a session whose first turn
+                            // was cut off before it committed (#1851): showing "0 轮"
+                            // there would misread an unknown as a short conversation.
+                            // Only append the count when the index actually has one.
+                            if e.turn_count > 0 && !e.unindexed_conversation {
+                                format!(
+                                    " · {}",
+                                    crate::i18n::t(crate::i18n::Msg::MentionSessionTurns {
+                                        count: e.turn_count
+                                    })
+                                )
+                            } else {
+                                String::new()
+                            },
                             e.working_dir.display()
                         ))
                         .sigil("@"),
@@ -11715,7 +12699,7 @@ impl Tui {
             *record = record.take().and_then(|(declined_at, mut previous)| {
                 let (at, end) =
                     atomcode_capabilities::file_index::detect_at_mention_range(&m.input, m.caret)?;
-                let current = &m.input[at..end];
+                let current = m.input.get(at..end)?;
                 if at != declined_at || !same_mention_after_edit(&previous, current) {
                     return None;
                 }
@@ -12112,7 +13096,7 @@ impl Tui {
             .lock()
             .expect("mention declined poisoned") =
             atomcode_capabilities::file_index::detect_at_mention_range(&m.input, m.caret)
-                .map(|(at, end)| (at, m.input[at..end].to_string()));
+                .and_then(|(at, end)| Some((at, m.input.get(at..end)?.to_string())));
     }
 
     /// Put a path picked from the `@` menu on the line, in place of the `@…`
@@ -12295,18 +13279,66 @@ impl Tui {
         }
     }
 
-    /// Paste the clipboard's text into the focused field: the menu's `粘贴`, the
-    /// middle button, and Ctrl+V with no picture to attach. Returns `true` to
-    /// quit, as `act` does.
-    fn paste_clipboard_text(&self, client: &AgentClient) -> bool {
-        // Every paste gesture has the same SSH boundary. Do not read the
-        // server clipboard or turn ordinary client-paste guidance into an error.
-        if self.surface.remote_clipboard() {
-            self.host
-                .say(t(Msg::ClipboardRemoteText).into_owned(), false);
+    /// Put the picture just read off the clipboard on the line, whichever paste
+    /// gesture asked for it.
+    fn attach_clipboard_image(
+        &self,
+        image: atomcode_kernel::message::ImageContent,
+        client: &AgentClient,
+    ) {
+        // Refused only when there is no model at all; a text-only model has the
+        // runtime caption the image (a configured or auto-detected VL helper) or
+        // report on send that it could not.
+        if let Err(reason) = images_reach_the_model(client) {
+            self.say_refused(&reason);
+            return;
+        }
+        // Read with the picture, which is where it is still the same picture:
+        // the look on the next keystroke has to recognize what was just taken
+        // instead of reading it as a new one.
+        let mark = self.surface.clipboard_image_mark();
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.insert_image(image);
+        // The offer is answered.
+        m.clip.taken(mark);
+        m.clipboard_hint = false;
+        drop(m);
+        self.refresh_menu();
+    }
+
+    /// Whether the composer is what the person is working in, and so where a
+    /// picture may go. A password never takes one. Behind a panel, a modal or a
+    /// question the picture would land in a draft the person is not looking at —
+    /// some panels (`/mcp`, `/plugins`, `/resume`) leave the composer drawn, so
+    /// "is it on screen" is not the question.
+    fn composer_has_the_person(&self) -> bool {
+        if self.host.overlays.is_open() {
             return false;
         }
-        let Some(text) = self.surface.clipboard_text().filter(|t| !t.is_empty()) else {
+        let m = self.host.moment.read().expect("moment poisoned");
+        m.secret.is_none() && !crate::host::panel_is_up(&m) && !crate::host::displaces_composer(&m)
+    }
+
+    /// Paste the clipboard into the focused field: the menu's `粘贴`, the middle
+    /// button, and Ctrl+V with no picture to attach. Text first; a clipboard with
+    /// no text but a picture — a screenshot — attaches it, as Ctrl+V does.
+    /// Returns `true` to quit, as `act` does.
+    fn paste_clipboard_text(&self, client: &AgentClient) -> bool {
+        let Some(text) = self
+            .ask_clipboard(|s| s.clipboard_text())
+            .filter(|t| !t.is_empty())
+        else {
+            // A screenshot is a picture and no text.
+            if !self.surface.clipboard_unresponsive() && self.composer_has_the_person() {
+                if let Some(image) = self.ask_clipboard(|s| s.clipboard_image()) {
+                    self.attach_clipboard_image(image, client);
+                    return false;
+                }
+            }
+            if self.surface.remote_clipboard() {
+                self.say_clipboard_is_remote();
+                return false;
+            }
             // A refusal of the gesture, so it belongs on the tip row with the
             // rest of them rather than in the conversation.
             let why = if self.surface.clipboard_unresponsive() {
@@ -12328,6 +13360,29 @@ impl Tui {
             return false;
         }
         self.act(Action::Paste(text), client)
+    }
+
+    /// Read the clipboard for the person, letting the moment's clock run on
+    /// meanwhile.
+    ///
+    /// The loop stands still for the read, which may wait seconds for whoever
+    /// owns the clipboard. A notice is good for a few seconds of `now`: said at
+    /// the reading from before the wait, it was over before it was painted, and
+    /// a paste that had been waited for ended in silence.
+    fn ask_clipboard<T>(&self, read: impl FnOnce(&dyn crate::surface::Surface) -> T) -> T {
+        let began = std::time::Instant::now();
+        let found = read(self.surface.as_ref());
+        let waited = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut m = self.host.moment.write().expect("moment poisoned");
+        m.now = Timestamp::millis(m.now.0.saturating_add(waited));
+        found
+    }
+
+    /// What a paste over SSH says when nothing could be read: the clipboard is
+    /// on the person's machine. How to go on, not a failure, so it is a plain
+    /// line on the tip row, which the next one replaces.
+    fn say_clipboard_is_remote(&self) {
+        self.host.say(t(Msg::ClipboardRemote).into_owned(), false);
     }
 
     /// Do what a menu item says. Returns `true` to quit.
@@ -12468,11 +13523,6 @@ impl Tui {
             return false;
         }
         self.host.remember_command(line);
-        if let Some(dir) = self.host.image_cache() {
-            for image in images {
-                crate::image_cache::write(&dir, image);
-            }
-        }
         if self
             .client
             .described()
@@ -12486,6 +13536,22 @@ impl Tui {
     }
 
     fn run_typed_command(&self, line: &str) {
+        // A side question belongs only to its sheet, including while busy.
+        let name = line
+            .trim_start()
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        if self
+            .host
+            .commands
+            .find(name)
+            .is_some_and(|cmd| cmd.name == "btw")
+        {
+            self.run_command(line);
+            return;
+        }
         self.host.remember_command(line);
         // A successful `/goal <condition>` immediately opens a real turn whose
         // first UserMessage is that same condition. Echoing the slash command as
@@ -12540,14 +13606,25 @@ impl Tui {
         let commands = self.host.commands.clone();
         let host = self.host.clone();
         let line = line.to_string();
+        // The dispatcher reads the live client asynchronously. A switch before
+        // it runs must not send a private question to the newly selected model.
+        let submitted_in = self.client.session();
         tokio::spawn(async move {
             // Catalog dispatch only queues Invoke and returns Quiet. Its
             // asynchronous answer is handled by on_event; successful turn
             // acknowledgements belong to the transcript's durable facts.
             let outcome = match commands.dispatch(&line, &ctx).await {
                 crate::command::Outcome::Said(_) if quiet_success => crate::command::Outcome::Quiet,
+                crate::command::Outcome::Do(Action::SideQuestion { ref session, .. })
+                    if *session != submitted_in =>
+                {
+                    return
+                }
                 other => other,
             };
+            if line.trim_start_matches('/').split_whitespace().next() == Some("trust") {
+                host.refresh_project_trust();
+            }
             if echo
                 && !(command_starts_turn
                     && matches!(
@@ -12769,10 +13846,8 @@ impl McpPhase for Phases {
 /// clipboard this process can read at all — so "the clipboard is empty" would
 /// send the person off to copy the picture again; say what works instead
 /// (`/paste <path>`). Elsewhere, `otherwise`.
-fn no_clipboard_picture(otherwise: Msg<'static>, remote: bool) -> Msg<'static> {
-    if remote {
-        Msg::ClipboardRemoteImage
-    } else if cfg!(any(target_env = "ohos", target_os = "android")) {
+fn no_clipboard_picture(otherwise: Msg<'static>) -> Msg<'static> {
+    if cfg!(any(target_env = "ohos", target_os = "android")) {
         Msg::ClipboardImageUnsupportedHere
     } else {
         otherwise
@@ -12877,13 +13952,13 @@ fn goal_stage_notice(
         return None;
     }
     Some(match stage {
-        GoalStage::Working => return None,
-        GoalStage::Evaluating => t(Msg::GoalStageEvaluating).into_owned(),
+        // The status line says these while they last, and nothing is asked of
+        // the person.
+        GoalStage::Working | GoalStage::Evaluating | GoalStage::Recovering => return None,
         GoalStage::Continuing => t(Msg::GoalStageContinuing {
             detail: current.goal_detail.as_deref().unwrap_or("/goal report"),
         })
         .into_owned(),
-        GoalStage::Recovering => t(Msg::GoalStageRecovering).into_owned(),
         GoalStage::Paused => t(Msg::GoalStagePaused {
             detail: current.paused.as_deref().unwrap_or("/goal report"),
         })
@@ -13063,15 +14138,17 @@ pub fn took_mode(
     moment: &std::sync::RwLock<crate::moment::Moment>,
     session: &str,
     mode: Option<atomcode_host_api::Mode>,
+    temporary_project_access: bool,
 ) -> bool {
     let mut m = moment.write().expect("moment poisoned");
     if m.viewing != session && m.lead != session {
         return false;
     }
-    if m.mode == mode {
+    if m.mode == mode && m.temporary_project_access == temporary_project_access {
         return false;
     }
     m.mode = mode;
+    m.temporary_project_access = temporary_project_access;
     true
 }
 
@@ -13453,6 +14530,7 @@ async fn pump_terminal_input<S>(
         wake.clone(),
         handed_back,
         single_arrow_scroll_enabled(),
+        crate::surface::PASTES_MARKED,
         presented_approval,
     )
     .await;
@@ -13490,6 +14568,7 @@ async fn pump_input<S>(
     wake: mpsc::UnboundedSender<Wake>,
     handed_back: impl Fn() -> bool,
     single_arrow_scroll: bool,
+    pastes_marked: bool,
     presented_approval: impl Fn() -> Option<ApprovalInput>,
 ) where
     S: futures::Stream<Item = crossterm::event::Event> + Unpin,
@@ -13621,10 +14700,16 @@ async fn pump_input<S>(
             }
         }
         let chars: Vec<char> = held.iter().map(|(c, _, _)| *c).collect();
+        let continued = paste_continuation;
         let capped = held.len() == crate::surface::BURST_CAP;
-        let sent = if paste_continuation || capped || crate::surface::is_paste_burst(&chars) {
-            wake.send(Wake::Input(Input::Paste(chars.into_iter().collect())))
-                .is_ok()
+        let sent = if continued || capped || crate::surface::is_paste_burst(&chars, pastes_marked) {
+            let text: String = chars.into_iter().collect();
+            let input = if continued {
+                Input::PasteContinuation(text)
+            } else {
+                Input::Paste(text)
+            };
+            wake.send(Wake::Input(input)).is_ok()
         } else {
             held.into_iter()
                 .all(|(_, event, receipt)| forward(event, receipt))
@@ -13643,6 +14728,8 @@ const EDGE_SCROLL_EVERY: std::time::Duration = std::time::Duration::from_millis(
 /// How long the mouse notices stay on the tip row: long enough to read the
 /// keys in them, short enough that they are gone before they are furniture.
 const MOUSE_NOTICE_MS: u64 = 5_000;
+/// How often tmux is asked again whether the mouse may be ours.
+const TMUX_MOUSE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 // ---- the rows -----------------------------------------------------------
 
@@ -13675,7 +14762,6 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             allowance_figures_generation: Arc::new(AtomicU64::new(0)),
             allowance_asks_out: Arc::new(AtomicU64::new(0)),
             allowance_nudged: Arc::new(AtomicBool::new(false)),
-            reasoning_hinted: AtomicBool::new(false),
             usage_checked: Mutex::new(None),
             usage_asks_out: Arc::new(AtomicU64::new(0)),
             usage_generation: Arc::new(AtomicU64::new(0)),
@@ -13687,6 +14773,7 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             session_references: Arc::new(Mutex::new(SessionSuggestions::default())),
             pressed_at: Mutex::new(None),
             scroll_drag: Mutex::new(None),
+            rail_press: std::sync::atomic::AtomicBool::new(false),
             copy_worker: Mutex::new(None),
             person_turn: Mutex::new(None),
             turn_began: Mutex::new(None),
@@ -13699,6 +14786,7 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             click_streak: Mutex::new(None),
             members: Arc::new(Roster::default()),
             named: Mutex::new(None),
+            status: Mutex::default(),
             image_files: Mutex::new(Vec::new()),
             opener: Arc::new(atomcode_capabilities::tools::LocalOpener),
             presses: Arc::default(),
@@ -13760,6 +14848,7 @@ impl Plugin for TuiUiPlugin {
         let surface = ctx.require::<SurfaceSvc>().map_err(|e| e.to_string())?;
         let (host, tui) = assemble(surface);
         host.moment.write().expect("moment poisoned").scrollbar_mode = row.scrollbar;
+        host.moment.write().expect("moment poisoned").turn_rail = row.turn_rail;
         host.moment.write().expect("moment poisoned").clip_diff = !row.wrap_diff;
         host.moment
             .write()
@@ -13878,7 +14967,12 @@ fn surface_row(
         Some("16") => Some(crate::caps::Colors::Ansi16),
         Some("256") => Some(crate::caps::Colors::Ansi256),
         Some("true") => Some(crate::caps::Colors::True),
-        Some(other) => return Err(format!("colors `{other}` is not none, 16, 256 or true")),
+        Some(other) => {
+            return Err(pt(PMsg::TuiColorsNotNoneTrue {
+                value: &other.to_string(),
+            })
+            .into_owned())
+        }
     };
     let overrides = crate::caps::Overrides {
         unicode: row.unicode,
@@ -13903,8 +14997,13 @@ impl Plugin for TerminalSurfacePlugin {
     }
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         let (theme, mouse, overrides) = surface_row(config)?;
-        let term = Terminal::enter(theme, mouse, overrides)
-            .map_err(|e| format!("cannot take the terminal: {e}"))?;
+        let term = Terminal::enter_with_probe(theme, mouse, overrides, ProbeMode::Provisional)
+            .map_err(|e| {
+                pt(PMsg::TuiCannotTakeTerminal {
+                    error: &e.to_string(),
+                })
+                .into_owned()
+            })?;
         let _ = ctx
             .provide::<SurfaceSvc>(Arc::new(term))
             .map_err(|e| e.to_string())?;
@@ -14738,6 +15837,24 @@ mod autonomy_tests {
         progress.recovering = true;
         progress.goal_stage = Some(GoalStage::Evaluating);
         super::took_goal_progress(&host, "lead", Some(progress.clone()));
+        assert_eq!(
+            host.stream.read().unwrap().len(),
+            0,
+            "the status line says that it is being checked"
+        );
+        progress.recovering = false;
+        progress.round = 1;
+        progress.goal_stage = Some(GoalStage::Continuing);
+        progress.goal_detail = Some("coverage needs verification".into());
+        let notice = super::goal_stage_notice(None, &progress).unwrap();
+        assert!(notice.contains("coverage needs verification"));
+        super::took_goal_progress(&host, "member", Some(progress.clone()));
+        assert_eq!(
+            host.stream.read().unwrap().len(),
+            0,
+            "background work polluted the visible transcript"
+        );
+        super::took_goal_progress(&host, "lead", Some(progress.clone()));
         assert_eq!(host.stream.read().unwrap().len(), 1);
         progress.elapsed_secs += 1;
         super::took_goal_progress(&host, "lead", Some(progress.clone()));
@@ -14746,32 +15863,16 @@ mod autonomy_tests {
             1,
             "a clock update repeated the stage announcement"
         );
-        super::took_goal_progress(&host, "member", Some(progress.clone()));
-        assert_eq!(
-            host.stream.read().unwrap().len(),
-            1,
-            "background work polluted the visible transcript"
-        );
-        progress.recovering = false;
-        progress.round = 1;
-        progress.goal_stage = Some(GoalStage::Continuing);
-        progress.goal_detail = Some("coverage needs verification".into());
-        let notice = super::goal_stage_notice(None, &progress).unwrap();
-        assert!(notice.contains("coverage needs verification"));
-        super::took_goal_progress(&host, "lead", Some(progress.clone()));
-        assert_eq!(host.stream.read().unwrap().len(), 2);
         progress.goal_stage = Some(GoalStage::Recovering);
         progress.recovering = true;
-        super::took_goal_progress(&host, "lead", Some(progress.clone()));
-        assert_eq!(host.stream.read().unwrap().len(), 3);
         progress.retry_in_secs = Some(30);
         super::took_goal_progress(&host, "lead", Some(progress.clone()));
-        assert_eq!(host.stream.read().unwrap().len(), 3);
+        assert_eq!(host.stream.read().unwrap().len(), 1);
         progress.recovering = false;
         progress.goal_stage = Some(GoalStage::Paused);
         progress.paused = Some("retry budget exhausted".into());
         super::took_goal_progress(&host, "lead", Some(progress));
-        assert_eq!(host.stream.read().unwrap().len(), 4);
+        assert_eq!(host.stream.read().unwrap().len(), 2);
     }
 
     /// A status line can only move on its own if something pushes to it. The
@@ -15060,7 +16161,6 @@ mod askpass_tests {
         asking
             .send(AskpassPrompt {
                 prompt: "[sudo] password for lichao:".into(),
-                key: "sudo".into(),
                 reply,
             })
             .await
@@ -15118,7 +16218,6 @@ mod askpass_tests {
         asking
             .send(AskpassPrompt {
                 prompt: "password:".into(),
-                key: "sudo".into(),
                 reply,
             })
             .await
@@ -15961,18 +17060,23 @@ mod paste_burst_tests {
     fn enter() -> Event {
         Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
     }
+    fn tab() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+    }
 
     /// Feed `script` — each event with the gap that precedes it — through the
     /// real pump, and collect what the screen was told.
     ///
-    /// **Real time, deliberately.** The gap between two characters IS the
-    /// judgement here: "60ms apart is a person typing" is a claim that has to
-    /// be tested by really waiting 60ms. On a virtual clock the pump's timeout
-    /// and the script's gap are two timers with no relationship to each other,
-    /// and the assertion would pass or fail on which one tokio picked — green
-    /// while saying nothing (`AGENTS.md`, 测试与构建命令: the lower-bound kind
-    /// of assertion is the one not to convert). The whole file below costs
-    /// under a fifth of a second.
+    /// The gap between two characters IS the judgement here, so the clock is
+    /// the caller's to choose by what is being claimed. A lower-bound claim —
+    /// "60ms apart is a person typing" — must really wait 60ms: real clock,
+    /// never converted (`AGENTS.md`, 测试与构建命令: the lower-bound kind is
+    /// the one not to convert). A window-arithmetic claim — 0/15ms gaps inside
+    /// the burst windows join, 60ms splits — runs under `start_paused`, where
+    /// the pump's timeout and the script's sleeps are tokio timers advanced in
+    /// deadline order: exact, and immune to the scheduler stalls that let a
+    /// real-clock exact vector drift under load. The whole module costs under
+    /// half a second.
     async fn pumped(script: Vec<(u64, Event)>) -> Vec<Input> {
         pumped_with(script, false).await
     }
@@ -15987,6 +17091,16 @@ mod paste_burst_tests {
         handed_back: bool,
         alternate_scroll: bool,
     ) -> Vec<Input> {
+        pumped_on(script, handed_back, alternate_scroll, true).await
+    }
+
+    /// [`pumped`], on a terminal that marks its pastes or one that cannot.
+    async fn pumped_on(
+        script: Vec<(u64, Event)>,
+        handed_back: bool,
+        alternate_scroll: bool,
+        pastes_marked: bool,
+    ) -> Vec<Input> {
         let events = futures::stream::unfold(script.into_iter(), |mut rest| async move {
             let (gap_ms, event) = rest.next()?;
             tokio::time::sleep(std::time::Duration::from_millis(gap_ms)).await;
@@ -15995,12 +17109,47 @@ mod paste_burst_tests {
         .fuse();
         futures::pin_mut!(events);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        super::pump_input(events, tx, move || handed_back, alternate_scroll, || None).await;
+        super::pump_input(
+            events,
+            tx,
+            move || handed_back,
+            alternate_scroll,
+            pastes_marked,
+            || None,
+        )
+        .await;
         let mut seen = Vec::new();
-        while let Ok(Wake::Input(input)) = rx.try_recv() {
-            seen.push(input);
+        while let Ok(wake) = rx.try_recv() {
+            match wake {
+                Wake::Input(input) => seen.push(input),
+                _ => break,
+            }
         }
         seen
+    }
+
+    /// A line copied whole carries its newline. Where the terminal cannot mark a
+    /// paste it reads like fast typing, and it must not be sent for that.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_pasted_line_is_not_sent_where_pastes_carry_no_mark() {
+        let line = || {
+            "git status"
+                .chars()
+                .map(|c| (0u64, press(c)))
+                .chain([(0, enter())])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pumped_on(line(), false, false, false).await,
+            vec![Input::Paste("git status\n".into())]
+        );
+        let typed = pumped_on(line(), false, false, true).await;
+        assert_eq!(typed.last(), Some(&Input::Key(KeyPress::plain(Key::Enter))));
+
+        let (host, tui) = assemble(Headless::new(80, 24));
+        tui.act(Action::Paste("git status\n".into()), &tui.client);
+        let m = host.moment.read().unwrap();
+        assert_eq!((m.input.as_str(), m.turn_open), ("git status", false));
     }
 
     #[tokio::test]
@@ -16072,15 +17221,80 @@ mod paste_burst_tests {
         let seen = pumped(script).await;
         let (host, tui) = assemble(Headless::new(80, 24));
         for input in seen {
-            let Input::Paste(text) = input else {
-                panic!("paste leaked a key")
+            let action = match input {
+                Input::Paste(text) => Action::Paste(text),
+                Input::PasteContinuation(text) => Action::PasteContinuation(text),
+                _ => panic!("paste leaked a key"),
             };
-            tui.act(Action::Paste(text), &tui.client);
+            tui.act(action, &tui.client);
         }
         let moment = host.moment.read().unwrap();
         assert_eq!(
             crate::moment::expand_pastes(&moment.input, moment.pastes.as_slice()),
             text
+        );
+        assert!(!moment.pending_working && !moment.turn_open);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_capped_paste_preserves_single_line_and_lone_newline_tails() {
+        let cap = crate::surface::BURST_CAP;
+        for tail in ["abc\n", "\n"] {
+            let text = format!("{}{tail}", "x".repeat(cap));
+            let script: Vec<(u64, Event)> = text
+                .chars()
+                .map(|c| (0, if c == '\n' { enter() } else { press(c) }))
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen.len(), 2);
+            assert!(matches!(&seen[0], Input::Paste(chunk) if chunk.len() == cap));
+            assert!(
+                matches!(&seen[1], Input::PasteContinuation(chunk) if chunk == tail),
+                "second chunk after BURST_CAP must carry explicit PasteContinuation: {seen:?}"
+            );
+            let (host, tui) = assemble(Headless::new(80, 24));
+            // Advance `m.now` by a large jump between chunks to prove continuation
+            // preservation does not depend on a wall-clock window between chunks.
+            for (i, input) in seen.into_iter().enumerate() {
+                host.moment.write().unwrap().now =
+                    crate::moment::Timestamp::millis((i as u64) * 5_000);
+                let action = match input {
+                    Input::Paste(chunk) => Action::Paste(chunk),
+                    Input::PasteContinuation(chunk) => Action::PasteContinuation(chunk),
+                    _ => panic!("paste leaked a key"),
+                };
+                tui.act(action, &tui.client);
+            }
+            let moment = host.moment.read().unwrap();
+            assert_eq!(
+                crate::moment::expand_pastes(&moment.input, moment.pastes.as_slice()),
+                text,
+                "tail={tail:?} after BURST_CAP must not lose its trailing newline"
+            );
+            assert!(!moment.pending_working && !moment.turn_open);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_capped_paste_with_identical_burst_cap_chunks_keeps_all_characters() {
+        let text = "x".repeat(crate::surface::BURST_CAP * 2);
+        let script: Vec<(u64, Event)> = text.chars().map(|c| (0, press(c))).collect();
+        let seen = pumped(script).await;
+        assert_eq!(seen.len(), 2);
+        let (host, tui) = assemble(Headless::new(80, 24));
+        for input in seen {
+            let action = match input {
+                Input::Paste(chunk) => Action::Paste(chunk),
+                Input::PasteContinuation(chunk) => Action::PasteContinuation(chunk),
+                _ => panic!("paste leaked a key"),
+            };
+            tui.act(action, &tui.client);
+        }
+        let moment = host.moment.read().unwrap();
+        assert_eq!(
+            crate::moment::expand_pastes(&moment.input, moment.pastes.as_slice()),
+            text,
+            "identical BURST_CAP chunks must preserve all 16384 characters without double-paste expansion"
         );
         assert!(!moment.pending_working && !moment.turn_open);
     }
@@ -16511,6 +17725,653 @@ mod paste_burst_tests {
                 Input::Key(KeyPress::plain(Key::Esc)),
             ]
         );
+    }
+
+    /// `/quit` + Enter in one write (or within the burst window) must stay the
+    /// six keystrokes it was typed as — never one `Input::Paste`. The exact
+    /// vector runs off the wall clock like `fast_text_followed_by_enter_submits_instead_of_inserting_newline`:
+    /// both gaps sit under the burst windows, so this pins window arithmetic,
+    /// not "60ms apart is a person typing" (which
+    /// `typing_a_line_and_pressing_enter_is_still_three_keystrokes` really
+    /// waits for). Driving the real `Tui::run` loop with these keys is
+    /// `fast_quit_followed_by_enter_is_not_swallowed_and_quits`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fast_quit_burst_stays_the_keystrokes_it_was_typed_as() {
+        for gap_ms in [0u64, 15u64] {
+            let mut script: Vec<(u64, Event)> = "/quit".chars().map(|c| (0, press(c))).collect();
+            script.push((gap_ms, enter()));
+            assert_eq!(
+                pumped(script).await,
+                vec![
+                    Input::Key(KeyPress::ch('/')),
+                    Input::Key(KeyPress::ch('q')),
+                    Input::Key(KeyPress::ch('u')),
+                    Input::Key(KeyPress::ch('i')),
+                    Input::Key(KeyPress::ch('t')),
+                    Input::Key(KeyPress::plain(Key::Enter)),
+                ],
+                "gap={gap_ms}ms must forward Enter as a key, not Input::Paste"
+            );
+        }
+    }
+
+    /// Fast `/quit` + Enter (in one write, or Enter arriving within the burst
+    /// window) must stay keystrokes, route through the real `Tui::run` loop
+    /// (including the open slash menu's `Enter` -> `slash_menu_key` ->
+    /// `take_command("quit")` -> `Action::Quit` path, and the closed-menu
+    /// `Action::Submit` fallback), and exit cleanly.
+    ///
+    /// Virtual clock, like its companion `fast_quit_burst_stays_the_keystrokes_it_was_typed_as`:
+    /// the gaps are inside the burst windows (window arithmetic, not a
+    /// real-wait lower bound), and consuming `pump_input`'s output key by key
+    /// must not drift with scheduler stalls. The 10s bounds below are virtual
+    /// safety nets that fire only if the loop deadlocks — no wall clock is
+    /// being waited on.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fast_quit_followed_by_enter_is_not_swallowed_and_quits() {
+        struct IdleHost;
+        #[async_trait::async_trait]
+        impl HostControl for IdleHost {
+            async fn call(
+                &self,
+                cmd: HostCommand,
+            ) -> Result<HostReply, atomcode_host_api::HostError> {
+                match cmd {
+                    HostCommand::Readiness { .. } => Ok(HostReply::Readiness {
+                        ready: true,
+                        why: None,
+                        fix: None,
+                    }),
+                    _ => Ok(HostReply::Done),
+                }
+            }
+            fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+                mpsc::unbounded_channel().1
+            }
+        }
+
+        // 1. Menu-open production path: `/quit` + Enter arrives through `pump_input`
+        // and is fed into the live `Tui::run` loop. What the classifier must have
+        // done with these keys (`/quit` + Enter stays six keystrokes, never one
+        // paste) is the exact-vector assertion in
+        // `fast_quit_burst_stays_the_keystrokes_it_was_typed_as`, off the wall
+        // clock; here they are only consumed, and the `Input::Key` match below
+        // says each one arrived as a key.
+        for gap_ms in [0u64, 15u64] {
+            let mut script: Vec<(u64, Event)> = "/quit".chars().map(|c| (0, press(c))).collect();
+            script.push((gap_ms, enter()));
+            let seen = pumped(script).await;
+
+            let headless = Headless::new(80, 24);
+            let (host, tui) = assemble(headless.clone());
+            tui.keys.add(&crate::keymap::Default_).unwrap();
+            host.commands
+                .add(Arc::new(crate::commands::ScreenCommands))
+                .unwrap();
+            // The 10s bounds below are virtual-time safety nets, not wall-clock
+            // allowances: paused time advances only when every task is idle, so
+            // a bound firing means the loop deadlocked, not that the runner is
+            // loaded. The assertions stay strict.
+
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AgentCommand>();
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+            let responder = tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        AgentCommand::Tagged { id, command } => {
+                            let _ = ev_tx.send(AgentEvent::Accepted {
+                                command: id,
+                                turn: None,
+                                steered: false,
+                            });
+                            if matches!(*command, AgentCommand::Subscribe { .. }) {
+                                let _ = ev_tx.send(AgentEvent::Described {
+                                    description: Box::new(AgentDescription {
+                                        session: "lead".into(),
+                                        ..Default::default()
+                                    }),
+                                });
+                                let _ = ev_tx.send(AgentEvent::StatusChanged {
+                                    session: "lead".into(),
+                                    status: AgentStatus::Idle,
+                                });
+                            }
+                        }
+                        AgentCommand::Subscribe { .. } => {
+                            let _ = ev_tx.send(AgentEvent::Described {
+                                description: Box::new(AgentDescription {
+                                    session: "lead".into(),
+                                    ..Default::default()
+                                }),
+                            });
+                            let _ = ev_tx.send(AgentEvent::StatusChanged {
+                                session: "lead".into(),
+                                status: AgentStatus::Idle,
+                            });
+                        }
+                        AgentCommand::Shutdown => break,
+                        _ => {}
+                    }
+                }
+            });
+
+            let ctx = atomcode_plexus::App::new(
+                atomcode_plexus::PluginRegistry::new(),
+                atomcode_plexus::ConfigTree::default(),
+            )
+            .context();
+            let _ = ctx.provide::<ConnectionSvc>(Arc::new(Connection::new(HostConnection {
+                session: "lead".into(),
+                commands: cmd_tx,
+                events: ev_rx,
+                control: Arc::new(IdleHost),
+            })));
+            let _ = ctx.provide::<SurfaceSvc>(headless.clone());
+
+            let ui = Arc::new(tui);
+            let run_ui = Arc::clone(&ui);
+            let run_ctx = ctx.clone();
+            let run_task = tokio::spawn(async move { run_ui.run(&run_ctx, None).await });
+
+            let mut keys_iter = seen.into_iter();
+            for _ in 0..5 {
+                let Some(Input::Key(kp)) = keys_iter.next() else {
+                    panic!("expected keystroke for /quit");
+                };
+                headless.press(kp);
+            }
+            // Wait until the real loop processed `/quit` and opened the slash menu.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline {
+                if host.menu_open() && host.menu_selected().as_deref() == Some("quit") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                host.menu_open() && host.menu_selected().as_deref() == Some("quit"),
+                "gap={gap_ms}ms: /quit completion menu must open inside Tui::run"
+            );
+
+            let Some(Input::Key(enter_kp)) = keys_iter.next() else {
+                panic!("expected Enter key");
+            };
+            headless.press(enter_kp);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), run_task)
+                .await
+                .unwrap_or_else(|_| panic!("gap={gap_ms}ms: Tui::run did not exit on /quit + Enter via open slash menu"))
+                .expect("Tui::run task panicked");
+            assert_eq!(
+                result,
+                Ok(()),
+                "gap={gap_ms}ms: Tui::run must exit cleanly with Ok(())"
+            );
+            assert!(host.moment.read().unwrap().input.is_empty());
+            tokio::time::timeout(std::time::Duration::from_secs(10), responder)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("gap={gap_ms}ms: responder must exit cleanly on Shutdown")
+                })
+                .unwrap_or_else(|_| panic!("gap={gap_ms}ms: responder task panicked"));
+        }
+
+        // 2. Closed-menu production path: Esc dismisses `/quit` menu, then Enter
+        // routes through Action::Submit -> run_typed_command -> Wake::Act(Quit).
+        let headless = Headless::new(80, 24);
+        let (host, tui) = assemble(headless.clone());
+        tui.keys.add(&crate::keymap::Default_).unwrap();
+        host.commands
+            .add(Arc::new(crate::commands::ScreenCommands))
+            .unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AgentCommand>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    AgentCommand::Tagged { id, command } => {
+                        let _ = ev_tx.send(AgentEvent::Accepted {
+                            command: id,
+                            turn: None,
+                            steered: false,
+                        });
+                        if matches!(*command, AgentCommand::Subscribe { .. }) {
+                            let _ = ev_tx.send(AgentEvent::Described {
+                                description: Box::new(AgentDescription {
+                                    session: "lead".into(),
+                                    ..Default::default()
+                                }),
+                            });
+                            let _ = ev_tx.send(AgentEvent::StatusChanged {
+                                session: "lead".into(),
+                                status: AgentStatus::Idle,
+                            });
+                        }
+                    }
+                    AgentCommand::Subscribe { .. } => {
+                        let _ = ev_tx.send(AgentEvent::Described {
+                            description: Box::new(AgentDescription {
+                                session: "lead".into(),
+                                ..Default::default()
+                            }),
+                        });
+                        let _ = ev_tx.send(AgentEvent::StatusChanged {
+                            session: "lead".into(),
+                            status: AgentStatus::Idle,
+                        });
+                    }
+                    AgentCommand::Shutdown => break,
+                    _ => {}
+                }
+            }
+        });
+        let ctx = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::default(),
+        )
+        .context();
+        let _ = ctx.provide::<ConnectionSvc>(Arc::new(Connection::new(HostConnection {
+            session: "lead".into(),
+            commands: cmd_tx,
+            events: ev_rx,
+            control: Arc::new(IdleHost),
+        })));
+        let _ = ctx.provide::<SurfaceSvc>(headless.clone());
+
+        let ui = Arc::new(tui);
+        let run_ui = Arc::clone(&ui);
+        let run_ctx = ctx.clone();
+        let run_task = tokio::spawn(async move { run_ui.run(&run_ctx, None).await });
+        for kp in [
+            KeyPress::ch('/'),
+            KeyPress::ch('q'),
+            KeyPress::ch('u'),
+            KeyPress::ch('i'),
+            KeyPress::ch('t'),
+        ] {
+            headless.press(kp);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !host.menu_open() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(host.menu_open());
+        headless.press(KeyPress::plain(Key::Esc));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && host.menu_open() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!host.menu_open(), "Esc must dismiss the slash menu");
+        headless.press(KeyPress::plain(Key::Enter));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), run_task)
+            .await
+            .expect("Tui::run did not exit on closed-menu /quit + Enter")
+            .expect("Tui::run task panicked");
+        assert_eq!(result, Ok(()));
+        assert!(host.moment.read().unwrap().input.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(10), responder)
+            .await
+            .expect("responder must exit cleanly on Shutdown")
+            .expect("responder task panicked");
+    }
+
+    /// Slow-link split of a multi-line paste whose first line is long: the first
+    /// chunk lands as a paste (its line is over `SINGLE_LINE_ENTER_MAX_CHARS`),
+    /// and the text that arrives after the stall must join *below* it, not be
+    /// glued onto it — the trailing newline of that chunk is load-bearing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_delayed_long_first_line_keeps_its_newline_before_the_next_chunk() {
+        let long = "a".repeat(crate::surface::SINGLE_LINE_ENTER_MAX_CHARS + 20);
+        let mut script: Vec<(u64, Event)> = long.chars().map(|c| (0, press(c))).collect();
+        script.push((0, enter()));
+        script.push((60, press('s')));
+        script.push((0, press('e')));
+        script.push((0, press('c')));
+        let seen = pumped(script).await;
+        assert!(matches!(&seen[0], Input::Paste(text) if text == &format!("{long}\n")));
+        let (host, tui) = assemble(Headless::new(80, 24));
+        let keys = Keys::new();
+        keys.add(&crate::keymap::Default_).unwrap();
+        for input in seen {
+            match input {
+                Input::Paste(chunk) => {
+                    tui.act(Action::Paste(chunk), &tui.client);
+                }
+                Input::Key(kp) => {
+                    tui.act(keys.resolve(kp).expect("bound key"), &tui.client);
+                }
+                other => panic!("unexpected input {other:?}"),
+            }
+        }
+        let moment = host.moment.read().unwrap();
+        assert_eq!(
+            moment.input,
+            format!("{long}\nsec"),
+            "the newline between slow-link chunks must not glue the lines together"
+        );
+    }
+
+    /// A long first line (`> SINGLE_LINE_ENTER_MAX_CHARS`) followed by `\n`
+    /// must remain a paste burst (never leaking an `Enter` submit), even when
+    /// subsequent lines arrive after a >40ms stall.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_first_line_of_delayed_paste_does_not_leak_enter() {
+        let first = "a".repeat(crate::surface::SINGLE_LINE_ENTER_MAX_CHARS + 20);
+        let expected_first = format!("{first}\n");
+
+        // 1. Delayed second line (> BURST_ACTIVE after first line): first chunk
+        // still stays Input::Paste and never leaks Key::Enter.
+        let mut delayed: Vec<(u64, Event)> = first.chars().map(|c| (0, press(c))).collect();
+        delayed.push((0, enter()));
+        delayed.push((60, press('b')));
+        delayed.push((0, press('c')));
+        let seen = pumped(delayed).await;
+        assert!(
+            !seen.iter().any(|input| matches!(
+                input,
+                Input::Key(KeyPress {
+                    key: Key::Enter,
+                    ..
+                })
+            )),
+            "long pasted line must never leak Key::Enter: {seen:?}"
+        );
+        assert!(matches!(&seen[0], Input::Paste(text) if text == &expected_first));
+
+        // 2. Second line within BURST_ACTIVE: both lines arrive as one paste.
+        let mut bridged: Vec<(u64, Event)> = first.chars().map(|c| (0, press(c))).collect();
+        bridged.push((0, enter()));
+        bridged.push((20, press('b')));
+        bridged.push((0, press('c')));
+        let seen = pumped(bridged).await;
+        assert_eq!(seen, vec![Input::Paste(format!("{first}\nbc"))]);
+    }
+
+    /// JetBrains' terminal commits one IME candidate as a character followed by
+    /// Enter. Replaying that Enter would submit the candidate as a message; the
+    /// whole burst must stay one paste, which `insert_paste` turns into clean
+    /// composer text (no trailing newline, no turn).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_ime_single_candidate_commit_stays_a_clean_paste() {
+        for text in ["好\n", "a\n"] {
+            let script: Vec<(u64, Event)> = text
+                .chars()
+                .map(|c| (0, if c == '\n' { enter() } else { press(c) }))
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen, vec![Input::Paste(text.into())], "{text:?}");
+        }
+
+        let (host, tui) = assemble(Headless::new(80, 24));
+        tui.act(Action::Paste("好\n".into()), &tui.client);
+        let m = host.moment.read().unwrap();
+        assert_eq!(m.input, "好");
+        assert!(
+            !m.pending_working && !m.turn_open,
+            "the candidate must not be submitted"
+        );
+    }
+
+    /// JetBrains' terminal commits a multi-character candidate the same way —
+    /// the candidate followed by Enter. Replaying that Enter would submit
+    /// `"你好"` as a message; the whole burst must stay one paste, which
+    /// `insert_paste` turns into clean composer text (no trailing newline, no
+    /// turn).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_ime_multi_character_candidate_stays_a_clean_paste() {
+        for text in ["你好\n", "ありがとう\n"] {
+            let script: Vec<(u64, Event)> = text
+                .chars()
+                .map(|c| (0, if c == '\n' { enter() } else { press(c) }))
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen, vec![Input::Paste(text.into())], "{text:?}");
+        }
+
+        let (host, tui) = assemble(Headless::new(80, 24));
+        tui.act(Action::Paste("你好\n".into()), &tui.client);
+        let m = host.moment.read().unwrap();
+        assert_eq!(m.input, "你好");
+        assert!(
+            !m.pending_working && !m.turn_open,
+            "the candidate must not be submitted"
+        );
+    }
+
+    /// Pasted text keeps its tabs. Replayed as keystrokes a Tab would operate
+    /// on the UI (accept the ghost completion, focus the team panel, cycle
+    /// the mode) instead of landing the character, so the run is a paste and
+    /// `insert_paste` lands the tab as text. The tab is driven as a real
+    /// `KeyCode::Tab` — what a terminal sends for the byte a pasted tab
+    /// becomes — and the `Char('\t')` construction pins the same path.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_pasted_tab_lands_as_text_not_a_key_operation() {
+        for tab_event in [tab(), press('\t')] {
+            let script: Vec<(u64, Event)> = "foo\tbar\n"
+                .chars()
+                .map(|c| {
+                    (
+                        0,
+                        match c {
+                            '\n' => enter(),
+                            '\t' => tab_event.clone(),
+                            _ => press(c),
+                        },
+                    )
+                })
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen, vec![Input::Paste("foo\tbar\n".into())]);
+        }
+
+        let (host, tui) = assemble(Headless::new(80, 24));
+        tui.act(Action::Paste("foo\tbar\n".into()), &tui.client);
+        let m = host.moment.read().unwrap();
+        // The tab lands as text — `text::for_buffer` expands it to four
+        // spaces, the paste policy — never as a key operation.
+        assert_eq!(m.input, "foo    bar", "the tab must land as text");
+        assert!(!m.turn_open, "landing a pasted tab must not submit");
+    }
+
+    /// A typed Tab-accept and Enter arriving buffered must stay keystrokes:
+    /// the trailing tab is this composer's own key, and swallowing it into
+    /// text would lose the completion and the Enter.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_trailing_typed_tab_stays_a_key_not_pasted_text() {
+        let mut script: Vec<(u64, Event)> = "run the".chars().map(|c| (0, press(c))).collect();
+        script.push((0, tab()));
+        script.push((0, enter()));
+        let seen = pumped(script).await;
+        assert_eq!(
+            seen,
+            vec![
+                Input::Key(KeyPress::ch('r')),
+                Input::Key(KeyPress::ch('u')),
+                Input::Key(KeyPress::ch('n')),
+                Input::Key(KeyPress::ch(' ')),
+                Input::Key(KeyPress::ch('t')),
+                Input::Key(KeyPress::ch('h')),
+                Input::Key(KeyPress::ch('e')),
+                Input::Key(KeyPress::plain(Key::Tab)),
+                Input::Key(KeyPress::plain(Key::Enter)),
+            ],
+            "the tab-accept must reach the composer as a Tab key"
+        );
+    }
+
+    /// A blank continuation chunk is whitespace carried by a split paste, not
+    /// the "empty paste takes the clipboard image" gesture. With a picture on
+    /// the clipboard it must still land as text; the gesture itself — a
+    /// standalone blank paste — still recovers the image.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_blank_continuation_chunk_never_grabs_a_clipboard_image() {
+        let headless = Headless::new(80, 24);
+        headless.set_clipboard_image(atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "aGk=".into(),
+        });
+        let (host, tui) = assemble(headless.clone());
+        // A described model, so an image may legitimately join the composer.
+        tui.client.follow("lead");
+        tui.client.describe(&AgentDescription {
+            session: "lead".into(),
+            model: Some("mock-model".into()),
+            ..AgentDescription::default()
+        });
+
+        tui.act(Action::Paste("draft".into()), &tui.client);
+        tui.act(Action::PasteContinuation("\n".into()), &tui.client);
+        {
+            let m = host.moment.read().unwrap();
+            assert!(!m.input.contains("[Image #"), "{}", m.input);
+            assert_eq!(
+                m.input, "draft\n",
+                "the blank chunk must land as whitespace"
+            );
+            assert!(m.attachments.is_empty(), "no attachment may be created");
+        }
+
+        // The gesture itself is untouched: a standalone blank paste recovers
+        // the clipboard image.
+        tui.act(Action::Clear, &tui.client);
+        tui.act(Action::Paste(String::new()), &tui.client);
+        let m = host.moment.read().unwrap();
+        assert!(m.input.contains("[Image #"), "{}", m.input);
+        assert!(!m.attachments.is_empty());
+    }
+
+    /// Fast ordinary text + Enter (0ms or 15ms) must submit and clear the
+    /// composer instead of being turned into a paste that leaves `abc\n`.
+    ///
+    /// Virtual time, unlike [`pumped`]'s real-wait callers: both gaps sit
+    /// under the burst windows, so what is pinned here is window arithmetic,
+    /// not "60ms apart is a person typing" — that lower-bound claim stays
+    /// with `typing_a_line_and_pressing_enter_is_still_three_keystrokes`,
+    /// which really waits. Off the wall clock the exact vector cannot drift
+    /// with scheduler load the way real-clock aggregation asserts do
+    /// (`AGENTS.md`, 测试与构建命令: convert everything but the lower-bound
+    /// kind).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fast_text_followed_by_enter_submits_instead_of_inserting_newline() {
+        let keys = Keys::new();
+        keys.add(&crate::keymap::Default_).unwrap();
+
+        for gap_ms in [0u64, 15u64] {
+            let mut script: Vec<(u64, Event)> = "abc".chars().map(|c| (0, press(c))).collect();
+            script.push((gap_ms, enter()));
+            let seen = pumped(script).await;
+            assert_eq!(
+                seen,
+                vec![
+                    Input::Key(KeyPress::ch('a')),
+                    Input::Key(KeyPress::ch('b')),
+                    Input::Key(KeyPress::ch('c')),
+                    Input::Key(KeyPress::plain(Key::Enter)),
+                ],
+                "gap={gap_ms}ms must forward Enter as a key"
+            );
+
+            let (host, tui) = assemble(Headless::new(80, 24));
+            for input in seen {
+                let Input::Key(kp) = input else {
+                    panic!("expected keystroke for abc + Enter");
+                };
+                let action = keys.resolve(kp).expect("bound key");
+                assert!(!tui.act(action, &tui.client));
+            }
+            let m = host.moment.read().unwrap();
+            assert_eq!(
+                m.input, "",
+                "gap={gap_ms}ms: submitted line must clear composer, not leave 'abc\\n'"
+            );
+            assert_eq!(
+                m.last_sent.as_deref().map(String::as_str),
+                Some("abc"),
+                "gap={gap_ms}ms: submitted text must be exact 'abc'"
+            );
+        }
+    }
+
+    /// Multi-line pastes without bracketed paste must still be emitted as
+    /// `Input::Paste` and never trigger `Submit`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn multi_line_pastes_without_bracketed_paste_stay_pastes_and_never_submit() {
+        let keys = Keys::new();
+        keys.add(&crate::keymap::Default_).unwrap();
+
+        for text in ["one\ntwo", "ab\ncd\n", "中文\n后文"] {
+            let script: Vec<(u64, Event)> = text
+                .chars()
+                .map(|c| (0, if c == '\n' { enter() } else { press(c) }))
+                .collect();
+            let seen = pumped(script).await;
+            assert_eq!(seen, vec![Input::Paste(text.into())], "{text:?}");
+
+            let (host, tui) = assemble(Headless::new(80, 24));
+            for input in seen {
+                let action = match input {
+                    Input::Paste(pasted) => Action::Paste(pasted),
+                    Input::Key(kp) => keys.resolve(kp).expect("bound key"),
+                    other => panic!("unexpected input {other:?}"),
+                };
+                assert!(!tui.act(action, &tui.client));
+            }
+            let m = host.moment.read().unwrap();
+            assert_eq!(m.input, text);
+            assert!(
+                !m.pending_working && !m.turn_open,
+                "{text:?} must not submit"
+            );
+        }
+    }
+
+    /// Pasting `"/quit\n"` into an empty composer (e.g. bracketed paste) strips
+    /// the trailing newline and keeps the `/quit` completion menu working,
+    /// while an explicit newline action (`Shift+Enter` / `Alt+Enter`) closes the
+    /// slash menu instead of keeping a stale command highlighted.
+    #[test]
+    fn pasting_quit_with_trailing_newline_keeps_composer_clean_and_shows_menu() {
+        let (host, tui) = assemble(Headless::new(80, 24));
+        host.commands
+            .add(Arc::new(crate::commands::ScreenCommands))
+            .unwrap();
+
+        assert!(!tui.act(Action::Paste("/quit\n".into()), &tui.client));
+        assert_eq!(host.moment.read().unwrap().input, "/quit");
+        assert!(
+            host.menu_open(),
+            "/quit completion menu should stay open after pasting '/quit\\n'"
+        );
+        assert_eq!(host.menu_selected().as_deref(), Some("quit"));
+
+        // An explicit line break (Shift+Enter / Alt+Enter -> Action::Newline)
+        // must close the slash menu so a following Enter does not execute the
+        // previously highlighted command.
+        assert!(!tui.act(Action::Newline, &tui.client));
+        assert_eq!(host.moment.read().unwrap().input, "/quit\n");
+        assert!(
+            !host.menu_open(),
+            "explicit newline after /quit must close the slash menu"
+        );
+
+        // Same for a bare "/" followed by Action::Newline: menu must close.
+        let (host2, tui2) = assemble(Headless::new(80, 24));
+        host2
+            .commands
+            .add(Arc::new(crate::commands::ScreenCommands))
+            .unwrap();
+        assert!(!tui2.act(Action::Insert('/'), &tui2.client));
+        assert!(host2.menu_open(), "bare '/' opens the slash menu");
+        assert!(!tui2.act(Action::Newline, &tui2.client));
+        assert_eq!(host2.moment.read().unwrap().input, "/\n");
+        assert!(
+            !host2.menu_open(),
+            "explicit newline after '/' must close the slash menu"
+        );
+
+        // Ordinary single-line paste with a trailing newline leaves no stray `\n`.
+        let (host3, tui3) = assemble(Headless::new(80, 24));
+        assert!(!tui3.act(Action::Paste("abc\n".into()), &tui3.client));
+        assert_eq!(host3.moment.read().unwrap().input, "abc");
     }
 }
 
@@ -18022,7 +19883,7 @@ mod link_click_tests {
             ] {
                 writer.emit(
                     crate::block::Coord::default(),
-                    Arc::new(crate::content::UserSaid(format!("{title}\n{body}"))),
+                    Arc::new(crate::content::UserSaid::new(format!("{title}\n{body}"))),
                 );
                 writer.emit(
                     crate::block::Coord::default(),
@@ -18059,6 +19920,234 @@ mod link_click_tests {
         }
     }
 
+    /// Six long turns, on a screen whose mouse is ours and has been heard from.
+    fn with_turn_rail() -> (Arc<Host>, Tui) {
+        let (host, tui) = assemble(Headless::new(SIZE.0, SIZE.1));
+        {
+            let mut stream = host.stream.write().unwrap();
+            let mut writer = stream.writer("commands");
+            for turn in 0..6 {
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::UserSaid::at(
+                        format!("Question {turn}"),
+                        // The first one is from before times were kept.
+                        turn * 1_758_000_000_000,
+                    )),
+                );
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::ModelSaid(format!(
+                        "**Reply** {turn}\n{}",
+                        (0..60).map(|n| format!("answer {n}\n")).collect::<String>()
+                    ))),
+                );
+            }
+        }
+        let mut m = host.moment.write().unwrap();
+        m.turn_rail = true;
+        m.pointer_owned = true;
+        m.pointer_seen = true;
+        drop(m);
+        (host, tui)
+    }
+
+    fn ticks(frame: &crate::frame::Frame) -> Vec<crate::Rect> {
+        frame
+            .parts
+            .iter()
+            .filter(|p| p.owner == "turn-rail")
+            .map(|p| p.rect)
+            .collect()
+    }
+
+    #[test]
+    fn a_tick_previews_its_turn_and_a_press_goes_there() {
+        use crate::surface::Click;
+        let (host, tui) = with_turn_rail();
+        let idle = host.compose(SIZE);
+        let rail = ticks(&idle);
+        assert_eq!(rail.len(), 6);
+        let body = idle.part("stream").unwrap().rect;
+        assert!(
+            rail.iter().all(|r| r.x > body.right()),
+            "a blank column stays between the text and the ticks"
+        );
+
+        let (x, y) = (rail[1].x, rail[1].y);
+        assert!(tui.turn_rail_hover(x, y));
+        assert!(!tui.turn_rail_hover(x, y), "the same tick owes no frame");
+        let raised = host.compose(SIZE);
+        assert_eq!(raised.part("stream").unwrap().rect, body, "nothing rewraps");
+        let preview = raised.part("turn-preview").expect("the preview");
+        let rows: Vec<String> = preview.lines.iter().map(|l| l.plain()).collect();
+        assert!(rows[0].starts_with('┌') && rows.last().unwrap().starts_with('└'));
+        assert!(rows[1].starts_with('│') && rows[1].contains("Question 1"));
+        let when = crate::content::clock_of_with_date(1_758_000_000_000).unwrap();
+        assert!(rows[0].ends_with(&format!(" {when} ─┐")), "{rows:?}");
+        assert!(rows[2].contains("Reply 1"));
+        assert!(
+            preview
+                .lines
+                .iter()
+                .all(|l| l.width() == preview.rect.w as usize),
+            "the right edge is straight: {rows:?}"
+        );
+        assert!(raised.containment_violations().is_empty());
+        assert!(tui.turn_rail_hover(rail[0].x, rail[0].y));
+        let untimed = host.compose(SIZE);
+        let top = untimed.part("turn-preview").unwrap().lines[0].plain();
+        assert!(top.trim_matches(['┌', '┐', '─']).is_empty(), "{top}");
+        assert!(tui.turn_rail_hover(x, y));
+
+        assert!(tui.turn_rail_input(Click::Press, x, y, &tui.client));
+        assert!(tui.turn_rail_input(Click::Release, x, y, &tui.client));
+        assert!(!tui.turn_rail_input(Click::Release, x, y, &tui.client));
+        let there = host.compose(SIZE);
+        let accent = crate::theme::fg(crate::theme::Role::Accent);
+        let lit: Vec<usize> = there
+            .parts
+            .iter()
+            .filter(|p| p.owner == "turn-rail")
+            .enumerate()
+            .filter(|(_, p)| p.lines[0].spans[0].style == accent)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(lit, [1], "the turn being read is the one marked");
+        assert!(there.part("turn-preview").is_none());
+        assert!(there.part("stream").unwrap().lines[0]
+            .plain()
+            .contains("Question 1"));
+    }
+
+    #[test]
+    fn a_screen_without_a_working_mouse_has_no_ticks_and_keeps_its_width() {
+        let (host, tui) = with_turn_rail();
+        host.moment.write().unwrap().turn_rail = false;
+        let full = host.compose(SIZE).part("stream").unwrap().rect;
+        host.moment.write().unwrap().turn_rail = true;
+
+        // Taken, but silent so far: the gutter is kept and nothing is drawn.
+        host.moment.write().unwrap().pointer_seen = false;
+        let silent = host.compose(SIZE);
+        assert!(ticks(&silent).is_empty());
+        assert!(silent.part("stream").unwrap().rect.w < full.w);
+        assert!(tui.pointer_arrived());
+        assert_eq!(ticks(&host.compose(SIZE)).len(), 6);
+
+        // Handed back to the terminal.
+        host.moment.write().unwrap().pointer_owned = false;
+        let without = host.compose(SIZE);
+        assert!(ticks(&without).is_empty());
+        assert_eq!(without.part("stream").unwrap().rect, full);
+        assert!(!host.turn_rail_shown());
+
+        // Too narrow for it.
+        host.moment.write().unwrap().pointer_owned = true;
+        assert!(ticks(&host.compose((50, 24))).is_empty());
+    }
+
+    #[test]
+    fn the_oldest_tick_is_reached_when_only_the_newest_rows_are_measured() {
+        use crate::surface::Click;
+        let (host, tui) = with_turn_rail();
+        host.set_history_layout_rows(Some(10));
+        let first = ticks(&host.compose(SIZE))[0];
+        assert!(tui.turn_rail_input(Click::Press, first.x, first.y, &tui.client));
+        let top = host.compose(SIZE).part("stream").unwrap().lines[0].plain();
+        assert!(top.contains("Question 0"), "{top}");
+    }
+
+    #[test]
+    fn handing_the_mouse_back_keeps_the_readers_place() {
+        let (host, tui) = assemble(Headless::new(SIZE.0, SIZE.1));
+        {
+            let mut stream = host.stream.write().unwrap();
+            let mut writer = stream.writer("commands");
+            for turn in 0..8 {
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::UserSaid::new(format!("Question {turn}"))),
+                );
+                // Fits the full width and wraps beside the gutter.
+                let line = "x".repeat(usize::from(SIZE.0) - 3);
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::ModelSaid(
+                        (0..30).map(|_| format!("{line}\n\n")).collect::<String>(),
+                    )),
+                );
+            }
+        }
+        host.moment.write().unwrap().turn_rail = true;
+        tui.surface.set_mouse(true);
+        assert!(tui.sync_pointer());
+        host.compose(SIZE);
+        for _ in 0..5 {
+            tui.act(Action::StepPrompt(-1), &tui.client);
+        }
+        let top = |host: &Host| host.compose(SIZE).part("stream").unwrap().lines[0].plain();
+        assert!(top(&host).contains("Question 3"));
+        tui.surface.set_mouse(false);
+        assert!(tui.sync_pointer());
+        assert!(top(&host).contains("Question 3"), "{}", top(&host));
+    }
+
+    #[test]
+    fn alt_arrows_step_through_the_prompts_without_a_mouse() {
+        let (host, tui) = with_turn_rail();
+        host.moment.write().unwrap().pointer_owned = false;
+        host.compose(SIZE);
+        let top = |host: &Host| host.compose(SIZE).part("stream").unwrap().lines[0].plain();
+        for turn in [5, 4, 3] {
+            tui.act(Action::StepPrompt(-1), &tui.client);
+            assert!(top(&host).contains(&format!("Question {turn}")));
+        }
+        tui.act(Action::StepPrompt(1), &tui.client);
+        assert!(top(&host).contains("Question 4"));
+        tui.act(Action::StepPrompt(1), &tui.client);
+        tui.act(Action::StepPrompt(1), &tui.client);
+        assert_eq!(host.moment.read().unwrap().scroll.0, 0);
+    }
+
+    #[test]
+    fn the_ticks_give_way_to_an_approval_and_a_password() {
+        use crate::surface::Click;
+        let (host, tui) = with_turn_rail();
+        let shown = host.compose(SIZE);
+        let (at, body) = (ticks(&shown)[1], shown.part("stream").unwrap().rect);
+        assert!(tui.turn_rail_hover(at.x, at.y));
+        assert!(host.compose(SIZE).part("turn-preview").is_some());
+
+        let refused = |why: &str| {
+            assert!(
+                !tui.turn_rail_input(Click::Press, at.x, at.y, &tui.client),
+                "{why}"
+            );
+            assert!(!tui.turn_rail_input(Click::Release, at.x, at.y, &tui.client));
+            assert_eq!(host.moment.read().unwrap().scroll.0, 0, "{why}");
+        };
+        let approval = crate::ask::question_for(
+            atomcode_capabilities::tools::approval::APPROVAL_KIND,
+            &serde_json::json!({"tool": "write_file", "args": r#"{"file_path":"note.txt"}"#}),
+            &[],
+        )
+        .expect("a tool approval");
+        let _answer = host.asks.push(approval);
+        refused("the approval arrived after the frame the ticks are on");
+        host.sync_asking();
+        let asking = host.compose(SIZE);
+        assert!(ticks(&asking).is_empty() && asking.part("turn-preview").is_none());
+        assert_eq!(asking.part("stream").unwrap().rect.w, body.w, "no rewrap");
+        refused("the approval is on screen");
+
+        let (host, tui) = with_turn_rail();
+        host.compose(SIZE);
+        host.moment.write().unwrap().secret = Some(Default::default());
+        assert!(!tui.turn_rail_input(Click::Press, at.x, at.y, &tui.client));
+        assert!(ticks(&host.compose(SIZE)).is_empty());
+    }
+
     #[test]
     fn clicking_the_live_thinking_status_toggles_streamed_reasoning() {
         use crate::module::Mounted;
@@ -18090,8 +20179,8 @@ mod link_click_tests {
                 .position(|line| line.plain().contains(t(message).as_ref()))
                 .unwrap();
             let text = live.lines[row].plain();
-            let shortcut = text.find("Ctrl+O").unwrap();
-            let x = live.rect.x + crate::width::str_width(&text[..shortcut]) as u16;
+            let (before, _) = text.split_once("Ctrl+O").unwrap();
+            let x = live.rect.x + crate::width::str_width(before) as u16;
             let y = live.rect.y + row as u16;
             assert!(!host.reasoning_toggle_at(live.rect.right() - 1, y));
             assert!(host.reasoning_toggle_at(x, y));
@@ -18420,6 +20509,20 @@ mod midturn_command_tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), woken.recv()).await;
         assert_eq!(&kinds(&host)[before..], &[] as &[&str], "the row shows it");
 
+        {
+            let mut moment = host.moment.write().unwrap();
+            moment.mode = Some(atomcode_host_api::Mode::AcceptEdits);
+            moment.project_trusted = Some(false);
+        }
+        tui.cycle_mode();
+        answered(&mut woken).await;
+        assert_eq!(
+            &kinds(&host)[before..],
+            &["command"],
+            "explain temporary access"
+        );
+        host.moment.write().unwrap().mode = Some(atomcode_host_api::Mode::Ask);
+        let before = kinds(&host).len();
         let (footer, problems) = crate::footer::Footer::read("model, cwd", "");
         assert!(problems.is_empty());
         host.moment.write().unwrap().footer = footer;
@@ -18652,22 +20755,16 @@ mod midturn_command_tests {
     }
 
     #[test]
-    fn stream_continuation_progress_is_visible_on_the_tip_row() {
+    fn a_reply_that_is_continued_by_itself_leaves_no_tip() {
         let (host, tui, _) = screen();
-        assert!(tui.on_event(AgentEvent::StreamRecovery {
-            attempt: 1,
-            max_attempts: 1,
-            recovered: false,
-        }));
-        assert!(host
-            .moment
-            .read()
-            .unwrap()
-            .notice
-            .as_ref()
-            .unwrap()
-            .text
-            .contains("1/1"));
+        for recovered in [false, true] {
+            tui.on_event(AgentEvent::StreamRecovery {
+                attempt: 1,
+                max_attempts: 1,
+                recovered,
+            });
+            assert!(host.moment.read().unwrap().notice.is_none());
+        }
     }
 
     #[test]
@@ -18700,6 +20797,235 @@ mod midturn_command_tests {
         assert_eq!(moment.input, "new draft");
         assert!(moment.queued.is_empty());
         assert!(moment.steering.is_empty());
+    }
+
+    /// A synced page's message, stopped while a hook was judging it, is that
+    /// page's to have back. The composer here keeps what it has, and nothing is
+    /// called undelivered.
+    #[test]
+    fn a_message_a_page_sent_is_not_handed_back_here() {
+        let (host, tui, _) = screen();
+        host.moment.write().unwrap().last_sent = Some(std::sync::Arc::new("mine, before".into()));
+        assert!(!tui.on_event(AgentEvent::Rejected {
+            command: "k3x9-from-a-page".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        }));
+        let moment = host.moment.read().unwrap();
+        assert_eq!(moment.input, "");
+        assert!(moment.notice.is_none());
+        drop(moment);
+        // A send of this screen's own still comes back.
+        tui.on_event(AgentEvent::Rejected {
+            command: "tui-3".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        });
+        assert_eq!(host.moment.read().unwrap().input, "mine, before");
+    }
+
+    /// Facts of the lead, as the feed sends them.
+    fn feed(tui: &Tui, facts: Vec<atomcode_kernel::session::SessionEvent>) {
+        let from = tui.client.events().last().map_or(1, |e| e.seq + 1);
+        for (seq, event) in (from..).zip(facts) {
+            tui.on_event(AgentEvent::Fact(Box::new(Committed {
+                session: "lead".into(),
+                seq,
+                at: 0,
+                event,
+            })));
+        }
+    }
+
+    /// A question of 1000 words and a request counted at `prompt`: four facts.
+    fn measured(turn: u64, prompt: u32) -> Vec<atomcode_kernel::session::SessionEvent> {
+        use atomcode_kernel::session::SessionEvent as E;
+        vec![
+            E::TurnStart { turn },
+            E::UserMessage {
+                turn,
+                text: "word".repeat(1_000),
+                images: vec![],
+            },
+            E::Usage {
+                turn,
+                round: 1,
+                usage: atomcode_kernel::stream::TokenUsage {
+                    prompt,
+                    completion: 5,
+                    cached: 0,
+                },
+            },
+            E::TurnEnd {
+                turn,
+                stop: atomcode_kernel::event::StopReason::Stopped,
+                error: None,
+            },
+        ]
+    }
+
+    fn undo_of(turn: u64, to: u64) -> atomcode_kernel::session::SessionEvent {
+        atomcode_kernel::session::SessionEvent::Rewound {
+            turn,
+            to,
+            scope: atomcode_kernel::session::RewindScope::Conversation,
+        }
+    }
+
+    /// Says what is left of the conversation, once it is asked a third time: a
+    /// runtime still moving to an undo answers nothing.
+    #[derive(Default)]
+    struct SaysWhatIsLeft(AtomicU64);
+    #[async_trait]
+    impl HostControl for SaysWhatIsLeft {
+        async fn call(
+            &self,
+            command: HostCommand,
+        ) -> Result<HostReply, atomcode_host_api::HostError> {
+            let asked = matches!(command, HostCommand::Context { .. });
+            if !asked || self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(atomcode_host_api::HostError::Unavailable);
+            }
+            Ok(HostReply::Context {
+                window: 128_000,
+                used: 25_000,
+                model: "m".into(),
+                working_dir: "/w".into(),
+                system_prompt: None,
+                persona: None,
+            })
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+            mpsc::unbounded_channel().1
+        }
+    }
+
+    /// Neither an undo nor a compaction is a request, so the row would stand at
+    /// the figure from before until the next answer.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_context_figure_moves_when_history_is_taken_out() {
+        let (host, tui, _woken) = screen();
+        tui.client.follow("lead");
+        let left = || host.moment.read().unwrap().ctx_left;
+        // With no host, by what this screen was sent.
+        feed(&tui, measured(1, 24_000));
+        feed(&tui, measured(2, 31_400));
+        assert_eq!(left(), None, "the last request says it itself");
+        feed(&tui, vec![undo_of(2, 5)]);
+        assert_eq!(left(), Some(24_000));
+
+        // A host is asked, until it can say.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let says = Arc::new(SaysWhatIsLeft::default());
+        tui.client.connect(tx, says.clone());
+        feed(&tui, measured(3, 39_100));
+        assert_eq!(left(), None);
+        let fold = atomcode_kernel::session::SessionEvent::Compacted {
+            turn: 3,
+            from: 0,
+            through: 11,
+            summary: "short".into(),
+        };
+        feed(&tui, vec![fold.clone()]);
+        assert_eq!(left(), None, "not before the host has said");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(left(), Some(25_000));
+
+        // The next request has the last word, over an answer on its way too.
+        feed(&tui, measured(4, 26_000));
+        assert_eq!(left(), None);
+        feed(&tui, vec![fold]);
+        feed(&tui, measured(5, 27_000));
+        let asked = says.0.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(left(), None);
+        assert_eq!(says.0.load(Ordering::SeqCst), asked, "nor is it asked for");
+    }
+
+    /// What the conversation draws of the echo of a send.
+    fn echoes(host: &Host) -> usize {
+        let stream = host.stream.read().expect("stream poisoned");
+        stream
+            .slots()
+            .iter()
+            .filter(|slot| slot.block().kind() == "user")
+            .count()
+    }
+
+    /// A message the agent refuses never becomes a line of the conversation: the
+    /// one put there on the key goes, and the words go back to the composer.
+    #[test]
+    fn a_refused_send_takes_its_line_off_the_conversation_again() {
+        let (host, tui, _) = screen();
+        host.open_echo("tui-1", "first".into());
+        let busy = || atomcode_kernel::event::CommandError::Busy {
+            reason: "closing".into(),
+        };
+        tui.on_event(AgentEvent::Rejected {
+            command: "another".into(),
+            error: busy(),
+        });
+        assert_eq!(
+            echoes(&host),
+            1,
+            "another send's refusal says nothing of it"
+        );
+        host.moment.write().unwrap().input.clear();
+        tui.on_event(AgentEvent::Rejected {
+            command: "tui-1".into(),
+            error: busy(),
+        });
+        assert_eq!(echoes(&host), 0);
+        assert_eq!(host.moment.read().unwrap().input, "first");
+    }
+
+    /// `Ctrl+X` sends a waiting line again as the stopped turn ends: that end is
+    /// not the end of the line just sent, which is still on its way.
+    #[test]
+    fn the_end_of_the_turn_before_leaves_the_line_of_the_next_send_alone() {
+        let (host, tui, _) = screen();
+        tui.client.follow("lead");
+        host.add_steering("tui-old", "send me again");
+        {
+            let mut m = host.moment.write().unwrap();
+            m.viewing = "lead".into();
+            m.turn_open = true;
+            m.resend_withdrawn = true;
+            m.stopping = true;
+        }
+        tui.on_event(AgentEvent::Rejected {
+            command: "tui-old".into(),
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        });
+        let ended = || AgentEvent::TurnComplete {
+            provider_failure: None,
+            turn: Some(1),
+            reason: atomcode_kernel::event::StopReason::Cancelled,
+        };
+        tui.on_event(ended());
+        assert_eq!(echoes(&host), 1, "sent again, and on screen as sent");
+
+        // Taken by a turn that ends without logging it (a hook refused it):
+        // nothing is left to draw the line for.
+        let receipt = host.echoing().expect("the line sent again");
+        tui.on_event(AgentEvent::Accepted {
+            command: receipt,
+            turn: Some(2),
+            steered: false,
+        });
+        assert_eq!(echoes(&host), 1);
+        tui.on_event(ended());
+        assert_eq!(echoes(&host), 0);
+    }
+
+    /// Looking at another agent empties the screen, the echo with it: its message
+    /// is that conversation's to draw.
+    #[test]
+    fn an_echo_goes_with_the_view_it_was_drawn_in() {
+        let (host, _tui, _) = screen();
+        host.open_echo("tui-1", "for the lead".into());
+        host.switch_view();
+        assert!(host.echoing().is_none());
+        assert_eq!(echoes(&host), 0);
+        assert!(!host.clear_echo());
     }
 
     #[test]
@@ -18772,6 +21098,31 @@ mod midturn_command_tests {
             failed: None,
         });
         assert_eq!(&kinds(&host)[before..], &["user", "command"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_side_question_typed_before_a_switch_never_follows_the_new_session() {
+        let (host, tui, mut woken) = screen();
+        host.commands
+            .add(Arc::new(crate::commands::SessionCommands))
+            .unwrap();
+        let app = App::new(PluginRegistry::new(), ConfigTree::default());
+        let _ = app
+            .context()
+            .provide::<AgentClientSvc>(tui.client.clone())
+            .unwrap();
+        *tui.ctx.lock().unwrap() = Some(app.context());
+        tui.client.follow("first");
+        tui.run_typed_command("/side private question");
+        // No await before the switch: the dispatcher has not started yet.
+        tui.client.follow("second");
+        tui.wake.lock().unwrap().take();
+        assert!(
+            woken.recv().await.is_none(),
+            "the stale command must not open a sheet"
+        );
+        assert!(host.moment.read().unwrap().history.is_empty());
+        assert!(kinds(&host).is_empty());
     }
 
     /// `/status` typed while a reply was still arriving had its echo put in at
@@ -19046,7 +21397,7 @@ mod paste_habit_tests {
 
     #[test]
     fn password_ctrl_v_over_ssh_does_not_read_the_server_clipboard() {
-        let (host, tui) = assemble(Arc::new(RemotePasteSurface));
+        let (host, tui) = assemble(Arc::new(RemotePasteSurface::default()));
         tui.keys.add(&crate::keymap::Default_).unwrap();
         let (reply, mut answered) = tokio::sync::oneshot::channel();
         host.ask_secret("password:", reply);
@@ -19288,9 +21639,9 @@ mod paste_habit_tests {
             .unwrap()
             .0;
         assert!(start > 0);
-        let end = start + text[start..].chars().next().unwrap().len_utf8();
+        let end = crate::text::step_caret(&text, start, true);
         tui.act(Action::CaretHome, &tui.client);
-        for _ in text[..end].chars() {
+        for _ in text.get(..end).unwrap().chars() {
             tui.act(Action::CaretRight, &tui.client);
         }
         assert_eq!(host.moment.read().unwrap().caret, end);
@@ -19440,7 +21791,14 @@ mod paste_habit_tests {
         assert!(m.asking.is_some());
     }
 
-    struct RemotePasteSurface;
+    /// The person is at another machine; `forwarded` is what a display their
+    /// connection forwards has on its clipboard, when it forwards one.
+    #[derive(Default)]
+    struct RemotePasteSurface {
+        forwarded: Option<crate::attach::Pasted>,
+        /// How long a read takes to come back.
+        slow: std::time::Duration,
+    }
     impl Surface for RemotePasteSurface {
         fn describe(&self) -> String {
             "remote paste".into()
@@ -19453,16 +21811,23 @@ mod paste_habit_tests {
             true
         }
         fn clipboard_text(&self) -> Option<String> {
-            panic!("must not read server clipboard")
+            std::thread::sleep(self.slow);
+            match &self.forwarded {
+                Some(crate::attach::Pasted::Text(text)) => Some(text.clone()),
+                _ => None,
+            }
         }
         fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
-            panic!("must not read server clipboard")
+            match &self.forwarded {
+                Some(crate::attach::Pasted::Picture(image)) => Some(image.clone()),
+                _ => None,
+            }
         }
     }
 
     #[test]
-    fn every_paste_gesture_over_ssh_gives_one_plain_hint_without_reading_a_clipboard() {
-        let (host, tui) = assemble(Arc::new(RemotePasteSurface));
+    fn every_paste_gesture_over_ssh_gives_one_plain_hint() {
+        let (host, tui) = assemble(Arc::new(RemotePasteSurface::default()));
         {
             let mut moment = host.moment.write().unwrap();
             moment.input = "draft 中文".into();
@@ -19475,6 +21840,14 @@ mod paste_habit_tests {
             assert!(!tui.paste_clipboard_text(&tui.client));
             assert!(!host.moment.read().unwrap().notice.as_ref().unwrap().refused);
         }
+        // The terminal's own paste, of a clipboard that holds only a picture:
+        // nothing arrived, and nothing used to be said.
+        host.moment.write().unwrap().notice = None;
+        assert!(!tui.act(Action::Paste(String::new()), &tui.client));
+        assert_eq!(
+            host.moment.read().unwrap().notice.as_ref().unwrap().text,
+            t(Msg::ClipboardRemote)
+        );
         assert_eq!(host.moment.read().unwrap().input, "draft 中文");
         // Receiving actual pasted text still edits the composer normally.
         assert!(!tui.act(Action::Paste("远端粘贴".into()), &tui.client));
@@ -19483,8 +21856,77 @@ mod paste_habit_tests {
         assert!(moment.input.contains("draft 中文"));
         assert!(moment.input.contains("远端粘贴"));
         let notice = moment.notice.as_ref().unwrap();
-        assert_eq!(notice.text, t(Msg::ClipboardRemoteText));
+        assert_eq!(notice.text, t(Msg::ClipboardRemote));
         assert!(!notice.refused);
+    }
+
+    /// A forwarded display that never answers is given up after ten seconds,
+    /// three times as long as a notice is up.
+    #[test]
+    fn the_hint_after_a_slow_clipboard_is_up_for_its_whole_time() {
+        let slow = std::time::Duration::from_millis(60);
+        let (host, tui) = assemble(Arc::new(RemotePasteSurface {
+            forwarded: None,
+            slow,
+        }));
+        let before = host.moment.read().unwrap().now.0;
+        assert!(!tui.paste_clipboard_text(&tui.client));
+        let until = host.moment.read().unwrap().notice.as_ref().unwrap().until.0;
+        assert!(until >= before + 60 + crate::moment::NOTICE_MS, "{until}");
+    }
+
+    /// With the person's own display forwarded (`ssh -Y`) every gesture pastes
+    /// as it does at the desktop. Since v5.2.3 all of them were turned away for
+    /// being over SSH, with the picture there to be read.
+    #[test]
+    fn a_forwarded_clipboard_is_pasted_over_ssh() {
+        for gesture in ["ctrl-v", "menu", "middle", "/paste", "empty paste"] {
+            for picture in [true, false] {
+                let forwarded = Some(if picture {
+                    crate::attach::Pasted::Picture(screenshot())
+                } else if gesture == "empty paste" {
+                    // The terminal would have sent the text itself.
+                    continue;
+                } else {
+                    crate::attach::Pasted::Text("远端也能粘".into())
+                });
+                let (host, tui) = assemble(Arc::new(RemotePasteSurface {
+                    forwarded,
+                    ..RemotePasteSurface::default()
+                }));
+                host.modules
+                    .add_view(Arc::new(crate::module::Mounted::<
+                        crate::modules::input::Input,
+                    >::new()))
+                    .unwrap();
+                tui.client.follow("lead");
+                tui.client.describe(&AgentDescription {
+                    session: "lead".into(),
+                    model: Some("m".into()),
+                    ..AgentDescription::default()
+                });
+                match gesture {
+                    "/paste" => assert!(!tui.act(Action::PasteFrom(None), &tui.client)),
+                    "empty paste" => {
+                        assert!(!tui.act(Action::Paste(String::new()), &tui.client))
+                    }
+                    _ => paste_by(gesture, &tui),
+                }
+                let expected = if picture {
+                    "[Image #1]"
+                } else {
+                    "远端也能粘"
+                };
+                let typed = typed(&host);
+                assert_eq!(typed.trim(), expected, "{gesture}");
+                let moment = host.moment.read().unwrap();
+                assert!(
+                    moment.notice.is_none(),
+                    "{gesture}: {:?}",
+                    moment.notice.as_ref().map(|n| &n.text)
+                );
+            }
+        }
     }
 
     /// A clipboard whose owner did not answer is not an empty clipboard: every
@@ -19562,6 +22004,219 @@ mod paste_habit_tests {
                 _ => tui.act(Action::AttachImage, &tui.client),
             };
             assert_eq!(typed(&host), "复制来的一句", "{gesture}");
+        }
+    }
+
+    fn screenshot() -> atomcode_kernel::message::ImageContent {
+        atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "c2NyZWVuc2hvdA==".into(),
+        }
+    }
+
+    /// A screen with a model answering, a draft on the line and a screenshot
+    /// — a picture and no text — on the clipboard.
+    fn screen_with_a_screenshot() -> (Arc<Host>, Tui, Arc<Headless>) {
+        let headless = Headless::new(60, 24);
+        let (host, tui) = assemble(headless.clone());
+        host.modules
+            .add_view(Arc::new(crate::module::Mounted::<
+                crate::modules::input::Input,
+            >::new()))
+            .unwrap();
+        tui.client.follow("lead");
+        tui.client.describe(&AgentDescription {
+            session: "lead".into(),
+            model: Some("m".into()),
+            ..AgentDescription::default()
+        });
+        {
+            let mut moment = host.moment.write().unwrap();
+            moment.input = "look: ".into();
+            moment.caret = moment.input.len();
+        }
+        headless.set_clipboard_image(screenshot());
+        (host, tui, headless)
+    }
+
+    fn paste_by(gesture: &str, tui: &Tui) {
+        let quit = match gesture {
+            "middle" => tui.paste_clipboard_text(&tui.client),
+            "menu" => tui.run_menu_item("paste", &tui.client),
+            _ => tui.act(Action::AttachImage, &tui.client),
+        };
+        assert!(!quit, "{gesture}");
+    }
+
+    /// Issue #1938: Ctrl+V attached a screenshot while the menu's 粘贴 and the
+    /// middle button said 「剪贴板里没有文本」 about the same clipboard.
+    #[test]
+    fn a_screenshot_is_pasted_by_every_paste_gesture() {
+        for gesture in ["middle", "menu", "ctrl-v"] {
+            let (host, tui, _) = screen_with_a_screenshot();
+            host.moment.write().unwrap().clipboard_hint = true;
+            paste_by(gesture, &tui);
+            let moment = host.moment.read().unwrap();
+            assert!(!moment.attachments.is_empty(), "{gesture}");
+            assert!(
+                moment.input.starts_with("look: ") && moment.input.contains("[Image #1]"),
+                "{gesture}: {:?}",
+                moment.input
+            );
+            assert!(moment.notice.is_none(), "{gesture}: nothing was refused");
+            assert!(!moment.clipboard_hint, "{gesture}: the offer is answered");
+        }
+    }
+
+    /// Copying from a page often leaves words and a picture together. The mouse's
+    /// paste keeps giving the words, as it did before it knew about pictures.
+    #[test]
+    fn the_mouse_pastes_the_text_when_the_clipboard_holds_both() {
+        for gesture in ["middle", "menu"] {
+            let (host, tui, headless) = screen_with_a_screenshot();
+            headless.set_clipboard_text("words");
+            paste_by(gesture, &tui);
+            assert_eq!(typed(&host), "look: words", "{gesture}");
+            assert!(host.moment.read().unwrap().attachments.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_screenshot_pasted_with_no_model_says_why_and_leaves_the_draft() {
+        for gesture in ["middle", "menu", "ctrl-v"] {
+            let (host, mut tui, _) = screen_with_a_screenshot();
+            tui.client = Arc::new(AgentClient::default());
+            let before = host.stream.read().unwrap().len();
+            paste_by(gesture, &tui);
+            assert_eq!(typed(&host), "look: ", "{gesture}");
+            assert!(host.moment.read().unwrap().attachments.is_empty());
+            assert_eq!(host.stream.read().unwrap().len(), before + 1, "{gesture}");
+        }
+    }
+
+    /// A password prompt, a panel or a question has the keyboard: a picture
+    /// would land in a draft that is not what the person is working in.
+    #[test]
+    fn a_screenshot_is_not_attached_behind_whatever_has_the_screen() {
+        use crate::module::Mounted;
+        use crate::modules;
+        use crate::sheet::{List, Row, Sheet};
+
+        let open = |what: &str, host: &Arc<Host>| -> bool {
+            macro_rules! mount {
+                ($view:ty) => {
+                    host.modules
+                        .add_view(Arc::new(Mounted::<$view>::new()))
+                        .unwrap()
+                };
+            }
+            match what {
+                "password" => {
+                    let (reply, answered) = tokio::sync::oneshot::channel();
+                    std::mem::forget(answered);
+                    host.ask_secret("password:", reply);
+                    host.secret_waiting()
+                }
+                "modal" => {
+                    let step =
+                        crate::wizard::StepDef::new("name", "Name", crate::wizard::StepKind::Note);
+                    host.overlays.open(
+                        crate::wizard::Wizard::new(
+                            "setup",
+                            "Setup",
+                            vec![step],
+                            Box::new(|_| {}),
+                            "/done",
+                        ),
+                        Box::new(|_| {}),
+                    );
+                    host.overlays.is_open()
+                }
+                "question" => {
+                    mount!(modules::ask::Ask);
+                    let question = crate::ask::question_for(
+                        atomcode_capabilities::tools::approval::APPROVAL_KIND,
+                        &serde_json::json!({
+                            "tool": "write_file",
+                            "args": r#"{"file_path":"note.txt"}"#,
+                        }),
+                        &[],
+                    )
+                    .expect("a tool approval");
+                    std::mem::forget(host.asks.push(question));
+                    host.sync_asking();
+                    host.asks.is_waiting()
+                }
+                "sheet" => {
+                    mount!(modules::sheet::SheetView);
+                    host.open_sheet(Sheet::list(List::new(
+                        "work",
+                        "",
+                        vec![Row::new("/work see bg-52", "bg-52")],
+                    )))
+                }
+                "settings" => {
+                    mount!(modules::settings::Settings);
+                    host.toggle_settings()
+                }
+                "providers" => {
+                    mount!(modules::providers::Providers);
+                    host.toggle_providers()
+                }
+                "plugins" => {
+                    mount!(modules::plugins::Plugins);
+                    host.toggle_plugins()
+                }
+                "tools" => {
+                    mount!(modules::tools::Tools);
+                    host.toggle_tools()
+                }
+                "mcp" => {
+                    mount!(modules::mcp::Mcp);
+                    host.toggle_mcp()
+                }
+                "rewind" => {
+                    mount!(modules::rewind::Rewind);
+                    host.toggle_rewind()
+                }
+                "resume" => {
+                    mount!(modules::resume::Resume);
+                    host.open_resume()
+                }
+                "background" => {
+                    mount!(modules::bg::Bg);
+                    host.open_bg(None)
+                }
+                other => panic!("no such thing to open: {other}"),
+            }
+        };
+        for what in [
+            "password",
+            "modal",
+            "question",
+            "sheet",
+            "settings",
+            "providers",
+            "plugins",
+            "tools",
+            "mcp",
+            "rewind",
+            "resume",
+            "background",
+        ] {
+            for gesture in ["middle", "menu"] {
+                let (host, tui, _) = screen_with_a_screenshot();
+                assert!(open(what, &host), "{what} is up");
+                paste_by(gesture, &tui);
+                let moment = host.moment.read().unwrap();
+                assert_eq!(moment.input, "look: ", "{what}, {gesture}");
+                assert!(moment.attachments.is_empty(), "{what}, {gesture}");
+                assert_eq!(
+                    moment.notice.as_ref().unwrap().text,
+                    t(Msg::ClipboardHasNoTextShort),
+                    "{what}, {gesture}: it takes text, and there is none"
+                );
+            }
         }
     }
 
@@ -21221,6 +23876,166 @@ mod session_mention_tests {
         *tui.mention_kind.lock().unwrap() = 3;
         assert_eq!(tui.mention_rows("/local", "same-id"), vec![rows[0].clone()]);
     }
+
+    /// The `@`-session row's gloss carries the turn count beside the time and
+    /// directory, so a person can tell a long conversation from a short one
+    /// without opening either. Asserted against a hand-built entry whose count
+    /// is known, so the check does not depend on whatever a scan happens to
+    /// fold from the log.
+    #[test]
+    fn the_session_row_gloss_carries_the_turn_count() {
+        use atomcode_capabilities::session::CatalogEntry;
+        use std::path::PathBuf;
+
+        let _locale = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        let bucket = "0123456789abcdef";
+        let entry = CatalogEntry {
+            id: "counted".into(),
+            name: "Counted session".into(),
+            fork_root_id: None,
+            project_bucket: bucket.into(),
+            working_dir: PathBuf::from("/local"),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            message_count: 2,
+            turn_count: 5,
+            presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
+            needs_newer_version: false,
+            origin: Default::default(),
+            unindexed_conversation: false,
+        };
+
+        let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+        {
+            let mut cache = tui.session_references.lock().unwrap();
+            cache.entries = vec![super::SessionSuggestion {
+                entry,
+                preview: Some("Counted session".into()),
+            }];
+            cache.checked = Some(std::time::Instant::now());
+        }
+        *tui.mention_kind.lock().unwrap() = 2;
+        let rows = tui.mention_rows("/local", "counted");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the hand-built session must be offered: {:?}",
+            rows
+        );
+        assert!(
+            rows[0].about.contains("5 轮"),
+            "the gloss must carry the turn count: {:?}",
+            rows[0].about
+        );
+    }
+
+    /// The suppression branch the previous review asked for: a session whose
+    /// index counted no turns (#1851 — first turn cut off before it committed,
+    /// or the log holds a conversation the index never counted) must NOT show
+    /// "0 轮" — an unknown read as a short conversation is the opposite of what
+    /// the column is for.
+    #[test]
+    fn an_uncounted_session_row_gloss_carries_no_turn_count() {
+        use atomcode_capabilities::session::CatalogEntry;
+        use std::path::PathBuf;
+
+        let _locale = crate::i18n::test_lock();
+        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        let bucket = "0123456789abcdef";
+        // Two shapes of "the index has no trustworthy count": a plain zero, and
+        // the #1851 flag with a count the log would contradict.
+        for (id, turn_count, unindexed) in [("zero-count", 0usize, false), ("unindexed", 3, true)] {
+            let entry = CatalogEntry {
+                id: id.into(),
+                name: "Uncounted session".into(),
+                fork_root_id: None,
+                project_bucket: bucket.into(),
+                working_dir: PathBuf::from("/local"),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                message_count: 2,
+                turn_count,
+                presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
+                needs_newer_version: false,
+                origin: Default::default(),
+                unindexed_conversation: unindexed,
+            };
+
+            let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+            {
+                let mut cache = tui.session_references.lock().unwrap();
+                cache.entries = vec![super::SessionSuggestion {
+                    entry,
+                    preview: Some("Uncounted session".into()),
+                }];
+                cache.checked = Some(std::time::Instant::now());
+            }
+            *tui.mention_kind.lock().unwrap() = 2;
+            let rows = tui.mention_rows("/local", id);
+            assert_eq!(
+                rows.len(),
+                1,
+                "the hand-built session must be offered: {:?}",
+                rows
+            );
+            assert!(
+                !rows[0].about.contains("轮") && !rows[0].about.contains("turns"),
+                "an uncounted session must not show a turn count: {:?}",
+                rows[0].about
+            );
+        }
+    }
+
+    /// A session nothing was ever said in is not an `@` suggestion: with no
+    /// first prompt to name it, its row is a bare `session-<id>` (issue
+    /// #1832). The bar is `has_conversation` — the same one every list asks —
+    /// so the conversation the log holds but the index never counted (#1851)
+    /// is still offered.
+    #[test]
+    fn a_session_nothing_was_said_in_is_not_an_at_suggestion() {
+        use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
+        use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+
+        let root = tempfile::tempdir().unwrap();
+        let bucket = "0123456789abcdef";
+        let manager = SessionManager::with_root(root.path().join(bucket));
+        for (id, said) in [("said", true), ("silent", false)] {
+            let lease = manager.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, "/local", 1);
+            meta.owner = StorageOwner::Native;
+            manager
+                .create_event_session(&lease, &SessionHeader::new(id), &meta)
+                .unwrap();
+            if said {
+                manager
+                    .append_events(
+                        &lease,
+                        &[LoggedEvent {
+                            seq: 1,
+                            at: 1,
+                            event: SessionEvent::UserMessage {
+                                turn: 1,
+                                text: "Local question".into(),
+                                images: Vec::new(),
+                            },
+                        }],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let (_, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+        {
+            let mut cache = tui.session_references.lock().unwrap();
+            cache.entries = super::SessionSuggestion::scan(root.path());
+            cache.checked = Some(std::time::Instant::now());
+        }
+        *tui.mention_kind.lock().unwrap() = 2;
+        let rows = tui.mention_rows("/local", "");
+        assert_eq!(rows.len(), 1, "the silent session stays out: {:?}", rows);
+        assert_eq!(rows[0].label, "Local question");
+    }
 }
 
 #[cfg(test)]
@@ -22102,6 +24917,61 @@ mod usage_page_tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn usage_is_invalidated_even_when_the_account_keeps_the_model_name() {
+        let (host, tui, _app, mut pending) = deferred();
+        tui.fetch_usage();
+        pending.recv().await.unwrap().send(HostReply::Done).unwrap();
+        let old = pending.recv().await.unwrap();
+        host.moment.write().unwrap().usage = Some(page(vec![window(12)]));
+        tui.on_event(AgentEvent::Described {
+            description: Box::new(AgentDescription {
+                session: "lead".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(host.moment.read().unwrap().usage.is_none());
+        old.send(usage_reply(vec![window(99)])).unwrap();
+        settled().await;
+        assert!(host.moment.read().unwrap().usage.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn visible_stats_refresh_on_description_and_heartbeat() {
+        let (host, tui, _app, asked, answered) = wired(vec![window(12)]);
+        host.open_settings_on(crate::settings::Tab::Stats);
+        tui.fetch_usage();
+        settled().await;
+        *answered.lock().unwrap() = vec![window(37)];
+        tui.on_event(AgentEvent::Described {
+            description: Box::new(AgentDescription {
+                session: "lead".into(),
+                ..Default::default()
+            }),
+        });
+        settled().await;
+        assert_eq!(shown(&host), Some(37));
+        tokio::time::advance(ALLOWANCE_EVERY).await;
+        tui.idle_beat();
+        settled().await;
+        assert_eq!(page_asks(&asked), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn switching_views_refreshes_usage_and_stats_inside_the_throttle() {
+        for tab in [crate::settings::Tab::Usage, crate::settings::Tab::Stats] {
+            let (host, tui, _app, asked, answered) = wired(vec![window(12)]);
+            host.open_settings_on(tab);
+            tui.fetch_usage();
+            settled().await;
+            *answered.lock().unwrap() = vec![window(37)];
+            assert!(tui.look_at("member"));
+            settled().await;
+            assert_eq!(shown(&host), Some(37));
+            assert_eq!(page_asks(&asked), 2);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_visible_usage_page_follows_the_turn_that_spent_the_allowance() {
         let (host, tui, _app, asked, answered) = wired(vec![window(12)]);
         tui.host.open_settings_on(crate::settings::Tab::Usage);
@@ -22287,6 +25157,7 @@ mod usage_page_tests {
             stats: None,
             unavailable: None,
             stats_unavailable: None,
+            fetched_at: None,
         }
     }
 
@@ -22380,6 +25251,318 @@ mod usage_page_tests {
             shown(&host),
             Some(9),
             "the page kept what it had rather than blanking"
+        );
+    }
+
+    /// The reopen freshness contract, pinned across its whole surface: a page
+    /// with nothing to show is always re-asked; fresh complete figures ride;
+    /// stale figures, a partial answer, or a recorded failure re-fire the full
+    /// ask even while the stamp is young.
+    #[test]
+    fn the_reopen_plan_follows_the_figures_freshness() {
+        let now = tokio::time::Instant::now();
+        let fresh = |stats: Option<atomcode_host_api::UsageStats>, failed: Option<String>| {
+            crate::settings::UsagePage {
+                context: None,
+                windows: vec![window(12)],
+                plan: None,
+                stats,
+                unavailable: None,
+                stats_unavailable: failed,
+                fetched_at: Some(now),
+            }
+        };
+        // Nothing on the page: always owed the full ask.
+        assert_eq!(
+            reopen_usage_plan(None, now),
+            ReopenPlan::Full,
+            "a page with no figures is owed the ask"
+        );
+        // Fresh AND complete: ride, do not spend the heavy aggregation again.
+        assert_eq!(
+            reopen_usage_plan(
+                Some(&fresh(
+                    Some(atomcode_host_api::UsageStats {
+                        from: String::new(),
+                        to: String::new(),
+                        models: vec![],
+                        daily: vec![],
+                        series: vec![],
+                        total_tokens: 0,
+                        total_requests: 0,
+                    }),
+                    None
+                )),
+                now
+            ),
+            ReopenPlan::Ride,
+            "fresh complete figures ride"
+        );
+        // A recorded failure re-fires the ask even while the stamp is young:
+        // the missing half is exactly what the person is looking for.
+        assert_eq!(
+            reopen_usage_plan(Some(&fresh(None, Some("deadline".into()))), now),
+            ReopenPlan::Full,
+            "a recorded stats failure re-fires the ask"
+        );
+        // Stale figures re-fire the full ask. The stale stamp is built with NO
+        // `Instant` subtraction: `now - (TTL + 1s)` panics on a machine whose
+        // uptime is shorter than that (the monotonic clock epoch is
+        // process/boot-relative), and `Instant` has no checked subtraction.
+        // Instead the comparison's `now` is passed FORWARD past the TTL —
+        // `now + TTL` is a future instant, `checked_add` builds it without
+        // panicking, and `now.duration_since(stamp)` then exceeds the TTL, so
+        // the page reads stale. No subtraction happens anywhere.
+        let future_now = now
+            .checked_add(USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1))
+            .expect("the clock's max is beyond the TTL");
+        let stale_page = crate::settings::UsagePage {
+            fetched_at: Some(now),
+            ..fresh(
+                Some(atomcode_host_api::UsageStats {
+                    from: String::new(),
+                    to: String::new(),
+                    models: vec![],
+                    daily: vec![],
+                    series: vec![],
+                    total_tokens: 0,
+                    total_requests: 0,
+                }),
+                None,
+            )
+        };
+        assert_eq!(
+            reopen_usage_plan(Some(&stale_page), future_now),
+            ReopenPlan::Full,
+            "figures past the TTL re-fire the ask"
+        );
+        // A page that never landed an answer has no stamp and cannot ride.
+        let unstamped = crate::settings::UsagePage {
+            fetched_at: None,
+            ..fresh(
+                Some(atomcode_host_api::UsageStats {
+                    from: String::new(),
+                    to: String::new(),
+                    models: vec![],
+                    daily: vec![],
+                    series: vec![],
+                    total_tokens: 0,
+                    total_requests: 0,
+                }),
+                None,
+            )
+        };
+        assert_eq!(
+            reopen_usage_plan(Some(&unstamped), now),
+            ReopenPlan::Full,
+            "an unstamped page cannot ride"
+        );
+        // A windows-side failure re-fires the ask even while the spend side is
+        // fresh and complete: the host contract fails `unavailable` and
+        // `stats_unavailable` independently, so a recorded windows failure is
+        // owed a re-ask just like a recorded stats failure. This is the P2 the
+        // reviewer caught — the criteria used to read only the stats side.
+        let windows_failed = crate::settings::UsagePage {
+            unavailable: Some("deadline has elapsed".into()),
+            ..fresh(
+                Some(atomcode_host_api::UsageStats {
+                    from: String::new(),
+                    to: String::new(),
+                    models: vec![],
+                    daily: vec![],
+                    series: vec![],
+                    total_tokens: 0,
+                    total_requests: 0,
+                }),
+                None,
+            )
+        };
+        assert_eq!(
+            reopen_usage_plan(Some(&windows_failed), now),
+            ReopenPlan::Full,
+            "a recorded windows failure re-fires the ask even with fresh complete stats"
+        );
+        // The inverse: windows absent with NO failure recorded is the host
+        // saying it does not meter — a statement, not a gap — so with fresh
+        // complete stats it still rides.
+        let windows_not_metered = crate::settings::UsagePage {
+            windows: vec![],
+            unavailable: None,
+            ..fresh(
+                Some(atomcode_host_api::UsageStats {
+                    from: String::new(),
+                    to: String::new(),
+                    models: vec![],
+                    daily: vec![],
+                    series: vec![],
+                    total_tokens: 0,
+                    total_requests: 0,
+                }),
+                None,
+            )
+        };
+        assert_eq!(
+            reopen_usage_plan(Some(&windows_not_metered), now),
+            ReopenPlan::Ride,
+            "windows absent with no failure is a statement, not a gap"
+        );
+    }
+
+    /// Re-opening the Usage tab honours the freshness contract on the path the
+    /// screen actually drives it through (a tab move, which routes via
+    /// `refresh_usage_page_if_stale` — not `show_settings_tab`, which only moves
+    /// the panel). Three things are pinned here:
+    ///
+    /// - A fresh page RIDES: no re-ask on reopen. The answering fixture returns
+    ///   no spend figures and no failure — "the host does not meter" is a
+    ///   complete statement, not a gap, so the contract holds it.
+    /// - A stale page re-fires the ask: the TTL governs the reopen path.
+    /// - A recorded stats failure re-fires the ask even while fresh: the
+    ///   missing figures are exactly what the person is looking for.
+    ///
+    /// (The pure-function surface — complete-and-fresh riding, partial,
+    /// unstamped — is pinned by `the_reopen_plan_follows_the_figures_freshness`;
+    /// the fixture cannot answer a complete page, so that case is not driven
+    /// end to end here.)
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reopening_the_usage_tab_respects_the_freshness_contract() {
+        let (host, tui, _app, asked, _answered) = wired(vec![window(12)]);
+        // Config -> Status -> Usage, landing a full answer that stamps
+        // `fetched_at`. Tab cycle: Config -> Status -> Usage.
+        tui.host.open_settings_on(crate::settings::Tab::Config);
+        asked.lock().unwrap().clear();
+        tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        settled().await;
+        tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        settled().await;
+        assert!(page_asks(&asked) >= 1, "the first arrival asked");
+        // The tab row cycles Config->Status->Usage->Stats, so returning to
+        // Usage from Usage takes FOUR presses.
+        let press_tab =
+            || tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        // 1. Fresh page rides: leave and return, no re-ask.
+        let before_ride = page_asks(&asked);
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        assert_eq!(
+            page_asks(&asked),
+            before_ride,
+            "a fresh page rides the reopen without re-asking: {}",
+            page_asks(&asked)
+        );
+        // 2. Stale page re-fires: age the stamp past the TTL, same cycle. The
+        // test runs under tokio virtual time (`start_paused`), so advancing the
+        // clock past the TTL makes the landed stamp genuinely stale with NO
+        // `Instant` subtraction — `stamp - (TTL+1s)` would panic on a low-uptime
+        // machine, and `Instant` has no checked subtraction. Advancing forward
+        // is the same direction production reads elapsed time, so no subtraction
+        // happens anywhere.
+        tokio::time::advance(USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1)).await;
+        let before_stale = page_asks(&asked);
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        assert!(
+            page_asks(&asked) > before_stale,
+            "stale figures re-fire the ask: {}",
+            page_asks(&asked)
+        );
+        // 3. A recorded stats failure re-fires even while fresh.
+        {
+            let mut moment = host.moment.write().unwrap();
+            let page = moment.usage.as_mut().expect("the page landed");
+            page.stats_unavailable = Some("deadline has elapsed".into());
+            page.fetched_at = Some(tokio::time::Instant::now());
+        }
+        let before_failed = page_asks(&asked);
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        assert!(
+            page_asks(&asked) > before_failed,
+            "a recorded stats failure re-fires the ask even while fresh: {}",
+            page_asks(&asked)
+        );
+    }
+
+    /// A scroll key pressed WHILE the Usage page is on screen does not re-ask:
+    /// scrolling reads what is on it, it is not a request for new figures. A
+    /// stale page scrolled must NOT fire a full ask that supersedes the one in
+    /// flight — the freshness judgment is owed only when a key ARRIVES the page
+    /// (a tab move onto it), never while it is already the page on screen. This
+    /// pins the `was_on_usage` gate in `run_settings_key`: the reviewer's P2 is
+    /// that `changed` is true on a scroll (the panel's `scroll` moved), so an
+    /// unguarded `if changed` re-asked on every scroll key.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_scroll_on_the_usage_page_does_not_reask_even_when_stale() {
+        let (_host, tui, _app, asked, _answered) = wired(vec![window(12)]);
+        // Land on the Usage page. `open_settings_on(Usage)` puts the panel there
+        // but does not ask; one Tab press OFF and back ONTO Usage is the arrival
+        // that fires the first full answer (which stamps `fetched_at`). Tab cycle:
+        // Usage->Stats->Config->Status->Usage, so two presses off and two back.
+        tui.host.open_settings_on(crate::settings::Tab::Usage);
+        asked.lock().unwrap().clear();
+        let press_tab =
+            || tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        assert!(tui.usage_page_visible(), "the Usage page is on screen");
+        assert!(page_asks(&asked) >= 1, "the first arrival asked");
+        // Age the stamp past the TTL so a re-ask WOULD fire if a scroll triggered
+        // one — virtual time, no `Instant` subtraction.
+        tokio::time::advance(USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1)).await;
+        // The page is stale now. A tab move AWAY and back would re-ask (that is
+        // an arrival); but a scroll WHILE on it must not. Press PageDown (a
+        // scroll that moves `panel.scroll`, so `changed` is true) several times.
+        let before_scroll = page_asks(&asked);
+        for _ in 0..3 {
+            tui.run_settings_key(crate::surface::KeyPress::plain(
+                crate::surface::Key::PageDown,
+            ));
+            settled().await;
+        }
+        assert_eq!(
+            page_asks(&asked),
+            before_scroll,
+            "a scroll on the stale Usage page must not re-ask: {}",
+            page_asks(&asked)
+        );
+        // The contrast that makes the pin meaningful: a tab move away and back
+        // (an arrival) DOES re-ask the stale page. Tab cycle: Usage->Stats->Config
+        // ->Status->Usage is four presses back onto Usage.
+        let press_tab =
+            || tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        let before_arrive = page_asks(&asked);
+        for _ in 0..4 {
+            press_tab();
+            settled().await;
+        }
+        assert!(
+            page_asks(&asked) > before_arrive,
+            "a tab arrival onto the stale Usage page re-asks: {}",
+            page_asks(&asked)
         );
     }
 }
@@ -22514,7 +25697,7 @@ mod ask_route_tests {
         };
         let (host, tui) = assemble(Headless::new(100, 30));
         let (old, _old_answer) = host.asks.push_with_id(approval());
-        let (id, mut answer) = host.asks.push_with_id(approval());
+        let (_id, mut answer) = host.asks.push_with_id(approval());
         assert!(host.asks.withdraw(old));
         host.sync_asking();
 
@@ -22573,6 +25756,7 @@ mod ask_route_tests {
             wake,
             || false,
             false,
+            true,
             || {
                 let frame = sampled.get();
                 sampled.set(frame + 1);

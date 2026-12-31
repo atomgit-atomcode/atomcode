@@ -26,7 +26,18 @@ test('live assistant timestamps are assigned at the terminal boundary', () => {
   const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
 
   assert.doesNotMatch(chat, /role: 'assistant', parts: \[\], ts: now/);
-  assert.match(chat, /function finishAssistantTurn\([\s\S]*?const ts = Date\.now\(\);[\s\S]*?stampLastAssistantCompletion\(ts, stopReason, session, recapKey\)/);
+  assert.match(chat, /function finishAssistantTurn\([\s\S]*?const ts = Date\.now\(\);[\s\S]*?stampLastAssistantCompletion\(ts, stopReason, session, recapKey, stats\?\.duration_ms\)/);
   assert.match(chat, /case 'done': \{[\s\S]*?finishAssistantTurn\(event\.session_id, event\.stop_reason,/);
   assert.match(chat, /if \(terminal\) \{[\s\S]*?finishAssistantTurn\(liveSessionIdRef\.current, e\.stop_reason,/);
+});
+
+test('jumping to the bottom preserves turn stats and sending resets them before either transport starts', () => {
+  const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
+  const scroll = chat.match(/const scrollToBottom = [\s\S]*?\n  };/)?.[0];
+  assert.ok(scroll);
+  assert.doesNotMatch(scroll, /setTurnStats/);
+  const deliver = chat.slice(chat.indexOf('async function deliver('));
+  const beforeSend = deliver.slice(0, deliver.indexOf('if (sync)'));
+  assert.match(beforeSend, /const startsNewTurn = !busyRef\.current/);
+  assert.match(beforeSend, /if \(startsNewTurn\) \{[^}]*setTurnStats\(null\)/);
 });

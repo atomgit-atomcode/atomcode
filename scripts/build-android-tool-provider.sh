@@ -11,7 +11,7 @@
 # Usage:
 #   bash scripts/build-android-tool-provider.sh <name> <termux-package>...
 #
-#   <name>            provider name; the project must exist at android-<name>/, the
+#   <name>            provider name; the project must exist at android/providers/<name>/, the
 #                     split manifest at scripts/termux/manifests/<name>.txt
 #   MIRROR=...        Termux mirror (default TUNA)
 #   ANDROID_HOME=...  SDK (for the NDK's llvm-readelf used by split.sh)
@@ -19,7 +19,7 @@
 #   SKIP_APK=1        stop after staging jniLibs and the data tree
 #
 # Output:
-#   android-<name>/app/src/main/jniLibs/arm64-v8a/   the APK's executables
+#   android/providers/<name>/app/src/main/jniLibs/arm64-v8a/   the APK's executables
 #   .termux-cache/<name>-data/                       the read-only data tree
 #   dist/<name>-provider-arm64.apk                   installable APK
 set -euo pipefail
@@ -33,7 +33,7 @@ primary=$1
 
 MIRROR=${MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main}
 CACHE=${CACHE:-$REPO/.termux-cache}
-PROVIDER=$REPO/android-$name
+PROVIDER=$REPO/android/providers/$name
 MANIFEST=$REPO/scripts/termux/manifests/$name.txt
 JNI=$PROVIDER/app/src/main/jniLibs/arm64-v8a
 DIST=$REPO/dist
@@ -45,7 +45,7 @@ fi
 
 [ -f "$MANIFEST" ] || { echo "error: no manifest at $MANIFEST" >&2; exit 1; }
 [ -f "$PROVIDER/app/build.gradle.kts" ] || {
-  echo "error: no provider project at $PROVIDER (copy android-ninja/ and rename)" >&2
+  echo "error: no provider project at $PROVIDER (copy android/providers/ninja/ and rename)" >&2
   exit 1
 }
 

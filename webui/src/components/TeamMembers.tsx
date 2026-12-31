@@ -1,11 +1,16 @@
+import { ChevronDown } from './icons';
 import { relayPage } from '../lib/transport';
 import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { getTeamMembers, getTeamTranscript, type TeamMember, type TeamTranscript } from '../api';
 import { useT } from '../settings';
 
-export function TeamMembers({ project, lead, panelHost }: {
+export function TeamMembers({ project, lead, panelHost, rosterHost, onCount, onPick }: {
   project: string; lead: string; panelHost: HTMLDivElement | null;
+  /** Where the session panel shows the members while it is open. */
+  rosterHost?: HTMLElement | null;
+  onCount?: (count: number) => void;
+  onPick?: () => void;
 }) {
   const t = useT();
   const [members, setMembers] = useState<TeamMember[]>([]);
@@ -64,6 +69,9 @@ export function TeamMembers({ project, lead, panelHost }: {
     };
   }, [open]);
 
+  useEffect(() => { onCount?.(members.length); }, [members.length]);
+  useEffect(() => () => onCount?.(0), []);
+
   function closePanel() {
     select(null);
     trigger.current?.focus();
@@ -71,21 +79,23 @@ export function TeamMembers({ project, lead, panelHost }: {
 
   if (!members.length) return null;
   const member = selected && (members.find(item => item.id === selected.id) ?? selected);
+  const memberRows = members.map(item => <button key={item.id} type="button" class="team-row"
+    aria-current={member?.id === item.id ? 'true' : undefined}
+    onClick={() => { setOpen(false); select(item); onPick?.(); }}>
+    <span class="team-member-name">{item.name}</span>
+    <span class="team-member-status">{t(`team.${item.activity ?? 'offline'}`)}</span>
+  </button>);
   return <div class="team-switcher" ref={root}>
     <button ref={trigger} type="button" class="team-trigger" aria-expanded={open}
       aria-controls="team-roster" onClick={() => setOpen(value => !value)}>
-      <span>{t('team.button', { count: members.length })}</span><span aria-hidden="true">▾</span>
+      <span>{t('team.button', { count: members.length })}</span><ChevronDown />
     </button>
     {open && <div class="team-roster" id="team-roster" aria-label={t('team.title')}>
       <button type="button" class="team-row" aria-current={!member ? 'true' : undefined}
         onClick={() => { setOpen(false); closePanel(); }}>main</button>
-      {members.map(item => <button key={item.id} type="button" class="team-row"
-        aria-current={member?.id === item.id ? 'true' : undefined}
-        onClick={() => { setOpen(false); select(item); }}>
-        <span class="team-member-name">{item.name}</span>
-        <span class="team-member-status">{t(`team.${item.activity ?? 'offline'}`)}</span>
-      </button>)}
+      {memberRows}
     </div>}
+    {rosterHost && createPortal(memberRows, rosterHost)}
     {member && panelHost && createPortal(<MemberTranscript key={member.id} project={project} lead={lead} member={member} onClose={closePanel} />, panelHost)}
   </div>;
 }

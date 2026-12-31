@@ -122,6 +122,11 @@ pub(crate) fn is_incremental_action(value: &serde_json::Value) -> bool {
 
 pub(crate) fn todo_arguments(args: &str) -> Result<serde_json::Value, String> {
     let mut value: serde_json::Value = serde_json::from_str(args)
+        .or_else(|error| {
+            // Executed after the same repair: read here as it was written, the call the
+            // model saw succeed was missing from the list on screen.
+            serde_json::from_str(&super::repair_tool_args("todowrite", args)).map_err(|_| error)
+        })
         .map_err(|e| format!("todowrite: invalid arguments: {e}. Expected {{\"todos\":[{{\"content\":\"…\",\"status\":\"pending|in_progress|completed\"}}]}}."))?;
     // Keep transcript-derived state aligned with RepairToolArgsMiddleware. The
     // kernel stores the model's original tool call before middleware rewriting,
@@ -255,7 +260,7 @@ pub fn apply_new_todo_action(list: &mut Vec<TodoItem>, args: &str) {
 }
 
 fn apply_todo_action_inner(list: &mut Vec<TodoItem>, args: &str, strict: bool) {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
+    let Ok(v) = todo_arguments(args) else {
         return;
     };
     match v.get("action").and_then(|a| a.as_str()) {
@@ -272,7 +277,8 @@ fn apply_todo_action_inner(list: &mut Vec<TodoItem>, args: &str, strict: bool) {
         }
         Some("update") => {
             let (Some(id), Some(status)) = (
-                v.get("id").and_then(|x| x.as_u64()),
+                v.get("id")
+                    .and_then(|x| x.as_u64().or_else(|| x.as_str()?.trim().parse().ok())),
                 v.get("status")
                     .and_then(|x| x.as_str())
                     .and_then(TodoStatus::parse_lenient),

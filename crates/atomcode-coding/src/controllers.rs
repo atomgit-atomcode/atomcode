@@ -11,6 +11,7 @@ use tokio::time::Instant;
 use crate::discipline::background_exit_code as goal_background_exit_code;
 
 use async_trait::async_trait;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ToolChoice};
 use atomcode_kernel::stream::{StreamEvent, TokenUsage};
@@ -25,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 mod goal_evidence_tests;
 
 mod recovery;
-pub(crate) use recovery::transient_provider_failure;
 use recovery::RetryBudget;
+pub(crate) use recovery::{passing_failure, transient_provider_failure};
 pub use recovery::{GoalRecoveryKind, GoalRecoveryProgress};
 
 /// Stop the loop after this many CONSECUTIVE "not met" rounds that made no forward
@@ -260,7 +261,7 @@ impl GoalState {
         self.set_active(true);
         self.phase = GoalPhase::Pursuing;
         self.terminal = None;
-        self.last_reason = Some("仅重新评估已完成的工作".into());
+        self.last_reason = Some(t(Msg::GoalRecheckOnly).into_owned());
     }
 
     pub fn restore_paused(id: u64, progress: &GoalProgress) -> Self {
@@ -282,9 +283,11 @@ impl GoalState {
         state.tokens_used = progress.report.tokens;
         state.round = progress.round;
         state.evaluation_ready = progress.evaluation_ready;
-        state.pause("目标已恢复并暂停；先核对工作进度，再发送消息继续；已完成主工作可用 /goal recheck 仅重评估。");
+        state.pause(t(Msg::GoalRestoredPaused));
         if progress.report.time_limit_secs > 0 && remaining == 0 {
-            state.pause_at_cap("恢复的目标已达到原时间上限；明确续接后才会获得新预算。");
+            state.pause_at_cap(t(Msg::GoalRestoredTimeSpent));
+        } else if state.max_rounds.is_some_and(|max| state.round >= max) {
+            state.pause_at_cap(t(Msg::GoalRestoredRoundsSpent));
         }
         state
     }
@@ -634,20 +637,52 @@ impl GoalState {
 pub fn goal_cap_stop_note(why: &str, max_rounds: Option<u32>) -> String {
     // No leading subject word: this composes under a "Goal stopped: " progress
     // prefix and also reads standalone when the call site adds its own "goal ".
-    match why {
-        "round limit" => match max_rounds {
-            Some(max) => format!("已达轮数预算（{max} 轮）· 继续对话即推进"),
-            None => "已达轮数预算 · 继续对话即推进".to_string(),
+    t(match (why, max_rounds) {
+        ("round limit", Some(max)) => Msg::GoalRoundsSpentOf { max },
+        ("round limit", None) => Msg::GoalRoundsSpent,
+        ("time limit", _) => Msg::GoalTimeSpent,
+        (why, _) => Msg::GoalStoppedFor { why },
+    })
+    .into_owned()
+}
+
+/// Why a round ended without finishing, in words.
+pub fn ended_because(reason: atomcode_kernel::event::StopReason) -> String {
+    use atomcode_kernel::event::StopReason;
+    t(match reason {
+        StopReason::ProviderError => Msg::RunEndedModelFailed,
+        StopReason::Timeout => Msg::RunEndedModelSilent,
+        StopReason::RateLimited => Msg::RunEndedLimited,
+        StopReason::Cancelled => Msg::RunEndedCancelled,
+        StopReason::ToolLoopDetected | StopReason::RepeatLoop => Msg::RunEndedRepeating,
+        StopReason::MaxRounds | StopReason::MaxContinuations => Msg::RunEndedAtLimit,
+        _ => Msg::RunEndedEarly,
+    })
+    .into_owned()
+}
+
+/// What a loop says about a round the provider failed: when it tries again (seconds,
+/// failures in a row, how many it takes), or that it has stopped.
+fn loop_failure_note(again: Option<(u32, u32, u32)>) -> String {
+    t(match again {
+        Some((secs, failed, limit)) => Msg::LoopRoundRetry {
+            secs,
+            failed,
+            limit,
         },
-        "time limit" => "已达时间上限 · 继续对话即推进".to_string(),
-        other => format!("已停止（{other}）· 继续对话即推进"),
-    }
+        None => Msg::LoopStoppedByProvider,
+    })
+    .into_owned()
 }
 
 #[derive(Debug)]
 pub(crate) struct LoopState {
     pub id: u64,
     pub label: String,
+    /// What the round now running was asked, to ask again if it fails.
+    pub prompt: String,
+    /// Rounds in a row the provider failed.
+    failed_rounds: u32,
     pub active: bool,
     pub round: u32,
     pub max_rounds: u32,
@@ -676,7 +711,9 @@ impl LoopState {
         let cancel = CancellationToken::new();
         Self {
             id,
+            prompt: label.clone(),
             label,
+            failed_rounds: 0,
             active: true,
             round: 0,
             max_rounds,
@@ -793,6 +830,43 @@ impl LoopState {
     pub fn completed_round(&mut self) {
         self.invalidate_quota();
         self.quota_budget.reset();
+        self.failed_rounds = 0;
+    }
+
+    /// The loop does not outlive the failure of this round.
+    pub fn stopped_by_failure(&self) -> String {
+        loop_failure_note(None)
+    }
+
+    /// What starts the next round after the provider failed this one for the moment:
+    /// the same thing said again, unless the model had already asked for another.
+    /// The wait grows with every failure in a row and is never shorter than the
+    /// cadence, and `[goal.recovery] max_attempts` failures in a row end the loop.
+    pub fn round_after_failure(
+        &mut self,
+        asked: Option<WakeupRequest>,
+        retry_after: Option<u64>,
+    ) -> Option<WakeupRequest> {
+        let attempts = self.recovery_policy.max_attempts.min(100);
+        if self.failed_rounds >= attempts {
+            return None;
+        }
+        self.failed_rounds += 1;
+        let last = WakeupRequest {
+            delay_seconds: 0,
+            prompt: self.prompt.clone(),
+            reason: String::new(),
+        };
+        let next = self.next_round(asked).unwrap_or(last);
+        let delay = recovery::backoff_secs(&self.recovery_policy, self.failed_rounds)
+            .max(retry_after.unwrap_or(0))
+            .max(u64::from(next.delay_seconds));
+        let delay_seconds = u32::try_from(delay).unwrap_or(u32::MAX);
+        Some(WakeupRequest {
+            delay_seconds,
+            reason: loop_failure_note(Some((delay_seconds, self.failed_rounds, attempts))),
+            ..next
+        })
     }
 
     /// `0` deliberately opts out of the coarse iteration cap. Exact no-progress
@@ -1405,13 +1479,9 @@ pub(crate) fn goal_evidence_supplement(messages: &[Message]) -> String {
         let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
             continue;
         };
-        if call.name == "bash_start" && !message.is_error {
-            if let Some(job) = message
-                .text
-                .strip_prefix("Started background job ")
-                .and_then(|rest| rest.split_whitespace().next())
-                .map(|job| job.trim_end_matches('.'))
-            {
+        // A `bash` that outlived its timeout hands out a job too.
+        if matches!(call.name.as_str(), "bash" | "bash_start") && !message.is_error {
+            if let Some(job) = atomcode_capabilities::tools::bash::started_job(&message.text) {
                 jobs.entry(job.to_owned())
                     .and_modify(|entry| *entry = None)
                     .or_insert(Some((index, *call)));
@@ -1621,7 +1691,9 @@ fn goal_verification_candidate(call: &atomcode_kernel::tool::ToolCall, output: &
     // A start acknowledgment and intermediate output are never completion
     // receipts. A terminal poll can contain any custom program's output, without
     // requiring a test-like filename or conventional test-runner words.
-    if call.name == "bash_start" {
+    if call.name == "bash_start"
+        || atomcode_capabilities::tools::bash::started_job(output).is_some()
+    {
         return false;
     }
     if call.name == "bash_poll" {
@@ -1922,6 +1994,21 @@ mod tests {
     }
 
     #[test]
+    fn a_goal_restored_at_its_round_limit_goes_on_with_new_rounds() {
+        let mut goal = GoalState::new(1, "finish".into(), 3, 0);
+        goal.round = 3;
+        goal.pause_at_cap("cap");
+        let mut restored = GoalState::restore_paused(2, &goal.progress());
+        assert_eq!(restored.phase, GoalPhase::PausedAtCap);
+        restored.resume(restored.max_rounds.unwrap());
+        assert_eq!(restored.cap_reached(), None);
+
+        goal.round = 2;
+        let restored = GoalState::restore_paused(3, &goal.progress());
+        assert_eq!(restored.phase, GoalPhase::Paused);
+    }
+
+    #[test]
     fn goal_usage_does_not_overflow_at_u32_boundaries() {
         let mut goal = GoalState::new(1, "finish".into(), 0, 0);
         goal.record_usage(u32::MAX, u32::MAX, u32::MAX);
@@ -1992,11 +2079,11 @@ mod tests {
         assert!(note.contains("300"), "should name the round budget: {note}");
         assert!(!note.contains("not met"), "must not claim failure: {note}");
         assert!(
-            !note.to_lowercase().contains("未达"),
+            !note.to_lowercase().contains("unfinished"),
             "must not claim failure: {note}"
         );
         assert!(
-            note.contains("继续对话"),
+            note.contains("send a message to go on"),
             "should tell the user how to continue: {note}"
         );
     }
@@ -2005,9 +2092,9 @@ mod tests {
     fn cap_stop_note_handles_time_cap_and_unbounded_rounds() {
         // The optional time cap (env-enabled) and a round cap with no configured
         // max still produce a continue-able, non-failure note.
-        assert!(goal_cap_stop_note("time limit", None).contains("继续对话"));
+        assert!(goal_cap_stop_note("time limit", None).contains("go on"));
         assert!(!goal_cap_stop_note("time limit", None).contains("not met"));
-        assert!(goal_cap_stop_note("round limit", None).contains("继续对话"));
+        assert!(goal_cap_stop_note("round limit", None).contains("go on"));
     }
 
     #[test]

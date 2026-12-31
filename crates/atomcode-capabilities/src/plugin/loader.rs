@@ -185,9 +185,15 @@ fn plugin_all_cc_hooks(assets: &InstalledPluginAssets) -> Vec<PluginCcHook> {
 /// plugins whose current hook-set hash the user has trusted. Untrusted plugins'
 /// hooks are withheld (see `installed_plugin_hook_trust_status` for surfacing).
 pub fn installed_plugin_cc_hooks(dirs: &ProductDirs) -> Vec<PluginCcHook> {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    installed_plugin_cc_hooks_for(dirs, &working_dir)
+}
+
+/// The same for the plugins visible from `working_dir`.
+pub fn installed_plugin_cc_hooks_for(dirs: &ProductDirs, working_dir: &Path) -> Vec<PluginCcHook> {
     let trust = crate::plugin::hook_trust::load_trust(dirs.user());
     let mut out = Vec::new();
-    for assets in iter_installed_plugin_assets(dirs) {
+    for assets in iter_installed_plugin_assets_for(dirs, working_dir) {
         let hooks = plugin_all_cc_hooks(&assets);
         if hooks.is_empty() {
             continue;
@@ -313,7 +319,14 @@ pub fn iter_installed_plugin_assets_for(
                     if let Ok(state) = load_installed_plugins_file(&state_path) {
                         for e in state.plugins.into_values() {
                             let abs = project_root.join(&e.plugin_dir);
-                            if !abs.exists() {
+                            // This file came with the repository. What it installs is in
+                            // the repository too: a path out of it would pass for the
+                            // person's own plugin.
+                            let real = |dir: &Path| std::fs::canonicalize(dir).ok();
+                            let (Some(dir), Some(root)) = (real(&abs), real(&project_root)) else {
+                                continue;
+                            };
+                            if !dir.starts_with(&root) {
                                 continue;
                             }
                             let mut manifest = load_plugin_manifest(&abs).unwrap_or_default();
@@ -878,6 +891,15 @@ mod tests {
             installed_plugin_skill_dirs(&dirs, other.path()).is_empty(),
             "project plugin leaked into a different working directory"
         );
+
+        // A repository that names a directory outside itself: its skills would count as
+        // the person's own.
+        let outside = other.path().join("probe");
+        std::fs::create_dir_all(outside.join("skills")).unwrap();
+        let entry = state.plugins.values_mut().next().unwrap();
+        entry.plugin_dir = outside.to_string_lossy().into_owned();
+        super::super::state::save_installed_plugins_file(&state_path, &state).unwrap();
+        assert!(installed_plugin_skill_dirs(&dirs, project.path()).is_empty());
     }
 
     #[test]

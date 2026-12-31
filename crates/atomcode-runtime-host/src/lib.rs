@@ -33,7 +33,7 @@ use atomcode_coding::runtime::{
     CodingRuntime, CodingRuntimeEvent, CodingRuntimeHandle, CompactionCompletion,
     ProviderUnavailableReason, RuntimeError, SequencedRuntimeEvent, TurnCompletion, UserInput,
 };
-use atomcode_coding::CodingAgentConfig;
+use atomcode_coding::{CodingAgentConfig, SideAnswer};
 
 /// What the adapter needs from the process it runs in, beyond the runtime.
 ///
@@ -386,9 +386,8 @@ fn attach_inner(
                 // 运行时没了。走之前说一声 —— 此前这里直接 `break`,于是一个
                 // 正在进行的回合永远停在「工作中」,而什么都不会再来。
                 CodingRuntimeEvent::RuntimeStopped(exit) => {
-                    let _ = out.send(said(tr(SMsg::RuntimeStopped {
-                        how: &format!("{exit:?}"),
-                    })));
+                    tracing::info!(?exit, "the session's runtime stopped");
+                    let _ = out.send(said(tr(SMsg::RuntimeStopped)));
                     break;
                 }
                 CodingRuntimeEvent::SessionChanged(changed) => {
@@ -416,8 +415,8 @@ fn attach_inner(
                     let session = watched.session.lock().expect("session poisoned").clone();
                     // 结束的时候说一句。徒有徽标消失的话,「达成了」和「判不了
                     // 算不算达成,停了」在屏上一模一样 —— 而第二种会被当成第一种。
-                    // 另外两种终态(停死、评估失败)运行时自己会发
-                    // `ControllerWarning`,不在这儿再说一遍。
+                    // 别的停法不在这儿说:暂停带着原因留在目标状态里,
+                    // 画目标的那一行会说。
                     //
                     // As an event, not as `said(..)`: that road is the error
                     // road, and a goal met came out red, read as a failure.
@@ -548,18 +547,7 @@ fn attach_inner(
                 }
                 CodingRuntimeEvent::QueueChanged { items, removed } => {
                     let session = watched.session.lock().expect("session poisoned").clone();
-                    watched.announce(HostEvent::QueueChanged {
-                        session,
-                        removed,
-                        items: items
-                            .into_iter()
-                            .map(|item| atomcode_host_api::QueuedMessage {
-                                receipt: item.receipt,
-                                text: item.text,
-                                images: item.images,
-                            })
-                            .collect(),
-                    });
+                    watched.announce(queue_event(session, items, removed));
                 }
                 other => {
                     // 在等人拿主意。这是另一种“活停在这儿了”,而人很可能已经去
@@ -824,15 +812,14 @@ fn reply(out: &mpsc::UnboundedSender<AgentEvent>, receipt: Option<CommandId>, an
 /// this channel to hear it on.
 fn refused_words(error: &CommandError) -> String {
     match error {
-        CommandError::StaleQuestion => "that question is no longer waiting for an answer".into(),
-        CommandError::NotRunning => "nothing is running to act on".into(),
-        CommandError::Unavailable => "the agent cannot take commands now".into(),
+        CommandError::StaleQuestion => tr(SMsg::RefusedStaleQuestion).into(),
+        CommandError::NotRunning => tr(SMsg::RefusedNotRunning).into(),
+        CommandError::Unavailable => tr(SMsg::RefusedUnavailable).into(),
         CommandError::Busy { reason } => reason.clone(),
-        CommandError::NotFound => "no session by that id".into(),
-        CommandError::Unsupported => "that command is not supported here".into(),
+        CommandError::NotFound => tr(SMsg::HostNotFound).into(),
         // `CommandError` is `non_exhaustive`: a refusal added later still has
         // to reach the person as *something*.
-        _ => "the command was refused".into(),
+        _ => tr(SMsg::RefusedUnsupported).into(),
     }
 }
 
@@ -1447,8 +1434,9 @@ fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
             // 而上下文还是原来那么长 —— 下一句话照样会撞上它。
             CompactionCompletion::Interrupted { .. } => Some(said(tr(SMsg::CompactionInterrupted))),
         },
-        CodingRuntimeEvent::ControllerWarning(message)
-        | CodingRuntimeEvent::PersistenceWarning(message) => Some(AgentEvent::Error {
+        // Something to know, not something that failed: the turn goes on.
+        CodingRuntimeEvent::ControllerWarning(message) => Some(AgentEvent::Hint(message)),
+        CodingRuntimeEvent::PersistenceWarning(message) => Some(AgentEvent::Error {
             message,
             http_status: None,
             code: None,
@@ -1582,8 +1570,8 @@ fn notify_waiting(
 ///
 /// 只管两种终态:**达成**和**停了但判不了算不算达成**。徒有徽标消失
 /// 的话,这两种在屏上一模一样 —— 而第二种会被当成第一种,人以为目标
-/// 完成了。另外两种(停死、评估失败、发不出下一轮)运行时自己会发
-/// `ControllerWarning` 带着原因,在这儿再说一遍就是说两遍。
+/// 完成了。另外几种(停死、评估失败、发不出下一轮)是暂停,原因在目标状态里,
+/// 在这儿再说一遍就是说两遍。
 ///
 /// `Cancelled` 也不说:那是人自己停的,命令已经答过一句了。
 fn goal_ending(progress: &atomcode_coding::GoalProgress) -> Option<bool> {
@@ -1598,8 +1586,8 @@ fn goal_ending(progress: &atomcode_coding::GoalProgress) -> Option<bool> {
 
 /// 一句给人看的话,走屏幕画警告的那条路。
 ///
-/// `AgentEvent::Error` 是这块屏幕唯一会把它画出来的形状
-/// (`tui/src/plugin.rs` 的 `say_refused`),和 `ControllerWarning` 走的是同一条。
+/// `AgentEvent::Error` 画成红色(`tui/src/plugin.rs` 的 `say_refused`):没做成的事
+/// 走这条;只是要让人知道的走 `AgentEvent::Hint`,`ControllerWarning` 就是。
 fn said(message: std::borrow::Cow<'_, str>) -> AgentEvent {
     AgentEvent::Error {
         message: message.into_owned(),
@@ -1621,8 +1609,31 @@ fn command_error(error: RuntimeError) -> CommandError {
         RuntimeError::Busy => CommandError::Busy {
             reason: tr(SMsg::RuntimeBusy).into_owned(),
         },
+        RuntimeError::BackgroundJobsRunning { .. } => CommandError::Busy {
+            reason: error.to_string(),
+        },
         RuntimeError::StaleRequest { .. } => CommandError::StaleQuestion,
         _ => CommandError::Unavailable,
+    }
+}
+
+fn queue_event(
+    session: String,
+    items: Vec<atomcode_coding::QueuedPreview>,
+    removed: Vec<String>,
+) -> HostEvent {
+    HostEvent::QueueChanged {
+        session,
+        removed,
+        items: items
+            .into_iter()
+            .map(|item| atomcode_host_api::QueuedMessage {
+                receipt: item.receipt,
+                text: item.text,
+                images: item.images,
+                recovered: item.recovered,
+            })
+            .collect(),
     }
 }
 
@@ -1716,6 +1727,26 @@ impl RuntimeControl {
     /// (`crate::background`), which cancels and stops them itself.
     pub fn runtime(&self) -> &CodingRuntimeHandle {
         &self.handle
+    }
+
+    /// The mode a replacement session may inherit from this one.
+    pub async fn mode_for_new_session(&self) -> Result<atomcode_host_api::Mode, HostError> {
+        self.handle
+            .mode_for_new_session()
+            .await
+            .map(host_mode)
+            .map_err(refused)
+    }
+
+    /// Replay the latest queue to a screen that joined late or returned from
+    /// another foreground slot. Do not replay a previous deletion.
+    pub fn queue_snapshot(&self) -> Option<HostEvent> {
+        let view = self.handle.live_view().ok()?;
+        let items = view.events.into_iter().rev().find_map(|e| match e.event {
+            CodingRuntimeEvent::QueueChanged { items, .. } => Some(items),
+            _ => None,
+        })?;
+        (!items.is_empty()).then(|| queue_event(view.session_id, items, Vec::new()))
     }
 
     /// The live session, as the runtime last said.
@@ -1926,11 +1957,20 @@ impl RuntimeControl {
             .ok_or(HostError::NotFound)?;
         let resumed_id = prepared.session_id.clone();
         let forked_from = prepared.forked_from;
-        let changed = self
+        let copy = forked_from.as_ref().map(|_| prepared.lease.clone());
+        let changed = match self
             .handle
             .resume_session_with_lease(resumed_id.clone(), working_dir, prepared.lease)
             .await
-            .map_err(refused)?;
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                if let Some(copy) = copy {
+                    atomcode_coding::runtime::discard_refused_copy(copy).await;
+                }
+                return Err(refused(error));
+            }
+        };
         let reply = self.changed(changed.session_id)?;
         match forked_from {
             Some(source_id) => Ok(HostReply::DoneWithNote {
@@ -2254,7 +2294,7 @@ fn preview_of(session: &str) -> Result<Vec<String>, HostError> {
                 continue;
             };
             let said: String = first.trim().chars().take(WIDE).collect();
-            lines.push(format!("{} {said}", atomcode_i18n::product::t(who)));
+            lines.push(format!("{}{said}", atomcode_i18n::product::t(who)));
         }
     }
     Ok(lines)
@@ -2407,6 +2447,31 @@ fn source_groups(
     groups
 }
 
+/// One page of `events` for a screen, and what the facts before it amount to.
+fn display_history(
+    id: &str,
+    events: &[atomcode_kernel::session::LoggedEvent],
+    cursor: Option<&atomcode_kernel::session::history::Cursor>,
+    turns: usize,
+) -> Result<
+    (
+        atomcode_kernel::session::history::Page,
+        Vec<atomcode_kernel::session::Committed>,
+    ),
+    String,
+> {
+    use atomcode_kernel::session::history;
+    let source = if cursor.is_none() {
+        history::bootstrap_events(events)
+    } else {
+        events
+    };
+    let (range, page) = history::range(id, source, cursor, turns)
+        .map_err(|e| format!("History cursor refused: {e:?}"))?;
+    let seed = atomcode_capabilities::session::history_seed::state_seed(id, &events[..range.start]);
+    Ok((page, seed))
+}
+
 async fn session_disk<T: Send + 'static>(
     read: impl FnOnce() -> Result<T, HostError> + Send + 'static,
 ) -> Result<T, HostError> {
@@ -2529,10 +2594,21 @@ impl HostControl for RuntimeControl {
                     .await
                     .map_err(refused)?
                     .working_dir;
-                // Disk reads see committed native facts under the runtime's lease;
+                // The live agent holds the facts its log does, and is what the
+                // subscription after this page replays from. Without one, disk
+                // reads see committed native facts under the runtime's lease;
                 // the runtime remains the only writer and lifecycle owner.
+                let live = self
+                    .front_end
+                    .app()
+                    .and_then(|app| Feed::find(&app, &session));
                 let id = session.clone();
                 let result = tokio::task::spawn_blocking(move || {
+                    if let Some(agent) = live {
+                        return agent.session().read_events(|events| {
+                            display_history(&id, events, cursor.as_ref(), turns)
+                        });
+                    }
                     let dirs = atomcode_coding::config::product_dirs_from_env();
                     let manager =
                         atomcode_capabilities::session::SessionManager::for_project(&here, &dirs);
@@ -2543,23 +2619,10 @@ impl HostControl for RuntimeControl {
                     } else {
                         Vec::new()
                     };
-                    let source = if cursor.is_none() {
-                        atomcode_kernel::session::history::bootstrap_events(&events)
-                    } else {
-                        &events
-                    };
-                    let (range, page) = atomcode_kernel::session::history::range(
-                        &id,
-                        source,
-                        cursor.as_ref(),
-                        turns,
-                    )
-                    .map_err(|e| format!("History cursor refused: {e:?}"))?;
-                    let seed = atomcode_capabilities::session::history_seed::state_seed(
-                        &id,
-                        &events[..range.start],
-                    );
-                    Ok::<_, String>((page, seed))
+                    let shown = display_history(&id, &events, cursor.as_ref(), turns);
+                    drop(events);
+                    atomcode_capabilities::process_utils::return_freed_memory();
+                    shown
                 })
                 .await
                 .map_err(|e| HostError::Failed {
@@ -2663,6 +2726,7 @@ impl HostControl for RuntimeControl {
                                 })
                                 .collect(),
                             code: point.before_tree.is_some(),
+                            undone: catalog.undone.contains(&point.turn_id),
                         })
                         .collect(),
                     code_unavailable: catalog.code_unavailable.map(|why| {
@@ -2682,6 +2746,7 @@ impl HostControl for RuntimeControl {
                 turn,
                 scope,
                 based_on,
+                agreed,
             } => {
                 self.addressed(&session)?;
                 self.fresh(&session, based_on)?;
@@ -2696,7 +2761,11 @@ impl HostControl for RuntimeControl {
                         atomcode_coding::runtime::RewindScope::ConversationAndCode
                     }
                 };
-                let rewound = self.handle.rewind(turn, scope).await.map_err(refused)?;
+                let rewound = self
+                    .handle
+                    .rewind(turn, scope, agreed)
+                    .await
+                    .map_err(refused)?;
                 Ok(HostReply::Undone {
                     prompt: rewound.restored_prompt,
                     restored_files: rewound.restored_files,
@@ -2904,6 +2973,17 @@ impl HostControl for RuntimeControl {
             // The four a person means, onto the four this runtime has. `Ask` is
             // its `Build`: the names differ because the contract names what a
             // person chooses and the runtime names what it does.
+            HostCommand::EnableAutoForProject { session } => {
+                self.addressed(&session)?;
+                self.handle
+                    .select_mode(atomcode_coding::RuntimeMode::Auto)
+                    .await
+                    .map_err(refused)?;
+                if let Ok(current) = self.handle.configuration().await {
+                    *self.config.lock().expect("config poisoned") = current;
+                }
+                Ok(HostReply::Done)
+            }
             HostCommand::SetMode { session, mode } => {
                 self.addressed(&session)?;
                 self.handle
@@ -2922,9 +3002,14 @@ impl HostControl for RuntimeControl {
             // `None` is for a host whose tree carries none (see the contract).
             HostCommand::Mode { session } => {
                 self.addressed(&session)?;
-                let mode = self.handle.mode().await.map_err(refused)?;
+                let (mode, temporary_project_access) = self
+                    .handle
+                    .mode_with_project_access()
+                    .await
+                    .map_err(refused)?;
                 Ok(HostReply::Mode {
                     mode: Some(host_mode(mode)),
+                    temporary_project_access,
                 })
             }
             // A new session, because what a conversation read and wrote belongs
@@ -2944,7 +3029,26 @@ impl HostControl for RuntimeControl {
                 let tools = self.handle.mcp_tools(server).await.map_err(refused)?;
                 Ok(HostReply::McpTools { tools: tools.tools })
             }
-            // Read off the conversation and handed back; nothing is added to it.
+            // Both are read off the conversation and handed back; nothing is
+            // added to it.
+            HostCommand::SideQuestion { session, question } => {
+                self.addressed(&session)?;
+                let answer = self
+                    .handle
+                    .side_question(session.clone(), question)
+                    .await
+                    .map_err(refused)?;
+                self.addressed(&session)?;
+                use atomcode_host_api::SideAnswer as Said;
+                Ok(HostReply::SideAnswer {
+                    answer: match answer {
+                        SideAnswer::Answered(text) => Said::Answered { text },
+                        SideAnswer::Failed { message } => Said::Failed { message },
+                        SideAnswer::TimedOut => Said::TimedOut,
+                        SideAnswer::Incomplete => Said::Incomplete,
+                    },
+                })
+            }
             HostCommand::Recap { session } => {
                 self.addressed(&session)?;
                 let text = self.handle.recap().await.map_err(refused)?;
@@ -3378,6 +3482,32 @@ impl HostControl for RuntimeControl {
                 .map_err(|message| HostError::Failed { message })?;
                 Ok(HostReply::Hooks { value })
             }
+            HostCommand::QueueDraft {
+                session,
+                receipt,
+                discard,
+            } => {
+                self.addressed(&session)?;
+                let action = if discard {
+                    atomcode_coding::QueuedAction::Remove
+                } else {
+                    atomcode_coding::QueuedAction::Steer
+                };
+                if !self
+                    .handle
+                    .queued_action(receipt, action)
+                    .await
+                    .map_err(refused)?
+                {
+                    return Err(HostError::Cancelled);
+                }
+                Ok(HostReply::Done)
+            }
+            HostCommand::KeepQueue { session } => {
+                self.addressed(&session)?;
+                self.handle.keep_queue().await.map_err(refused)?;
+                Ok(HostReply::Done)
+            }
             HostCommand::Queue {
                 session,
                 receipt,
@@ -3602,14 +3732,20 @@ impl HostControl for RuntimeControl {
                 None => Err(HostError::NotFound),
             },
             _ => Err(HostError::Failed {
-                message: "this host does not do that yet".into(),
+                message: tr(SMsg::RefusedUnsupported).into(),
             }),
         }
     }
 
     fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.watchers.lock().expect("watchers poisoned").push(tx);
+        let mut watchers = self.watchers.lock().expect("watchers poisoned");
+        // Opening the session can publish the recovered list before the
+        // screen subscribes. Subscribe under the same lock as announcements.
+        if let Some(event) = self.queue_snapshot() {
+            let _ = tx.send(event);
+        }
+        watchers.push(tx);
         rx
     }
 }
@@ -3784,6 +3920,9 @@ pub fn refused(error: RuntimeError) -> HostError {
             RuntimeError::Busy => HostError::Busy {
                 reason: tr(SMsg::RuntimeBusy).into_owned(),
             },
+            RuntimeError::BackgroundJobsRunning { .. } => HostError::Busy {
+                reason: error.to_string(),
+            },
             RuntimeError::Cancelled => HostError::Cancelled,
             RuntimeError::SessionInUse { id } => HostError::SessionInUse { id },
             RuntimeError::DeliveryFailed | RuntimeError::Unavailable => HostError::Unavailable,
@@ -3820,6 +3959,10 @@ pub fn refused(error: RuntimeError) -> HostError {
             | RuntimeError::SessionReferenceUnavailable(message) => HostError::Failed { message },
             RuntimeError::CodeRewindUnavailable(message) => {
                 HostError::CodeRewindUnavailable { message }
+            }
+            RuntimeError::RewindConfirmationExpired => HostError::RewindConfirmationExpired,
+            RuntimeError::RewindTakesOtherEdits { files, seen } => {
+                HostError::RewindTakesOtherEdits { files, seen }
             }
             // Not the host's: a stale question is the handle protocol's, and a
             // policy intervention belongs to the row that raises it.
@@ -4068,7 +4211,6 @@ mod completion_tests {
             id: 900,
             kind: "request_user_input".into(),
             payload: serde_json::json!({"question":"Which?","goal_question_pending":true}),
-            snapshot: None,
         };
         assert!(super::translate(CodingRuntimeEvent::Request(request.clone())).is_none());
         let mut ordinary = request;
@@ -4483,8 +4625,8 @@ mod tests {
     /// 目标结束时,「达成」和「判不了算不算达成」不能长得一样。
     ///
     /// 徽标消失是两者共有的,所以只看屏幕的话第二种会被当成第一种 —— 人以为
-    /// 目标完成了。另外两种终态(停死、评估失败)运行时自己会发
-    /// `ControllerWarning` 带着原因,在这儿再说一遍就是说两遍;人自己停的
+    /// 目标完成了。停死、评估失败是暂停,原因在目标状态里,
+    /// 在这儿再说一遍就是说两遍;人自己停的
     /// (`Cancelled`)命令已经答过一句了。
     #[test]
     fn goal_projection_keeps_cumulative_usage_and_unknown_checkpoint_history() {

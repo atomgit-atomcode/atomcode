@@ -87,6 +87,12 @@ test('pasted names match clipboard paths one-to-one including other drives', () 
   assert.deepEqual(unmatchedNames, ['missing.xlsx']);
 });
 
+test('a path is named by its own form, whatever machine reads it', () => {
+  const paths = ['\\\\server\\share\\报表.xlsx', 'D:/x/a.txt', '/home/me/b.txt'];
+  const { matched } = matchClipboardPaths(['报表.xlsx', 'a.txt', 'b.txt'], paths);
+  assert.deepEqual(matched.map((item) => item.path), paths);
+});
+
 test('clipboard reader is a no-op on unsupported platforms', async () => {
   assert.deepEqual(await readClipboardFilePaths('freebsd'), []);
 });

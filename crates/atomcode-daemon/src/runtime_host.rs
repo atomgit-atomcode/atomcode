@@ -11,13 +11,21 @@ use atomcode_coding::{
 pub struct InstalledPluginHookSource;
 
 impl PluginHookSource for InstalledPluginHookSource {
-    fn load(&self) -> Result<Vec<HookConfig>, String> {
+    fn skill_dirs(
+        &self,
+        project: &std::path::Path,
+    ) -> Option<Vec<atomcode_capabilities::skills::TemplateDirectory>> {
+        Some(gather_plugin_skill_dirs_for(project))
+    }
+
+    fn load(&self, project: &std::path::Path) -> Result<Vec<HookConfig>, String> {
         atomcode_capabilities::plugin::hook_trust::ensure_migrated(
             &atomcode_coding::config::product_dirs_from_env(),
         );
         Ok(
-            atomcode_capabilities::plugin::loader::installed_plugin_cc_hooks(
+            atomcode_capabilities::plugin::loader::installed_plugin_cc_hooks_for(
                 &atomcode_coding::config::product_dirs_from_env(),
+                project,
             )
             .into_iter()
             .filter_map(|hook| {

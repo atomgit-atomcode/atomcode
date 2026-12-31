@@ -11,6 +11,7 @@
 // or channel plumbing at every call site for zero concurrency benefit.
 
 use anyhow::{anyhow, Context, Result};
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 
 use super::types::{ClaimResponse, ModelEntry, PlanType, StatusResponse};
 use atomcode_auth as auth;
@@ -47,13 +48,28 @@ impl std::fmt::Display for AuthExpired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "authentication failed ({}) — run `atomcode login` again",
-            self.status
+            "{}",
+            pt(PMsg::PlanAuthenticationFailedRunAtomcodeLoginAgain {
+                status: &self.status.to_string()
+            })
         )
     }
 }
 
 impl std::error::Error for AuthExpired {}
+
+/// No CodingPlan login is stored. A type of its own, so that a caller deciding
+/// on it does not depend on the language its text is written in.
+#[derive(Debug)]
+pub struct NotLoggedIn;
+
+impl std::fmt::Display for NotLoggedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&pt(PMsg::PlanLoggedRunAtomcodeLoginCodingplanFlow))
+    }
+}
+
+impl std::error::Error for NotLoggedIn {}
 
 /// True iff `err` (or any error in its cause chain) is an `AuthExpired`.
 /// Centralised so the orchestrator and shell callers agree on what
@@ -116,9 +132,7 @@ impl Client {
     /// `user_dir` is the user tree whose `auth.toml` holds the login.
     pub fn from_stored_auth(user_dir: &std::path::Path) -> Result<Self> {
         if !auth::is_logged_in(user_dir) {
-            return Err(anyhow!(
-                "not logged in — run `atomcode login` (or the codingplan flow) first"
-            ));
+            return Err(NotLoggedIn.into());
         }
         // A failed transport is not evidence that the broker rejected a token.
         Self::with_token(auth::get_valid_token(user_dir).map_err(token_error)?)
@@ -127,7 +141,7 @@ impl Client {
     pub(crate) fn with_token(token: String) -> Result<Self> {
         let http =
             auth::http::BrokerClient::new(atomcode_config::tls::should_cap_url(&api_base_url()))
-                .context("failed to build CodingPlan HTTP client")?;
+                .context(pt(PMsg::PlanFailedBuildCodingplanHttpClient))?;
         Ok(Self { http, token })
     }
 
@@ -167,10 +181,10 @@ impl Client {
             return Err(anyhow!("{}", format_api_error("claim-v2", status, &body)));
         }
         serde_json::from_str::<ClaimResponse>(&body).with_context(|| {
-            format!(
-                "parse claim-v2 response (body: {})",
-                truncate_for_error(&body, 200)
-            )
+            pt(PMsg::PlanParseClaimV2ResponseBody {
+                body: &truncate_for_error(&body, 200).to_string(),
+            })
+            .into_owned()
         })
     }
 
@@ -205,10 +219,10 @@ impl Client {
             return Err(anyhow!("{}", format_api_error("models-v3", status, &body)));
         }
         serde_json::from_str::<Vec<ModelEntry>>(&body).with_context(|| {
-            format!(
-                "parse models-v3 response (body: {})",
-                truncate_for_error(&body, 200)
-            )
+            pt(PMsg::PlanParseModelsV3ResponseBody {
+                body: &truncate_for_error(&body, 200).to_string(),
+            })
+            .into_owned()
         })
     }
 
@@ -235,10 +249,10 @@ impl Client {
             return Err(anyhow!("{}", format_api_error("status-v2", status, &body)));
         }
         serde_json::from_str::<StatusResponse>(&body).with_context(|| {
-            format!(
-                "parse status-v2 response (body: {})",
-                truncate_for_error(&body, 200)
-            )
+            pt(PMsg::PlanParseStatusV2ResponseBody {
+                body: &truncate_for_error(&body, 200).to_string(),
+            })
+            .into_owned()
         })
     }
 
@@ -266,10 +280,10 @@ impl Client {
             return Err(anyhow!("{}", format_api_error("usage", status, &body)));
         }
         crate::usage::parse_usage(&body).with_context(|| {
-            format!(
-                "parse usage response (body: {})",
-                truncate_for_error(&body, 200)
-            )
+            pt(PMsg::PlanParseUsageResponseBody {
+                body: &truncate_for_error(&body, 200).to_string(),
+            })
+            .into_owned()
         })
     }
 }
@@ -289,33 +303,44 @@ fn truncate_for_error(s: &str, max_chars: usize) -> String {
 ///   1. Product payload `{"message": "..."}` (non-empty) — shown verbatim
 ///      (e.g. `全平台日限额已满` from a 429).
 ///   2. Spring default error body `{"timestamp":..,"status":..,"error":..,
-///      "path":".."}` — rendered as `HTTP <code> — 接口暂不可用 (<path>)`
+///      "path":".."}` — rendered with `CodingPlanEndpointDown`
 ///      so the user sees which endpoint 404'd without staring at raw JSON.
 ///   3. Raw text fallback — `CodingPlan <descriptor> returned <status> — <body>`
 ///      with a 200-char body cap.
 ///
+/// Shapes 1/2 require an object body; anything else (e.g. an HTML error page
+/// from a proxy or CDN) skips the parse and goes straight to shape 3.
+///
 /// `descriptor` is a short name for the caller (`claim` / `models` /
 /// `status`) used only in shape-3 fallback where no structured info exists.
 fn format_api_error(descriptor: &str, status: reqwest::StatusCode, body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-        // Shape 1: product payload with non-empty `message`.
-        if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
-            if !msg.is_empty() {
-                return msg.to_string();
+    if body.trim_start().starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+            // Shape 1: product payload with non-empty `message`.
+            if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
+                if !msg.is_empty() {
+                    return msg.to_string();
+                }
             }
-        }
-        // Shape 2: Spring error body with `path` (and no usable message).
-        if let Some(path) = val.get("path").and_then(|v| v.as_str()) {
-            return format!("HTTP {} — 接口暂不可用 ({})", status.as_u16(), path);
+            // Shape 2: Spring error body with `path` (and no usable message).
+            if let Some(path) = val.get("path").and_then(|v| v.as_str()) {
+                return atomcode_config::i18n::t(
+                    atomcode_config::i18n::Msg::CodingPlanEndpointDown {
+                        status: status.as_u16(),
+                        path,
+                    },
+                )
+                .into_owned();
+            }
         }
     }
     // Shape 3: raw text fallback.
-    format!(
-        "CodingPlan {} returned {} — {}",
-        descriptor,
-        status,
-        truncate_for_error(body, 200)
-    )
+    pt(PMsg::PlanCodingplanReturned {
+        descriptor: &descriptor.to_string(),
+        status: &status.to_string(),
+        body: &truncate_for_error(body, 200).to_string(),
+    })
+    .into_owned()
 }
 
 /// Backoff between retry attempts for the CodingPlan HTTP requests. Length = number of
@@ -539,14 +564,20 @@ mod tests {
     fn format_api_error_uses_path_from_spring_error_body() {
         let body = r#"{"timestamp":"2026-04-23T06:44:11.638+00:00","status":404,"error":"Not Found","path":"/api/v5/coding-plan/claim"}"#;
         let msg = format_api_error("claim", reqwest::StatusCode::NOT_FOUND, body);
-        assert_eq!(msg, "HTTP 404 — 接口暂不可用 (/api/v5/coding-plan/claim)");
+        assert_eq!(
+            msg,
+            "HTTP 404: this endpoint is not available now (/api/v5/coding-plan/claim)"
+        );
     }
 
     #[test]
     fn format_api_error_path_takes_precedence_when_message_empty() {
         let body = r#"{"message":"","path":"/api/v5/coding-plan/models"}"#;
         let msg = format_api_error("models", reqwest::StatusCode::NOT_FOUND, body);
-        assert_eq!(msg, "HTTP 404 — 接口暂不可用 (/api/v5/coding-plan/models)");
+        assert_eq!(
+            msg,
+            "HTTP 404: this endpoint is not available now (/api/v5/coding-plan/models)"
+        );
     }
 
     #[test]
@@ -564,6 +595,14 @@ mod tests {
             "body should be echoed: {}",
             msg
         );
+    }
+
+    #[test]
+    fn format_api_error_parses_object_body_with_leading_whitespace() {
+        // The `{` guard must tolerate leading whitespace before the object.
+        let body = "  \n {\"message\":\"全平台日限额已满\"}";
+        let msg = format_api_error("claim", reqwest::StatusCode::TOO_MANY_REQUESTS, body);
+        assert_eq!(msg, "全平台日限额已满");
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub enum Group {
     Credentials,
     /// Local state & extensions (history, telemetry, plugins, commands, skills, staged).
     State,
+    /// Everything else in the data folder: conversations, file history, logs.
+    Rest,
 }
 
 #[derive(Debug, Clone)]
@@ -27,7 +29,7 @@ pub struct Item {
     pub group: Group,
     pub path: PathBuf,
     pub size_bytes: u64,
-    pub note: &'static str,
+    pub note: std::borrow::Cow<'static, str>,
     pub needs_privilege: bool,
 }
 
@@ -36,6 +38,8 @@ pub struct Decisions {
     pub binary: bool,
     pub credentials: bool,
     pub state: bool,
+    /// Only `--purge` takes conversations along; nothing asks about them.
+    pub rest: bool,
 }
 
 impl Decisions {
@@ -43,16 +47,19 @@ impl Decisions {
         binary: true,
         credentials: false,
         state: true,
+        rest: false,
     };
     pub const PURGE: Self = Self {
         binary: true,
         credentials: true,
         state: true,
+        rest: true,
     };
     pub const KEEP_DATA: Self = Self {
         binary: true,
         credentials: false,
         state: false,
+        rest: false,
     };
 }
 
@@ -84,7 +91,7 @@ pub struct ExecuteContext {
 
 /// Execute the uninstall plan in spec-prescribed order:
 /// 1) State (least load-bearing)
-/// 2) Credentials
+/// 2) Credentials, then what else the data folder holds
 /// 3) rmdir $ATOMCODE_HOME if empty
 /// 4) PATH cleanup (rc / Windows User PATH)
 /// 5) Binary self-update artifacts
@@ -102,6 +109,7 @@ pub fn execute(
             Group::Binary => decisions.binary,
             Group::Credentials => decisions.credentials,
             Group::State => decisions.state,
+            Group::Rest => decisions.rest && plan.owns_data_dir(),
         }
     };
 
@@ -136,6 +144,19 @@ pub fn execute(
     } else {
         for it in plan.items.iter().filter(|i| i.group == Group::Credentials) {
             out.kept.push(it.path.clone());
+        }
+    }
+
+    for it in plan.items.iter().filter(|i| i.group == Group::Rest) {
+        // `auth/` still says which keys the system holds when they could not be
+        // taken back above.
+        if !want(Group::Rest) || out.failed.iter().any(|(p, _)| p.starts_with(&it.path)) {
+            out.kept.push(it.path.clone());
+            continue;
+        }
+        match actions::remove_path(&it.path, it.needs_privilege) {
+            Ok(()) => out.removed.push(it.path.clone()),
+            Err(e) => out.failed.push((it.path.clone(), e.to_string())),
         }
     }
 

@@ -368,21 +368,133 @@ fn current_execution_start(convo: &Conversation) -> usize {
     }
 }
 
-/// How many times one execution is asked to close out its list before a stop is let be.
+/// How many nudges an execution gets without the plan advancing before a stop is
+/// let be. Completing an item is real progress and starts the count over, so a
+/// long multi-item task is not cut off at the fourth stop; reconciling the list
+/// without completing anything (or answering a nudge with more talk) does not
+/// rearm it.
 const MAX_COMPLETION_NUDGES: usize = 3;
 
-/// Whether this turn may be nudged again: under [`MAX_COMPLETION_NUDGES`], and — when it
-/// was nudged already — only if the model called a non-todo tool since. Reconciling the
-/// list is the requested bookkeeping, not new work that earns another reminder. Otherwise
-/// each status update can rearm the nudge and turn a design discussion into more work.
-/// A nudge answered with more talk likewise must not spin.
+/// Phrase the person types to resume work a finished turn left open.
 ///
-/// It used to be once per turn. A long turn spent that early, and when the model later
-/// ended a reply on the step it was about to take ("运行测试：") without taking it, the turn
-/// closed as a clean finish with the list still open (a 45-minute, 50-round turn, reported
-/// against 5.1.0).
+/// Only the newest real user message counts, and only when the whole message is
+/// one of these — an ordinary question or a new batch of work is not a
+/// continuation of the old plan.
+const CONTINUE_COMMANDS: &[&str] = &[
+    "continue",
+    "pleasecontinue",
+    "continueplease",
+    "goon",
+    "keepgoing",
+    "proceed",
+    "resume",
+    "carryon",
+    "继续",
+    "请继续",
+    "继续吧",
+    "继续执行",
+    "继续完成",
+    "继续处理",
+    "继续做",
+    "继续干",
+    "接着",
+    "接着做",
+    "接着来",
+    "接着干",
+    "接着继续",
+];
+
+/// `text` reduced to the letters that carry the command: lowercased, with
+/// whitespace and surrounding punctuation dropped.
+fn command_key(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"，。！？；：、…~～\"'“”.,!?;:".contains(*c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// True iff the person's newest message is an explicit request to carry on, and
+/// nothing says they had left the plan: a turn they opened with something else,
+/// which did work without touching the list. Talk about the plan, or an earlier
+/// "继续" that forgot the list, does not leave it.
+fn person_resumes_the_plan(convo: &Conversation) -> bool {
+    let mut later = convo.messages.len();
+    let mut asked = false;
+    for (index, message) in convo.messages.iter().enumerate().rev() {
+        if message.role != Role::User || message.synthetic {
+            continue;
+        }
+        let carries_on = CONTINUE_COMMANDS.contains(&command_key(&message.text).as_str());
+        if asked {
+            let calls = || {
+                convo.messages[index..later]
+                    .iter()
+                    .flat_map(|m| &m.tool_calls)
+            };
+            if calls().any(|call| is_todo_call(&call.name)) {
+                return true;
+            }
+            if !carries_on && calls().next().is_some() {
+                return false;
+            }
+        } else if !carries_on {
+            return false;
+        }
+        asked = true;
+        later = index;
+    }
+    asked
+}
+
+/// Completed items in the list folded from `messages`.
+fn completed_items(messages: &[Message]) -> usize {
+    derive_current_todos(messages)
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count()
+}
+
+/// Index in the turn from `start` of the last message after which the plan had
+/// more completed items than before it; `0` when the turn completed none. Folded
+/// from the whole conversation: a resumed plan is written in an earlier turn, and
+/// this one only updates it.
+fn last_completion_progress(messages: &[Message], start: usize) -> usize {
+    let mut completed = completed_items(&messages[..start]);
+    let mut at = 0usize;
+    for (index, message) in messages[start..].iter().enumerate() {
+        if message.role != Role::Assistant
+            || !message
+                .tool_calls
+                .iter()
+                .any(|call| is_todo_call(&call.name))
+        {
+            continue;
+        }
+        let now = completed_items(&messages[..=start + index]);
+        if now > completed {
+            completed = now;
+            at = index;
+        }
+    }
+    at
+}
+
+/// Whether this turn may be nudged again: after the last nudge the model either
+/// did a non-todo tool call (real work) or completed an item on the list (plan
+/// progress), and fewer than [`MAX_COMPLETION_NUDGES`] nudges have gone by since
+/// the list last advanced. Reconciling the list is the requested bookkeeping, not
+/// new work that earns another reminder; a nudge answered with more talk likewise
+/// must not spin.
+///
+/// It used to be a flat three nudges per execution, however much work came
+/// between them. On a long task whose model stops after each item, that ran out
+/// around the fifth item and closed the turn as a clean finish with the rest of
+/// the list still open (reported long-task runs stopping partway through a
+/// 5–10 item plan). Completing an item now restarts the allowance.
 fn completion_nudge_allowed(convo: &Conversation) -> bool {
-    let turn = &convo.messages[current_execution_start(convo)..];
+    let start = current_execution_start(convo);
+    let turn = &convo.messages[start..];
     let nudges: Vec<usize> = turn
         .iter()
         .enumerate()
@@ -393,13 +505,17 @@ fn completion_nudge_allowed(convo: &Conversation) -> bool {
         })
         .map(|(i, _)| i)
         .collect();
-    match nudges.last() {
-        None => true,
-        Some(_) if nudges.len() >= MAX_COMPLETION_NUDGES => false,
-        Some(&last) => turn[last + 1..].iter().any(|m| {
-            m.role == Role::Assistant && m.tool_calls.iter().any(|call| !is_todo_call(&call.name))
-        }),
+    let Some(&last) = nudges.last() else {
+        return true;
+    };
+    let did_work = turn[last + 1..].iter().any(|m| {
+        m.role == Role::Assistant && m.tool_calls.iter().any(|call| !is_todo_call(&call.name))
+    });
+    let progress_at = last_completion_progress(&convo.messages, start);
+    if !did_work && progress_at < last {
+        return false;
     }
+    nudges.iter().filter(|&&index| index > progress_at).count() < MAX_COMPLETION_NUDGES
 }
 
 /// True iff the reply the model stopped on ends by asking the person something (see
@@ -642,8 +758,13 @@ impl LifecycleHooks for TodoHook {
         let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let todos = shown.unwrap_or_else(|| derive_current_todos(&convo.messages));
         let has_open = todos.iter().any(|t| t.status != TodoStatus::Completed);
+        // A person saying "继续" ("continue") resumes the plan the last turn left
+        // open. Without this, the new execution has no todo call of its own, the
+        // nudge never comes, and a weak model answers with one sentence and stops
+        // again on every repeat.
+        let carries_task = managed_todos_this_turn(convo) || person_resumes_the_plan(convo);
         if !has_open
-            || !managed_todos_this_turn(convo)
+            || !carries_task
             || stops_on_a_question(convo)
             || !completion_nudge_allowed(convo)
         {
@@ -919,70 +1040,6 @@ pub(crate) fn recap_todos(
     }
 }
 
-/// Informational resume display, using the same fold as the live task list.
-/// It neither changes task status nor asks the agent to execute anything.
-pub(crate) fn recovery_task_summary(
-    messages: &[Message],
-    manager: &SessionManager,
-    id: &str,
-) -> Option<String> {
-    let mut unavailable = false;
-    let current = current_todos(messages, || match manager.read_todo_sidecar(id) {
-        Ok(sidecar) => sidecar,
-        Err(_) => {
-            unavailable = true;
-            None
-        }
-    });
-    if unavailable {
-        return Some("任务清单暂不可用，请在继续前核对。".into());
-    }
-    let current = current?;
-    let count = |status| {
-        current
-            .items
-            .iter()
-            .filter(|item| item.status == status)
-            .count()
-    };
-    let completed = count(TodoStatus::Completed);
-    let active = count(TodoStatus::InProgress);
-    let pending = count(TodoStatus::Pending);
-    let mut summary =
-        format!("任务清单（上次记录）：已完成 {completed}，进行中 {active}，待办 {pending}。");
-    let open = current
-        .items
-        .iter()
-        .filter(|item| item.status == TodoStatus::InProgress)
-        .chain(
-            current
-                .items
-                .iter()
-                .filter(|item| item.status == TodoStatus::Pending),
-        );
-    for item in open.take(4) {
-        let label: String = item
-            .content
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(80)
-            .collect();
-        let status = if item.status == TodoStatus::InProgress {
-            "进行中"
-        } else {
-            "待办"
-        };
-        summary.push_str(&format!("\n- {status}：{label}"));
-    }
-    if active + pending > 4 {
-        summary.push_str(&format!(
-            "\n另有 {} 项未完成任务未展开。",
-            active + pending - 4
-        ));
-    }
-    Some(summary)
-}
-
 /// Map the canonical sidecar status strings back to [`TodoStatus`].
 fn parse_todo_status(status: &str) -> TodoStatus {
     match status {
@@ -1136,54 +1193,6 @@ mod tests {
                 .contains("The MOMENT you START"),
             "incremental todowrite shape must not repeat drive rules"
         );
-    }
-
-    #[test]
-    fn recovery_summary_uses_the_live_task_fold_and_prioritizes_open_work() {
-        let root = tempfile::tempdir().unwrap();
-        let manager = SessionManager::with_root(root.path().join("0123456789abcdef"));
-        let messages = vec![todowrite_msg(
-            r#"{"todos":[{"content":"read source","status":"completed"},{"content":"apply fix","status":"in_progress"},{"content":"run tests","status":"pending"}]}"#,
-        )];
-        let summary = recovery_task_summary(&messages, &manager, "recovery").unwrap();
-        assert!(summary.contains("已完成 1，进行中 1，待办 1"), "{summary}");
-        assert!(summary.contains("进行中：apply fix") && summary.contains("待办：run tests"));
-        assert!(
-            !summary.contains("read source"),
-            "completed task bodies are not repeated"
-        );
-    }
-
-    #[test]
-    fn recovery_summary_uses_the_compacted_sidecar_and_bounds_task_previews() {
-        let root = tempfile::tempdir().unwrap();
-        let manager = SessionManager::with_root(root.path().join("0123456789abcdef"));
-        let items: Vec<_> = (0..7)
-            .map(|i| TodoSidecarItem {
-                content: format!("{i}\x1b{}", "字".repeat(120)),
-                status: if i == 6 { "in_progress" } else { "pending" }.into(),
-            })
-            .collect();
-        manager
-            .write_todo_sidecar("recovery", &items, 0, None)
-            .unwrap();
-        let summary = recovery_task_summary(&[], &manager, "recovery").unwrap();
-        assert!(summary.contains("已完成 0，进行中 1，待办 6"), "{summary}");
-        assert_eq!(
-            summary
-                .lines()
-                .filter(|line| line.starts_with("- "))
-                .count(),
-            4
-        );
-        assert!(summary.lines().nth(1).unwrap().starts_with("- 进行中：6"));
-        assert!(summary.contains("另有 3 项"));
-        assert!(!summary.contains('\x1b'));
-        assert!(summary.chars().count() < 450);
-        std::fs::write(manager.todo_sidecar_path("recovery").unwrap(), "broken").unwrap();
-        assert!(recovery_task_summary(&[], &manager, "recovery")
-            .unwrap()
-            .contains("暂不可用"));
     }
 
     // ---- the status line: stated, never a demand to check -------------------------------
@@ -1857,6 +1866,164 @@ mod tests {
             .offer_continuation(&convo)
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_person_saying_continue_restarts_the_open_plan() {
+        // Turn 7 stopped with an open item (waiting for the person). Turn 8 is the
+        // person's "继续"; a weak model answers with one sentence and stops again.
+        // The open plan is still the task they resumed, so it must be nudged on.
+        for command in ["继续", "继续。", " Continue ", "go on!"] {
+            let convo = convo_of(vec![
+                Message::user("implement and verify"),
+                todo_call(
+                    "plan",
+                    7,
+                    1,
+                    r#"{"todos":[{"content":"first","status":"completed"},{"content":"second","status":"pending"}]}"#,
+                ),
+                reply_in_turn(7, "First is done. Shall I carry on?"),
+                Message::user(command),
+                reply_in_turn(8, "好的，继续处理剩余任务。"),
+            ]);
+            assert!(
+                TodoHook::default()
+                    .offer_continuation(&convo)
+                    .await
+                    .is_some(),
+                "saying `{command}` must resume the open plan instead of stopping on one sentence"
+            );
+        }
+    }
+
+    /// "继续" is about what the person was last doing. Work of another kind in
+    /// between means that is no longer the plan; talk, or a "继续" that forgot
+    /// the list, does not.
+    #[tokio::test]
+    async fn saying_continue_after_other_work_does_not_bring_the_old_plan_back() {
+        let worked = |turn: u64| {
+            let mut m = todo_call("read", turn, 1, "{}");
+            m.tool_calls[0].name = "read_file".into();
+            m
+        };
+        for (between, works, resumes) in [
+            ("先不管那个，改一下 README", true, false),
+            ("第二项是什么意思？", false, true),
+            ("继续", true, true),
+        ] {
+            let mut messages = vec![
+                Message::user("implement and verify"),
+                todo_call(
+                    "plan",
+                    7,
+                    1,
+                    r#"{"todos":[{"content":"first","status":"completed"},{"content":"second","status":"pending"}]}"#,
+                ),
+                reply_in_turn(7, "First is done. Shall I carry on?"),
+                Message::user(between),
+            ];
+            if works {
+                messages.push(worked(8));
+                messages.push(Message::tool_result("read", "text", false));
+            }
+            messages.extend([
+                reply_in_turn(8, "好的。"),
+                Message::user("继续"),
+                reply_in_turn(9, "好的，马上处理。"),
+            ]);
+            assert_eq!(
+                TodoHook::default()
+                    .offer_continuation(&convo_of(messages))
+                    .await
+                    .is_some(),
+                resumes,
+                "after `{between}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_batch_of_work_does_not_reuse_the_old_plan() {
+        let convo = convo_of(vec![
+            Message::user("implement and verify"),
+            todo_call(
+                "plan",
+                7,
+                1,
+                r#"{"todos":[{"content":"verify","status":"in_progress"}]}"#,
+            ),
+            reply_in_turn(7, "Waiting for approval."),
+            Message::user("start a different task"),
+            reply_in_turn(8, "Sure."),
+        ]);
+        assert!(TodoHook::default()
+            .offer_continuation(&convo)
+            .await
+            .is_none());
+    }
+
+    /// A six-item plan whose model stops after each item — with real tool work
+    /// between stops — is nudged through every item, not cut off at the fourth
+    /// stop. Completing an item starts the nudge allowance over.
+    #[tokio::test]
+    async fn a_long_multi_item_plan_is_not_cut_off_at_the_fourth_stop() {
+        let mut convo = convo_of(vec![
+            Message::user("do the whole batch"),
+            todo_call(
+                "plan",
+                9,
+                0,
+                r#"{"todos":[
+                    {"content":"item 1","status":"in_progress"},
+                    {"content":"item 2","status":"pending"},
+                    {"content":"item 3","status":"pending"},
+                    {"content":"item 4","status":"pending"},
+                    {"content":"item 5","status":"pending"},
+                    {"content":"item 6","status":"pending"}]}"#,
+            ),
+        ]);
+        for item in 1..=6 {
+            let mut work = Message::assistant(
+                format!("working item {item}"),
+                vec![ToolCall {
+                    id: format!("work-{item}"),
+                    name: "bash".into(),
+                    arguments: format!(r#"{{"command":"echo {item}"}}"#),
+                }],
+            );
+            work.meta = Some(atomcode_kernel::message::MessageMeta {
+                turn_id: 9,
+                round: item,
+                ..Default::default()
+            });
+            convo.messages.push(work);
+            convo.messages.push(todowrite_msg(&format!(
+                r#"{{"action":"update","id":{item},"status":"completed"}}"#
+            )));
+            convo
+                .messages
+                .push(reply_in_turn(9, &format!("item {item} 已完成。")));
+            if item < 6 {
+                assert!(
+                    TodoHook::default()
+                        .offer_continuation(&convo)
+                        .await
+                        .is_some(),
+                    "stop after item {item} must be nudged, not end the turn"
+                );
+                convo
+                    .messages
+                    .push(Message::synthetic_user(TODO_COMPLETION_NUDGE));
+            } else {
+                assert!(
+                    TodoHook::default()
+                        .offer_continuation(&convo)
+                        .await
+                        .is_none(),
+                    "all items completed → let the turn end"
+                );
+            }
+        }
     }
 
     #[tokio::test]

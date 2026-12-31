@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use atomcode_kernel::message::Message;
+use atomcode_kernel::message::{CompactionDiagnostic, Message};
 use atomcode_kernel::provider::{LlmProvider, ReasoningEffort};
 use atomcode_kernel::tool::ToolDef;
 
@@ -54,7 +54,20 @@ pub struct SessionLog {
     /// The last successful, text-only prompt actually sent. This is request
     /// cache state, derived independently of and never written into the log.
     sent_prompt: Mutex<Option<SentPrompt>>,
+    /// The summary that failed last, while it still counts. Not a fact either:
+    /// it only keeps the same turn from waiting for the same failure again.
+    failed_summary: Mutex<Option<FailedSummary>>,
 }
+
+struct FailedSummary {
+    turn: u64,
+    at: tokio::time::Instant,
+    reason: CompactionDiagnostic,
+}
+
+/// How long a failed summary keeps the rest of its turn from asking for another.
+/// A new turn asks at once.
+const FAILED_SUMMARY_HOLD: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 #[derive(Clone)]
 pub(crate) struct SentPrompt {
@@ -165,7 +178,46 @@ impl SessionLog {
             clock,
             prompt_anchor: Mutex::new(None),
             sent_prompt: Mutex::new(None),
+            failed_summary: Mutex::new(None),
         }
+    }
+
+    /// Record how the last summary request went: `None` when it was written.
+    pub(crate) fn note_summary(&self, failed: Option<CompactionDiagnostic>) {
+        *self
+            .failed_summary
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = failed.map(|reason| FailedSummary {
+            turn: self.current_turn(),
+            at: tokio::time::Instant::now(),
+            reason,
+        });
+    }
+
+    /// Why a summary failed earlier in this turn, while that is recent enough
+    /// not to ask for another.
+    pub fn failed_summary(&self) -> Option<CompactionDiagnostic> {
+        self.failed_summary
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|f| f.turn == self.current_turn() && f.at.elapsed() < FAILED_SUMMARY_HOLD)
+            .map(|f| f.reason)
+    }
+
+    /// Forget a failed summary that is at least `age` old. True when one was
+    /// holding the next request back.
+    pub(crate) fn release_failed_summary(&self, age: std::time::Duration) -> bool {
+        let held = self.failed_summary().is_some();
+        let mut failed = self
+            .failed_summary
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let old = held && failed.as_ref().is_some_and(|f| f.at.elapsed() >= age);
+        if old {
+            *failed = None;
+        }
+        old
     }
 
     pub(crate) fn remember_sent_prompt(&self, prompt: SentPrompt) {
@@ -242,6 +294,22 @@ impl SessionLog {
 
     pub fn current_turn(&self) -> u64 {
         self.turn.load(Ordering::SeqCst)
+    }
+
+    /// Whether an earlier turn than `turn` is in the conversation. The first
+    /// turn of a conversation is not always number 1: a message stopped or
+    /// refused while a hook was still judging it uses up a number and leaves
+    /// nothing, and so does a turn that was taken back.
+    pub fn begun_before(&self, turn: u64) -> bool {
+        self.read_events(|events| {
+            atomcode_kernel::session::retained_events(events).any(|logged| {
+                logged.event.turn() < turn
+                    && matches!(
+                        logged.event,
+                        SessionEvent::UserMessage { .. } | SessionEvent::AssistantMessage { .. }
+                    )
+            })
+        })
     }
 
     /// Read-only identity of the current committed turn, without cloning tool
@@ -325,12 +393,16 @@ impl SessionLog {
     ///
     /// The compaction trigger reads this before every request; cloning the whole
     /// event log for one number is the wrong trade on a long session.
+    ///
+    /// `0`, not known, once history was taken out since: an undo or a compaction leaves
+    /// a smaller request, and by the old number the next one would be compacted again.
     pub fn last_prompt_tokens(&self) -> u32 {
         self.events
             .read()
             .expect("session log poisoned")
             .iter()
             .rev()
+            .take_while(|logged| !removes_history(&logged.event))
             .find_map(|logged| match &logged.event {
                 SessionEvent::Usage { usage, .. } => Some(usage.prompt),
                 SessionEvent::AssistantMessage {
@@ -339,6 +411,19 @@ impl SessionLog {
                 _ => None,
             })
             .unwrap_or(0)
+    }
+
+    /// What the conversation takes of the window now, for showing to a person
+    /// ([`atomcode_kernel::session::context_tokens`]). Not what a compaction is
+    /// triggered by: that is [`Self::last_prompt_tokens`], a measurement or nothing.
+    pub fn context_tokens(&self) -> u32 {
+        self.read_events(atomcode_kernel::session::context_tokens)
+    }
+
+    /// What the last compaction made of [`context_tokens`](Self::context_tokens)
+    /// ([`atomcode_kernel::session::compaction_sizes`]).
+    pub fn compaction_sizes(&self) -> Option<(u32, u32)> {
+        self.read_events(atomcode_kernel::session::compaction_sizes)
     }
 
     /// Inspect the suffix after a committed sequence, without copying the prefix.
@@ -596,6 +681,37 @@ pub fn commit_reply_checkpoint_reset(
     )
 }
 
+/// What a compaction decision made in `turn` is written down as.
+pub fn compaction_facts(
+    turn: u64,
+    decision: crate::seams::CompactionDecision,
+) -> Vec<SessionEvent> {
+    let mut facts = Vec::new();
+    if !decision.rewrites.is_empty() {
+        facts.push(SessionEvent::MessagesRewritten {
+            turn,
+            texts: decision.rewrites,
+        });
+    }
+    if decision.through != 0 {
+        facts.push(SessionEvent::Compacted {
+            turn,
+            through: decision.through,
+            summary: decision.summary,
+            from: decision.from,
+        });
+    }
+    if let Some(detail) = decision.note {
+        facts.push(SessionEvent::Notice {
+            turn,
+            notice: NoticeKind::CompactionDegraded,
+            detail,
+            retry: None,
+        });
+    }
+    facts
+}
+
 /// Apply a compaction decision: record what the model sees in other words, cut
 /// the history at `through`, and tell the person anything they should know.
 ///
@@ -619,39 +735,12 @@ pub fn apply_compaction(
     let summary_text_bytes = decision.summary.len();
     let folded_through = decision.through;
     let mut last = 0;
-    if !decision.rewrites.is_empty() {
-        last = commit(
-            ctx,
-            log,
-            SessionEvent::MessagesRewritten {
-                turn,
-                texts: decision.rewrites,
-            },
-        );
-    }
-    if decision.through != 0 {
-        last = commit(
-            ctx,
-            log,
-            SessionEvent::Compacted {
-                turn,
-                through: decision.through,
-                summary: decision.summary,
-                from: decision.from,
-            },
-        );
-    }
-    if let Some(note) = decision.note {
-        commit(
-            ctx,
-            log,
-            SessionEvent::Notice {
-                turn,
-                notice: NoticeKind::CompactionDegraded,
-                detail: note,
-                retry: None,
-            },
-        );
+    for fact in compaction_facts(turn, decision) {
+        let notice = matches!(fact, SessionEvent::Notice { .. });
+        let seq = commit(ctx, log, fact);
+        if !notice {
+            last = seq;
+        }
     }
     if last != 0 {
         tracing::info!(
@@ -851,6 +940,32 @@ mod prompt_anchor_tests {
 mod transient_retention_tests {
     use super::*;
     use atomcode_kernel::event::StopReason;
+
+    /// The provider measured a request that is not the next one any more.
+    #[test]
+    fn prompt_tokens_are_not_known_after_history_was_taken_out() {
+        let usage = |prompt| SessionEvent::Usage {
+            turn: 1,
+            round: 1,
+            usage: atomcode_kernel::stream::TokenUsage {
+                prompt,
+                ..Default::default()
+            },
+        };
+        let log = SessionLog::new("s");
+        assert_eq!(log.last_prompt_tokens(), 0);
+        log.append(usage(180_000));
+        assert_eq!(log.last_prompt_tokens(), 180_000);
+        log.append(SessionEvent::Compacted {
+            turn: 1,
+            through: 1,
+            summary: "short".into(),
+            from: 0,
+        });
+        assert_eq!(log.last_prompt_tokens(), 0);
+        log.append(usage(20_000));
+        assert_eq!(log.last_prompt_tokens(), 20_000);
+    }
 
     fn message(turn: u64, round: u32) -> SessionEvent {
         SessionEvent::AssistantMessage {

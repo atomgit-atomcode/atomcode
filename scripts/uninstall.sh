@@ -15,7 +15,7 @@
 set -eu
 
 # ---- manifest (must mirror crates/atomcode-cli/src/uninstall/paths.rs) ----
-ATOMCODE_GROUP2_FILES="auth.toml mcp.json config.toml ATOMCODE.md auth/ssh-keys.json auth/ssh-keys.lock"
+ATOMCODE_GROUP2_FILES="auth.toml mcp_auth.toml grape-auth.json mcp.json mcp_trust.json project_trust.json directory_trust.json config.toml ATOMCODE.md auth/ssh-keys.json auth/ssh-keys.lock"
 ATOMCODE_GROUP3_FILES="history input_history.txt recent_dirs.txt codingplan_sync.json device_id"
 ATOMCODE_GROUP3_DIRS="staged telemetry plugins commands skills"
 ATOMCODE_GROUP3_PREFIXES="notice."
@@ -65,6 +65,8 @@ fi
 BIN_DIR=$(dirname "$BIN" 2>/dev/null || echo "")
 
 DATA="${ATOMCODE_HOME:-$HOME/.atomcode}"
+# A folder named otherwise, chosen with ATOMCODE_HOME, may hold more than AtomCode's.
+own_data_dir() { [ "$(basename "$DATA")" = ".atomcode" ]; }
 
 # ---- plan ----
 echo "Will remove (Group 1):"
@@ -91,6 +93,10 @@ if [ "$DO_KEEP" = 0 ]; then
     for p in $ATOMCODE_GROUP3_PREFIXES; do
         for entry in "$DATA/$p"*; do [ -e "$entry" ] && echo "  $entry"; done
     done
+    if [ "$DO_PURGE" = 1 ] && [ -d "$DATA" ] && own_data_dir; then
+        echo
+        echo "Will remove everything else in $DATA, conversations included"
+    fi
 fi
 
 [ "$DO_DRY" = 1 ] && exit 0
@@ -124,6 +130,13 @@ if [ "$DO_G3" = 1 ]; then
 fi
 if [ "$DO_G2" = 1 ]; then
     for f in $ATOMCODE_GROUP2_FILES; do rm -f "$DATA/$f"; done
+fi
+if [ "$DO_PURGE" = 1 ] && [ -d "$DATA" ]; then
+    if own_data_dir; then
+        rm -rf "$DATA"/* "$DATA"/.[!.]* "$DATA"/..?*
+    else
+        echo "kept what else is in $DATA; remove it by hand if nothing of yours is there"
+    fi
 fi
 rmdir "$DATA" 2>/dev/null || true
 

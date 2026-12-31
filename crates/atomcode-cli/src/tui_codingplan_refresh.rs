@@ -12,7 +12,7 @@
 //! stops it — offline, signed out, no plan in force, a failed request — is
 //! silent and leaves the file alone; the next opening tries again.
 //!
-//! The screen is told only when the list changed. `/model` reads the file
+//! The screen is told only when the model in use changed. `/model` reads the file
 //! each time it opens, so a new model is there without touching the runtime;
 //! the runtime is reloaded only when the model it runs was withdrawn, and a
 //! reload refused because a task is running says so instead of interrupting
@@ -124,40 +124,23 @@ async fn reload(client: &AgentClient) -> Reloaded {
             tracing::info!(?error, "codingplan refresh: reload failed");
             Reloaded::Failed(match error {
                 atomcode_host_api::HostError::Failed { message } => message,
-                other => format!("{other:?}"),
+                _ => t(Msg::CpRefreshNoAnswer).into_owned(),
             })
         }
     }
 }
 
-/// The line a refresh puts on screen; `None` when there is nothing to say.
-/// `reloaded` is how the reload onto a newly selected model went.
+/// The line a refresh puts on screen, only when the model in use was withdrawn:
+/// what else the server added or took away is there when `/model` is opened.
 fn notice(refreshed: &Refreshed, reloaded: Option<Reloaded>) -> Option<String> {
-    let models = t(Msg::ListJoiner);
-    let mut parts = Vec::new();
-    if !refreshed.change.added.is_empty() {
-        let models = refreshed.change.added.join(&models);
-        parts.push(t(Msg::CpRefreshAdded { models: &models }).into_owned());
-    }
-    if !refreshed.change.removed.is_empty() {
-        let models = refreshed.change.removed.join(&models);
-        parts.push(t(Msg::CpRefreshRemoved { models: &models }).into_owned());
-    }
-    if let Some(to) = &refreshed.switched_to {
-        parts.push(t(Msg::CpRefreshSwitched { to }).into_owned());
-        match reloaded {
-            Some(Reloaded::AfterTask) => parts.push(t(Msg::CpRefreshReloadAfterTask).into_owned()),
-            Some(Reloaded::Failed(error)) => {
-                parts.push(t(Msg::CpRefreshReloadFailed { error: &error }).into_owned())
-            }
-            Some(Reloaded::Done) | None => {}
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let detail = parts.join(&t(Msg::CpRefreshDetailJoiner));
-    Some(t(Msg::CpRefreshUpdated { detail: &detail }).into_owned())
+    let to = refreshed.switched_to.as_ref()?;
+    let switched = t(Msg::CpRefreshSwitched { to });
+    let more = match reloaded {
+        Some(Reloaded::AfterTask) => t(Msg::CpRefreshReloadAfterTask),
+        Some(Reloaded::Failed(error)) => t(Msg::CpRefreshReloadFailed { error: &error }),
+        Some(Reloaded::Done) | None => return Some(switched.into_owned()),
+    };
+    Some([switched, more].join(&t(Msg::CpRefreshDetailJoiner)))
 }
 
 #[cfg(test)]
@@ -165,7 +148,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_refresh_says_what_changed_in_one_line() {
+    fn a_refresh_speaks_only_when_the_model_in_use_was_withdrawn() {
         let refreshed = Refreshed {
             change: CatalogChange {
                 added: vec!["qwen-4".into(), "glm-6".into()],
@@ -175,16 +158,22 @@ mod tests {
         };
         let busy = notice(&refreshed, Some(Reloaded::AfterTask)).unwrap();
         assert!(!busy.contains('\n'), "{busy}");
-        for said in ["qwen-4", "glm-6", "kimi-k2", "/reload"] {
+        for said in ["qwen-4", "/reload"] {
             assert!(busy.contains(said), "{busy}");
         }
         assert!(!notice(&refreshed, Some(Reloaded::Done))
             .unwrap()
             .contains("/reload"));
         let failed = notice(&refreshed, Some(Reloaded::Failed("no gateway".into()))).unwrap();
-        assert!(
-            failed.contains("no gateway") && !failed.contains("/reload"),
-            "{failed}"
+        assert!(failed.contains("no gateway"), "{failed}");
+        let kept = Refreshed {
+            switched_to: None,
+            ..refreshed
+        };
+        assert_eq!(
+            notice(&kept, None),
+            None,
+            "a model that came or went is in /model"
         );
         assert_eq!(notice(&Refreshed::default(), None), None);
     }

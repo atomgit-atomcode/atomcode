@@ -1,6 +1,7 @@
 //! Blocking transport shared by OAuth and CodingPlan. Resolve routes off the
 //! async executor and never persist temporary direct access.
 use anyhow::{Context, Result};
+use atomcode_config::i18n::{t, Msg};
 use atomcode_config::proxy::{self, ProxyConfig, ProxyMode};
 use reqwest::blocking::{Client, ClientBuilder};
 use std::time::Duration;
@@ -15,7 +16,7 @@ fn route() -> Result<Option<ProxyConfig>> {
     }
     // Fixed proxies keep the original process policy, including ALL_PROXY.
     proxy::refreshed_follow_system_config()
-        .context("could not refresh system proxy settings; check /proxy")
+        .context(t(Msg::AuthRefreshSystemProxySettingsCheckProxy))
 }
 
 fn apply(builder: ClientBuilder, cfg: Option<&ProxyConfig>) -> Result<ClientBuilder> {
@@ -29,7 +30,7 @@ fn apply(builder: ClientBuilder, cfg: Option<&ProxyConfig>) -> Result<ClientBuil
         } else {
             reqwest::Proxy::http(raw)
         }
-        .map_err(|_| anyhow::anyhow!("invalid proxy configuration; check /proxy"))?
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthInvalidProxyConfigurationCheckProxy)))?
         .no_proxy(reqwest::NoProxy::from_string(
             cfg.no_proxy.as_deref().unwrap_or_default(),
         ));
@@ -48,7 +49,7 @@ fn build(cfg: Option<&ProxyConfig>, tls12: bool) -> Result<Client> {
         .timeout(Duration::from_secs(10))
         .user_agent(crate::ATOMCODE_USER_AGENT)
         .build()
-        .context("failed to build HTTP client")
+        .context(t(Msg::AuthFailedBuildHttpClient))
 }
 
 /// Reuse the connection pool while its route and TLS policy still match.

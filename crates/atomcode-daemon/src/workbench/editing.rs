@@ -1,5 +1,6 @@
 //! Optimistic user edits and bounded read-only Git queries; never agent tools.
 use super::{bad, target, workspace, AppState, WorkspaceQuery, FILE_LIMIT};
+use atomcode_config::i18n::{t, Msg};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -27,23 +28,23 @@ fn revision(path: &Path, bytes: &[u8]) -> String {
 }
 fn read_text(path: &Path) -> Result<String, String> {
     if !path.is_file() {
-        return Err("Only existing regular text files can be edited".into());
+        return Err(t(Msg::WebExistingRegularTextFilesEdited).into());
     }
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("Not a regular file".into());
+        return Err(t(Msg::WebRegularFile).into());
     }
     let mut bytes = Vec::new();
     file.take(FILE_LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > FILE_LIMIT {
-        return Err("Editing is limited to 2 MiB".into());
+        return Err(t(Msg::WebEditingLimitedMib).into());
     }
     if bytes.contains(&0) {
-        return Err("Binary files cannot be edited".into());
+        return Err(t(Msg::WebBinaryFilesCannotEdited).into());
     }
-    String::from_utf8(bytes).map_err(|_| "Only UTF-8 text files can be edited".into())
+    String::from_utf8(bytes).map_err(|_| t(Msg::WebUtfTextFilesEdited).into())
 }
 #[derive(Serialize)]
 struct Text {
@@ -83,18 +84,21 @@ pub(super) struct Save {
 fn save_text(root: &Path, request: &Save) -> Result<String, (StatusCode, String)> {
     let err = |e: String| (StatusCode::BAD_REQUEST, e);
     if request.content.len() as u64 > FILE_LIMIT || request.content.contains('\0') {
-        return Err(err("Save requires UTF-8 text up to 2 MiB".into()));
+        return Err(err(t(Msg::WebSaveRequiresUtfTextUpMib).into()));
     }
     if request.revision.len() != 64 || !request.revision.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(err("Missing or invalid file revision".into()));
+        return Err(err(t(Msg::WebMissingInvalidFileRevision).into()));
     }
     let _guard = SAVE_LOCK
         .lock()
-        .map_err(|_| err("File save lock unavailable".into()))?;
+        .map_err(|_| err(t(Msg::WebFileSaveLockUnavailable).into()))?;
     let path = target(root, &request.path).map_err(|e| err(e.to_string()))?;
     let current = read_text(&path).map_err(err)?;
     let conflict = || {
-        (StatusCode::CONFLICT,"File changed outside this editor. Your draft is preserved; reload the file before saving again.".into())
+        (
+            StatusCode::CONFLICT,
+            t(Msg::WebFileChangedOutsideEditorYourDraft).into(),
+        )
     };
     if revision(&path, current.as_bytes()) != request.revision {
         return Err(conflict());
@@ -103,11 +107,11 @@ fn save_text(root: &Path, request: &Save) -> Result<String, (StatusCode, String)
         .map_err(|e| err(e.to_string()))?
         .permissions();
     if permissions.readonly() {
-        return Err((StatusCode::FORBIDDEN, "This file is read-only".into()));
+        return Err((StatusCode::FORBIDDEN, t(Msg::WebFileRead).into()));
     }
     let mut staged = tempfile::NamedTempFile::new_in(
         path.parent()
-            .ok_or_else(|| err("Invalid file parent".into()))?,
+            .ok_or_else(|| err(t(Msg::WebInvalidFileParent).into()))?,
     )
     .map_err(|e| err(e.to_string()))?;
     staged
@@ -147,15 +151,12 @@ const GIT_LIMIT: u64 = 1024 * 1024;
 /// One commit's patch can legitimately exceed the per-query cap, so it gets its
 /// own bound and its own explanation instead of a "narrow the changes" hint.
 const GIT_COMMIT_LIMIT: u64 = 8 * 1024 * 1024;
-const GIT_OVERFLOW_MESSAGE: &str = "Git output exceeded its size limit; narrow the changes";
-const GIT_COMMIT_OVERFLOW_MESSAGE: &str = "This commit is too large to show in the panel";
 /// Queries answer or fail quickly; a user action may legitimately take longer
 /// (hooks, large restores, a slow filesystem).
 const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_ACTION_TIMEOUT: Duration = Duration::from_secs(120);
-const GIT_QUERY_TIMEOUT_MESSAGE: &str = "Git query failed or timed out";
-const GIT_ACTION_TIMEOUT_MESSAGE: &str =
-    "Git action failed or timed out; a leftover .git/index.lock may need removing";
+/// How much of the end of Git's messages is kept to show.
+const GIT_MESSAGE_TAIL: usize = 8192;
 struct GitOutput {
     code: Option<i32>,
     stdout: Vec<u8>,
@@ -164,6 +165,24 @@ struct GitOutput {
 impl GitOutput {
     fn success(&self) -> bool {
         self.code == Some(0)
+    }
+}
+/// Read `pipe` to its end and keep the last `keep` bytes. Hooks write to Git's
+/// stderr, and a pipe closed early would break the hook and with it the commit.
+async fn read_tail(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    keep: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        let read = pipe.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        let excess = bytes.len().saturating_sub(keep);
+        bytes.drain(..excess);
     }
 }
 async fn git_raw(
@@ -194,34 +213,47 @@ async fn git_raw(
         .arg(root)
         .args(args)
         .env("LC_ALL", "C")
-        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Git hands this on to hooks, where `git diff --cached -- '*.py'` would then
+    // find nothing to check. A commit takes no paths and does without.
+    if args.first() != Some(&"commit") {
+        command.env("GIT_LITERAL_PATHSPECS", "1");
+    }
+    // Cargo turns hooks off for the programs it starts (`.cargo/config.toml`), and
+    // that wins over the hooks a test puts in its repository. A test's Git reads
+    // the repository's own settings: neither that one nor the developer's.
+    #[cfg(test)]
+    command
+        .env("GIT_CONFIG_COUNT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
     atomcode_capabilities::process_utils::suppress_console_window(&mut command);
     let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let stdout = child.stdout.take().ok_or("Git stdout unavailable")?;
-    let stderr = child.stderr.take().ok_or("Git stderr unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| t(Msg::WebGitStdoutUnavailable))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| t(Msg::WebGitStderrUnavailable))?;
     let result = tokio::time::timeout(timeout, async {
         let collect = async {
             let mut bytes = Vec::new();
             stdout.take(limit + 1).read_to_end(&mut bytes).await?;
             Ok::<_, std::io::Error>(bytes)
         };
-        let errors = async {
-            let mut bytes = Vec::new();
-            stderr.take(8193).read_to_end(&mut bytes).await?;
-            Ok::<_, std::io::Error>(bytes)
-        };
-        tokio::try_join!(collect, errors, child.wait())
+        tokio::try_join!(collect, read_tail(stderr, GIT_MESSAGE_TAIL), child.wait())
     })
     .await;
     match result {
         Ok(Ok((stdout, stderr, status))) => {
-            if stdout.len() as u64 > limit || stderr.len() > 8192 {
+            if stdout.len() as u64 > limit {
                 return Err(overflow_message.to_owned());
             }
             Ok(GitOutput {
@@ -245,9 +277,9 @@ async fn git(root: &Path, configs: &[String], args: &[&str]) -> Result<(bool, Ve
         configs,
         args,
         GIT_LIMIT,
-        GIT_OVERFLOW_MESSAGE,
+        &t(Msg::WebGitOutputTooLarge),
         GIT_QUERY_TIMEOUT,
-        GIT_QUERY_TIMEOUT_MESSAGE,
+        &t(Msg::WebGitQueryTimedOut),
     )
     .await
 }
@@ -262,9 +294,9 @@ async fn git_commit_output(
         configs,
         args,
         GIT_COMMIT_LIMIT,
-        GIT_COMMIT_OVERFLOW_MESSAGE,
+        &t(Msg::WebGitCommitTooLarge),
         GIT_ACTION_TIMEOUT,
-        GIT_QUERY_TIMEOUT_MESSAGE,
+        &t(Msg::WebGitQueryTimedOut),
     )
     .await
 }
@@ -293,23 +325,34 @@ async fn git_bounded(
     Ok((output.success(), output.stdout))
 }
 /// A Git action the user asked for: any non-zero exit is a failure and Git's
-/// own message is what the caller shows.
-async fn git_action(root: &Path, configs: &[String], args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = git_raw(
-        root,
-        configs,
-        args,
-        GIT_ACTION_TIMEOUT,
-        GIT_ACTION_TIMEOUT_MESSAGE,
-        GIT_LIMIT,
-        GIT_OVERFLOW_MESSAGE,
-    )
-    .await?;
+/// own message is what the caller shows. It runs the user's own filters: without
+/// them `add` would store what git-crypt keeps secret, or a whole LFS file.
+///
+/// It ends by itself and not with the request: a page that is closed or reloaded
+/// meanwhile would have it killed, leaving `index.lock` and half a checkout behind.
+async fn git_action(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let root = root.to_path_buf();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let output = tokio::spawn(async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        git_raw(
+            &root,
+            &[],
+            &args,
+            GIT_ACTION_TIMEOUT,
+            &t(Msg::WebGitActionTimedOut),
+            GIT_LIMIT,
+            &t(Msg::WebGitOutputTooLarge),
+        )
+        .await
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     if !output.success() {
         let message = String::from_utf8_lossy(&output.stderr);
         let message = message.trim();
         return Err(if message.is_empty() {
-            "Git action failed".to_owned()
+            t(Msg::WebGitActionFailed).into_owned()
         } else {
             message.to_owned()
         });
@@ -319,6 +362,7 @@ async fn git_action(root: &Path, configs: &[String], args: &[&str]) -> Result<Ve
 struct GitWorkspace {
     root: PathBuf,
     repo: PathBuf,
+    /// Turns filters off for read-only queries, which must not run programs.
     configs: Vec<String>,
 }
 const NOT_GIT_REPOSITORY: &str = "workspace_not_git_repository";
@@ -337,11 +381,11 @@ async fn git_workspace(root: PathBuf) -> Result<GitWorkspace, String> {
         result => result?,
     };
     if !ok {
-        return Err("This workspace is not a Git repository".into());
+        return Err(t(Msg::WebWorkspaceNotGitRepository).into());
     }
     let repo = PathBuf::from(
         String::from_utf8(repo)
-            .map_err(|_| "Git workspace path is not UTF-8")?
+            .map_err(|_| t(Msg::WebGitWorkspacePathNotUtf))?
             .trim(),
     )
     .canonicalize()
@@ -361,9 +405,9 @@ async fn git_workspace(root: PathBuf) -> Result<GitWorkspace, String> {
     let mut configs = Vec::new();
     for key in keys.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         if configs.len() >= 64 {
-            return Err("Too many Git filters to disable safely".into());
+            return Err(t(Msg::WebTooManyGitFiltersDisableSafely).into());
         }
-        let key = std::str::from_utf8(key).map_err(|_| "Invalid Git filter key")?;
+        let key = std::str::from_utf8(key).map_err(|_| t(Msg::WebInvalidGitFilterKey))?;
         configs.push(format!(
             "{key}={}",
             if key.ends_with(".required") {
@@ -402,17 +446,21 @@ fn parse_numstat(
     let mut result = std::collections::HashMap::new();
     while let Some(record) = records.next() {
         let mut fields = record.splitn(3, |&b| b == b'\t');
-        let additions = fields.next().ok_or("Missing additions")?;
-        let deletions = fields.next().ok_or("Missing deletions")?;
-        let mut path = fields.next().ok_or("Missing numstat path")?;
+        let additions = fields.next().ok_or_else(|| t(Msg::WebMissingAdditions))?;
+        let deletions = fields.next().ok_or_else(|| t(Msg::WebMissingDeletions))?;
+        let mut path = fields.next().ok_or_else(|| t(Msg::WebMissingNumstatPath))?;
         if path.is_empty() {
-            records.next().ok_or("Missing rename source")?;
-            path = records.next().ok_or("Missing rename destination")?;
+            records
+                .next()
+                .ok_or_else(|| t(Msg::WebMissingRenameSource))?;
+            path = records
+                .next()
+                .ok_or_else(|| t(Msg::WebMissingRenameDestination))?;
         }
         if additions == b"-" || deletions == b"-" {
             continue;
         }
-        let path = std::str::from_utf8(path).map_err(|_| "A Git filename is not UTF-8")?;
+        let path = std::str::from_utf8(path).map_err(|_| t(Msg::WebGitFilenameNotUtf))?;
         let absolute = context.repo.join(path);
         let Ok(relative) = absolute.strip_prefix(&context.root) else {
             continue;
@@ -421,7 +469,7 @@ fn parse_numstat(
             std::str::from_utf8(value)
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
-                .ok_or("Invalid numstat count")
+                .ok_or_else(|| t(Msg::WebInvalidNumstatCount))
         };
         result.insert(
             browser_path(relative)?,
@@ -459,7 +507,7 @@ async fn attach_stats(context: &GitWorkspace, changes: &mut [Change]) -> Result<
         )
         .await?;
         if !ok {
-            return Err("Unable to read Git line statistics".into());
+            return Err(t(Msg::WebUnableReadGitLineStatistics).into());
         }
         let mut stats = parse_numstat(&bytes, context)?;
         for change in changes.iter_mut() {
@@ -527,8 +575,8 @@ fn browser_path(path: &Path) -> Result<String, String> {
         .map(|part| match part {
             Component::Normal(name) => name
                 .to_str()
-                .ok_or_else(|| "A Git filename is not UTF-8".to_owned()),
-            _ => Err("Invalid workspace-relative Git path".to_owned()),
+                .ok_or_else(|| t(Msg::WebGitFilenameNotUtf).into_owned()),
+            _ => Err(t(Msg::WebInvalidWorkspaceRelativeGitPath).into_owned()),
         })
         .collect::<Result<Vec<_>, _>>()
         .map(|parts| parts.join("/"))
@@ -538,13 +586,13 @@ fn parse_status(bytes: &[u8], context: &GitWorkspace) -> Result<Vec<Change>, Str
     let mut changes = Vec::new();
     while let Some(record) = parts.next() {
         if record.len() < 4 || record[2] != b' ' {
-            return Err("Invalid Git status output".into());
+            return Err(t(Msg::WebInvalidGitStatusOutput).into());
         }
-        let path = std::str::from_utf8(&record[3..]).map_err(|_| "A Git filename is not UTF-8")?;
+        let path = std::str::from_utf8(&record[3..]).map_err(|_| t(Msg::WebGitFilenameNotUtf))?;
         let original = if record[..2].iter().any(|b| *b == b'R' || *b == b'C') {
             Some(
-                std::str::from_utf8(parts.next().ok_or("Missing rename source")?)
-                    .map_err(|_| "A Git filename is not UTF-8")?
+                std::str::from_utf8(parts.next().ok_or_else(|| t(Msg::WebMissingRenameSource))?)
+                    .map_err(|_| t(Msg::WebGitFilenameNotUtf))?
                     .to_owned(),
             )
         } else {
@@ -569,7 +617,7 @@ fn parse_status(bytes: &[u8], context: &GitWorkspace) -> Result<Vec<Change>, Str
             stats: None,
         });
         if changes.len() > 1000 {
-            return Err("Git status exceeds 1000 files".into());
+            return Err(t(Msg::WebGitStatusExceedsFiles).into());
         }
     }
     Ok(changes)
@@ -599,7 +647,7 @@ pub(super) async fn git_status(
         )
         .await?;
         if !ok {
-            return Err("Unable to read Git status".into());
+            return Err(t(Msg::WebUnableReadGitStatus).into());
         }
         let mut changes = parse_status(&bytes, &context)?;
         if q.stats {
@@ -615,7 +663,7 @@ pub(super) async fn git_status(
         Err(e) if e == NOT_GIT_REPOSITORY => crate::coded_json_error(
             StatusCode::BAD_REQUEST,
             NOT_GIT_REPOSITORY,
-            "This workspace is not a Git repository",
+            t(Msg::WebWorkspaceNotGitRepository),
             false,
         )
         .into_response(),
@@ -642,7 +690,7 @@ pub(super) async fn git_diff(
     Query(q): Query<DiffQuery>,
 ) -> Response {
     if !relative_file(&q.path) {
-        return bad("Diff path must be relative to the workspace");
+        return bad(t(Msg::WebDiffPathRelativeWorkspace));
     }
     let (_, root) = match workspace(&state, &q.session_id).await {
         Ok(v) => v,
@@ -655,7 +703,7 @@ pub(super) async fn git_diff(
             return tokio::task::spawn_blocking(move || -> Result<String, String> {
                 let text = read_text(&path)?;
                 if text.len() as u64 > GIT_LIMIT / 2 {
-                    return Err("Untracked diff exceeds its size limit".into());
+                    return Err(t(Msg::WebUntrackedDiffExceedsSizeLimit).into());
                 }
                 Ok(format!(
                     "--- /dev/null\n+++ b/{}\n{}",
@@ -679,7 +727,7 @@ pub(super) async fn git_diff(
         args.extend(["--", q.path.as_str()]);
         let (ok, bytes) = git(&context.root, &context.configs, &args).await?;
         if !ok {
-            return Err("Unable to read Git diff".into());
+            return Err(t(Msg::WebUnableReadGitDiff).into());
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
@@ -703,7 +751,7 @@ fn git_bad(message: String) -> Response {
         return crate::coded_json_error(
             StatusCode::BAD_REQUEST,
             NOT_GIT_REPOSITORY,
-            "This workspace is not a Git repository",
+            t(Msg::WebWorkspaceNotGitRepository),
             false,
         )
         .into_response();
@@ -736,9 +784,7 @@ async fn git_on_paths(
     for path in paths {
         args.push(path.as_str());
     }
-    git_action(&context.root, &context.configs, &args)
-        .await
-        .map(|_| ())
+    git_action(&context.root, &args).await.map(|_| ())
 }
 
 fn ok_json() -> Response {
@@ -760,11 +806,11 @@ impl ChangePath {
     /// sees the pair the status row described.
     fn paths(&self) -> Result<Vec<String>, String> {
         if !relative_file(&self.path) {
-            return Err("Git action paths must stay inside the workspace".into());
+            return Err(t(Msg::WebGitActionPathsStayInsideWorkspace).into());
         }
         match &self.original {
             Some(original) if !relative_file(original) => {
-                Err("Git action paths must stay inside the workspace".into())
+                Err(t(Msg::WebGitActionPathsStayInsideWorkspace).into())
             }
             Some(original) => Ok(vec![original.clone(), self.path.clone()]),
             None => Ok(vec![self.path.clone()]),
@@ -787,10 +833,10 @@ impl ChangesRequest {
             return Ok(vec![".".to_owned()]);
         }
         if self.paths.is_empty() {
-            return Err("Select at least one changed file".into());
+            return Err(t(Msg::WebSelectLeastOneChangedFile).into());
         }
         if self.paths.len() > GIT_PATH_LIMIT {
-            return Err("Too many files in one Git action".into());
+            return Err(t(Msg::WebTooManyFilesOneGitAction).into());
         }
         let mut paths = Vec::new();
         for entry in &self.paths {
@@ -822,7 +868,7 @@ async fn unstage_paths(context: &GitWorkspace, paths: &[String]) -> Result<(), S
 fn remove_discarded_file(root: &Path, path: &str) -> Result<(), String> {
     let file = root.join(path);
     let (Some(parent), Some(name)) = (file.parent(), file.file_name()) else {
-        return Err("Only files can be discarded".into());
+        return Err(t(Msg::WebFilesDiscarded).into());
     };
     let parent = match parent.canonicalize() {
         Ok(parent) => parent,
@@ -830,16 +876,16 @@ fn remove_discarded_file(root: &Path, path: &str) -> Result<(), String> {
         Err(e) => return Err(e.to_string()),
     };
     if !parent.starts_with(root) {
-        return Err("Discarding cannot leave the workspace".into());
+        return Err(t(Msg::WebDiscardingCannotLeaveWorkspace).into());
     }
     let file = parent.join(name);
     match std::fs::symlink_metadata(&file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.to_string()),
         Ok(meta) if meta.file_type().is_symlink() => {
-            Err("An untracked symbolic link is not removed by discard".into())
+            Err(t(Msg::WebUntrackedSymbolicLinkNotRemovedDiscard).into())
         }
-        Ok(meta) if !meta.is_file() => Err("Only existing files can be discarded".into()),
+        Ok(meta) if !meta.is_file() => Err(t(Msg::WebExistingFilesDiscarded).into()),
         Ok(_) => std::fs::remove_file(&file).map_err(|e| e.to_string()),
     }
 }
@@ -872,7 +918,7 @@ async fn discard_worktree_changes(
     )
     .await?;
     if !ok {
-        return Err("Unable to read Git status".into());
+        return Err(t(Msg::WebUnableReadGitStatus).into());
     }
     let changes = parse_status(&bytes, context)?;
     let changes: std::collections::BTreeMap<_, _> = changes
@@ -884,9 +930,7 @@ async fn discard_worktree_changes(
         let mut entries = std::collections::BTreeMap::new();
         for entry in selection {
             if changes.get(entry.path.as_str()) != Some(&entry.untracked) {
-                return Err(
-                    "Git changes have changed or cannot be discarded; refresh the panel".into(),
-                );
+                return Err(t(Msg::WebGitChangesChangedDiscardedRefreshPanel).into());
             }
             entries.insert(entry.path.as_str(), entry.untracked);
         }
@@ -938,25 +982,26 @@ async fn commit_staged(
         )
         .await?;
         if !ok {
-            return Err("Unable to check the staged files".into());
+            return Err(t(Msg::WebUnableCheckStagedFiles).into());
         }
         for path in staged
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
         {
-            let path =
-                std::str::from_utf8(path).map_err(|_| "A staged Git filename is not UTF-8")?;
+            let path = std::str::from_utf8(path).map_err(|_| t(Msg::WebStagedGitFilenameNotUtf))?;
             if !context.repo.join(path).starts_with(&context.root) {
-                return Err("The repository has staged files outside this workspace; open the repository root to commit them".into());
+                return Err(t(Msg::WebRepositoryStagedFilesOutsideWorkspaceOpen).into());
             }
         }
     }
-    let mut args = vec!["commit"];
+    // Quiet: the list of new files alone can pass the output limit, and the
+    // commit would be reported as failed after it was made.
+    let mut args = vec!["commit", "-q"];
     if amend {
         args.push("--amend");
     }
     args.extend(["-m", message]);
-    git_action(&context.root, &context.configs, &args).await?;
+    git_action(&context.root, &args).await?;
     Ok(git(
         &context.root,
         &context.configs,
@@ -979,6 +1024,13 @@ pub(super) async fn git_stage(
     let context = match git_context(&state, &q.session_id).await {
         Ok(context) => context,
         Err(e) => return git_bad(e),
+    };
+    // The old name of a renamed file is gone from the index already; git refuses the
+    // whole request over a name it does not find.
+    let paths = if q.all {
+        paths
+    } else {
+        q.paths.into_iter().map(|entry| entry.path).collect()
     };
     match stage_paths(&context, &paths).await {
         Ok(()) => ok_json(),
@@ -1009,13 +1061,13 @@ pub(super) async fn git_discard(
     Json(q): Json<ChangesRequest>,
 ) -> Response {
     if !q.all && q.paths.is_empty() {
-        return bad("Select at least one changed file");
+        return bad(t(Msg::WebSelectLeastOneChangedFile));
     }
     if q.paths.len() > GIT_PATH_LIMIT {
-        return bad("Too many files in one Git action");
+        return bad(t(Msg::WebTooManyFilesOneGitAction));
     }
     if !q.all && q.paths.iter().any(|entry| !relative_file(&entry.path)) {
-        return bad("Git action paths must stay inside the workspace");
+        return bad(t(Msg::WebGitActionPathsStayInsideWorkspace));
     }
     let context = match git_context(&state, &q.session_id).await {
         Ok(context) => context,
@@ -1043,10 +1095,10 @@ pub(super) async fn git_commit(
 ) -> Response {
     let message = q.message.trim();
     if message.is_empty() {
-        return bad("Write a commit message first");
+        return bad(t(Msg::WebWriteCommitMessageFirst));
     }
     if message.chars().count() > COMMIT_MESSAGE_LIMIT {
-        return bad("Commit message exceeds its length limit");
+        return bad(t(Msg::WebCommitMessageExceedsLengthLimit));
     }
     let context = match git_context(&state, &q.session_id).await {
         Ok(context) => context,
@@ -1135,7 +1187,7 @@ pub(super) async fn git_switch(
     Json(q): Json<BranchRequest>,
 ) -> Response {
     if !safe_ref_name(&q.name) {
-        return bad("That branch name is not valid");
+        return bad(t(Msg::WebBranchNameNotValid));
     }
     let context = match git_context(&state, &q.session_id).await {
         Ok(context) => context,
@@ -1153,12 +1205,12 @@ pub(super) async fn git_switch(
         .await
         {
             Ok((true, _)) => {}
-            Ok((false, _)) => return bad("That local branch does not exist"),
+            Ok((false, _)) => return bad(t(Msg::WebLocalBranchNotExist)),
             Err(e) => return git_bad(e),
         }
         vec!["checkout", q.name.as_str(), "--"]
     };
-    match git_action(&context.root, &context.configs, &args).await {
+    match git_action(&context.root, &args).await {
         Ok(_) => ok_json(),
         Err(e) => git_bad(e),
     }
@@ -1208,7 +1260,7 @@ pub(super) async fn git_log(State(state): State<AppState>, Query(q): Query<LogQu
         Err(e) => return git_bad(e),
     };
     if !ok {
-        return bad("Unable to read Git history");
+        return bad(t(Msg::WebUnableReadGitHistory));
     }
     let mut commits = Vec::new();
     for record in bytes.split(|&b| b == 0x1e) {
@@ -1246,13 +1298,20 @@ fn parse_name_status(bytes: &[u8], context: &GitWorkspace) -> Result<Vec<Change>
     let mut parts = bytes.split(|&b| b == 0).filter(|p| !p.is_empty());
     let mut changes = Vec::new();
     while let Some(status) = parts.next() {
-        let status = std::str::from_utf8(status).map_err(|_| "Invalid Git status output")?;
-        let kind = status.chars().next().ok_or("Invalid Git status output")?;
-        let first = parts.next().ok_or("Missing Git status path")?;
-        let first = std::str::from_utf8(first).map_err(|_| "A Git filename is not UTF-8")?;
+        let status = std::str::from_utf8(status).map_err(|_| t(Msg::WebInvalidGitStatusOutput))?;
+        let kind = status
+            .chars()
+            .next()
+            .ok_or_else(|| t(Msg::WebInvalidGitStatusOutput))?;
+        let first = parts
+            .next()
+            .ok_or_else(|| t(Msg::WebMissingGitStatusPath))?;
+        let first = std::str::from_utf8(first).map_err(|_| t(Msg::WebGitFilenameNotUtf))?;
         let (original, path) = if kind == 'R' || kind == 'C' {
-            let second = parts.next().ok_or("Missing rename destination")?;
-            let second = std::str::from_utf8(second).map_err(|_| "A Git filename is not UTF-8")?;
+            let second = parts
+                .next()
+                .ok_or_else(|| t(Msg::WebMissingRenameDestination))?;
+            let second = std::str::from_utf8(second).map_err(|_| t(Msg::WebGitFilenameNotUtf))?;
             (Some(first.to_owned()), second.to_owned())
         } else {
             (None, first.to_owned())
@@ -1276,7 +1335,7 @@ fn parse_name_status(bytes: &[u8], context: &GitWorkspace) -> Result<Vec<Change>
             stats: None,
         });
         if changes.len() > 1000 {
-            return Err("This commit exceeds 1000 files".into());
+            return Err(t(Msg::WebCommitExceedsFiles).into());
         }
     }
     Ok(changes)
@@ -1305,7 +1364,7 @@ async fn commit_detail(context: &GitWorkspace, rev: &str) -> Result<(Vec<Change>
     )
     .await?;
     if !ok {
-        return Err("Unable to read this commit".into());
+        return Err(t(Msg::WebUnableReadCommit).into());
     }
     let mut changes = parse_name_status(&bytes, context)?;
     if let Ok((ok, numstat)) = git_commit_output(
@@ -1356,7 +1415,7 @@ pub(super) async fn git_commit_detail(
     Query(q): Query<CommitQuery>,
 ) -> Response {
     if !commit_rev(&q.rev) {
-        return bad("Commit revisions must be a hexadecimal hash");
+        return bad(t(Msg::WebCommitRevisionsHexadecimalHash));
     }
     let context = match git_context(&state, &q.session_id).await {
         Ok(context) => context,
@@ -1905,7 +1964,7 @@ mod tests {
         git_on_paths(&context, &["add", "-A"], std::slice::from_ref(&path))
             .await
             .unwrap();
-        git_action(&context.root, &context.configs, &["commit", "-m", "first"])
+        git_action(&context.root, &["commit", "-m", "first"])
             .await
             .unwrap();
         assert!(git_has_head(&context).await.unwrap());
@@ -1942,9 +2001,7 @@ mod tests {
             repo: dir.path().canonicalize().unwrap(),
             configs: Vec::new(),
         };
-        let error = git_action(&context.root, &context.configs, &["status"])
-            .await
-            .unwrap_err();
+        let error = git_action(&context.root, &["status"]).await.unwrap_err();
         assert!(error.contains("not a git repository"), "{error}");
     }
 
@@ -2061,6 +2118,109 @@ mod tests {
             (rows[0].index.as_str(), rows[0].worktree.as_str()),
             ("A", " ")
         );
+    }
+
+    #[tokio::test]
+    async fn staging_stores_what_the_users_filter_makes_of_a_file() {
+        let dir = fixture_repo();
+        let root = dir.path().canonicalize().unwrap();
+        run_git(&root, &["config", "filter.vault.clean", "tr a-z A-Z"]);
+        run_git(&root, &["config", "filter.vault.required", "true"]);
+        std::fs::write(root.join(".gitattributes"), "*.key filter=vault\n").unwrap();
+        std::fs::write(root.join("a.key"), "secret\n").unwrap();
+        let context = git_workspace(root.clone()).await.unwrap();
+
+        stage_paths(&context, &[".".to_owned()]).await.unwrap();
+        assert_eq!(run_git(&root, &["show", ":a.key"]), "SECRET\n");
+        commit_staged(&context, "first", false).await.unwrap();
+        assert_eq!(run_git(&root, &["show", "HEAD:a.key"]), "SECRET\n");
+
+        // A filter that fails must fail the action, not let the file through.
+        run_git(&root, &["config", "filter.vault.clean", "false"]);
+        std::fs::write(root.join("b.key"), "secret\n").unwrap();
+        assert!(stage_paths(&context, &["b.key".to_owned()]).await.is_err());
+        assert_eq!(run_git(&root, &["ls-files", "b.key"]), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_talkative_hook_does_not_decide_whether_the_commit_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_repo();
+        let root = dir.path().canonicalize().unwrap();
+        let hooks = root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        run_git(
+            &root,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let hook = |end: &str| {
+            let path = hooks.join("pre-commit");
+            let script = format!(
+                "#!/bin/sh\nhead -c 1048576 /dev/zero | tr '\\0' x >&2 || exit 1\necho >&2\n{end}\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let context = git_workspace(root.clone()).await.unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        stage_paths(&context, &["a.txt".to_owned()]).await.unwrap();
+
+        hook("echo refused by the linter >&2; exit 1");
+        let error = commit_staged(&context, "first", false).await.unwrap_err();
+        assert!(error.ends_with("refused by the linter"), "{error}");
+        assert!(error.len() <= GIT_MESSAGE_TAIL);
+        assert!(!git_has_head(&context).await.unwrap());
+
+        hook("exit 0");
+        commit_staged(&context, "first", false).await.unwrap();
+        assert!(git_has_head(&context).await.unwrap());
+    }
+
+    /// Closing the page drops the request. The commit it started goes on, hook and
+    /// all, and the hook sees git as the person's own terminal would show it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_commit_outlives_the_page_that_asked_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixture_repo();
+        let root = dir.path().canonicalize().unwrap();
+        let hooks = root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        run_git(
+            &root,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let hook = hooks.join("pre-commit");
+        let seen = root.join("seen");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nsleep 1\ngit diff --cached --name-only -- '*.txt' > '{}'\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let context = git_workspace(root.clone()).await.unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        stage_paths(&context, &["a.txt".to_owned()]).await.unwrap();
+
+        let left = tokio::time::timeout(
+            Duration::from_millis(200),
+            commit_staged(&context, "first", false),
+        )
+        .await;
+        assert!(left.is_err(), "the page went away before the hook was done");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !git_has_head(&context).await.unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the commit was cut off"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "a.txt\n");
     }
 
     #[tokio::test]

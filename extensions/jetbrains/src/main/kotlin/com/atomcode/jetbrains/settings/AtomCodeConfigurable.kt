@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.settings
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.intellij.openapi.options.Configurable
 import java.awt.BorderLayout
 import java.awt.GridBagConstraints
@@ -39,20 +40,20 @@ class AtomCodeConfigurable : Configurable {
         host = JTextField()
         port = JSpinner(SpinnerNumberModel(13456, 1, 65535, 1))
         autoStart = JCheckBox("Auto-start daemon after user action")
-        autoSaveBeforeRead = JCheckBox("Auto-save files before AtomCode reads them")
+        autoSaveBeforeRead = JCheckBox(AtomCodeBundle.message("settings.autoSave"))
         timeout = JSpinner(SpinnerNumberModel(30_000, 1_000, 300_000, 1_000))
         contextLevel = JComboBox(AtomCodeContextLevel.entries.toTypedArray())
-        allowSelection = JCheckBox("Allow selected text context")
-        sendRelativePath = JCheckBox("Send relative path with selection")
-        sendWithCtrlEnter = JCheckBox("Use Ctrl+Enter to send chat messages")
+        allowSelection = JCheckBox(AtomCodeBundle.message("settings.allowSelection"))
+        sendRelativePath = JCheckBox(AtomCodeBundle.message("settings.relativePath"))
+        sendWithCtrlEnter = JCheckBox(AtomCodeBundle.message("settings.ctrlEnter"))
         chatFontSize = JSpinner(SpinnerNumberModel(13, 9, 30, 1))
 
-        form.addRow(row++, "Daemon binary path", daemonPath)
+        form.addRow(row++, AtomCodeBundle.message("settings.daemonPath"), daemonPath)
         form.addRow(row++, "Host", host)
         form.addRow(row++, "Port", port)
-        form.addRow(row++, "Request timeout (ms)", timeout)
-        form.addRow(row++, "Chat font size", chatFontSize)
-        form.addRow(row++, "Context level", contextLevel)
+        form.addRow(row++, AtomCodeBundle.message("settings.timeout"), timeout)
+        form.addRow(row++, AtomCodeBundle.message("settings.fontSize"), chatFontSize)
+        form.addRow(row++, AtomCodeBundle.message("settings.contextLevel"), contextLevel)
         form.addFullRow(row++, autoStart)
         form.addFullRow(row++, autoSaveBeforeRead)
         form.addFullRow(row++, allowSelection)

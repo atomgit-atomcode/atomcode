@@ -27,6 +27,13 @@ pub mod product;
 /// What the full-screen terminal UI says.
 pub mod screen;
 
+/// What a failed model request is called when it is told to a person.
+pub mod provider_error;
+
+/// `--help` in Chinese.
+pub mod cli_chrome;
+pub mod cli_help;
+
 /// The locale and the distribution's names — shared by both tables.
 pub mod runtime;
 

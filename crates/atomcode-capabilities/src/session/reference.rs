@@ -35,10 +35,15 @@ impl SessionReference {
 }
 
 /// Catalog eligibility is shared by all front ends; reads still revalidate at submit.
+/// A session nothing was ever said in is not referenceable — with no first prompt
+/// to name it, its row is a bare `session-<id>` (issue #1832) — so the
+/// `has_conversation` bar lives here, where every `@` candidate list reads it,
+/// rather than being re-added at each front end's call site.
 pub fn available(entry: &super::CatalogEntry) -> bool {
     !entry.delegated()
         && !entry.needs_newer_version
         && entry.presence != super::CatalogPresence::LegacyOnly
+        && entry.has_conversation()
         && validate_identity(&entry.project_bucket, &entry.id).is_ok()
 }
 

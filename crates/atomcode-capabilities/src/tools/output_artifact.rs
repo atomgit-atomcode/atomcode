@@ -3,8 +3,9 @@
 //! full outputs live on disk, deduplicated by content.
 
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// 16 lowercase hex chars of sha256 — deterministic content id (dedup + cache-safe).
 pub fn artifact_id(bytes: &[u8]) -> String {
@@ -53,11 +54,20 @@ impl ArtifactStore {
         let id = artifact_id(bytes);
         let path = self.dir.join(&id);
         self.prepare_dir()?;
-        if !path.exists() {
-            // Write to a temp sibling then rename → readers never see a partial file.
-            let tmp = self.dir.join(format!("{id}.tmp"));
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(&tmp, &path)?;
+        if path.exists() {
+            // Named again now, so it is kept for as long as one written now.
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        } else {
+            // Concurrent jobs can produce identical segments. Give each
+            // writer its own sibling so a second writer cannot truncate
+            // a file the first writer has already published.
+            use std::io::Write;
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+            tmp.write_all(bytes)?;
+            tmp.persist(&path).map_err(|err| err.error)?;
         }
         Ok(id)
     }
@@ -66,19 +76,27 @@ impl ArtifactStore {
         if !is_valid_id(id) {
             return Ok(None);
         }
-        let bytes = match std::fs::read(self.dir.join(id)) {
+        // A long report is fetched page by page. Read only that range
+        // instead of allocating and reading the entire file on every page.
+        let read_page = |path| -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(path)?;
+            file.seek(SeekFrom::Start((offset as u64).min(file.metadata()?.len())))?;
+            let mut bytes = Vec::new();
+            file.take(limit as u64).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let bytes = match read_page(self.dir.join(id)) {
             Ok(b) => b,
             // A configured store that is unwritable (or not even a directory) spilled
             // this capture to `fallback_dir`; an id we handed out must still resolve.
-            Err(primary) => match std::fs::read(fallback_dir().join(id)) {
+            Err(primary) => match read_page(fallback_dir().join(id)) {
                 Ok(b) => b,
                 Err(_) if primary.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(_) => return Err(primary),
             },
         };
-        let start = offset.min(bytes.len());
-        let end = start.saturating_add(limit).min(bytes.len());
-        Ok(Some(bytes[start..end].to_vec()))
+        Ok(Some(bytes))
     }
 
     /// Keep input grants separate across sessions, even when output storage is
@@ -105,28 +123,35 @@ impl ArtifactStore {
         )
     }
 
+    /// The id [`Self::put_input`] files `bytes` under: their full SHA-256.
+    pub fn input_id(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
     /// Immutable input records use full SHA-256 and a separate namespace. They
     /// cannot be fetched as ordinary model-visible output artifacts.
     pub fn put_input(&self, bytes: &[u8]) -> std::io::Result<String> {
-        use std::io::Write;
         self.prepare_dir()?;
-        let id = format!("{:x}", Sha256::digest(bytes));
+        let id = Self::input_id(bytes);
         let dir = self.dir.join("inputs");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(&id);
-        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        match temp.persist_noclobber(&path) {
-            Ok(_) => {}
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if std::fs::read(&path)? != bytes {
+        match crate::create_once::write_new(&path, bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                #[cfg(target_os = "macos")]
+                let _guard = crate::create_once::read_guard(&dir)?;
+                let meta = std::fs::symlink_metadata(&path)?;
+                if !meta.is_file()
+                    || meta.len() != bytes.len() as u64
+                    || std::fs::read(&path)? != bytes
+                {
                     return Err(std::io::Error::other(
                         "input artifact hash collision or corruption",
                     ));
                 }
             }
-            Err(e) => return Err(e.error),
+            Err(e) => return Err(e),
         }
         Ok(id)
     }
@@ -139,8 +164,17 @@ impl ArtifactStore {
         {
             return Err(std::io::Error::other("invalid input artifact id"));
         }
-        let path = self.dir.join("inputs").join(id);
-        if std::fs::metadata(&path)?.len() > 64 * 1024 * 1024 {
+        let dir = self.dir.join("inputs");
+        #[cfg(target_os = "macos")]
+        let _guard = crate::create_once::read_guard(&dir)?;
+        let path = dir.join(id);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other(
+                "input artifact must be a regular file",
+            ));
+        }
+        if meta.len() > 64 * 1024 * 1024 {
             return Err(std::io::Error::other("input artifact too large"));
         }
         let bytes = std::fs::read(path)?;
@@ -168,6 +202,114 @@ impl ArtifactStore {
                 Err(_) if primary.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(_) => Err(primary),
             },
+        }
+    }
+}
+
+/// What [`ArtifactStore::prune`] leaves. The store is the project's, not a
+/// session's, so deleting sessions never emptied it: a project worked in every day
+/// grew by gigabytes a month.
+#[derive(Clone, Copy, Debug)]
+pub struct ArtifactRetention {
+    /// Older ones go, whatever the total.
+    pub max_age: Duration,
+    /// Oldest first until the store is under this.
+    pub max_total_bytes: u64,
+    /// Never younger than this: a session running now may name them again.
+    pub min_age: Duration,
+}
+
+impl Default for ArtifactRetention {
+    fn default() -> Self {
+        Self {
+            max_age: Duration::from_secs(30 * 24 * 60 * 60),
+            max_total_bytes: 512 * 1024 * 1024,
+            min_age: Duration::from_secs(24 * 60 * 60),
+        }
+    }
+}
+
+impl ArtifactStore {
+    /// Remove what is older than the retention allows, then the oldest until the
+    /// store is small enough; returns the bytes removed. An output that is gone reads
+    /// as not found, which `fetch_output` already says.
+    pub fn prune(&self, keep: &ArtifactRetention) -> u64 {
+        let mut files = Vec::new();
+        collect(&self.dir, 0, &mut files);
+        files.sort_by_key(|(age, ..)| std::cmp::Reverse(*age));
+        let mut total: u64 = files.iter().map(|(_, bytes, _)| bytes).sum();
+        let mut removed = 0;
+        for (age, bytes, path) in files {
+            if age < keep.min_age || (age <= keep.max_age && total <= keep.max_total_bytes) {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(bytes);
+                removed += bytes;
+            }
+        }
+        removed
+    }
+
+    /// [`prune`](Self::prune) this store and the shared fallback, off the caller's
+    /// thread and once a day for each directory: a daemon opens sessions for weeks.
+    pub fn prune_in_background(&self) {
+        type Pruned = Vec<(PathBuf, std::time::Instant)>;
+        const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+        static PRUNED: std::sync::Mutex<Pruned> = std::sync::Mutex::new(Vec::new());
+        for dir in [self.dir.clone(), fallback_dir()] {
+            {
+                let mut pruned = PRUNED.lock().unwrap_or_else(|error| error.into_inner());
+                if pruned
+                    .iter()
+                    .any(|(done, at)| *done == dir && at.elapsed() < EVERY)
+                {
+                    continue;
+                }
+                pruned.retain(|(done, _)| *done != dir);
+                pruned.push((dir.clone(), std::time::Instant::now()));
+            }
+            let _ = std::thread::Builder::new()
+                .name("artifact-retention".into())
+                .spawn(move || {
+                    let removed = Self::new(&dir).prune(&ArtifactRetention::default());
+                    if removed > 0 {
+                        tracing::info!(dir = %dir.display(), removed_bytes = removed, "pruned stored tool outputs");
+                    }
+                });
+        }
+    }
+}
+
+/// Only hash-named store files (including older `.tmp` siblings), here and
+/// in the directories the store makes. Ignore in-flight unique temp files.
+fn collect(dir: &Path, depth: usize, files: &mut Vec<(Duration, u64, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        let hash = |name: &str| {
+            matches!(name.len(), 16 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        if kind.is_dir() {
+            let ours = matches!(&*name, "inputs" | "input-sessions" | "team-evidence");
+            if depth < 4 && (ours || hash(&name)) {
+                collect(&entry.path(), depth + 1, files);
+            }
+        } else if kind.is_file() && hash(name.strip_suffix(".tmp").unwrap_or(&name)) {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let age = metadata
+                .modified()
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .unwrap_or_default();
+            files.push((age, metadata.len(), entry.path()));
         }
     }
 }
@@ -312,8 +454,14 @@ fallback store error: {fallback}."
     )
 }
 
+pub(super) enum BackgroundScope {
+    Increment,
+    Whole,
+    Prefix,
+}
+
 pub struct ArtifactMiddleware {
-    store: Arc<ArtifactStore>,
+    pub(super) store: Arc<ArtifactStore>,
     /// `[tools.output] threshold_bytes`, when the deployment set one.
     threshold: Option<usize>,
 }
@@ -331,6 +479,71 @@ impl ArtifactMiddleware {
                 Err(fallback) => Err(both_failed_message(&primary, &fallback)),
             },
         }
+    }
+
+    /// A running poll owns just its missed increment. The terminal poll
+    /// publishes the whole job, including previously delivered increments,
+    /// without replaying those increments into the conversation.
+    pub(super) fn background_preview(
+        &self,
+        full: &str,
+        increment: &str,
+        scope: BackgroundScope,
+        lines: Option<usize>,
+        status: &str,
+    ) -> String {
+        use std::fmt::Write;
+        let label = match scope {
+            BackgroundScope::Whole => "whole job",
+            BackgroundScope::Increment => "this poll only",
+            BackgroundScope::Prefix => {
+                "partial job, first 16 MiB only. There may be a gap before the retained tail"
+            }
+        };
+        let mut marker = format!(
+            "{ARTIFACT_TRUNCATION_MARKER_PREFIX} — tail preview, {label}. {} bytes. ",
+            full.len()
+        );
+        let mut save = |name: &str, bytes: &[u8]| match self.save_capture(bytes) {
+            Ok((id, fallback)) => {
+                let temporary = if fallback.is_some() { "temporary " } else { "" };
+                let _ = write!(marker, "{name} ({temporary}artifact {id}): fetch_output(artifact_id=\"{id}\", offset=0, limit={FETCH_MAX_LIMIT}). ");
+            }
+            Err(reason) => {
+                let _ = write!(marker, "{name} unavailable. {reason} ");
+            }
+        };
+        let mut start = 0;
+        let mut part = 1;
+        while start < full.len() {
+            let end = start + head_boundary(&full[start..], MAX_ARTIFACT_BYTES);
+            save(
+                &format!("Part {part}, bytes {start}–{end}"),
+                &full.as_bytes()[start..end],
+            );
+            start = end;
+            part += 1;
+        }
+        let body = increment.trim_end_matches('\n');
+        let from = lines
+            .and_then(|n| body.rmatch_indices('\n').nth(n - 1))
+            .map_or(0, |(i, _)| i + 1);
+        let tail = &body[from.max(tail_start(body, PREVIEW_TAIL))..];
+        // When the spool has filled, the final unread bytes may only exist in
+        // the live tail. Do not discard those bytes when shortening the preview.
+        if matches!(scope, BackgroundScope::Prefix) && tail.len() < body.len() {
+            save(
+                "Retained tail (may overlap the prefix)",
+                increment.as_bytes(),
+            );
+        }
+        marker.push_str("Read the omitted evidence before reporting conclusions. Follow each page's next offset within its part. If evidence is missing, report the gap.]\n");
+        if !tail.is_empty() {
+            marker.push_str(tail);
+            marker.push('\n');
+        }
+        marker.push_str(status);
+        marker
     }
 
     /// A caller-requested shell preview. Only presentation changes; the caller
@@ -362,7 +575,7 @@ impl ArtifactMiddleware {
                 format!("Full captured result unavailable (exceeds {MAX_ARTIFACT_BYTES}-byte artifact ceiling).")
             } else {
                 match self.save_capture(result.content.as_bytes()) {
-                    Ok((id, None)) => format!("Full captured result saved as artifact {id}; read with fetch_output(artifact_id=\"{id}\", offset=0, limit={FETCH_MAX_LIMIT})."),
+                    Ok((id, None)) => format!("Full captured result saved as artifact {id}; before summarizing, read missing evidence with fetch_output(artifact_id=\"{id}\", offset=0, limit={FETCH_MAX_LIMIT})."),
                     Ok((id, Some(primary))) => format!(
                         "Full captured result saved as a TEMPORARY artifact {id} (primary store failed: {primary}); read it with fetch_output(artifact_id=\"{id}\") in this session."
                     ),
@@ -448,7 +661,7 @@ re-run the tool call with narrower output to see that range.]\n\n"
         let marker = match self.save_capture(result.content.as_bytes()) {
             Ok((id, None)) => format!(
                 "\n\n{missing} Full output saved as artifact {id}; the missing range is {} part(s) of up to \
-{FETCH_MAX_LIMIT} bytes. Read part 1: fetch_output(artifact_id=\"{id}\", offset={head_end}, limit={FETCH_MAX_LIMIT}).]\n\n",
+{FETCH_MAX_LIMIT} bytes. Before summarizing, read missing evidence. Read part 1: fetch_output(artifact_id=\"{id}\", offset={head_end}, limit={FETCH_MAX_LIMIT}).]\n\n",
                 (tail_begin - head_end).div_ceil(FETCH_MAX_LIMIT).max(1),
             ),
             Ok((id, Some(primary))) => format!(
@@ -480,6 +693,61 @@ impl atomcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
 
 #[cfg(test)]
 mod tests {
+    /// Old outputs go, then the oldest until the store is small enough; never one of
+    /// today, and never a file the store did not make.
+    #[test]
+    fn stored_outputs_are_pruned_by_age_and_then_by_size() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path().join("artifacts"));
+        let day = Duration::from_secs(24 * 60 * 60);
+        let aged = |path: &Path, days: u32| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - day * days)
+                .unwrap();
+        };
+        let mut paths = Vec::new();
+        for (index, days) in [40u32, 20, 10, 5, 0].into_iter().enumerate() {
+            let id = store.put(&vec![index as u8; 1000]).unwrap();
+            aged(&store.dir.join(&id), days);
+            paths.push((id, days));
+        }
+        let input = store.scoped_inputs("s").put_input(&[7; 1000]).unwrap();
+        let inputs = store.scoped_inputs("s").dir.join("inputs").join(&input);
+        aged(&inputs, 40);
+        let foreign = store.dir.join("notes.txt");
+        std::fs::write(&foreign, "a person's").unwrap();
+        aged(&foreign, 400);
+
+        let removed = store.prune(&ArtifactRetention {
+            max_age: day * 30,
+            max_total_bytes: 3000,
+            min_age: day,
+        });
+        assert_eq!(removed, 3000, "the two old ones, then the oldest left");
+        let left: Vec<u32> = paths
+            .iter()
+            .filter(|(id, _)| store.size(id).unwrap().is_some())
+            .map(|(_, days)| *days)
+            .collect();
+        assert_eq!(left, [10, 5, 0]);
+        assert!(!inputs.exists());
+        assert!(foreign.exists() && store.dir.join(".gitignore").exists());
+
+        // Said again, one is as good as new; and today's stay over any limit.
+        store.put(&vec![2; 1000]).unwrap();
+        let removed = store.prune(&ArtifactRetention {
+            max_age: day * 30,
+            max_total_bytes: 0,
+            min_age: day,
+        });
+        assert_eq!(removed, 1000, "only the one five days old");
+        assert!(store.size(&paths[2].0).unwrap().is_some());
+    }
+
     /// The same defect lived in `spill`: a failed store write inlined the missing
     /// range away with "(could not be saved)" — no id, no reason, no fallback.
     #[tokio::test]
@@ -659,6 +927,35 @@ mod tests {
         );
         assert!(result.content.contains(&id));
         assert!(!result.is_error);
+    }
+
+    #[test]
+    fn partial_job_keeps_the_unread_tail_when_the_preview_omits_it() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(dir.path()));
+        let preview = ArtifactMiddleware::new(store.clone());
+        let increment = format!("last error\n{}\nend\n", "x".repeat(PREVIEW_TAIL));
+        for lines in [None, Some(1)] {
+            let result = preview.background_preview(
+                "prefix",
+                &increment,
+                BackgroundScope::Prefix,
+                lines,
+                "status: exited (code 1)",
+            );
+            assert!(result.contains("partial job") && result.contains("gap"));
+            assert!(!result.contains("last error"));
+            assert!(result.ends_with("end\nstatus: exited (code 1)"));
+            for part in ["prefix", increment.as_str()] {
+                let id = artifact_id(part.as_bytes());
+                assert!(result.contains(&id));
+                assert_eq!(
+                    store.get(&id, 0, usize::MAX).unwrap().unwrap(),
+                    part.as_bytes()
+                );
+            }
+        }
     }
 
     #[test]
@@ -876,7 +1173,29 @@ mod tests {
                 });
             }
         });
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 17);
+        let mut expected: std::collections::BTreeSet<_> = (0..16)
+            .map(|i| super::artifact_id(format!("output {i}").as_bytes()))
+            .collect();
+        expected.insert(".gitignore".to_owned());
+        let mut actual = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            // macOS may store extended attributes alongside each file on exFAT.
+            // Only allow AppleDouble records paired with an expected final file.
+            #[cfg(target_os = "macos")]
+            if name
+                .strip_prefix("._")
+                .is_some_and(|base| expected.contains(base))
+                && std::fs::read(entry.path())
+                    .unwrap()
+                    .starts_with(&[0, 5, 0x16, 7])
+            {
+                continue;
+            }
+            actual.insert(name);
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -1184,8 +1503,9 @@ impl atomcode_kernel::tool::Tool for FetchOutputTool {
 
     fn description(&self) -> &str {
         "Read more of a large tool output that was truncated. Pass the artifact_id from a \
-truncation marker plus a byte offset and limit. Returns the requested byte slice; if the \
-artifact is unavailable, re-run the original command instead."
+truncation marker plus a byte offset and limit. Before summarizing a report, read its \
+missing evidence. Follow the returned next offset until the needed range is covered. \
+If a page is unavailable, state the gap and avoid repeating side effects."
     }
 
     fn read_only_hint(&self) -> bool {
@@ -1257,7 +1577,7 @@ artifact is unavailable, re-run the original command instead."
             }
             Ok(None) => super::err(format!(
                 "Artifact {} is no longer available (truncated captures don't survive across machines or after cleanup). \
-Re-run the original command to regenerate its output.",
+Report missing evidence. Only re-run a command if it is safe and authorized.",
                 parsed.artifact_id
             )),
             Err(e) => super::err(format!("fetch_output failed: {e}")),
@@ -1513,6 +1833,29 @@ mod fetch_output_tests {
 #[cfg(test)]
 mod input_integrity_tests {
     use super::*;
+    #[test]
+    fn concurrent_immutable_input_writers_deduplicate_and_reject_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path());
+        let bytes = vec![42; 64 * 1024];
+        let id = format!("{:x}", Sha256::digest(&bytes));
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(store.put_input(&bytes).unwrap(), id);
+                    assert_eq!(store.get_input(&id).unwrap(), bytes);
+                });
+            }
+        });
+        let path = dir.path().join("inputs").join(&id);
+        let damaged = vec![43; bytes.len()];
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(store.put_input(&bytes).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), damaged);
+    }
+
     #[test]
     fn inputs_are_session_isolated_and_verified_on_read() {
         let dir = tempfile::tempdir().unwrap();

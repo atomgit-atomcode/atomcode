@@ -1,5 +1,6 @@
+import { CheckIcon, ChevronDown, DiffIcon, MaximizeIcon, MinusIcon, OpenIcon, PlusIcon, RefreshIcon, RestoreIcon, UndoIcon } from './icons';
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   commitGitStaged,
   discardGitPaths,
@@ -27,11 +28,14 @@ import {
 } from "../lib/gitPanel";
 import { useSettings } from "../settings";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { DiffLines } from "./CodeLines";
 import { GitDiff, isDeleted, isNotRepository, readChanges, type Change } from "./WorkbenchViewer";
 
 type Selection =
   | { kind: "file"; path: string; staged: boolean }
   | { kind: "commit"; hash: string };
+
+export interface CommitDraft { message: string; amend: boolean }
 
 /** VSCode-style source control: commit box, staged/changes sections, history and
  *  the diff of whatever is selected. Every write goes through the daemon's
@@ -44,6 +48,8 @@ export function WorkbenchGit({
   onMaximize,
   onRestore,
   requested,
+  commit: { message, amend },
+  onCommit,
   readOnly = false,
 }: {
   session: string;
@@ -53,12 +59,27 @@ export function WorkbenchGit({
   onMaximize: () => void;
   onRestore: () => void;
   requested?: { path: string; seq: number };
+  commit: CommitDraft;
+  onCommit: (draft: CommitDraft) => void;
   /** A historical session's panel: diffs, history and branch state only. */
   readOnly?: boolean;
 }) {
   const { lang } = useSettings();
   const zh = lang === "zh";
   const text = (zhText: string, enText: string) => (zh ? zhText : enText);
+  // List and diff share a row only where both can be read.
+  const root = useRef<HTMLDivElement>(null);
+  const [stacked, setStacked] = useState(true);
+  useLayoutEffect(() => {
+    const measure = () => {
+      // Zero while the panel is hidden: keep the last answer.
+      if (root.current?.offsetWidth) setStacked(root.current.offsetWidth < 760);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(root.current!);
+    return () => observer.disconnect();
+  }, []);
   const [changes, setChanges] = useState<Change[]>([]);
   const [branches, setBranches] = useState<GitBranchList | null>(null);
   // The branch list can fail on its own (a broken HEAD, for instance) while the
@@ -68,8 +89,6 @@ export function WorkbenchGit({
   const [selection, setSelection] = useState<Selection | null>(null);
   const [detail, setDetail] = useState<GitCommitDetail | null>(null);
   const [detailError, setDetailError] = useState("");
-  const [message, setMessage] = useState("");
-  const [amend, setAmend] = useState(false);
   const [busy, setBusy] = useState(false);
   // `busy` covers every write; the commit button must only say "committing"
   // when a commit is actually in flight.
@@ -206,8 +225,7 @@ export function WorkbenchGit({
     setNotice("");
     commitGitStaged(session, message, amend)
       .then((result) => {
-        setMessage("");
-        setAmend(false);
+        onCommit({ message: "", amend: false });
         setNotice(
           result.hash
             ? text(`已提交 ${result.hash}`, `Committed ${result.hash}`)
@@ -271,7 +289,7 @@ export function WorkbenchGit({
         : text("不在仓库中", "Not a repository");
 
   return (
-    <div class={"workbench-git" + (!selectedRow && selection?.kind !== "commit" ? " workbench-git-list-only" : "")}>
+    <div ref={root} class={"workbench-git" + (stacked ? " workbench-git-stacked" : "") + (!selectedRow && selection?.kind !== "commit" ? " workbench-git-list-only" : "")}>
       <div class="workbench-git-toolbar">
         <button
           class="git-branch-button"
@@ -285,12 +303,12 @@ export function WorkbenchGit({
           onClick={() => setBranchMenu((open) => !open)}
         >
           <span class="git-branch-icon" aria-hidden="true">
-            ⑂
+            <DiffIcon size={14} />
           </span>
           <span class="git-branch-name">{branchLabel}</span>
           {!readOnly && (
             <span class="git-branch-caret" aria-hidden="true">
-              ▾
+              <ChevronDown />
             </span>
           )}
         </button>
@@ -304,7 +322,7 @@ export function WorkbenchGit({
           aria-label={text("刷新 Git 状态", "Refresh Git status")}
           onClick={() => setRefresh((value) => value + 1)}
         >
-          ↻
+          <RefreshIcon size={14} />
         </button>
       </div>
 
@@ -337,7 +355,7 @@ export function WorkbenchGit({
                 onClick={() => switchTo(branch.name, false)}
               >
                 <span class="git-branch-tick" aria-hidden="true">
-                  {branch.current ? "✓" : ""}
+                  {branch.current ? <CheckIcon size={12} /> : null}
                 </span>
                 <span class="git-branch-trim" title={branch.name}>
                   {branch.name}
@@ -372,7 +390,7 @@ export function WorkbenchGit({
                 disabled={busy}
                 placeholder={text("提交信息（Ctrl+Enter 提交）", "Commit message (Ctrl+Enter to commit)")}
                 aria-label={text("提交信息", "Commit message")}
-                onInput={(event) => setMessage((event.target as HTMLTextAreaElement).value)}
+                onInput={(event) => onCommit({ message: (event.target as HTMLTextAreaElement).value, amend })}
                 onKeyDown={(event) => {
                   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
                     event.preventDefault();
@@ -393,7 +411,7 @@ export function WorkbenchGit({
                     type="checkbox"
                     checked={amend}
                     disabled={busy || !history.length}
-                    onChange={(event) => setAmend((event.target as HTMLInputElement).checked)}
+                    onChange={(event) => onCommit({ message, amend: (event.target as HTMLInputElement).checked })}
                   />
                   {text("修补", "Amend")}
                 </label>
@@ -518,7 +536,7 @@ export function WorkbenchGit({
                 aria-pressed={maximized}
                 onClick={onMaximize}
               >
-                {maximized ? "⤡" : "⤢"}
+                {maximized ? <RestoreIcon size={14} /> : <MaximizeIcon size={14} />}
               </button>
               {!isDeleted(selectedRow) && (
                 <button onClick={() => onOpen(selectedRow.path)}>{text("打开文件", "Open file")}</button>
@@ -665,7 +683,7 @@ function ChangeSection({
                           aria-label={zh ? `取消暂存 ${entry.name}` : `Unstage ${entry.name}`}
                           onClick={() => onUnstage(entry)}
                         >
-                          −
+                          <MinusIcon size={13} />
                         </button>
                       ) : (
                         <button
@@ -674,7 +692,7 @@ function ChangeSection({
                           aria-label={zh ? `暂存 ${entry.name}` : `Stage ${entry.name}`}
                           onClick={() => onStage(entry)}
                         >
-                          ＋
+                          <PlusIcon size={13} />
                         </button>
                       )}
                       {!staged && entry.kind !== "conflicted" && (
@@ -684,7 +702,7 @@ function ChangeSection({
                           aria-label={zh ? `丢弃 ${entry.name} 的更改` : `Discard changes in ${entry.name}`}
                           onClick={() => onDiscard(entry)}
                         >
-                          ⟲
+                          <UndoIcon size={13} />
                         </button>
                       )}
                     </>
@@ -696,7 +714,7 @@ function ChangeSection({
                       aria-label={zh ? `打开 ${entry.name}` : `Open ${entry.name}`}
                       onClick={() => onOpen(entry.path)}
                     >
-                      ↗
+                      <OpenIcon size={13} />
                     </button>
                   )}
                 </span>
@@ -776,30 +794,5 @@ function CommitDetail({
         <div class="workbench-empty">{zh ? "该提交没有文本差异" : "This commit has no text diff"}</div>
       )}
     </div>
-  );
-}
-
-function DiffLines({ text, label }: { text: string; label: string }) {
-  return (
-    <pre class="workbench-diff" aria-label={label}>
-      {text
-        ? text.split("\n").map((line, index) => (
-            <span
-              key={index}
-              class={
-                line.startsWith("+")
-                  ? "diff-added"
-                  : line.startsWith("-")
-                    ? "diff-removed"
-                    : line.startsWith("@@")
-                      ? "diff-hunk"
-                      : ""
-              }
-            >
-              {line || " "}
-            </span>
-          ))
-        : " "}
-    </pre>
   );
 }

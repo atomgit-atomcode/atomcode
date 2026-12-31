@@ -915,13 +915,19 @@ pub(crate) fn runtime_config_rows(cfg: &crate::CodingAgentConfig) -> Result<Laye
     config_rows_for(cfg, true)
 }
 
+/// `[tools.search]` as this project's own file leaves it.
+pub(crate) fn search_defaults(
+    cfg: &crate::CodingAgentConfig,
+) -> Result<atomcode_config::config::SearchToolConfig, String> {
+    cfg.tool_search
+        .with_project_file(&cfg.dirs.project(&cfg.working_dir).join("search.toml"))
+        .map_err(|e| e.to_string())
+}
+
 fn config_rows_for(cfg: &crate::CodingAgentConfig, runtime: bool) -> Result<Layer, String> {
     use atomcode_capabilities::tools::CredentialShellPolicy;
 
-    let search = cfg
-        .tool_search
-        .with_project_file(&cfg.dirs.project(&cfg.working_dir).join("search.toml"))
-        .map_err(|e| e.to_string())?;
+    let search = search_defaults(cfg)?;
     let mut out = model_rows(cfg, runtime)?
         .patch(
             "tool-code-review",
@@ -1298,9 +1304,19 @@ type RequestProvider = (
     Option<atomcode_kernel::provider::ReasoningEffort>,
 );
 
+/// The entry of the person's configuration a mounted provider was built from.
+#[derive(Clone)]
+struct Selection {
+    id: String,
+    config: Option<Arc<atomcode_config::config::Config>>,
+}
+
 struct MountedProvider {
     model: String,
     request: std::sync::RwLock<RequestProvider>,
+    /// `None` for a provider that came without a configuration: the one mounted first,
+    /// which [`HostModels`] speaks for, and what a logout leaves.
+    selection: Option<Selection>,
 }
 
 impl MountedProvider {
@@ -1311,7 +1327,16 @@ impl MountedProvider {
         Self {
             model: provider.model_name().into(),
             request: std::sync::RwLock::new((provider, effort)),
+            selection: None,
         }
+    }
+
+    fn chosen_by(mut self, config: Option<&crate::CodingAgentConfig>) -> Self {
+        self.selection = config.map(|config| Selection {
+            id: config.provider_name.clone(),
+            config: config.subagent_config.clone(),
+        });
+        self
     }
 
     fn snapshot(&self) -> RequestProvider {
@@ -1330,6 +1355,9 @@ impl LlmProvider for MountedProvider {
 
     fn context_window(&self) -> u32 {
         self.snapshot().0.context_window()
+    }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.snapshot().0.default_max_output_tokens()
     }
 
     fn compaction_window(&self) -> u32 {
@@ -1406,8 +1434,11 @@ pub(crate) async fn update_provider_effort(
 pub struct HostModels {
     pub config: Arc<atomcode_config::config::Config>,
     pub providers: Arc<crate::SubagentModelProviders>,
-    /// The selection id this conversation runs on.
+    /// The selection id this conversation starts on. After `/model` the provider table
+    /// knows better.
     pub current: String,
+    /// The conversation's own model for the agents it delegates to, their spend recorded.
+    pub delegated: Option<atomcode_review::SharedReviewProvider>,
 }
 
 /// The `models` seam, answered from what the host already had.
@@ -1423,11 +1454,26 @@ struct CodingModels {
     slots: Arc<ProviderSlots>,
 }
 
+impl CodingModels {
+    /// The id the conversation is on, together with the provider that serves it: read at
+    /// once, so a `/model` in between cannot pair one model's id with the other.
+    fn conversation(&self) -> (String, Option<Arc<MountedProvider>>) {
+        let mounted = self.slots.mounted();
+        let id = mounted
+            .as_ref()
+            .and_then(|mounted| mounted.selection.as_ref())
+            .map_or_else(|| self.host.current.clone(), |chosen| chosen.id.clone());
+        (id, mounted)
+    }
+}
+
 #[async_trait]
 impl atomcode_harness::seams::Models for CodingModels {
     fn list(&self) -> Vec<atomcode_harness::seams::ModelInfo> {
-        self.host
-            .config
+        self.slots
+            .mounted()
+            .and_then(|mounted| mounted.selection.as_ref()?.config.clone())
+            .unwrap_or_else(|| self.host.config.clone())
             .logical_models()
             .into_iter()
             .map(|(id, m)| atomcode_harness::seams::ModelInfo {
@@ -1450,7 +1496,7 @@ impl atomcode_harness::seams::Models for CodingModels {
     }
 
     fn current(&self) -> Option<String> {
-        Some(self.host.current.clone())
+        Some(self.conversation().0)
     }
 
     async fn provider(&self, id: &str) -> Result<Arc<dyn LlmProvider>, String> {
@@ -1458,13 +1504,20 @@ impl atomcode_harness::seams::Models for CodingModels {
         // collapse path the chain uses too. Serving the live slot rather than
         // building a second provider for the same endpoint keeps one set of
         // credentials in the process, which is what `/logout` relies on.
-        if id != self.host.current {
+        //
+        // The conversation's own as of now. The one it started on used to be asked for
+        // here, so after `/model` a task told to use that one ran on the new model.
+        let (current, mounted) = self.conversation();
+        if id != current {
             if let Some(built) = self.host.providers.get(id)? {
                 return Ok(built);
             }
         }
-        self.slots
-            .current()
+        if let Some(slot) = &self.host.delegated {
+            return Ok(crate::parts::SlotProvider::of(slot.clone()));
+        }
+        mounted
+            .map(|provider| provider as Arc<dyn LlmProvider>)
             .ok_or_else(|| "no provider is behind the `llm` seam".to_string())
     }
 }
@@ -1531,7 +1584,9 @@ pub async fn swap_provider_for(
     // mounted with.
     let previous = slots.mounted();
     let effort = config.and_then(|config| config.chat_options.reasoning_effort);
-    let id = slots.insert_mounted(Arc::new(MountedProvider::new(next, effort)));
+    let id = slots.insert_mounted(Arc::new(
+        MountedProvider::new(next, effort).chosen_by(config),
+    ));
     // Three rows, one patch, and the two extras are there for the same reason:
     // `App::patch` remounts only rows whose OWN entry changed, so a row that
     // captured something from the `llm` seam keeps what it captured.
@@ -1737,6 +1792,10 @@ impl Plugin for InjectProvider {
 /// per-mount state (the provider table one host built), so they belong to
 /// whoever mounts rather than to the catalog.
 pub fn plugins() -> Vec<Arc<dyn Plugin>> {
+    plugins_for_session(Default::default())
+}
+
+fn plugins_for_session(auto_project: crate::policy_rows::AutoProject) -> Vec<Arc<dyn Plugin>> {
     vec![
         Arc::new(VerifyCadencePlugin),
         Arc::new(CodingPersonaPlugin),
@@ -1754,7 +1813,7 @@ pub fn plugins() -> Vec<Arc<dyn Plugin>> {
         // from. Here rather than in `mount` because an external assembler takes
         // this list and expects it to be everything this crate brings.
         Arc::new(crate::policy_rows::CredentialShellPlugin),
-        Arc::new(crate::policy_rows::WriteApprovalPlugin),
+        Arc::new(crate::policy_rows::WriteApprovalPlugin(auto_project)),
         Arc::new(crate::policy_rows::BashWorkspacePlugin),
         Arc::new(crate::git_index_policy::GitIndexPlugin),
         // Every tool call states its reason in one line, for the person reading
@@ -1776,13 +1835,16 @@ pub fn plugins() -> Vec<Arc<dyn Plugin>> {
 /// [`CODING_DEFAULTS`] also names rows the harness provides, and the review
 /// rows it inserts (`tool-code-review`) are this crate's, not the harness's.
 pub fn catalog() -> atomcode_plexus::PluginRegistry {
-    catalog_with_dsh(crate::dsh::DshHost(None))
+    catalog_with_dsh(crate::dsh::DshHost(None), Default::default())
 }
 
-fn catalog_with_dsh(dsh: crate::dsh::DshHost) -> atomcode_plexus::PluginRegistry {
+fn catalog_with_dsh(
+    dsh: crate::dsh::DshHost,
+    auto_project: crate::policy_rows::AutoProject,
+) -> atomcode_plexus::PluginRegistry {
     let mut registry = atomcode_harness::plugins::catalog();
     registry.register(Arc::new(dsh));
-    for row in plugins() {
+    for row in plugins_for_session(auto_project) {
         registry.register(row);
     }
     registry
@@ -1885,6 +1947,8 @@ pub struct HostState {
     /// will wake the model for. Decides what the `capability-commands` row
     /// tells the model about waiting, and lets it remind a model still polling.
     pub(crate) background_waits: Option<crate::background_jobs::BackgroundWaits>,
+    /// [`crate::CodingAgentConfig::bash_timeout_action`] is `background`.
+    pub(crate) keep_timed_out_commands: bool,
     /// Row edits the runtime's own options call for (a capability switched off,
     /// a directory to resolve against).
     pub rows: Layer,
@@ -1904,6 +1968,15 @@ pub struct HostState {
     pub(crate) reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
     /// The provider a requested compaction's summary is written with.
     pub summary_provider: Option<SharedCompactionProviders>,
+    /// `[compaction].summary_model` — the model selection id the compaction
+    /// summary is written with, so the drain bill can land on a cheap account.
+    /// `None` keeps the side-provider default.
+    pub compaction_summary_model: Option<String>,
+    /// The host-injected `SubagentModelProviders` the selection id builds
+    /// through — signing, product dirs, usage recording and telemetry handled
+    /// once, not re-resolved in the row. `None` when the host built no subagent
+    /// chain.
+    pub compaction_summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
     /// The native snapshot writer a committed compaction is stored through.
     pub compaction_checkpoint: Option<Arc<atomcode_capabilities::session::SnapshotHook>>,
     /// Where CodingPlan usage windows come from, when this host has an account.
@@ -1961,6 +2034,8 @@ pub struct HostState {
     pub web_search_api_key: Option<String>,
     /// A front end outside the App, fed by the `front-end-feed` row.
     pub front_end: Option<Arc<crate::front_end::FrontEnd>>,
+    /// See [`PrepareOptions::restrict_undecided_projects`](crate::parts::PrepareOptions).
+    pub restrict_undecided_projects: bool,
     /// The provider a delegated agent inheriting the conversation's model runs
     /// on, billed to the session apart from it.
     pub delegated_llm: Option<Arc<dyn LlmProvider>>,
@@ -1976,6 +2051,7 @@ pub struct HostContext {
 
 /// The switches `set_mode` writes, handed to the rows that obey them.
 pub struct HostModes {
+    pub(crate) auto_project: crate::policy_rows::AutoProject,
     pub modes: atomcode_harness::seams::Modes,
     pub plan_mcp_grants: Arc<dyn atomcode_capabilities::tools::PermissionStore>,
     /// Every other "always allow", in the store the approval seam remembers into.
@@ -2031,6 +2107,11 @@ pub async fn mount_hosted(
         extra_layers,
     )?;
     crate::runtime::record_startup_phase("compose", compose_started.elapsed(), None);
+    atomcode_capabilities::tools::output_artifact::ArtifactStore::new(artifacts_dir(
+        working_dir,
+        dirs,
+    ))
+    .prune_in_background();
     let mut app = App::new(registry, tree);
     let mount_started = std::time::Instant::now();
     let mounted = app.start().await;
@@ -2356,6 +2437,20 @@ fn compose_hosted(
         .when(host.front_end.is_some(), |layer| {
             layer.insert(Entry::named("front-end-feed"))
         });
+    // The terminal can ask on first open. A subsequent /cd or resume into
+    // an undecided project must not inherit the previous project's trust.
+    // Not read off `front_end`: an editor has one too, and no such question.
+    if host.restrict_undecided_projects {
+        hosted = hosted
+            .patch(
+                "tool-write-approval",
+                serde_json::json!({
+                    "working_dir": working_dir.to_string_lossy(),
+                    "restrict_undecided": true,
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(datalog) = host.datalog.as_ref() {
         hosted = hosted
             .insert(
@@ -2391,24 +2486,30 @@ fn compose_hosted(
     // and every other assembly from ever mounting them.
     //
     // What IS registered here is what this crate owns: the coding discipline.
-    let mut registry = catalog_with_dsh(crate::dsh::DshHost(
-        host.session
-            .id
-            .clone()
-            .zip(host.runtime_commands.clone())
-            .map(|(session, commands)| crate::dsh::SessionMount {
-                session,
-                commands,
-                resume: host.session.resume,
-                stored: host
-                    .session
-                    .stored
-                    .as_ref()
-                    .map(|stored| (stored.store.clone(), stored.status.clone())),
-                cwd: working_dir.to_path_buf(),
-                background_start: host.front_end.is_some(),
-            }),
-    ));
+    let mut registry = catalog_with_dsh(
+        crate::dsh::DshHost(
+            host.session
+                .id
+                .clone()
+                .zip(host.runtime_commands.clone())
+                .map(|(session, commands)| crate::dsh::SessionMount {
+                    session,
+                    commands,
+                    resume: host.session.resume,
+                    stored: host
+                        .session
+                        .stored
+                        .as_ref()
+                        .map(|stored| (stored.store.clone(), stored.status.clone())),
+                    cwd: working_dir.to_path_buf(),
+                    background_start: host.front_end.is_some(),
+                }),
+        ),
+        host.modes
+            .as_ref()
+            .map(|m| m.auto_project.clone())
+            .unwrap_or_default(),
+    );
     registry.register(Arc::new(InjectProvider(providers.clone())));
     if let Some(control) = host.quality.clone() {
         registry.register(Arc::new(crate::quality::QualityPlugin {
@@ -2459,7 +2560,11 @@ fn compose_hosted(
         host.middleware.unwrap_or_default(),
     )));
     if let Some(slot) = host.summary_provider {
-        registry.register(Arc::new(crate::host_rows::CompactionCodingPlugin(slot)));
+        registry.register(Arc::new(crate::host_rows::CompactionCodingPlugin {
+            providers: slot,
+            summary_model: host.compaction_summary_model.clone(),
+            summary_providers: host.compaction_summary_providers.clone(),
+        }));
     }
     if let Some(front_end) = host.front_end {
         registry.register(Arc::new(crate::front_end::FrontEndFeedPlugin(front_end)));
@@ -2492,6 +2597,7 @@ fn compose_hosted(
             commands,
             working_dir.to_path_buf(),
             host.background_waits,
+            host.keep_timed_out_commands,
         )));
     }
     if let Some(file) = host.config_file {
@@ -3007,9 +3113,11 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for Skil
     {
         // Opening turn only, and round 1 of it: the reminder has to land before
         // the model's first action, not after it has already gone exploring.
-        // `ModelRequest` carries both numbers, so this is the same condition the
-        // hook writes as `ctx.turn_id != 1 || ctx.round != 1`.
-        if req.turn != 1 || req.round != 1 {
+        let opening = req.round == 1
+            && atomcode_harness::agent::scoped(&self.ctx)
+                .service::<atomcode_harness::seams::SessionSvc>()
+                .map_or(req.turn == 1, |session| !session.begun_before(req.turn));
+        if !opening {
             return next.run(req).await;
         }
         let enabled = self
@@ -3293,8 +3401,28 @@ struct CcHooks {
     /// Not on `AgentCreated`: that listener is sync, so the hooks would have to
     /// be spawned, and a spawned SessionStart can land AFTER the first request —
     /// which is the one thing its context must precede. Here it is awaited
-    /// inside the step that is about to run.
+    /// inside the step that is about to run. One a stop cut short has not run:
+    /// the next message starts it again.
     started: std::sync::atomic::AtomicBool,
+}
+
+impl CcHooks {
+    /// Show the person what hooks asked to tell them (`systemMessage`). A display
+    /// notice, not a fact: it reaches neither the model nor the session's log.
+    fn show_notices(&self) {
+        let notices = self.engine.take_notices();
+        if notices.is_empty() {
+            return;
+        }
+        if let Some(sink) = self
+            .ctx
+            .service::<atomcode_harness::seams::AgentNoticeSinkSvc>()
+        {
+            for notice in notices {
+                sink.hint(self.engine.session_id(), notice);
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -3309,8 +3437,18 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for CcHooks {
             let mut convo = atomcode_kernel::message::Conversation::new();
             let mut timing =
                 atomcode_harness::diagnostics::PhaseTiming::start("hook_session_start");
-            self.engine.session_start(&mut convo, false).await;
-            timing.returned();
+            let ran = tokio::select! {
+                biased;
+                _ = decision.cancel.cancelled() => false,
+                _ = self.engine.session_start(&mut convo, false) => true,
+            };
+            self.show_notices();
+            if ran {
+                timing.returned();
+            } else {
+                self.started
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             drop(timing);
             for message in convo.messages {
                 decision.injections.push((
@@ -3322,7 +3460,20 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for CcHooks {
         if let Some(text) = &mut decision.message {
             let mut timing =
                 atomcode_harness::diagnostics::PhaseTiming::start("hook_user_prompt_submit");
-            let submitted = self.engine.user_prompt_submit(text).await;
+            // A hook may take its whole time limit, and a stop does not wait for
+            // it. The stop is looked at first, so a hook is not started for
+            // words already being taken back; and without the hook's answer they
+            // are not let into the conversation either.
+            let submitted = tokio::select! {
+                biased;
+                _ = decision.cancel.cancelled() => None,
+                submitted = self.engine.user_prompt_submit(text) => Some(submitted),
+            };
+            self.show_notices();
+            let Some(submitted) = submitted else {
+                decision.withdrawn = true;
+                return decision.clone();
+            };
             timing.returned();
             drop(timing);
             if let Err(reason) = submitted {
@@ -3354,6 +3505,7 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::ToolsExecute> for CcHo
         // The fold may REWRITE the arguments (CC `updatedInput`), so it works on
         // the live call rather than a copy.
         let mut gate = self.engine.pre_tool_gate(&mut exec.call).await;
+        self.show_notices();
         if matches!(gate, BeforeOutcome::Ask { .. }) {
             gate = match (
                 self.ctx.service::<atomcode_harness::seams::ApprovalSvc>(),
@@ -3395,7 +3547,9 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::ToolsExecute> for CcHo
             _ => {}
         }
         let mut result = next.run(exec).await;
-        if let AfterOutcome::Block { reason } = self.engine.post_tool(&mut result).await {
+        let after = self.engine.post_tool(&mut result).await;
+        self.show_notices();
+        if let AfterOutcome::Block { reason } = after {
             // PostToolUse `block` speaks TO THE MODEL after the fact; the call
             // already ran, so this appends rather than replacing the result.
             result.content.push_str("\n\n");
@@ -3473,29 +3627,49 @@ pub(crate) fn mount_cc_hooks(
     // to auto-approve the call out from under it. The chain registers it in
     // the same position, ahead of the workspace and approval gates.
     let _ = ctx.on_waterfall::<atomcode_harness::events::ToolsExecute>(hooks.clone(), true);
+    let asked = hooks.clone();
+    let _ = ctx.on_emit::<atomcode_harness::events::ApprovalRequested>(
+        move |request: &atomcode_capabilities::tools::ApprovalRequest| {
+            let hooks = asked.clone();
+            let request = request.clone();
+            // Spawned: the prompt is already up, and a slow hook must not hold
+            // back the person's answer to it.
+            tokio::spawn(async move {
+                hooks.engine.permission_request(&request).await;
+                hooks.show_notices();
+            });
+        },
+    );
     let ended = hooks.clone();
     let _ = ctx.on_emit::<atomcode_harness::events::TurnEnd>(
         move |outcome: &atomcode_harness::seams::TurnOutcome| {
             use atomcode_harness::seams::StopReason as Harness;
+            // The end of the conversation's turn. A delegated agent's is a step of it,
+            // and a person told "done" for each one is told so too early.
+            if atomcode_harness::agent::current_member_name(&ended.ctx).is_some() {
+                return;
+            }
             // CC observes Stop versus StopFailure. Preserve provider and task
             // failures instead of reducing them to a successful completion.
             let reason = match outcome.stop {
-                Harness::ProviderError | Harness::InternalError => outcome.stop,
+                Harness::ProviderError | Harness::InternalError | Harness::Timeout => outcome.stop,
                 _ => atomcode_kernel::event::StopReason::Stopped,
             };
-            let engine = ended.engine.clone();
+            let hooks = ended.clone();
             // Spawned, and faithfully so: `turn_complete` is documented
             // "observation only — fire all matching hooks and ignore output",
             // so nothing downstream is waiting on the answer.
             tokio::spawn(async move {
                 use atomcode_kernel::hook::LifecycleHooks;
-                engine
+                hooks
+                    .engine
                     .turn_complete(
                         &atomcode_kernel::message::Conversation::new(),
                         &reason,
                         &atomcode_kernel::hook::TurnCtx::default(),
                     )
                     .await;
+                hooks.show_notices();
             });
         },
     );
@@ -3720,6 +3894,115 @@ impl Plugin for DelegatedLlmPlugin {
             .provide::<atomcode_harness::seams::DelegatedLlmSvc>(self.0.clone())
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod delegated_model_tests {
+    use super::*;
+    use atomcode_harness::seams::Models;
+
+    /// Says which configuration entry it was built for.
+    struct Named(String);
+
+    #[async_trait]
+    impl LlmProvider for Named {
+        fn model_name(&self) -> &str {
+            &self.0
+        }
+        async fn chat_stream(
+            &self,
+            _messages: &[atomcode_kernel::message::Message],
+            _tools: &[atomcode_kernel::tool::ToolDef],
+            _options: &atomcode_kernel::provider::ChatOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+            atomcode_kernel::stream::ProviderError,
+        > {
+            unreachable!("no request is made here")
+        }
+    }
+
+    struct NamedFactory;
+
+    impl crate::CodingProviderFactory for NamedFactory {
+        fn build(
+            &self,
+            config: &crate::CodingAgentConfig,
+            _session_id: Option<&str>,
+        ) -> Result<Arc<dyn LlmProvider>, crate::ProviderBuildError> {
+            Ok(Arc::new(Named(config.provider_name.clone())))
+        }
+    }
+
+    fn registry(ids: &[&str]) -> Arc<atomcode_config::config::Config> {
+        let entries: String = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    "[providers.{id}]\ntype = \"openai\"\nmodel = \"{id}-wire\"\n\
+                     api_key = \"k\"\nbase_url = \"https://{id}.example/v1\"\n"
+                )
+            })
+            .collect();
+        Arc::new(toml::from_str(&entries).unwrap())
+    }
+
+    /// After `/model`, a task told which model to use gets that one, the model the
+    /// conversation was started on included.
+    #[tokio::test]
+    async fn a_task_asking_for_the_first_model_gets_it_after_a_switch() {
+        let mut first = crate::CodingAgentConfig::new(
+            "k",
+            "https://first.example/v1",
+            "first-wire",
+            ".",
+            crate::config::product_dirs_from_env(),
+        );
+        first.provider_name = "first".into();
+        let known = registry(&["first", "second"]);
+        first.subagent_config = Some(known.clone());
+        crate::install_subagent_tiers(Arc::new(NamedFactory), &mut first, &known);
+        let (slots, _) = ProviderSlots::new(Arc::new(Named("first".into())));
+        let models = CodingModels {
+            host: HostModels {
+                config: known,
+                providers: first.subagent_model_providers.clone().unwrap(),
+                current: "first".into(),
+                delegated: None,
+            },
+            slots: slots.clone(),
+        };
+        for id in ["first", "second"] {
+            assert_eq!(models.provider(id).await.unwrap().model_name(), id);
+        }
+
+        let mut second = first.clone();
+        second.provider_name = "second".into();
+        second.subagent_config = Some(registry(&["first", "second", "third"]));
+        slots.insert_mounted(Arc::new(
+            MountedProvider::new(Arc::new(Named("second".into())), None).chosen_by(Some(&second)),
+        ));
+        crate::refresh_subagent_tiers(
+            Arc::new(NamedFactory),
+            &second,
+            second.subagent_config.as_ref().unwrap(),
+        );
+
+        assert_eq!(models.current().as_deref(), Some("second"));
+        assert_eq!(models.list().len(), 3, "the configuration it came with");
+        for id in ["first", "second", "third"] {
+            assert_eq!(models.provider(id).await.unwrap().model_name(), id);
+        }
+
+        // Asked for by name, the conversation's model is still the one whose spend on
+        // delegated work is recorded.
+        let mut models = models;
+        let recorded: Arc<dyn LlmProvider> = Arc::new(Named("recorded".into()));
+        models.host.delegated = Some(Arc::new(std::sync::RwLock::new(Some(recorded))));
+        for (id, serves) in [("second", "recorded"), ("first", "first")] {
+            assert_eq!(models.provider(id).await.unwrap().model_name(), serves);
+        }
     }
 }
 

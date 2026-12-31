@@ -13,6 +13,8 @@ use serde_json::json;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolRegistry, ToolResult};
 
 use super::{err, ok};
+use crate::atomgit::client::{Listed, MAX_LISTED};
+use crate::atomgit::comments::CommentQuery;
 use crate::atomgit::models::{Comment, CreatedComment, Issue, PullRequest, Repo, Tag};
 use crate::atomgit::pr::{PrUpdate, UserPullsQuery};
 use crate::atomgit::AtomgitClient;
@@ -82,7 +84,7 @@ struct RepoArgs {
     tag_message: Option<String>,
     #[serde(default)]
     label: Option<String>,
-    #[serde(default = "default_limit")]
+    #[serde(default = "default_limit", deserialize_with = "integer_arg")]
     limit: usize,
 }
 fn default_limit() -> usize {
@@ -169,6 +171,25 @@ fn render_repo(r: &Repo) -> String {
     )
 }
 
+/// What a list leaves out, when the platform says there is more.
+fn left_out<T>(list: &Listed<T>, narrow: &str) -> String {
+    match list.total {
+        Some(total) if total > list.rows.len() => format!(
+            "\n\n[{} of {total} shown. Raise limit (at most {MAX_LISTED}){narrow}.]",
+            list.rows.len()
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Who, when and how it is marked: the lines of a view that a list does not show.
+fn render_facts(facts: &[(&str, &str)]) -> String {
+    let given = facts.iter().filter(|(_, value)| !value.is_empty());
+    given
+        .map(|(name, value)| format!("{name}: {value}\n"))
+        .collect()
+}
+
 /// Render a created tag, falling back to the requested name when the response omits it.
 fn render_tag(t: &Tag, requested: &str) -> String {
     let name = if t.tag_name.is_empty() {
@@ -193,7 +214,8 @@ impl Tool for AtomgitRepoTool {
          (owner+repo or url; use directly for known public repos, without list), \"create\" (name; optional owner=org, description, private), \
          \"delete\" (owner+repo), \"fork\" (owner+repo; optional name, private), \
          \"clone\" (owner+repo; optional branch, dir — runs local `git clone`), \
-         \"create_tag\" (owner+repo+tag_name; optional refs=start point (default main), \
+         \"create_tag\" (owner+repo+tag_name; optional refs=start point (default: the \
+         repository's default branch), \
          tag_message), \"labels\" (owner+repo — read project labels), \"ensure_label\" \
          (owner+repo; optional label, default atomcode)."
     }
@@ -211,10 +233,10 @@ impl Tool for AtomgitRepoTool {
                 "branch": { "type": "string", "description": "Branch to clone." },
                 "dir": { "type": "string", "description": "Target dir for clone (relative to working dir)." },
                 "tag_name": { "type": "string", "description": "New tag name (create_tag)." },
-                "refs": { "type": "string", "description": "Start point for create_tag — branch/commit/tag (default main)." },
+                "refs": { "type": "string", "description": "Start point for create_tag — branch/commit/tag (default: the repository's default branch)." },
                 "tag_message": { "type": "string", "description": "Tag description (create_tag, optional)." },
                 "label": { "type": "string", "description": "Label for ensure_label (default \"atomcode\")." },
-                "limit": { "type": "integer", "description": "Max repos for list (default 30)." }
+                "limit": { "type": "integer", "description": "Max repos for list (default 30, at most 500)." }
             },
             "required": ["action"]
         })
@@ -240,17 +262,27 @@ impl Tool for AtomgitRepoTool {
         }
         match a.action.as_str() {
             "list" => match self.client.repo_list(a.limit).await {
-                Ok(repos) if repos.is_empty() => ok("No repositories returned for the current account by /user/repos. This is not a public repository search and does not mean a known public repository is missing. Use atomgit_repo action=view with owner+repo or url directly, e.g. {\"action\":\"view\",\"owner\":\"atomgit_atomcode\",\"repo\":\"atomcode\"}.".to_string()),
+                Ok(repos) if repos.rows.is_empty() => ok("No repositories returned for the current account by /user/repos. This is not a public repository search and does not mean a known public repository is missing. Use atomgit_repo action=view with owner+repo or url directly, e.g. {\"action\":\"view\",\"owner\":\"atomgit_atomcode\",\"repo\":\"atomcode\"}.".to_string()),
                 Ok(repos) => ok(repos
+                    .rows
                     .iter()
                     .map(render_repo)
                     .collect::<Vec<_>>()
-                    .join("\n\n")),
+                    .join("\n\n")
+                    + &left_out(&repos, "")),
                 Err(e) => err(e),
             },
             "view" => match repo_target(&a) {
                 Ok((o, r)) => match self.client.repo_view(&o, &r).await {
-                    Ok(repo) => ok(render_repo(&repo)),
+                    Ok(repo) => ok(format!(
+                        "{}\n{}",
+                        render_repo(&repo),
+                        render_facts(&[
+                            ("  Default branch", &repo.default_branch),
+                            ("  Labels", &repo.project_labels.join(", ")),
+                        ])
+                    )
+                    .trim_end()),
                     Err(e) => err(e),
                 },
                 Err(e) => err(e),
@@ -299,9 +331,20 @@ impl Tool for AtomgitRepoTool {
             },
             "create_tag" => match (a.owner, a.repo, a.tag_name) {
                 (Some(o), Some(r), Some(tn)) => {
-                    let refs = a.refs.as_deref().unwrap_or("main");
+                    let refs = match a.refs {
+                        Some(refs) => refs,
+                        None => match self.client.repo_default_branch(&o, &r).await {
+                            Ok(branch) => branch,
+                            Err(e) => {
+                                return err(format!(
+                                    "atomgit_repo create_tag: no refs given, and {e}. Nothing was \
+                                     created; name the start point in refs."
+                                ))
+                            }
+                        },
+                    };
                     let msg = a.tag_message.as_deref().unwrap_or("");
-                    match self.client.repo_create_tag(&o, &r, &tn, refs, msg).await {
+                    match self.client.repo_create_tag(&o, &r, &tn, &refs, msg).await {
                         Ok(tag) => ok(render_tag(&tag, &tn)),
                         Err(e) => err(e),
                     }
@@ -382,14 +425,23 @@ async fn clone_repo(
     let shell = super::bash::LocalShell;
     let options = SpawnOptions {
         cwd: Some(ctx.working_dir.clone()),
-        ..Default::default()
+        // A repository that needs a login is an error to report, not a question asked of
+        // a terminal nobody sees.
+        env: vec![("GIT_TERMINAL_PROMPT".into(), "0".into())],
     };
     let process = match shell.spawn_program("git", &args, &options).await {
         Ok(process) => process,
         Err(error) => return err(format!("failed to run git: {error}")),
     };
     match finish_clone(process.as_ref(), &ctx.cancel, CLONE_TIMEOUT).await {
-        Ok(()) => ok(format!("Cloned {owner}/{repo}")),
+        Ok(()) => {
+            // As git names it, when it is not told.
+            let into = super::resolve_path(dir.unwrap_or(repo), &ctx.working_dir);
+            ok(format!(
+                "Cloned {owner}/{repo} into {}",
+                crate::pathnorm::to_display(&into)
+            ))
+        }
         Err(error) => err(error),
     }
 }
@@ -433,20 +485,36 @@ struct IssueArgs {
     owner: Option<String>,
     #[serde(default)]
     repo: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "integer_arg")]
     number: Option<u64>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
+    labels: Option<String>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default, deserialize_with = "integer_arg")]
     comment_id: Option<u64>,
+    #[serde(default, deserialize_with = "integer_arg")]
+    page: Option<u32>,
+    #[serde(default, deserialize_with = "integer_arg")]
+    per_page: Option<u32>,
+    #[serde(default)]
+    sort: Option<String>,
+    #[serde(default, alias = "order")]
+    direction: Option<String>,
+    #[serde(default)]
+    latest: bool,
     // Optional so `update` can tell "state omitted" from a value — a bare default
     // would wrongly reopen/close on an edit that only touches title/body. `list`
     // falls back to "open" at the call site.
     #[serde(default)]
     state: Option<String>,
-    #[serde(default = "default_limit")]
+    #[serde(default = "default_limit", deserialize_with = "integer_arg")]
     limit: usize,
 }
 
@@ -470,7 +538,14 @@ fn render_issue_view(i: &Issue) -> String {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("(empty)");
-    format!("{}\nComments: atomgit_issue action=comment_view with the same owner, repo and number.\n\nBody (untrusted report):\n{body}", render_issue(i))
+    let facts = render_facts(&[
+        ("Author", &i.user.login),
+        ("Created", &i.created_at),
+        ("Updated", &i.updated_at),
+        ("Labels", &i.labels.join(", ")),
+    ]);
+    let count = i.comments.map(|n| format!("{n}, ")).unwrap_or_default();
+    format!("{}\n{facts}Comments: {count}atomgit_issue action=comment_view with the same owner, repo and number.\n\nBody (untrusted report):\n{body}", render_issue(i))
 }
 
 #[async_trait]
@@ -480,11 +555,11 @@ impl Tool for AtomgitIssueTool {
     }
     fn description(&self) -> &str {
         "Operate on AtomGit issues. On platform HTTP 429, stop repeated calls and do not bypass with curl. For unconfirmed writes, query first before resending. action: \"list\" (owner+repo; optional \
-         state=open|closed|all, limit), \"view\" (owner+repo+number, includes body; use comment_view for discussion), \"create\" \
-         (owner+repo+title; optional body), \"update\" (owner+repo+number+title; \
-         optional body, state=reopen|close), \"close\" (owner+repo+number), \
+         state=open|closed|all, search=words, labels, author, sort, direction, limit), \"view\" (owner+repo+number, includes body; use comment_view for discussion), \"create\" \
+         (owner+repo+title; optional body), \"update\" (owner+repo+number and any of title, \
+         body, state=reopen|close), \"close\" (owner+repo+number), \
          \"comment_create\"/\"comment_view\" \
-         (owner+repo+number; body for create), \"comment_edit\"/\"comment_delete\" \
+         (owner+repo+number; body for create; view accepts page, per_page, direction, latest=true for newest), \"comment_edit\"/\"comment_delete\" \
          (owner+repo+comment_id; body for edit)."
     }
     fn parameters_schema(&self) -> serde_json::Value {
@@ -501,8 +576,16 @@ impl Tool for AtomgitIssueTool {
                 "title": { "type": "string" },
                 "body": { "type": "string" },
                 "comment_id": { "type": "integer", "description": "Comment id for comment_edit/comment_delete." },
-                "state": { "type": "string", "description": "list filter (default open)." },
-                "limit": { "type": "integer", "description": "Max for list (default 30)." }
+                "direction": { "type": "string", "enum": ["asc","desc"], "description": "list order, or comment_view creation order." },
+                "sort": { "type": "string", "description": "list sort field: created|updated." },
+                "search": { "type": "string", "description": "list: only issues containing these words." },
+                "labels": { "type": "string", "description": "list: comma-separated label names." },
+                "author": { "type": "string", "description": "list: only issues opened by this user." },
+                "page": { "type": "integer", "minimum": 1, "description": "comment_view page number." },
+                "per_page": { "type": "integer", "minimum": 1, "maximum": 100, "description": "comment_view page size." },
+                "latest": { "type": "boolean", "description": "comment_view: newest comment first, one by default or per_page comments." },
+                "state": { "type": "string", "description": "list filter (open|closed|all, default open); update: reopen|close." },
+                "limit": { "type": "integer", "description": "Max for list (default 30, at most 500)." }
             },
             "required": ["action"]
         })
@@ -521,14 +604,28 @@ impl Tool for AtomgitIssueTool {
         let c = &self.client;
         match a.action.as_str() {
             "list" => match (a.owner, a.repo) {
-                (Some(o), Some(r)) => match c
-                    .issue_list(&o, &r, a.state.as_deref().unwrap_or("open"), a.limit)
-                    .await
-                {
-                    Ok(is) if is.is_empty() => ok("No issues.".to_string()),
-                    Ok(is) => ok(is.iter().map(render_issue).collect::<Vec<_>>().join("\n\n")),
-                    Err(e) => err(e),
-                },
+                (Some(o), Some(r)) => {
+                    let state = a.state.unwrap_or_else(|| "open".into());
+                    let filters = [
+                        ("state", Some(state.clone())),
+                        ("search", a.search),
+                        ("labels", a.labels),
+                        ("creator", a.author),
+                        ("sort", a.sort),
+                        ("direction", a.direction),
+                    ];
+                    match c.issue_list(&o, &r, &filters, a.limit).await {
+                        Ok(is) if is.rows.is_empty() => ok(format!("No issues (state={state}).")),
+                        Ok(is) => ok(is
+                            .rows
+                            .iter()
+                            .map(render_issue)
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                            + &left_out(&is, ", or narrow it with search, labels or author")),
+                        Err(e) => err(e),
+                    }
+                }
                 _ => err("atomgit_issue list: owner and repo are required".to_string()),
             },
             "view" => match need_owner_repo_number(a.owner, a.repo, a.number, "atomgit_issue view")
@@ -549,18 +646,38 @@ impl Tool for AtomgitIssueTool {
                 },
                 _ => err("atomgit_issue create: owner, repo and title are required".to_string()),
             },
-            "update" => match (a.owner, a.repo, a.number, a.title) {
-                (Some(o), Some(r), Some(n), Some(t)) => match c
-                    .issue_update(&o, &r, n, &t, a.body.as_deref(), a.state.as_deref())
+            "update" => {
+                let (o, r, n) =
+                    match need_owner_repo_number(a.owner, a.repo, a.number, "atomgit_issue update")
+                    {
+                        Ok(target) => target,
+                        Err(e) => return e,
+                    };
+                if a.title.is_none() && a.body.is_none() && a.state.is_none() {
+                    return err("atomgit_issue update: provide at least one field to change (title, body, state)");
+                }
+                // The endpoint knows two words; the ones a list shows mean the same.
+                let state = a.state.as_deref().map(|state| match state {
+                    "open" | "opened" | "reopened" => "reopen",
+                    "closed" => "close",
+                    state => state,
+                });
+                // It also requires the title, changed or not.
+                let title = match a.title {
+                    Some(title) => title,
+                    None => match c.issue_title(&o, &r, n).await {
+                        Ok(title) => title,
+                        Err(e) => return err(e),
+                    },
+                };
+                match c
+                    .issue_update(&o, &r, n, &title, a.body.as_deref(), state)
                     .await
                 {
                     Ok(i) => ok(format!("Updated {}", render_issue(&i))),
-                    Err(e) => err(e),
-                },
-                _ => err(
-                    "atomgit_issue update: owner, repo, number and title are required".to_string(),
-                ),
-            },
+                    Err(e) => err(write_error_hint(e)),
+                }
+            }
             "close" => {
                 match need_owner_repo_number(a.owner, a.repo, a.number, "atomgit_issue close") {
                     Ok((o, r, n)) => match c.issue_close(&o, &r, n).await {
@@ -578,8 +695,9 @@ impl Tool for AtomgitIssueTool {
             ) {
                 Ok((o, r, n)) => match a.body {
                     Some(b) => match c.issue_comment_create(&o, &r, n, &b).await {
-                        Ok(cm) => ok(format!("Comment {} created", cm.id)),
-                        Err(e) => err(e),
+                        Ok(cm) if cm.id_known => ok(format!("Comment {} created", cm.id)),
+                        Ok(_) => ok("Comment created (server returned no id)".to_string()),
+                        Err(e) => err(write_error_hint(e)),
                     },
                     None => err("atomgit_issue comment_create: body is required".to_string()),
                 },
@@ -591,7 +709,21 @@ impl Tool for AtomgitIssueTool {
                 a.number,
                 "atomgit_issue comment_view",
             ) {
-                Ok((o, r, n)) => match c.issue_comment_view(&o, &r, n).await {
+                Ok((o, r, n)) => match c
+                    .issue_comment_page(
+                        &o,
+                        &r,
+                        n,
+                        &CommentQuery {
+                            sort: a.sort,
+                            page: a.page,
+                            per_page: a.per_page,
+                            direction: a.direction,
+                            latest: a.latest,
+                        },
+                    )
+                    .await
+                {
                     Ok(cs) => ok(render_comments(&cs)),
                     Err(e) => err(e),
                 },
@@ -601,7 +733,7 @@ impl Tool for AtomgitIssueTool {
                 (Some(o), Some(r), Some(id), Some(b)) => {
                     match c.issue_comment_edit(&o, &r, id, &b).await {
                         Ok(cm) => ok(format!("Edited comment {}", cm.id)),
-                        Err(e) => err(e),
+                        Err(e) => err(write_error_hint(e)),
                     }
                 }
                 _ => err(
@@ -612,7 +744,7 @@ impl Tool for AtomgitIssueTool {
             "comment_delete" => match (a.owner, a.repo, a.comment_id) {
                 (Some(o), Some(r), Some(id)) => match c.issue_comment_delete(&o, &r, id).await {
                     Ok(()) => ok(format!("Deleted comment {id}")),
-                    Err(e) => err(e),
+                    Err(e) => err(write_error_hint(e)),
                 },
                 _ => err(
                     "atomgit_issue comment_delete: owner, repo and comment_id are required"
@@ -631,7 +763,7 @@ struct ApiArgs {
     method: String,
     path: String,
     #[serde(default)]
-    query: Option<std::collections::BTreeMap<String, String>>,
+    query: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     body: Option<serde_json::Value>,
 }
@@ -653,6 +785,20 @@ fn parse_api_method(raw: &str) -> Option<reqwest::Method> {
         "PUT" => Some(reqwest::Method::PUT),
         "DELETE" => Some(reqwest::Method::DELETE),
         _ => None,
+    }
+}
+
+/// A query value as the URL has it: `{"page": 2}` is as good as `{"page": "2"}`, and a
+/// list is its items separated by commas.
+fn query_value(value: serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) => Some(text),
+        serde_json::Value::Array(items) => {
+            let items: Vec<_> = items.into_iter().filter_map(query_value).collect();
+            Some(items.join(","))
+        }
+        value => Some(value.to_string()),
     }
 }
 
@@ -763,7 +909,12 @@ impl Tool for AtomgitApiTool {
         if let Err(e) = validate_api_path(&a.path) {
             return err(format!("atomgit_api: {e}"));
         }
-        let query: Vec<(String, String)> = a.query.unwrap_or_default().into_iter().collect();
+        let query: Vec<(String, String)> = a
+            .query
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, query_value(value)?)))
+            .collect();
         match self
             .client
             .request_raw(method, &a.path, &query, a.body.as_ref())
@@ -801,7 +952,7 @@ pub fn atomgit_tool_names() -> &'static [&'static str] {
 
 // Tool schemas still request integers. Accept an exact unsigned decimal string
 // from providers that stringify arguments; reject fractions, signs and overflow.
-fn pr_integer_arg<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+fn integer_arg<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
@@ -829,7 +980,7 @@ struct PrArgs {
     owner: Option<String>,
     #[serde(default)]
     repo: Option<String>,
-    #[serde(default, deserialize_with = "pr_integer_arg")]
+    #[serde(default, deserialize_with = "integer_arg")]
     number: Option<u64>,
     #[serde(default)]
     title: Option<String>,
@@ -839,10 +990,14 @@ struct PrArgs {
     base: Option<String>,
     #[serde(default)]
     head: Option<String>,
-    #[serde(default, deserialize_with = "pr_integer_arg")]
+    #[serde(default, deserialize_with = "integer_arg")]
     comment_id: Option<u64>,
-    #[serde(default, deserialize_with = "pr_integer_arg")]
+    #[serde(default, deserialize_with = "integer_arg")]
     parent_id: Option<u64>,
+    #[serde(default)]
+    discussion_id: Option<String>,
+    #[serde(default)]
+    latest: bool,
     #[serde(default)]
     issues: Vec<u64>,
     #[serde(default)]
@@ -854,6 +1009,10 @@ struct PrArgs {
     direction: Option<String>,
     #[serde(default)]
     labels: Option<String>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
     #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
@@ -868,12 +1027,12 @@ struct PrArgs {
     updated_after: Option<String>,
     #[serde(default)]
     updated_before: Option<String>,
-    #[serde(default, deserialize_with = "pr_integer_arg")]
+    #[serde(default, deserialize_with = "integer_arg")]
     page: Option<u32>,
-    #[serde(default, deserialize_with = "pr_integer_arg")]
+    #[serde(default, deserialize_with = "integer_arg")]
     per_page: Option<u32>,
     // update (PATCH .../pulls/{n}) fields.
-    #[serde(default, deserialize_with = "pr_integer_arg")]
+    #[serde(default, deserialize_with = "integer_arg")]
     milestone_number: Option<u64>,
     #[serde(default)]
     draft: Option<bool>,
@@ -883,13 +1042,13 @@ struct PrArgs {
     prune_branch: Option<bool>,
     #[serde(default)]
     squash_merge: Option<bool>,
-    #[serde(default = "default_limit", deserialize_with = "pr_integer_arg")]
+    #[serde(default = "default_limit", deserialize_with = "integer_arg")]
     limit: usize,
 }
 
 /// Branch aliases are action-specific: list_mine keeps its existing filters.
-/// Never silently replace the caller's requested target with `master`.
-fn pr_create_branches(a: &PrArgs) -> Result<(String, String), String> {
+/// The target is `None` when the caller names none: never silently `master`.
+fn pr_create_branches(a: &PrArgs) -> Result<(Option<String>, String), String> {
     if let (Some(base), Some(target)) = (&a.base, &a.target_branch) {
         if base != target {
             return Err("atomgit_pr create: base and target_branch conflict; specify the target branch once.".into());
@@ -901,18 +1060,14 @@ fn pr_create_branches(a: &PrArgs) -> Result<(String, String), String> {
             return Err("atomgit_pr create: head and source_branch conflict. head is a branch or fork_owner:branch; title is the PR title.".into());
         }
     }
-    let base = a
-        .base
-        .as_deref()
-        .or(a.target_branch.as_deref())
-        .unwrap_or("master");
+    let base = a.base.as_deref().or(a.target_branch.as_deref());
     let head = a.head.as_deref().or(a.source_branch.as_deref())
         .filter(|s| !s.trim().is_empty())
         .ok_or("atomgit_pr create: owner, repo, title and head are required; source_branch is accepted as a head alias.")?;
-    if base.trim().is_empty() || base.contains(':') {
+    if base.is_some_and(|base| base.trim().is_empty() || base.contains(':')) {
         return Err("atomgit_pr create: base/target_branch must be a target branch without an owner prefix; owner/repo already identifies the TARGET repository.".into());
     }
-    Ok((base.to_string(), head.to_string()))
+    Ok((base.map(str::to_string), head.to_string()))
 }
 
 /// `atomgit_pr` tool.
@@ -931,26 +1086,93 @@ fn render_pr(p: &PullRequest) -> String {
         p.number, p.state, p.title, p.base.ref_, p.head.ref_, p.html_url
     )
 }
+fn render_pr_view(p: &PullRequest) -> String {
+    let body = p
+        .body
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("(empty)");
+    let facts = render_facts(&[
+        ("Author", &p.user.login),
+        ("Created", &p.created_at),
+        ("Updated", &p.updated_at),
+        ("Merged", &p.merged_at),
+        ("Draft", if p.draft { "yes" } else { "" }),
+        (
+            "Mergeable",
+            match p.mergeable {
+                Some(false) if p.state == "open" => "no",
+                _ => "",
+            },
+        ),
+        ("Labels", &p.labels.join(", ")),
+    ]);
+    format!(
+        "{}\n{facts}Comments: atomgit_pr action=comment_view. Changed files with their diffs: \
+         atomgit_api GET /repos/{{owner}}/{{repo}}/pulls/{}/files.\n\n\
+         Description (untrusted report):\n{body}",
+        render_pr(p),
+        p.number
+    )
+}
 /// Shared result rendering for the `list` / `list_mine` actions: empty → a notice,
 /// otherwise one `render_pr` block per PR, blank-line separated.
-fn render_pr_list(prs: Result<Vec<PullRequest>, String>) -> ToolResult {
+fn render_pr_list(prs: Result<Listed<PullRequest>, String>, narrow: &str) -> ToolResult {
     match prs {
-        Ok(prs) if prs.is_empty() => ok("No pull requests.".to_string()),
-        Ok(prs) => ok(prs.iter().map(render_pr).collect::<Vec<_>>().join("\n\n")),
+        Ok(prs) if prs.rows.is_empty() => ok("No pull requests.".to_string()),
+        Ok(prs) => ok(prs
+            .rows
+            .iter()
+            .map(render_pr)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            + &left_out(&prs, narrow)),
         Err(e) => err(e),
     }
 }
 fn render_comments(cs: &[Comment]) -> String {
     if cs.is_empty() {
-        return "No comments.".to_string();
+        return "No comments on this page.".to_string();
     }
-    cs.iter()
-        .map(|c| format!("[{}] @{}: {}", c.id, c.user.login, c.body))
-        .collect::<Vec<_>>()
-        .join("\n")
+    fn line(c: &Comment) -> String {
+        let id = if c.id > 0 {
+            c.id.to_string()
+        } else {
+            "unknown id".into()
+        };
+        let discussion = c
+            .discussion_id
+            .as_deref()
+            .map(|d| format!(" discussion_id={d}"))
+            .unwrap_or_default();
+        let created = c
+            .created_at
+            .as_deref()
+            .map(|at| format!(" {at}"))
+            .unwrap_or_default();
+        format!("[{id}]{discussion}{created} @{}: {}", c.user.login, c.body)
+    }
+    let mut lines = Vec::new();
+    for comment in cs {
+        lines.push(line(comment));
+        for reply in comment.reply.iter().flatten() {
+            lines.push(format!("  ↳ {}", line(reply)));
+        }
+    }
+    lines.join("\n")
 }
+
 fn render_created_comment(c: &CreatedComment) -> String {
-    format!("Comment {} created: {}", c.id, c.html_url)
+    let mut message = if c.id_known {
+        format!("Comment {} created", c.id)
+    } else {
+        "Comment created (server returned no id)".to_string()
+    };
+    if !c.html_url.is_empty() {
+        message.push_str(": ");
+        message.push_str(&c.html_url);
+    }
+    message
 }
 
 /// Owner+repo+number are required by most pr actions; this extracts them with a
@@ -974,19 +1196,20 @@ impl Tool for AtomgitPrTool {
     }
     fn description(&self) -> &str {
         "Operate on AtomGit pull requests. On platform HTTP 429, stop repeated calls and do not bypass with curl. For unconfirmed writes, query first before resending. Never replace an unsupported review reply with an ordinary comment without user approval. action: \"list\" (owner+repo; optional \
-         state=open|closed|all, limit), \"list_mine\" (the authenticated user's PRs \
+         state=open|closed|merged|all, search=words, labels, author, target_branch, sort, \
+         direction, limit), \"list_mine\" (the authenticated user's PRs \
          across all repos; optional scope=created_by_me|assigned_to_me|need_my_review|\
          need_my_approve, state, sort, direction, labels, source_branch, target_branch, \
          created_after/before, updated_after/before (ISO 8601), page, per_page, limit), \
-         \"view\" (owner+repo+number), \"create\" (owner+repo+title+head+base; optional \
+         \"view\" (owner+repo+number, includes the description), \"create\" (owner+repo+title+head+base; optional \
          body), \"update\" (owner+repo+number + any of title, body, state, \
          milestone_number, labels, draft, close_related_issue, prune_branch, \
          squash_merge), \"close\" (owner+repo+number), \"comment_create\"/\
-         \"comment_view\" (owner+repo+number; body for create), \"comment_edit\"/\
+         \"comment_view\" (owner+repo+number; body for create; view accepts page, per_page, direction, latest=true for newest), \"comment_edit\"/\
          \"comment_delete\" (owner+repo+comment_id; body for edit), \"comment_reply\" \
-         (owner+repo+number+parent_id+body), \"link_issues\"/\"unlink_issues\" \
+         (owner+repo+number+discussion_id from comment_view+body), \"link_issues\"/\"unlink_issues\" \
          (owner+repo+number+issues=[numbers]). For create, owner/repo is the TARGET \
-         repository, base is its target branch (defaults to master); head is the source branch, \
+         repository, base is its target branch (default: the repository's default branch); head is the source branch, \
          or fork_owner:branch for a fork. source_branch/target_branch are also accepted for \
          create as head/base aliases; conflicting values are rejected. Example: \
          {action: create, owner: upstream, repo: project, title: Fix, base: main, \
@@ -1007,30 +1230,34 @@ impl Tool for AtomgitPrTool {
                 "number": { "type": "integer", "description": "PR number." },
                 "title": { "type": "string" },
                 "body": { "type": "string" },
-                "base": { "type": "string", "description": "Target branch in owner/repo (create; default master). Alias: target_branch." },
+                "base": { "type": "string", "description": "Target branch in owner/repo (create; default: the repository's default branch). Alias: target_branch." },
                 "head": { "type": "string", "description": "Source branch (create), e.g. \"fix\" in the same repo or \"fork_owner:fix\" from a fork. owner/repo remains the target repository. Alias: source_branch." },
                 "comment_id": { "type": "integer", "description": "Comment id for comment_edit/comment_delete." },
-                "parent_id": { "type": "integer", "description": "Parent comment id for comment_reply." },
+                "discussion_id": { "type": "string", "description": "For comment_reply use the discussion_id shown by comment_view. A comment ID identifies an individual note." },
+                "parent_id": { "type": "integer", "description": "Legacy numeric target for comment_reply. Omit when using discussion_id." },
+                "latest": { "type": "boolean", "description": "comment_view: newest thread first, one by default or per_page threads." },
                 "issues": { "type": "array", "items": { "type": "integer" }, "description": "Issue numbers for link/unlink." },
-                "state": { "type": "string", "description": "list filter (default open); or the new state for update." },
+                "state": { "type": "string", "description": "list filter (open|closed|merged|all, default open); or the new state for update." },
+                "search": { "type": "string", "description": "list: only PRs containing these words." },
+                "author": { "type": "string", "description": "list: only PRs opened by this user." },
                 "scope": { "type": "string", "description": "list_mine: created_by_me|assigned_to_me|need_my_review|need_my_approve." },
-                "sort": { "type": "string", "description": "list_mine sort field: created|updated|merged_at." },
-                "direction": { "type": "string", "description": "list_mine sort direction: asc|desc." },
-                "labels": { "type": "string", "description": "Comma-separated label names (list_mine filter / update)." },
+                "sort": { "type": "string", "description": "list or list_mine sort field: created|updated|merged_at." },
+                "direction": { "type": "string", "description": "list, list_mine or comment_view direction: asc|desc. Comments are ordered by creation." },
+                "labels": { "type": "string", "description": "Comma-separated label names (list or list_mine filter / update)." },
                 "source_branch": { "type": "string", "description": "list_mine: filter by source branch. create: alias for head." },
-                "target_branch": { "type": "string", "description": "list_mine: filter by target branch. create: alias for base." },
+                "target_branch": { "type": "string", "description": "list or list_mine: filter by target branch. create: alias for base." },
                 "created_after": { "type": "string", "description": "list_mine: ISO 8601 lower bound on creation time." },
                 "created_before": { "type": "string", "description": "list_mine: ISO 8601 upper bound on creation time." },
                 "updated_after": { "type": "string", "description": "list_mine: ISO 8601 lower bound on update time." },
                 "updated_before": { "type": "string", "description": "list_mine: ISO 8601 upper bound on update time." },
-                "page": { "type": "integer", "description": "list_mine page number." },
-                "per_page": { "type": "integer", "description": "list_mine page size (max 100)." },
+                "page": { "type": "integer", "description": "list_mine or comment_view page number (from 1)." },
+                "per_page": { "type": "integer", "description": "list_mine or comment_view page size (1-100)." },
                 "milestone_number": { "type": "integer", "description": "update: milestone id." },
                 "draft": { "type": "boolean", "description": "update: mark PR as draft." },
                 "close_related_issue": { "type": "boolean", "description": "update: close linked issue on merge." },
                 "prune_branch": { "type": "boolean", "description": "update: delete source branch on merge." },
                 "squash_merge": { "type": "boolean", "description": "update: squash on merge." },
-                "limit": { "type": "integer", "description": "Max rows for list/list_mine (default 30); an explicit larger per_page raises this cap." }
+                "limit": { "type": "integer", "description": "Max rows for list/list_mine (default 30, at most 500); an explicit larger per_page raises this cap." }
             },
             "required": ["action"]
         })
@@ -1052,8 +1279,19 @@ impl Tool for AtomgitPrTool {
         match a.action.as_str() {
             "list" => match (a.owner, a.repo) {
                 (Some(o), Some(r)) => {
-                    let state = a.state.as_deref().unwrap_or("open");
-                    render_pr_list(c.pr_list(&o, &r, state, a.limit).await)
+                    let filters = [
+                        ("state", Some(a.state.unwrap_or_else(|| "open".into()))),
+                        ("search", a.search),
+                        ("labels", a.labels),
+                        ("author", a.author),
+                        ("base", a.target_branch.or(a.base)),
+                        ("sort", a.sort),
+                        ("direction", a.direction),
+                    ];
+                    render_pr_list(
+                        c.pr_list(&o, &r, &filters, a.limit).await,
+                        ", or narrow it with search, labels, author or target_branch",
+                    )
                 }
                 _ => err("atomgit_pr list: owner and repo are required".to_string()),
             },
@@ -1073,11 +1311,11 @@ impl Tool for AtomgitPrTool {
                     per_page: a.per_page,
                     page: a.page,
                 };
-                render_pr_list(c.user_pulls(&q, a.limit).await)
+                render_pr_list(c.user_pulls(&q, a.limit).await, ", or use page and per_page")
             }
             "view" => match need_owner_repo_number(a.owner, a.repo, a.number, "atomgit_pr view") {
                 Ok((o, r, n)) => match c.pr_view(&o, &r, n).await {
-                    Ok(pr) => ok(render_pr(&pr)),
+                    Ok(pr) => ok(render_pr_view(&pr)),
                     Err(e) => err(e),
                 },
                 Err(e) => e,
@@ -1089,6 +1327,13 @@ impl Tool for AtomgitPrTool {
                 };
                 match (a.owner, a.repo, a.title) {
                     (Some(o), Some(r), Some(t)) if !o.trim().is_empty() && !r.trim().is_empty() && !t.trim().is_empty() => {
+                        let base = match base {
+                            Some(base) => base,
+                            None => match c.repo_default_branch(&o, &r).await {
+                                Ok(branch) => branch,
+                                Err(e) => return err(format!("atomgit_pr create: no base given, and {e}. Nothing was created; name the target branch in base.")),
+                            },
+                        };
                         match c.pr_create(&o, &r, &t, a.body.as_deref().unwrap_or(""), &base, &head).await {
                             Ok(pr) => ok(format!("Created {}", render_pr(&pr))),
                             Err(e) => err(write_error_hint(e)),
@@ -1138,7 +1383,7 @@ impl Tool for AtomgitPrTool {
                 Err(e) => e,
             },
             "comment_view" => match need_owner_repo_number(a.owner, a.repo, a.number, "atomgit_pr comment_view") {
-                Ok((o, r, n)) => match c.pr_comment_view(&o, &r, n).await {
+                Ok((o, r, n)) => match c.pr_comment_page(&o, &r, n, &CommentQuery { sort: a.sort, page: a.page, per_page: a.per_page, direction: a.direction, latest: a.latest }).await {
                     Ok(cs) => ok(render_comments(&cs)),
                     Err(e) => err(e),
                 },
@@ -1158,12 +1403,20 @@ impl Tool for AtomgitPrTool {
                 },
                 _ => err("atomgit_pr comment_delete: owner, repo and comment_id are required".to_string()),
             },
-            "comment_reply" => match (a.owner, a.repo, a.number, a.parent_id, a.body) {
-                (Some(o), Some(r), Some(n), Some(pid), Some(b)) => match c.pr_comment_reply(&o, &r, n, pid, &b).await {
-                    Ok(cm) => ok(format!("Replied (comment {})", cm.id)),
-                    Err(e) => err(write_error_hint(e)),
+            "comment_reply" => match (a.owner, a.repo, a.number, a.body) {
+                (Some(o), Some(r), Some(n), Some(b)) => {
+                    let result = match (a.discussion_id, a.parent_id) {
+                        (Some(id), None) => c.pr_discussion_reply(&o, &r, n, &id, &b).await,
+                        (None, Some(id)) => c.pr_comment_reply(&o, &r, n, id, &b).await,
+                        _ => return err("atomgit_pr comment_reply: use exactly one discussion_id from comment_view or legacy parent_id".to_string()),
+                    };
+                    match result {
+                        Ok(cm) if cm.id_known => ok(format!("Replied (comment {})", cm.id)),
+                        Ok(_) => ok("Replied (server returned no comment id)".to_string()),
+                        Err(e) => err(write_error_hint(e)),
+                    }
                 },
-                _ => err("atomgit_pr comment_reply: owner, repo, number, parent_id and body are required".to_string()),
+                _ => err("atomgit_pr comment_reply: owner, repo, number, discussion_id and body are required".to_string()),
             },
             "link_issues" => match need_owner_repo_number(a.owner, a.repo, a.number, "atomgit_pr link_issues") {
                 Ok((o, r, n)) if !a.issues.is_empty() => match c.pr_link_issues(&o, &r, n, &a.issues).await {
@@ -1192,7 +1445,7 @@ mod tests {
     use crate::atomgit::testutil::StaticToken;
     use crate::atomgit::AtomgitConfig;
     use tokio_util::sync::CancellationToken;
-    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -1358,7 +1611,7 @@ mod tests {
             .await;
         let r = tool(&server)
             .execute(
-                r#"{"action":"create_tag","owner":"o","repo":"r","tag_name":"v1.0.0"}"#,
+                r#"{"action":"create_tag","owner":"o","repo":"r","tag_name":"v1.0.0","refs":"main"}"#,
                 &ctx(),
             )
             .await;
@@ -1770,6 +2023,186 @@ mod tests {
         AtomgitIssueTool::new(Arc::new(client))
     }
 
+    #[tokio::test]
+    async fn pr_latest_shows_the_discussion_and_reply_uses_the_note_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v5/repos/o/r/pulls/42/comments"))
+            .and(query_param("direction","desc"))
+            .and(query_param("per_page","1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "id":125,"discussion_id":"a94bc","created_at":"2026-12-27T11:00:00Z","body":"review",
+                "reply":[{"id":"126","body":"already answered"}]
+            }])))
+            .expect(1).mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/v5/repos/o/r/pulls/42/discussions/a94bc/comments",
+            ))
+            .and(body_json(json!({"body":"follow up"})))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(json!({"id":"a94bc","noteId":127})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tool = pr_tool(&server);
+        let view = r#"{"action":"comment_view","owner":"o","repo":"r","number":42,"latest":true}"#;
+        let reply = r#"{"action":"comment_reply","owner":"o","repo":"r","number":42,"discussion_id":"a94bc","body":"follow up"}"#;
+        assert_eq!(tool.risk(view), RiskLevel::Safe);
+        assert_eq!(tool.risk(reply), RiskLevel::Risky);
+        let result = tool.execute(view, &ctx()).await;
+        assert!(!result.is_error, "{}", result.content);
+        for expected in [
+            "[125]",
+            "discussion_id=a94bc",
+            "2026-12-27",
+            "[126]",
+            "already answered",
+        ] {
+            assert!(result.content.contains(expected), "{}", result.content);
+        }
+        let result = tool.execute(reply, &ctx()).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(result.content, "Replied (comment 127)");
+    }
+
+    #[tokio::test]
+    async fn comment_views_send_endpoint_specific_order_and_paging() {
+        let server = MockServer::start().await;
+        for (resource, key) in [("issues", "order"), ("pulls", "direction")] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/v5/repos/o/r/{resource}/42/comments")))
+                .and(query_param(key, "asc"))
+                .and(query_param("page", "2"))
+                .and(query_param("per_page", "100"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"body":"review"}])))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let args = r#"{"action":"comment_view","owner":"o","repo":"r","number":42,"direction":"asc","page":"2","per_page":100}"#;
+        for result in [
+            issue_tool(&server).execute(args, &ctx()).await,
+            pr_tool(&server).execute(args, &ctx()).await,
+        ] {
+            assert!(!result.is_error, "{}", result.content);
+            assert!(result.content.contains("review") && !result.content.contains("[0]"));
+        }
+        for request in server.received_requests().await.unwrap() {
+            assert_eq!(request.url.query_pairs().count(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_paging_or_ambiguous_reply_does_not_send_a_request() {
+        let server = MockServer::start().await;
+        let pr = pr_tool(&server);
+        let issue = issue_tool(&server);
+        for extra in [
+            json!({"direction":"newest"}),
+            json!({"per_page":101}),
+            json!({"per_page":0}),
+            json!({"page":0}),
+            json!({"latest":true,"page":2}),
+            json!({"latest":true,"direction":"asc"}),
+        ] {
+            let mut args = json!({"action":"comment_view","owner":"o","repo":"r","number":42});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let args = args.to_string();
+            assert!(pr.execute(&args, &ctx()).await.is_error);
+            assert!(issue.execute(&args, &ctx()).await.is_error);
+        }
+        for args in [
+            r#"{"action":"comment_view","owner":"o","repo":"r","number":42,"sort":"updated"}"#,
+            r#"{"action":"comment_reply","owner":"o","repo":"r","number":42,"discussion_id":"a/b","body":"x"}"#,
+            r#"{"action":"comment_reply","owner":"o","repo":"r","number":42,"discussion_id":"abc","parent_id":5,"body":"x"}"#,
+            r#"{"action":"comment_edit","owner":"o","repo":"r","comment_id":0,"body":"x"}"#,
+            r#"{"action":"comment_delete","owner":"o","repo":"r","comment_id":0}"#,
+        ] {
+            assert!(pr.execute(args, &ctx()).await.is_error);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn writes_render_only_confirmed_ids_for_all_five_comment_routes() {
+        let server = MockServer::start().await;
+        for (verb, endpoint, response) in [
+            ("POST", "issues/42/comments", ResponseTemplate::new(201)),
+            (
+                "POST",
+                "pulls/42/comments",
+                ResponseTemplate::new(201).set_body_json(json!({"ok":true})),
+            ),
+            (
+                "PATCH",
+                "issues/comments/77",
+                ResponseTemplate::new(200).set_body_json(json!({"success":true})),
+            ),
+            ("PATCH", "pulls/comments/77", ResponseTemplate::new(204)),
+            (
+                "POST",
+                "pulls/42/discussions/123/comments",
+                ResponseTemplate::new(201),
+            ),
+        ] {
+            Mock::given(method(verb))
+                .and(path(format!("/api/v5/repos/o/r/{endpoint}")))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let create =
+            r#"{"action":"comment_create","owner":"o","repo":"r","number":42,"body":"hi"}"#;
+        let edit =
+            r#"{"action":"comment_edit","owner":"o","repo":"r","comment_id":77,"body":"edit"}"#;
+        let reply = r#"{"action":"comment_reply","owner":"o","repo":"r","number":42,"parent_id":123,"body":"reply"}"#;
+        let pr = pr_tool(&server);
+        let issue = issue_tool(&server);
+        for result in [
+            pr.execute(create, &ctx()).await,
+            issue.execute(create, &ctx()).await,
+        ] {
+            assert!(!result.is_error);
+            assert_eq!(result.content, "Comment created (server returned no id)");
+        }
+        for result in [
+            pr.execute(edit, &ctx()).await,
+            issue.execute(edit, &ctx()).await,
+        ] {
+            assert!(!result.is_error);
+            assert_eq!(result.content, "Edited comment 77");
+        }
+        let result = pr.execute(reply, &ctx()).await;
+        assert!(!result.is_error);
+        assert_eq!(result.content, "Replied (server returned no comment id)");
+    }
+
+    #[tokio::test]
+    async fn a_2xx_business_failure_does_not_become_a_successful_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"ok":false,"error":"not saved","noteId":44})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = pr_tool(&server).execute(
+            r#"{"action":"comment_reply","owner":"o","repo":"r","number":42,"discussion_id":"abc","body":"hi"}"#,&ctx()).await;
+        assert!(result.is_error);
+        assert!(
+            result.content.contains("Query the target first"),
+            "{}",
+            result.content
+        );
+    }
+
     #[test]
     fn issue_view_preserves_body_and_list_stays_compact() {
         let body = "登录后无法选择模型\n\n```text\nerror 42\n```";
@@ -1788,6 +2221,159 @@ mod tests {
         ] {
             assert!(render_issue_view(&serde_json::from_value(value).unwrap()).ends_with("(empty)"));
         }
+    }
+
+    /// The endpoint wants the title with every change, and its own words for the state.
+    #[tokio::test]
+    async fn an_issue_update_needs_only_what_it_changes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v5/repos/o/r/issues/5"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"number":"5","title":"Kept"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/api/v5/repos/o/issues/5"))
+            .and(body_json(
+                json!({"repo": "r", "title": "Kept", "state": "reopen"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"number":5,"title":"Kept","state":"open"})),
+            )
+            .mount(&server)
+            .await;
+        let tool = issue_tool(&server);
+        let r = tool
+            .execute(
+                r#"{"action":"update","owner":"o","repo":"r","number":"5","state":"open"}"#,
+                &ctx(),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        let nothing = r#"{"action":"update","owner":"o","repo":"r","number":5}"#;
+        assert!(tool.execute(nothing, &ctx()).await.is_error);
+    }
+
+    #[tokio::test]
+    async fn a_list_says_how_much_it_leaves_out() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v5/repos/o/r/issues"))
+            .and(query_param("state", "open"))
+            .and(query_param("search", "crash"))
+            .and(query_param("creator", "someone"))
+            .and(query_param("per_page", "2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("total_count", "41")
+                    .set_body_json(json!([{"number":"1","title":"a"},{"number":"2","title":"b"}])),
+            )
+            .mount(&server)
+            .await;
+        let r = issue_tool(&server)
+            .execute(
+                r#"{"action":"list","owner":"o","repo":"r","search":"crash","author":"someone","limit":2}"#,
+                &ctx(),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("[2 of 41 shown."), "{}", r.content);
+    }
+
+    /// As the platform answers, `null` and empty fields included.
+    #[test]
+    fn a_pr_view_has_the_description_and_what_a_list_leaves_out() {
+        let pr: PullRequest = serde_json::from_value(json!({
+            "number": "7", "state": "open", "title": "T", "html_url": "https://x/7",
+            "user": {"login": "someone"}, "head": {"ref": "fix"}, "base": {"ref": "dev"},
+            "labels": [{"id": 1, "name": "bug"}], "draft": true, "mergeable": false,
+            "created_at": "2026-12-26T00:00:00+08:00", "updated_at": null, "merged_at": "",
+            "body": "why\n\nhow"
+        }))
+        .unwrap();
+        let view = render_pr_view(&pr);
+        for part in [
+            "#7 [open] T\n  dev ← fix",
+            "Author: someone\n",
+            "Draft: yes\n",
+            "Mergeable: no\n",
+            "Labels: bug\n",
+            "pulls/7/files",
+        ] {
+            assert!(view.contains(part), "{part}: {view}");
+        }
+        assert!(
+            !view.contains("Merged:") && !view.contains("Updated:"),
+            "{view}"
+        );
+        assert!(view.ends_with("why\n\nhow"), "{view}");
+    }
+
+    /// A repository may well have a stale `master` beside its default branch.
+    #[tokio::test]
+    async fn a_target_that_is_not_named_is_the_default_branch_of_the_repository() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v5/repos/o/r"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"name":"r","description":null,"default_branch":"dev"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v5/repos/o/r/pulls"))
+            .and(body_json(
+                json!({"title":"T","body":"","base":"dev","head":"fix"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"number":9})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v5/repos/o/r/tags"))
+            .and(body_json(
+                json!({"refs":"dev","tag_name":"v1","tag_message":""}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name":"v1"})))
+            .mount(&server)
+            .await;
+        let pr = r#"{"action":"create","owner":"o","repo":"r","title":"T","head":"fix"}"#;
+        let r = pr_tool(&server).execute(pr, &ctx()).await;
+        assert!(!r.is_error, "{}", r.content);
+        let tag = r#"{"action":"create_tag","owner":"o","repo":"r","tag_name":"v1"}"#;
+        let r = tool(&server).execute(tag, &ctx()).await;
+        assert!(!r.is_error, "{}", r.content);
+
+        // Nothing is created when it cannot be told.
+        let other = r#"{"action":"create","owner":"o","repo":"x","title":"T","head":"fix"}"#;
+        let r = pr_tool(&server).execute(other, &ctx()).await;
+        assert!(
+            r.is_error && r.content.contains("Nothing was created"),
+            "{}",
+            r.content
+        );
+    }
+
+    #[test]
+    fn api_query_values_need_not_be_strings() {
+        let args: ApiArgs = serde_json::from_value(json!({
+            "method": "GET", "path": "/x",
+            "query": {"page": 2, "all": true, "labels": ["a", "b"], "q": "s", "none": null}
+        }))
+        .unwrap();
+        let query: Vec<_> = args
+            .query
+            .unwrap()
+            .into_iter()
+            .filter_map(|(name, value)| Some(format!("{name}={}", query_value(value)?)))
+            .collect();
+        for pair in ["page=2", "all=true", "labels=a,b", "q=s"] {
+            assert!(query.iter().any(|q| q == pair), "{pair}: {query:?}");
+        }
+        assert_eq!(query.len(), 4);
     }
 
     #[tokio::test]
@@ -1871,16 +2457,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_update_requires_owner_repo_number_title() {
+    async fn issue_update_requires_owner_repo_number() {
         let server = MockServer::start().await;
-        // No number/title → clear error, no HTTP call made.
+        // No number → clear error, no HTTP call made.
         let r = issue_tool(&server)
             .execute(r#"{"action":"update","owner":"o","repo":"r"}"#, &ctx())
             .await;
         assert!(r.is_error, "{}", r.content);
         assert!(
-            r.content
-                .contains("owner, repo, number and title are required"),
+            r.content.contains("owner, repo and number are required"),
             "{}",
             r.content
         );

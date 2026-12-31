@@ -9,6 +9,7 @@
 //! host control offers (`docs/adr/0022` §7).
 
 use crate::i18n::{t, t_verbatim, Msg};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -18,7 +19,7 @@ use atomcode_kernel::provider::ReasoningEffort;
 use atomcode_kernel::session::{derive_messages, SessionEvent};
 use atomcode_plexus::Context;
 
-use crate::command::{Command, CommandOption, CommandSet, Commands, Outcome};
+use crate::command::{Category, Command, CommandOption, CommandSet, Commands, Outcome};
 use crate::host::ToolOutput;
 use crate::keymap::Action;
 
@@ -30,23 +31,27 @@ pub struct ScreenCommands;
 fn screen_catalogue() -> Vec<Command> {
     vec![
         // `/exit` keeps working as an alias — one row, not two.
-        Command::said("quit", t(Msg::CmdAboutQuit)).with_aliases(&["exit"]),
-        Command::said("reasoning", t(Msg::CmdAboutReasoning)),
+        Command::said("quit", t(Msg::CmdAboutQuit))
+            .with_aliases(&["exit"])
+            .with_category(Category::Screen),
+        Command::said("reasoning", t(Msg::CmdAboutReasoning)).with_category(Category::Screen),
         Command::said_taking(
             "tools",
             "[full|head|each|group]".into(),
             t(Msg::CmdAboutTools),
-        ),
+        )
+        .with_category(Category::Screen),
         Command::said_taking(
             "errors",
             "[show|hide|toggle]".into(),
             t(Msg::CmdAboutErrors),
-        ),
-        Command::said("showinject", t(Msg::CmdAboutShowInject)),
-        Command::said("mouse", t(Msg::CmdAboutMouse)),
-        Command::said("raw", t(Msg::CmdAboutRaw)),
-        Command::said("read", t(Msg::CmdAboutRead)),
-        Command::said("keys", t(Msg::CmdAboutKeys)),
+        )
+        .with_category(Category::Screen),
+        Command::said("showinject", t(Msg::CmdAboutShowInject)).with_category(Category::Screen),
+        Command::said("mouse", t(Msg::CmdAboutMouse)).with_category(Category::Screen),
+        Command::said("raw", t(Msg::CmdAboutRaw)).with_category(Category::Screen),
+        Command::said("read", t(Msg::CmdAboutRead)).with_category(Category::Screen),
+        Command::said("keys", t(Msg::CmdAboutKeys)).with_category(Category::Screen),
         // Taking its row stops on the line (`/todo `) for `add <task>` and the
         // rest to be typed; enter on the bare name still prints the plan. Run
         // bare from the menu, `add` could never be reached from it.
@@ -55,12 +60,14 @@ fn screen_catalogue() -> Vec<Command> {
             "[add <task>|clear|show|hide]".into(),
             t(Msg::CmdAboutTodo),
         )
-        .requiring(),
-        Command::said("team", t(Msg::CmdAboutTeam)),
-        Command::said_taking("paste", t(Msg::CmdTakesPath), t(Msg::CmdAboutPaste)),
-        Command::said("config", t(Msg::CmdAboutConfig)),
-        Command::said("theme", t(Msg::CmdAboutTheme)),
-        Command::said("provider", t(Msg::CmdAboutProviderPanel)),
+        .requiring()
+        .with_category(Category::Task),
+        Command::said("team", t(Msg::CmdAboutTeam)).with_category(Category::Task),
+        Command::said_taking("paste", t(Msg::CmdTakesPath), t(Msg::CmdAboutPaste))
+            .with_category(Category::Screen),
+        Command::said("config", t(Msg::CmdAboutConfig)).with_category(Category::Config),
+        Command::said("theme", t(Msg::CmdAboutTheme)).with_category(Category::Screen),
+        Command::said("provider", t(Msg::CmdAboutProviderPanel)).with_category(Category::Config),
     ]
 }
 
@@ -427,10 +434,13 @@ fn view_file_within(
 
 fn take_away_catalogue() -> Vec<Command> {
     vec![
-        Command::said_taking("copy", "[code [N|all]]".into(), t(Msg::CmdAboutCopy)),
-        Command::said_taking("save", t(Msg::CmdTakesFilename), t(Msg::CmdAboutSave)),
+        Command::said_taking("copy", "[code [N|all]]".into(), t(Msg::CmdAboutCopy))
+            .with_category(Category::Content),
+        Command::said_taking("save", t(Msg::CmdTakesFilename), t(Msg::CmdAboutSave))
+            .with_category(Category::Content),
         // Not `requiring`: a bare `/view` is the list of files to pick one from.
-        Command::said_taking("view", t(Msg::CmdTakesPath), t(Msg::CmdAboutView)),
+        Command::said_taking("view", t(Msg::CmdTakesPath), t(Msg::CmdAboutView))
+            .with_category(Category::Content),
     ]
 }
 
@@ -1178,40 +1188,56 @@ fn session_catalogue() -> Vec<Command> {
             "hooks",
             "[list|paths|show <id>|test <id>]".into(),
             t(Msg::HooksTitle),
-        ),
+        )
+        .with_category(Category::Extension),
         Command::said_taking(
             "followup",
             "[set <prompt>|show|clear]".into(),
             t(Msg::FollowUpAbout),
-        ),
-        Command::said_taking("queue", "<message>".into(), t(Msg::CmdAboutQueue)),
-        Command::said_taking("spec", "[list|pin|unpin]".into(), t(Msg::SpecTitle)),
-        Command::said_taking("patch", t(Msg::CmdTakesPath), t(Msg::CmdAboutPatch)),
-        Command::said("compact", t(Msg::CmdAboutCompact)),
-        Command::said("cancel-all", t(Msg::CmdAboutCancelAll)),
+        )
+        .with_category(Category::Task),
+        Command::said_taking("queue", "<message>".into(), t(Msg::CmdAboutQueue))
+            .with_category(Category::Task),
+        Command::said_taking("spec", "[list|pin|unpin]".into(), t(Msg::SpecTitle))
+            .with_category(Category::Task),
+        Command::said_taking("patch", t(Msg::CmdTakesPath), t(Msg::CmdAboutPatch))
+            .with_category(Category::Code),
+        Command::said("compact", t(Msg::CmdAboutCompact)).with_category(Category::Session),
+        Command::said("cancel-all", t(Msg::CmdAboutCancelAll)).with_category(Category::Session),
         Command::said_taking(
             "context",
             "[prompt|persona]".into(),
             t(Msg::CmdAboutContext),
-        ),
-        Command::said("agents", t(Msg::CmdAboutAgents)).with_aliases(&["subagents"]),
-        Command::said("transcript", t(Msg::CmdAboutTranscript)),
-        Command::said("clear", t(Msg::CmdAboutClear)),
+        )
+        .with_category(Category::Session),
+        Command::said("agents", t(Msg::CmdAboutAgents))
+            .with_aliases(&["subagents"])
+            .with_category(Category::Session),
+        Command::said("transcript", t(Msg::CmdAboutTranscript)).with_category(Category::Session),
+        Command::said("clear", t(Msg::CmdAboutClear)).with_category(Category::Session),
         // `/session` is the same fresh start, named the way the reference does,
         // with `/new` as its memorable alias — one row, not two.
-        Command::said("fork", t(Msg::CmdAboutFork)),
-        Command::said("session", t(Msg::CmdAboutSession)).with_aliases(&["new"]),
-        Command::said_taking("resume", t(Msg::CmdTakesSessionId), t(Msg::CmdAboutResume)),
+        Command::said_taking("btw", t(Msg::CmdTakesBtw), t(Msg::CmdAboutBtw))
+            .with_aliases(&["side"])
+            .with_category(Category::Session),
+        Command::said("fork", t(Msg::CmdAboutFork)).with_category(Category::Session),
+        Command::said("session", t(Msg::CmdAboutSession))
+            .with_aliases(&["new"])
+            .with_category(Category::Session),
+        Command::said_taking("resume", t(Msg::CmdTakesSessionId), t(Msg::CmdAboutResume))
+            .with_category(Category::Session),
         // One command for everything about background sessions: bare, it moves
         // this one there; with words, those words are a task for a new one; and
         // `list` / `<N>` / `drop <N>` look at, switch to and drop them. `/bg` is
         // the short name people type.
         Command::said_taking("background", t(Msg::CmdTakesBg), t(Msg::CmdAboutBg))
-            .with_aliases(&["bg"]),
+            .with_aliases(&["bg"])
+            .with_category(Category::Session),
         // The shell commands still running — NOT the sessions above. `/bg` is a
         // conversation out of view; `/work` is a command still going, and the
         // two are different enough that one name would hide the other.
-        Command::said_taking("work", t(Msg::CmdTakesWork), t(Msg::CmdAboutWork)),
+        Command::said_taking("work", t(Msg::CmdTakesWork), t(Msg::CmdAboutWork))
+            .with_category(Category::Task),
         // A review runs in a session of its own by default — the reviewer is a
         // whole runtime, and a review takes minutes the person's conversation is
         // not a place to wait them out in. Same road as `/background`, with the
@@ -1222,30 +1248,44 @@ fn session_catalogue() -> Vec<Command> {
         // it is not worth *firing on the pick*: somebody who opened the menu and
         // took this row is about to say which changes. Enter without an argument
         // runs the default, which is what the row would have started anyway.
-        Command::said_taking("review", t(Msg::CmdTakesReview), t(Msg::CmdAboutReview)).requiring(),
+        Command::said_taking("review", t(Msg::CmdTakesReview), t(Msg::CmdAboutReview))
+            .requiring()
+            .with_category(Category::Code),
         // A closed set of levels, so the menu offers them inline (one row each,
         // marked with the one in force) rather than a modal — the same way `/`
         // shows the commands themselves.
-        Command::said("effort", t(Msg::CmdAboutEffort)).selecting(effort_options()),
-        Command::said_taking("undo", t(Msg::CmdTakesTurn), t(Msg::CmdAboutUndo)),
-        Command::said_taking("rewind", t(Msg::CmdTakesTurnScope), t(Msg::CmdAboutRewind)),
-        Command::said_taking("model", t(Msg::CmdTakesModelId), t(Msg::CmdAboutModel)),
-        Command::said("autonomy", t(Msg::CmdAboutAutonomy)),
-        Command::said_taking("rename", t(Msg::CmdTakesName), t(Msg::CmdAboutRename)).requiring(),
-        Command::said("retitle", t(Msg::CmdAboutRetitle)),
-        Command::said_taking("diff", t(Msg::CmdTakesFile), t(Msg::CmdAboutDiff)),
-        Command::said_taking("mode", "[plan|ask|edits|auto]".into(), t(Msg::CmdAboutMode)),
-        Command::said_taking("cd", t(Msg::CmdTakesDirectory), t(Msg::CmdAboutCd)),
+        Command::said("effort", t(Msg::CmdAboutEffort))
+            .selecting(effort_options())
+            .with_category(Category::Config),
+        Command::said_taking("undo", t(Msg::CmdTakesTurn), t(Msg::CmdAboutUndo))
+            .with_category(Category::Session),
+        Command::said_taking("rewind", t(Msg::CmdTakesTurnScope), t(Msg::CmdAboutRewind))
+            .with_category(Category::Session),
+        Command::said_taking("model", t(Msg::CmdTakesModelId), t(Msg::CmdAboutModel))
+            .with_category(Category::Config),
+        Command::said("autonomy", t(Msg::CmdAboutAutonomy)).with_category(Category::Task),
+        Command::said_taking("rename", t(Msg::CmdTakesName), t(Msg::CmdAboutRename))
+            .requiring()
+            .with_category(Category::Session),
+        Command::said("retitle", t(Msg::CmdAboutRetitle)).with_category(Category::Session),
+        Command::said_taking("diff", t(Msg::CmdTakesFile), t(Msg::CmdAboutDiff))
+            .with_category(Category::Code),
+        Command::said_taking("mode", "[plan|ask|edits|auto]".into(), t(Msg::CmdAboutMode))
+            .with_category(Category::Mode),
+        Command::said_taking("cd", t(Msg::CmdTakesDirectory), t(Msg::CmdAboutCd))
+            .with_category(Category::Session),
         // The three modes people reach for by name. `/mode` is the one
         // implementation; these are the words tuix taught everyone to type.
-        Command::said("plan", t(Msg::CmdAboutPlan)),
-        Command::said("build", t(Msg::CmdAboutBuild)),
-        Command::said("auto", t(Msg::CmdAboutAuto)),
-        Command::said("status", t(Msg::CmdAboutStatus)),
-        Command::said("cost", t(Msg::CmdAboutCost)),
-        Command::said("usage", t(Msg::CmdAboutUsage)),
-        Command::said_taking("mcp", t(Msg::CmdTakesMcp), t(Msg::CmdAboutMcp)),
+        Command::said("plan", t(Msg::CmdAboutPlan)).with_category(Category::Mode),
+        Command::said("build", t(Msg::CmdAboutBuild)).with_category(Category::Mode),
+        Command::said("auto", t(Msg::CmdAboutAuto)).with_category(Category::Mode),
+        Command::said("status", t(Msg::CmdAboutStatus)).with_category(Category::Info),
+        Command::said("cost", t(Msg::CmdAboutCost)).with_category(Category::Info),
+        Command::said("usage", t(Msg::CmdAboutUsage)).with_category(Category::Info),
+        Command::said_taking("mcp", t(Msg::CmdTakesMcp), t(Msg::CmdAboutMcp))
+            .with_category(Category::Extension),
         Command::said_taking("browser", t(Msg::CmdTakesBrowser), t(Msg::CmdAboutBrowser))
+            .with_category(Category::Extension)
             .selecting(
                 [
                     ("status", Msg::BrowserStatusAbout),
@@ -1259,12 +1299,15 @@ fn session_catalogue() -> Vec<Command> {
                 .map(|(value, about)| CommandOption::new(value, t(about)))
                 .collect(),
             ),
-        Command::said("language", t(Msg::CmdAboutLanguage)).selecting(language_options()),
-        Command::said("reload", t(Msg::CmdAboutReload)),
-        Command::said("logout", t(Msg::CmdAboutLogout)),
-        Command::said("login", t(Msg::CmdAboutLogin)),
-        Command::said("whoami", t(Msg::CmdAboutWhoami)),
-        Command::said_taking("think", "[on|off]".into(), t(Msg::CmdAboutThink)),
+        Command::said("language", t(Msg::CmdAboutLanguage))
+            .selecting(language_options())
+            .with_category(Category::Config),
+        Command::said("reload", t(Msg::CmdAboutReload)).with_category(Category::Config),
+        Command::said("logout", t(Msg::CmdAboutLogout)).with_category(Category::Config),
+        Command::said("login", t(Msg::CmdAboutLogin)).with_category(Category::Config),
+        Command::said("whoami", t(Msg::CmdAboutWhoami)).with_category(Category::Info),
+        Command::said_taking("think", "[on|off]".into(), t(Msg::CmdAboutThink))
+            .with_category(Category::Config),
     ]
 }
 
@@ -1357,7 +1400,7 @@ fn cost_report(models: &[atomcode_host_api::ModelCost], unattributed: u64) -> St
     )
 }
 
-pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> String {
+pub fn refusal_words(error: &atomcode_kernel::event::CommandError) -> String {
     use atomcode_kernel::event::CommandError as E;
     match error {
         E::StaleQuestion => t(Msg::RefusedStaleQuestion).into_owned(),
@@ -1365,8 +1408,7 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
         E::Unavailable => t(Msg::RefusedUnavailable).into_owned(),
         E::Busy { reason } => t(Msg::HostBusy { reason }).into_owned(),
         E::NotFound => t(Msg::HostNotFound).into_owned(),
-        E::Unsupported => t(Msg::RefusedUnsupported).into_owned(),
-        other => format!("{other:?}"),
+        _ => t(Msg::RefusedUnsupported).into_owned(),
     }
 }
 
@@ -1392,12 +1434,6 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
 /// outside: a job id, a session id, a command, a title somebody typed. An id
 /// that came back with `{user_dir}` filled in would be one the screen had
 /// renamed.
-///
-/// **`ProviderUnavailable` is not a precedent.** Its branch still speaks
-/// `{reason:?}` — a variant name, a Debug form — because no localized sentence
-/// exists for those reasons yet. That branch is one of the leftovers this
-/// function exists to remove, not an example of how to put a value on screen;
-/// do not copy it when adding a branch.
 pub(crate) fn refusal(error: HostError) -> String {
     match error {
         HostError::Busy { reason } => t(Msg::HostBusy { reason: &reason }).into_owned(),
@@ -1411,11 +1447,14 @@ pub(crate) fn refusal(error: HostError) -> String {
         .into_owned(),
         HostError::Unavailable => t(Msg::HostUnavailable).into_owned(),
         HostError::Stale { .. } => t(Msg::HostStale).into_owned(),
-        HostError::ProviderUnavailable { reason } => t(Msg::HostNoProvider {
-            reason: &format!("{reason:?}"),
-        })
-        .into_owned(),
-        HostError::Failed { message } => message,
+        HostError::RewindConfirmationExpired => t(Msg::RewindConfirmationExpired).into_owned(),
+        HostError::UndoOutOfRange { .. } | HostError::RewindPointNotFound { .. } => {
+            t(Msg::HostNoTurnToGoBackTo).into_owned()
+        }
+        HostError::ProviderUnavailable { reason } => no_model(reason),
+        HostError::Failed { message }
+        | HostError::InvalidWorkingDirectory { message }
+        | HostError::CodeRewindUnavailable { message } => message,
         HostError::BackgroundJobKept { job_id } => t_verbatim(Msg::WorkKept {
             // **The same fence the success branch uses.** An id is foreign
             // text like any other: it goes through both layers, so a job id
@@ -1423,8 +1462,23 @@ pub(crate) fn refusal(error: HostError) -> String {
             job_id: &crate::text::one_line(&crate::text::for_buffer(&job_id)),
         })
         .into_owned(),
-        other => format!("{other:?}"),
+        other => {
+            tracing::warn!(?other, "the host refused without words for it");
+            t(Msg::HostUnavailable).into_owned()
+        }
     }
+}
+
+/// Why there is no model to talk to, and how to get one.
+pub fn no_model(reason: atomcode_host_api::ProviderUnavailableReason) -> String {
+    use atomcode_host_api::ProviderUnavailableReason as Reason;
+    t(match reason {
+        Reason::NotConfigured => Msg::NoProviderConfigured,
+        Reason::AuthenticationRequired => Msg::LoginExpired,
+        Reason::UnsupportedBuild => Msg::ProviderUnsupportedByBuild,
+        _ => Msg::NoProviderConfigured,
+    })
+    .into_owned()
 }
 
 #[async_trait]
@@ -1501,7 +1555,12 @@ impl CommandSet for SessionCommands {
                 {
                     Ok(HostReply::Hooks { value }) => value,
                     Ok(other) => {
-                        return Outcome::Refused(format!("unexpected host reply: {other:?}"))
+                        return Outcome::Refused(
+                            pt(PMsg::TuiUnexpectedHostReply {
+                                value: &format!("{:?}", other),
+                            })
+                            .into_owned(),
+                        )
                     }
                     Err(e) => return Outcome::Refused(refusal(e)),
                 };
@@ -1641,7 +1700,12 @@ impl CommandSet for SessionCommands {
                             )
                         }
                     }
-                    Ok(other) => Outcome::Refused(format!("unexpected host reply: {other:?}")),
+                    Ok(other) => Outcome::Refused(
+                        pt(PMsg::TuiUnexpectedHostReply {
+                            value: &format!("{:?}", other),
+                        })
+                        .into_owned(),
+                    ),
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
             }
@@ -1692,21 +1756,24 @@ impl CommandSet for SessionCommands {
                                 item["preview"].as_str().unwrap_or("").replace('\n', " "),
                             )
                             .marked(pinned)
-                            .about(format!(
-                                "#{} · {} bytes · {}",
-                                seq,
-                                item["bytes"],
-                                item["at"]
-                                    .as_u64()
-                                    .and_then(|at| chrono::DateTime::from_timestamp_millis(
-                                        at as i64
-                                    ))
-                                    .map(|at| at
-                                        .with_timezone(&chrono::Local)
-                                        .format("%m-%d %H:%M")
-                                        .to_string())
-                                    .unwrap_or_default()
-                            ))
+                            .about(
+                                pt(PMsg::TuiSpecLine {
+                                    seq: &seq.to_string(),
+                                    bytes: &item["bytes"].to_string(),
+                                    note: &item["at"]
+                                        .as_u64()
+                                        .and_then(|at| {
+                                            chrono::DateTime::from_timestamp_millis(at as i64)
+                                        })
+                                        .map(|at| {
+                                            at.with_timezone(&chrono::Local)
+                                                .format("%m-%d %H:%M")
+                                                .to_string()
+                                        })
+                                        .unwrap_or_default(),
+                                })
+                                .into_owned(),
+                            )
                             .preview(vec![item["preview"].as_str().unwrap_or("").into()]),
                         );
                     }
@@ -1722,12 +1789,12 @@ impl CommandSet for SessionCommands {
                     return Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::list(
                         crate::sheet::List::new(
                             "spec",
-                            format!(
-                                "{} · {} / {} bytes",
-                                t(Msg::SpecTitle),
-                                value["pinned_bytes"],
-                                value["budget_bytes"]
-                            ),
+                            pt(PMsg::TuiSpecBudget {
+                                title: &t(Msg::SpecTitle),
+                                used: &value["pinned_bytes"].to_string(),
+                                budget: &value["budget_bytes"].to_string(),
+                            })
+                            .into_owned(),
                             rows,
                         ),
                     )));
@@ -1738,12 +1805,12 @@ impl CommandSet for SessionCommands {
                     let mut read = crate::sheet::Read::file(
                         "spec",
                         vec![crate::sheet::Piece::new(
-                            format!(
-                                "#{} · {} bytes · {}",
-                                seq,
-                                value["bytes"],
-                                t(Msg::SpecReview)
-                            ),
+                            pt(PMsg::TuiSpecLine {
+                                seq: &seq.to_string(),
+                                bytes: &value["bytes"].to_string(),
+                                note: &t(Msg::SpecReview),
+                            })
+                            .into_owned(),
                             crate::sheet::Tone::Plain,
                         )],
                         text,
@@ -1767,9 +1834,14 @@ impl CommandSet for SessionCommands {
                     return Outcome::Refused("/patch <file.patch>".into());
                 }
                 let typed = args.trim();
-                let typed = if typed.starts_with('"') || typed.starts_with('\'') {
-                    let quote = typed.chars().next().unwrap_or('"');
-                    match typed[1..].strip_suffix(quote) {
+                let quote = ['"', '\'']
+                    .into_iter()
+                    .find(|quote| typed.starts_with(*quote));
+                let typed = if let Some(quote) = quote {
+                    match typed
+                        .strip_prefix(quote)
+                        .and_then(|rest| rest.strip_suffix(quote))
+                    {
                         Some(path) => path,
                         None => return Outcome::Refused("/patch <file.patch>".into()),
                     }
@@ -1784,10 +1856,12 @@ impl CommandSet for SessionCommands {
                     .await
                     .is_ok_and(|info| info.is_file())
                 {
-                    return Outcome::Refused(format!(
-                        "{}: expected a readable regular file",
-                        full.display()
-                    ));
+                    return Outcome::Refused(
+                        pt(PMsg::TuiExpectedReadableRegularFile {
+                            full: &full.display().to_string(),
+                        })
+                        .into_owned(),
+                    );
                 }
                 let bytes = match tokio::fs::File::open(&full).await {
                     Ok(file) => {
@@ -2115,6 +2189,18 @@ impl CommandSet for SessionCommands {
                     crate::sheet::List::new("agents", t(Msg::AgentsPickerHint), rows),
                 )))
             }
+            "btw" => {
+                if args.trim().is_empty() {
+                    return Outcome::Refused(t(Msg::BtwUsage).into_owned());
+                }
+                if client.session() != root {
+                    return Outcome::Refused(t(Msg::BtwLeadOnly).into_owned());
+                }
+                Outcome::Do(Action::SideQuestion {
+                    session: root,
+                    question: args.trim().to_owned(),
+                })
+            }
             "fork" => {
                 if !args.trim().is_empty() {
                     return Outcome::Refused("Usage: /fork".into());
@@ -2338,7 +2424,8 @@ impl CommandSet for SessionCommands {
                     let Some(turn) = turn else {
                         return Outcome::Do(Action::ToggleRewind);
                     };
-                    let scope = match words.next() {
+                    let scope_word = words.next();
+                    let scope = match scope_word {
                         // Both spellings of each scope are taken, in either
                         // language: what a person typed last month must keep
                         // parsing after `/language`. The panel never dispatches
@@ -2362,14 +2449,64 @@ impl CommandSet for SessionCommands {
                             )
                         }
                     };
-                    control
+                    let astray = |what: &str| {
+                        Outcome::Refused(
+                            crate::i18n::t_verbatim(Msg::RewindTypedAstray { what }).into_owned(),
+                        )
+                    };
+                    let confirming = match words.next() {
+                        None => false,
+                        // i18n-exempt: user-typed alias, not shown
+                        Some("确认" | "confirm") => match words.next() {
+                            None => true,
+                            // Whatever it is, it may be the person thinking better of it.
+                            Some(more) => return astray(more),
+                        },
+                        Some(other) => return astray(other),
+                    };
+                    // A typed confirmation without its matching preview must never
+                    // turn into an ordinary, potentially immediate, rewind.
+                    let listed = client.take_rewind_confirmation(&root, turn, scope);
+                    let typed = format!("{turn} {}", scope_word.unwrap_or_default());
+                    let typed = typed.trim();
+                    // Names the line without the confirmation: typing the same one again
+                    // would only be refused again.
+                    let nothing_listed =
+                        || Outcome::Refused(t(Msg::RewindNothingToConfirm { typed }).into_owned());
+                    let agreed = if confirming {
+                        let Some(seen) = listed else {
+                            return nothing_listed();
+                        };
+                        Some(seen)
+                    } else {
+                        None
+                    };
+                    let reply = control
                         .call(HostCommand::Rewind {
-                            session: root,
+                            session: root.clone(),
                             turn,
                             scope,
                             based_on,
+                            agreed,
                         })
-                        .await
+                        .await;
+                    if let Err(HostError::RewindConfirmationExpired) = reply {
+                        return nothing_listed();
+                    }
+                    if let Err(HostError::RewindTakesOtherEdits { files, seen }) = reply {
+                        client.listed_rewind(crate::plugin::ListedRewind {
+                            session: root,
+                            turn,
+                            scope,
+                            seen,
+                        });
+                        return Outcome::Refused(crate::rewind::other_edits_said(
+                            &files,
+                            &t(Msg::RewindTypedConfirm { typed }),
+                            confirming,
+                        ));
+                    }
+                    reply
                 };
                 match reply {
                     Ok(HostReply::Undone {
@@ -2382,9 +2519,12 @@ impl CommandSet for SessionCommands {
                         })
                         .into_owned(),
                     ),
-                    Ok(other) => Outcome::Refused(crate::rewind::failure(&format!(
-                        "unexpected rewind reply: {other:?}"
-                    ))),
+                    Ok(other) => Outcome::Refused(crate::rewind::failure(
+                        &pt(PMsg::TuiUnexpectedRewindReply {
+                            value: &format!("{:?}", other),
+                        })
+                        .into_owned(),
+                    )),
                     Err(HostError::Failed { message }) => {
                         Outcome::Refused(crate::rewind::failure(&message))
                     }
@@ -2522,13 +2662,17 @@ impl CommandSet for SessionCommands {
                     Ok(control) => control,
                     Err(refused) => return refused,
                 };
-                match control
-                    .call(HostCommand::SetMode {
+                let auto = wanted == atomcode_host_api::Mode::Auto;
+                let command = if auto {
+                    HostCommand::EnableAutoForProject { session: root }
+                } else {
+                    HostCommand::SetMode {
                         session: root,
                         mode: wanted,
-                    })
-                    .await
-                {
+                    }
+                };
+                match control.call(command).await {
+                    Ok(_) if auto => Outcome::Said(t(Msg::AutoEnabled).into_owned()),
                     Ok(_) => Outcome::Said(t(Msg::ModeSet { mode: args.trim() }).into_owned()),
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
@@ -3191,7 +3335,7 @@ impl CommandSet for SessionCommands {
                         return Outcome::Said(t(Msg::BrowserHelp).into_owned())
                     }
                     "reload" => {
-                        if let Some(why) = waits_for_the_turn("browser reload") {
+                        if let Some(why) = waits_for_the_turn(&pt(PMsg::TuiBrowserReload)) {
                             return why;
                         }
                         let control = match host(control) {
@@ -3205,7 +3349,10 @@ impl CommandSet for SessionCommands {
                     "enable" => BrowserAction::Enable,
                     "disable" => BrowserAction::Disable,
                     raw if raw.starts_with("enable --origin-policy-file ") => {
-                        let path = raw["enable --origin-policy-file ".len()..].trim();
+                        let path = raw
+                            .strip_prefix("enable --origin-policy-file ")
+                            .unwrap_or_default()
+                            .trim();
                         if path.is_empty() || path.chars().any(char::is_control) {
                             return Outcome::Refused(t(Msg::BrowserHelp).into_owned());
                         }
@@ -3250,7 +3397,12 @@ impl CommandSet for SessionCommands {
                     .await
                 {
                     Ok(HostReply::DoneWithNote { note }) => Outcome::Said(note),
-                    Ok(other) => Outcome::Refused(format!("unexpected host reply: {other:?}")),
+                    Ok(other) => Outcome::Refused(
+                        pt(PMsg::TuiUnexpectedHostReply {
+                            value: &format!("{:?}", other),
+                        })
+                        .into_owned(),
+                    ),
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
             }
@@ -3727,7 +3879,9 @@ fn help_catalogue() -> Vec<Command> {
     // with an argument. The menu is what `/help` already is, and the question
     // half is the `ask` skill, which is a command of its own wherever it is
     // installed — so the name resolves here rather than growing a second help.
-    vec![Command::said("help", t(Msg::CmdAboutHelp)).with_aliases(&["guide"])]
+    vec![Command::said("help", t(Msg::CmdAboutHelp))
+        .with_aliases(&["guide"])
+        .with_category(Category::Info)]
 }
 
 #[async_trait]
@@ -3739,30 +3893,26 @@ impl CommandSet for HelpCommands {
         help_catalogue()
     }
     async fn run(&self, _name: &str, _args: &str, _ctx: &Context) -> Outcome {
-        // 经典界面 /help 的同一款式：表头一行，命令名列对齐，描述跟在同一列上。
-        // 参数占位不进这一列——那是斜杠菜单的活；别名括号保留，`/help` 与
-        // 斜杠菜单仍以同一方式称呼一条命令（`/session (new)`）。
-        let listed = self.all.help_listed();
+        // 按用途分组（`Category` 的声明顺序），组内按名字排；命令名列在所有组里
+        // 对齐到同一列，描述跟在后面。参数占位不进这一列——那是斜杠菜单的活；
+        // 别名括号保留，`/help` 与斜杠菜单仍以同一方式称呼一条命令
+        // （`/session (new)`）。
+        let mut listed = self.all.help_listed();
+        listed.sort_by_key(|c| c.category);
         let width = listed
             .iter()
             .map(|c| c.display_name().len())
             .max()
             .unwrap_or(8);
-        let rows: Vec<String> = listed
-            .iter()
-            .map(|c| {
-                format!(
-                    "    /{:<width$}  {}",
-                    c.display_name(),
-                    c.about,
-                    width = width
-                )
-            })
-            .collect();
         // 表头是经典界面已说过的一句话：读 product 的词表，不写第二份。
-        let mut out =
-            crate::i18n::product::t(crate::i18n::product::Msg::HelpAvailableCommands).into_owned();
-        out.push_str(&rows.join("\n"));
+        let mut out = pt(PMsg::HelpAvailableCommands).into_owned();
+        for group in listed.chunk_by(|a, b| a.category == b.category) {
+            out.push_str(&format!("\n  {}\n", group[0].category.title()));
+            for c in group {
+                out.push_str(&format!("    /{:<width$}  {}\n", c.display_name(), c.about));
+            }
+        }
+        out.truncate(out.trim_end().len());
         Outcome::Said(out)
     }
 }
@@ -3770,12 +3920,67 @@ impl CommandSet for HelpCommands {
 /// retains seed bootstrap → reload → invoke, including seed-only embedders.
 pub struct SetupCommands;
 
+fn directory_command(
+    dirs: &atomcode_capabilities::ProductDirs,
+    cwd: &std::path::Path,
+    action: &str,
+) -> std::io::Result<String> {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    let describe = |path: &std::path::Path, decision| {
+        let status = t(match decision {
+            Decision::Trusted => Msg::TrustStatusTrusted,
+            Decision::Restricted => Msg::TrustStatusRestricted,
+        });
+        format!("{status} · {}", directory::shown(path))
+    };
+    if action == "list" {
+        let choices = directory::list(dirs)?;
+        return Ok(if choices.is_empty() {
+            t(Msg::TrustEmpty).into_owned()
+        } else {
+            choices
+                .iter()
+                .map(|(root, decision)| describe(root, *decision))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    }
+    let Some(project) = directory::lookup(dirs, cwd)? else {
+        return Ok(t(Msg::TrustNoProject).into_owned());
+    };
+    let choice = match action {
+        "allow" => Decision::Trusted,
+        "revoke" => Decision::Restricted,
+        "" => {
+            return Ok(format!(
+                "{}\n{}\n{}\n{}\n{}",
+                describe(
+                    &project.root,
+                    match project.decision {
+                        Some(decision) => decision,
+                        None if project.needs_no_choice() => Decision::Trusted,
+                        None => Decision::Restricted,
+                    }
+                ),
+                t(Msg::TrustStandard),
+                t(Msg::TrustLimited),
+                t(Msg::TrustSeparate),
+                t(Msg::TrustUsage)
+            ))
+        }
+        _ => return Ok(t(Msg::TrustUsage).into_owned()),
+    };
+    directory::set(dirs, cwd, &project.root, choice)?;
+    Ok(describe(&project.root, choice))
+}
+
 fn setup_catalogue() -> Vec<Command> {
-    vec![Command::said_taking(
-        "setup",
-        t(Msg::CmdTakesSetup),
-        t(Msg::CmdAboutSetup),
-    )]
+    vec![
+        Command::said_taking("setup", t(Msg::CmdTakesSetup), t(Msg::CmdAboutSetup))
+            .with_category(Category::Config),
+        Command::said_taking("trust", "[allow|revoke|list]".into(), t(Msg::TrustAbout))
+            .with_category(Category::Config),
+    ]
 }
 
 #[async_trait]
@@ -3787,12 +3992,73 @@ impl CommandSet for SetupCommands {
         setup_catalogue()
     }
     fn overrides(&self) -> Vec<&'static str> {
-        vec!["setup"]
+        vec!["setup", "trust"]
     }
-    async fn run(&self, _name: &str, args: &str, ctx: &Context) -> Outcome {
+    async fn run(&self, name: &str, args: &str, ctx: &Context) -> Outcome {
         let Some(client) = ctx.service::<crate::plugin::AgentClientSvc>() else {
             return Outcome::Refused(t(Msg::NoAgent).into_owned());
         };
+        if name == "trust" {
+            let Some(dirs) = ctx.service::<crate::plugin::ProductDirsSvc>() else {
+                return Outcome::Refused(t(Msg::NoSetupPort).into_owned());
+            };
+            // Keep the directory lookup and any mode change on the same lead.
+            let session = client.root();
+            let Some(control) = client.control() else {
+                return Outcome::Refused(t(Msg::NoHost).into_owned());
+            };
+            let cwd = match working_dir(Some(control.clone()), session.clone()).await {
+                Ok(dir) => dir,
+                Err(reason) => return Outcome::Refused(reason),
+            };
+            let action = args.trim();
+            let mut temporary = false;
+            if matches!(action, "" | "revoke") {
+                match control
+                    .call(HostCommand::Mode {
+                        session: session.clone(),
+                    })
+                    .await
+                {
+                    Ok(HostReply::Mode {
+                        mode: Some(atomcode_host_api::Mode::Auto),
+                        temporary_project_access,
+                    }) => {
+                        temporary = temporary_project_access;
+                        // An explicit revocation must take effect even when the
+                        // saved choice was already Restricted.
+                        if action == "revoke" {
+                            if let Err(error) = control
+                                .call(HostCommand::SetMode {
+                                    session: session.clone(),
+                                    mode: atomcode_host_api::Mode::Ask,
+                                })
+                                .await
+                            {
+                                return Outcome::Refused(refusal(error));
+                            }
+                        }
+                    }
+                    Err(error) if action == "revoke" => return Outcome::Refused(refusal(error)),
+                    _ => {}
+                }
+            }
+            if client.root() != session {
+                return Outcome::Refused(t(Msg::HostStale).into_owned());
+            }
+            return match directory_command(&dirs, std::path::Path::new(&cwd), action) {
+                Ok(text) if temporary && action.is_empty() => {
+                    Outcome::Said(format!("{}\n{text}", t(Msg::AutoEnabled)))
+                }
+                Ok(text) => Outcome::Said(text),
+                Err(e) => Outcome::Refused(
+                    t(Msg::TrustError {
+                        error: &e.to_string(),
+                    })
+                    .into_owned(),
+                ),
+            };
+        }
         let Some(port) = ctx.service::<crate::plugin::SetupSvc>() else {
             return Outcome::Refused(t(Msg::NoSetupPort).into_owned());
         };
@@ -3834,7 +4100,6 @@ impl CommandSet for SetupCommands {
                             "/setup automations",
                             t(Msg::SetupAutomations),
                         ));
-                        rows.push(crate::sheet::Row::new("/setup skip", t(Msg::SetupDismiss)));
                         Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::list(
                             crate::sheet::List::new("setup", t(Msg::SetupCapabilities), rows),
                         )))
@@ -3848,10 +4113,6 @@ impl CommandSet for SetupCommands {
                         None => Outcome::Refused(t(Msg::SetupUsage).into_owned()),
                     },
                     Ok(None) => Outcome::Refused(t(Msg::NoSetupPort).into_owned()),
-                    Err(error) => Outcome::Refused(error),
-                },
-                ["skip"] => match port.dismiss(&root).await {
-                    Ok(text) => Outcome::Said(text),
                     Err(error) => Outcome::Refused(error),
                 },
                 ["install", id] => match port.plan(&root, id).await {
@@ -3955,21 +4216,40 @@ pub struct AgentCatalogCommands {
 pub(crate) fn described_command_is_skill(
     command: &atomcode_kernel::agent::CommandDescription,
 ) -> bool {
-    // Skill rows all carry the harness's one shared usage shape. Check both
-    // translations because a description can have arrived just before
-    // `/language` changed the screen's current locale.
+    has_usage(command, PMsg::CmdCatalogSkillUsage)
+}
+
+/// Whether the agent described `command` with this usage line: skills share one,
+/// and so do prompt commands. Checked in both languages, because a description
+/// can have arrived just before `/language` changed the screen's locale.
+fn has_usage(command: &atomcode_kernel::agent::CommandDescription, usage: PMsg<'static>) -> bool {
     [crate::i18n::Locale::En, crate::i18n::Locale::ZhCn]
         .into_iter()
         .any(|locale| {
-            command.usage.as_deref()
-                == Some(
-                    crate::i18n::product::t_with(
-                        locale,
-                        crate::i18n::product::Msg::CmdCatalogSkillUsage,
-                    )
-                    .as_ref(),
-                )
+            command.usage.as_deref() == Some(crate::i18n::product::t_with(locale, usage).as_ref())
         })
+}
+
+/// Where one of the agent's commands belongs in `/help`.
+///
+/// The agent says what a command does, not how this screen groups it, so the
+/// ones this product ships are placed by name. One missing here is listed under
+/// [`Category::Other`], and the launcher's test over the whole list fails.
+fn agent_category(command: &atomcode_kernel::agent::CommandDescription) -> Category {
+    match command.name.as_str() {
+        "goal" | "loop" | "policy" | "stop" => Category::Task,
+        "init" | "quality" | "worktree" => Category::Code,
+        "memory" | "remember" | "forget" => Category::Memory,
+        "worklog" => Category::Content,
+        "skills" => Category::Extension,
+        // What a person installed: a plugin's own, or a command file.
+        _ if command.target == atomcode_kernel::agent::CommandTarget::Agent
+            || has_usage(command, PMsg::CmdCatalogPromptCommandUsage) =>
+        {
+            Category::Extension
+        }
+        _ => Category::Other,
+    }
 }
 
 pub(crate) fn skill_spelling_notice(
@@ -4058,18 +4338,7 @@ pub(crate) fn catalog_command_starts_turn(
         is_skill(name)
             || commands.iter().any(|command| {
                 command.name.eq_ignore_ascii_case(name)
-                    && [crate::i18n::Locale::En, crate::i18n::Locale::ZhCn]
-                        .into_iter()
-                        .any(|locale| {
-                            command.usage.as_deref()
-                                == Some(
-                                    crate::i18n::product::t_with(
-                                        locale,
-                                        crate::i18n::product::Msg::CmdCatalogPromptCommandUsage,
-                                    )
-                                    .as_ref(),
-                                )
-                        })
+                    && has_usage(command, PMsg::CmdCatalogPromptCommandUsage)
             })
     }
 }
@@ -4109,6 +4378,7 @@ impl CommandSet for AgentCatalogCommands {
                 // Picking /goal prepares its condition for editing. Its bare
                 // status/help behavior remains available on explicit submit.
                 let edit_goal = c.name == "goal";
+                let category = agent_category(&c);
                 Command {
                     name: c.name.into(),
                     about: c.summary.into(),
@@ -4136,6 +4406,7 @@ impl CommandSet for AgentCatalogCommands {
                     // The agent's commands are described, not typed with keys.
                     secret_args: false,
                     args_requirement: c.args_requirement,
+                    category,
                 }
             })
             .collect()
@@ -4156,6 +4427,7 @@ impl CommandSet for AgentCatalogCommands {
                 require_arg: false,
                 secret_args: false,
                 args_requirement: c.args_requirement,
+                category: Category::Extension,
             })
             .collect()
     }
@@ -4407,7 +4679,7 @@ fn as_markdown(events: &[atomcode_kernel::session::LoggedEvent]) -> String {
 pub struct ImportCommands;
 
 fn import_catalogue() -> Vec<Command> {
-    vec![Command::said("import", t(Msg::CmdAboutImport))]
+    vec![Command::said("import", t(Msg::CmdAboutImport)).with_category(Category::Content)]
 }
 
 /// `CommandSet` is an `#[async_trait]` trait (`command.rs:296`), so the impl
@@ -4814,11 +5086,11 @@ mod tests {
         );
     }
 
-    /// `/help` speaks the classic layout: a header line, then every command on
-    /// a `    /name  about` row whose description starts at one shared column.
-    /// Takes placeholders stay in the slash menu; hidden commands stay out.
-    /// The wording is whichever locale the process runs under — the assertion
-    /// reads it back through the same `t`, so it holds under either.
+    /// `/help` opens with a header line, then lists every command under its own
+    /// group as a `    /name  about` row whose description starts at one shared
+    /// column. Takes placeholders stay in the slash menu; hidden commands stay
+    /// out. The wording is whichever locale the process runs under — the
+    /// assertion reads it back through the same `t`, so it holds under either.
     #[tokio::test]
     async fn help_reads_like_the_classic_list() {
         let all = builtin_for_test();
@@ -4835,14 +5107,12 @@ mod tests {
         };
         let mut lines = said.lines();
         let header = lines.next().expect("the header line");
-        let expected_header =
-            crate::i18n::product::t(crate::i18n::product::Msg::HelpAvailableCommands);
         assert_eq!(
             header,
-            expected_header.trim_end(),
+            pt(PMsg::HelpAvailableCommands).trim_end(),
             "the list opens with the header"
         );
-        let rows: Vec<&str> = lines.collect();
+        let rows: Vec<&str> = lines.filter(|l| l.starts_with("    /")).collect();
         assert!(!rows.is_empty(), "commands follow the header");
         for row in &rows {
             assert!(
@@ -4854,15 +5124,31 @@ mod tests {
                 "the name column ends inside a char: {row:?}"
             );
             assert!(
-                row[..width + 7].is_ascii(),
+                row.get(..width + 7).is_some_and(str::is_ascii),
                 "the name column is ASCII-aligned: {row:?}"
             );
             assert_eq!(
-                &row[width + 5..width + 7],
-                "  ",
+                row.get(width + 5..width + 7),
+                Some("  "),
                 "the description starts two spaces right of the widest name: {row:?}"
             );
         }
+        // Each group once, in order, with its own commands under it.
+        let mut listed = all.all();
+        listed.sort_by_key(|c| c.category);
+        let expected: Vec<String> = listed
+            .chunk_by(|a, b| a.category == b.category)
+            .flat_map(|group| {
+                std::iter::once(group[0].category.title().into_owned())
+                    .chain(group.iter().map(|c| format!("/{}", c.name)))
+            })
+            .collect();
+        let shown: Vec<&str> = said
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert_eq!(shown, expected);
         assert!(
             rows.iter().all(|r| !r.starts_with("    /look")),
             "hidden commands are not listed"
@@ -5358,6 +5644,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn btw_and_its_alias_dispatch_during_a_turn_without_submitting_a_message() {
+        let host = Arc::new(Recording::default());
+        let (app, client, all) = following(&host);
+        client.status("lead", atomcode_kernel::agent::AgentStatus::Working);
+        for name in ["/btw", "/side"] {
+            assert!(matches!(
+                all.dispatch(name, &app.context()).await,
+                Outcome::Refused(_)
+            ));
+            assert_eq!(
+                all.dispatch(&format!("{name} why now?"), &app.context())
+                    .await,
+                Outcome::Do(Action::SideQuestion {
+                    session: "lead".into(),
+                    question: "why now?".into()
+                })
+            );
+        }
+    }
+
     /// `/compact` during a turn waits behind it — and says so, instead of
     /// nothing until the turn ends.
     #[tokio::test]
@@ -5559,8 +5866,136 @@ mod tests {
                 turn: 2,
                 scope: atomcode_kernel::session::RewindScope::Code,
                 based_on: 7,
+                agreed: None,
             })
         );
+    }
+
+    /// Edits made between turns go back only when the person says so, and the refusal
+    /// carries both what they are and the line that says it.
+    #[tokio::test]
+    async fn rewind_names_the_edits_it_would_take_and_how_to_go_on() {
+        let _locale = crate::i18n::test_lock();
+        let host = Arc::new(Recording::default());
+        host.replies.lock().unwrap().extend([
+            Err(HostError::RewindTakesOtherEdits {
+                files: (0..10).map(|n| format!("src/{n}.rs")).collect(),
+                seen: "one list".into(),
+            }),
+            Ok(HostReply::Undone {
+                prompt: None,
+                restored_files: vec!["src/0.rs".into()],
+            }),
+        ]);
+        let (app, _client, all) = following(&host);
+        let Outcome::Refused(said) = all.dispatch("/rewind 2 code", &app.context()).await else {
+            panic!("nothing was confirmed yet");
+        };
+        for n in 0..10 {
+            assert!(
+                said.contains(&format!("src/{n}.rs")),
+                "every path must be visible: {said}"
+            );
+        }
+        let again = t(Msg::RewindTypedConfirm { typed: "2 code" }).into_owned();
+        assert!(said.contains(&again), "{said}");
+        assert_eq!(
+            all.dispatch(&again, &app.context()).await,
+            Outcome::Said(t(Msg::RewindRestored { files: 1 }).into_owned()),
+            "the line it names is one that works"
+        );
+        assert!(matches!(
+            host.asked.lock().unwrap().last(),
+            Some(HostCommand::Rewind { agreed: Some(seen), .. }) if seen == "one list"
+        ));
+    }
+
+    /// Typing the confirmation answers for the list last shown, for that turn and scope.
+    /// With nothing listed it cannot execute, and a list that changed is shown again.
+    #[tokio::test]
+    async fn a_typed_confirmation_answers_only_for_the_list_it_followed() {
+        let _locale = crate::i18n::test_lock();
+        let host = Arc::new(Recording::default());
+        let listed = |file: &str, seen: &str| {
+            Err(HostError::RewindTakesOtherEdits {
+                files: vec![file.into()],
+                seen: seen.into(),
+            })
+        };
+        host.replies.lock().unwrap().extend([
+            listed("notes.txt", "first"),
+            listed("later.txt", "second"),
+            listed("later.txt", "third"),
+            Err(HostError::RewindConfirmationExpired),
+        ]);
+        let (app, _client, all) = following(&host);
+        let confirm = t(Msg::RewindTypedConfirm { typed: "2 code" }).into_owned();
+        // Each names the line to type instead, not the one just refused.
+        let nothing = |typed| {
+            let said = t(Msg::RewindNothingToConfirm { typed }).into_owned();
+            assert!(said.contains(&format!("/rewind {typed}")), "{said}");
+            Outcome::Refused(said)
+        };
+        assert_eq!(
+            all.dispatch(&confirm, &app.context()).await,
+            nothing("2 code")
+        );
+        let why = t(Msg::RewindAskedAgain).trim_end().to_string();
+        for (line, file) in [
+            ("/rewind 2 code", "notes.txt"),
+            (confirm.as_str(), "later.txt"),
+        ] {
+            let Outcome::Refused(said) = all.dispatch(line, &app.context()).await else {
+                panic!("{file} was not agreed to");
+            };
+            assert!(said.contains(file) && said.ends_with(&confirm), "{said}");
+            assert_eq!(said.starts_with(&why), line == confirm, "{said}");
+        }
+        for other in ["2 both", "3 code", "2 code"] {
+            let line = t(Msg::RewindTypedConfirm { typed: other }).into_owned();
+            assert_eq!(all.dispatch(&line, &app.context()).await, nothing(other));
+        }
+        let asked = host.asked.lock().unwrap();
+        assert_eq!(
+            asked.len(),
+            2,
+            "unmatched confirmations never reach the host"
+        );
+        assert!(matches!(
+            &asked[0],
+            HostCommand::Rewind { agreed: None, .. }
+        ));
+        assert!(
+            matches!(&asked[1], HostCommand::Rewind { agreed: Some(seen), .. } if seen == "first")
+        );
+        drop(asked);
+        // The files listed went back to what they were before the answer arrived.
+        let _ = all.dispatch("/rewind 2 code", &app.context()).await;
+        assert_eq!(
+            all.dispatch(&confirm, &app.context()).await,
+            nothing("2 code")
+        );
+    }
+
+    /// The confirmation is the last word or it is none: what follows it may be the person
+    /// taking it back.
+    #[tokio::test]
+    async fn rewind_refuses_words_it_does_not_know() {
+        let _locale = crate::i18n::test_lock();
+        let host = Arc::new(Recording::default());
+        let (app, _client, all) = following(&host);
+        for (line, stray) in [
+            ("/rewind 1 代码 确认 取消", "取消"),
+            ("/rewind 1 code confirm confirm", "confirm"),
+            ("/rewind 1 code not confirm", "not"),
+        ] {
+            assert_eq!(
+                all.dispatch(line, &app.context()).await,
+                Outcome::Refused(t(Msg::RewindTypedAstray { what: stray }).into_owned()),
+                "{line}"
+            );
+        }
+        assert!(host.asked.lock().unwrap().is_empty(), "nothing went back");
     }
 
     #[tokio::test]
@@ -5714,7 +6149,7 @@ mod tests {
         match all.dispatch("/model glm-5", &app.context()).await {
             Outcome::Said(said) => {
                 assert!(said.contains("glm-5"), "换成了哪个:{said}");
-                assert!(said.contains("PERM-DENIED"), "以及没存下来:{said}");
+                assert!(said.contains("PERM-DENIED"), "以及没存下来：{said}");
             }
             other => panic!("{other:?}"),
         }
@@ -6845,7 +7280,6 @@ mod tests {
         for (typed, wanted) in [
             ("/plan", atomcode_host_api::Mode::Plan),
             ("/build", atomcode_host_api::Mode::Ask),
-            ("/auto", atomcode_host_api::Mode::Auto),
         ] {
             let _ = all.dispatch(typed, &app.context()).await;
             assert_eq!(
@@ -6855,6 +7289,17 @@ mod tests {
                     mode: wanted,
                 }),
                 "{typed}"
+            );
+        }
+        for typed in ["/auto", "/mode auto"] {
+            assert!(
+                matches!(all.dispatch(typed, &app.context()).await, Outcome::Said(text) if text == t(Msg::AutoEnabled))
+            );
+            assert_eq!(
+                host.asked.lock().unwrap().last(),
+                Some(&HostCommand::EnableAutoForProject {
+                    session: "lead".into()
+                })
             );
         }
         // And `/mode plan` still reaches the same place, so the two doors agree.
@@ -7278,7 +7723,7 @@ mod tests {
         }
         assert_eq!(
             all.dispatch("/think on", &app.context()).await,
-            Outcome::Said("思考:on".into())
+            Outcome::Said("思考：on".into())
         );
         assert!(matches!(
             all.dispatch("/think 一点点", &app.context()).await,
@@ -8238,7 +8683,11 @@ mod tests {
 
         match all.dispatch("/todo", &ctx).await {
             Outcome::Said(said) => {
-                assert_eq!(said, t(Msg::TodoNoPlan).into_owned(), "no plan yet")
+                assert_eq!(
+                    said,
+                    crate::i18n::product::t(crate::i18n::product::Msg::TodoNoPlan).into_owned(),
+                    "no plan yet"
+                )
             }
             other => panic!("{other:?}"),
         }
@@ -8449,7 +8898,7 @@ mod tests {
             }
             vec![Command::said(
                 "review",
-                "让评审员看一遍现在的改动;只读,不改".into(),
+                "让评审员看一遍现在的改动；只读，不改".into(),
             )]
         }
         async fn run(&self, _name: &str, _args: &str, _ctx: &Context) -> Outcome {
@@ -8532,8 +8981,46 @@ mod tests {
         let _ = c.add(Arc::new(ToolCommands));
         let _ = c.add(Arc::new(SetupCommands));
         let _ = c.add(Arc::new(TakeAwayCommands));
+        let _ = c.add(Arc::new(ImportCommands));
         let _ = c.add(Arc::new(HelpCommands { all: c.clone() }));
         c
+    }
+
+    /// The launcher's commands and the agent's are checked where they are all
+    /// mounted together (`atomcode-cli/tests/tui_front.rs`).
+    #[test]
+    fn every_shipped_command_has_a_group_in_help() {
+        let ungrouped: Vec<Command> = builtin_for_test()
+            .all()
+            .into_iter()
+            .filter(|c| c.category == Category::Other)
+            .collect();
+        assert!(ungrouped.is_empty(), "{ungrouped:?}");
+    }
+
+    /// A built-in is placed by name; what a person installed is an extension; a
+    /// built-in nobody placed is left where the launcher's test finds it.
+    #[test]
+    fn the_agents_commands_are_grouped_by_what_they_are() {
+        use atomcode_kernel::agent::{CommandDescription, CommandTarget};
+        let group = |name: &str, usage: Option<PMsg<'static>>, target| {
+            agent_category(&CommandDescription {
+                name: name.into(),
+                usage: usage.map(|u| pt(u).into_owned()),
+                target,
+                ..Default::default()
+            })
+        };
+        let session = CommandTarget::Session;
+        let agent = CommandTarget::Agent;
+        assert_eq!(group("goal", None, session), Category::Task);
+        assert_eq!(group("stop", None, agent), Category::Task);
+        assert_eq!(
+            group("tidy", Some(PMsg::CmdCatalogPromptCommandUsage), session),
+            Category::Extension
+        );
+        assert_eq!(group("from-a-plugin", None, agent), Category::Extension);
+        assert_eq!(group("brand-new", None, session), Category::Other);
     }
 
     fn work_sheet_text(outcome: Outcome) -> String {
@@ -9202,15 +9689,16 @@ mod tests {
             Outcome::Said(text) => {
                 assert!(text.contains("/help"));
                 // 参数占位留在斜杠菜单；/help 一行一条命令本身（`/resume`，
-                // 不带 `[会话 id]`），表头之外一行一条。
+                // 不带 `[会话 id]`）。分组标题行不算命令行。
                 assert!(
                     text.contains("    /resume"),
                     "command rows are listed:\n{text}"
                 );
+                let command_rows = text.lines().filter(|l| l.starts_with("    /")).count();
                 assert_eq!(
-                    text.lines().count(),
-                    c.all().len() + 1,
-                    "header + one row per command"
+                    command_rows,
+                    c.all().len(),
+                    "one row per command under its group header"
                 );
             }
             other => panic!("{other:?}"),
@@ -9567,6 +10055,10 @@ mod tests {
             Outcome::Do(Action::ToggleFold("injected:reminder"))
         );
         assert_eq!(
+            c.dispatch("/showinject nudge", &app.context()).await,
+            Outcome::Do(Action::ToggleFold("injected:nudge"))
+        );
+        assert_eq!(
             c.dispatch("/showinject injected:reminder", &app.context())
                 .await,
             Outcome::Do(Action::ToggleFold("injected:reminder"))
@@ -9628,11 +10120,10 @@ mod tests {
 pub struct ToolCommands;
 
 fn tools_catalogue() -> Vec<Command> {
-    vec![Command::said_taking(
-        "toolbox",
-        t(Msg::CmdTakesToolbox),
-        t(Msg::CmdAboutToolbox),
-    )]
+    vec![
+        Command::said_taking("toolbox", t(Msg::CmdTakesToolbox), t(Msg::CmdAboutToolbox))
+            .with_category(Category::Extension),
+    ]
 }
 
 #[async_trait]
@@ -9702,11 +10193,10 @@ impl CommandSet for ToolCommands {
 pub struct PluginCommands;
 
 fn plugin_catalogue() -> Vec<Command> {
-    vec![Command::said_taking(
-        "plugin",
-        t(Msg::CmdTakesPlugin),
-        t(Msg::CmdAboutPlugin),
-    )]
+    vec![
+        Command::said_taking("plugin", t(Msg::CmdTakesPlugin), t(Msg::CmdAboutPlugin))
+            .with_category(Category::Extension),
+    ]
 }
 
 /// What `--scope` was set to, and everything that was not that.
@@ -10254,7 +10744,7 @@ mod setup_tests {
         }
         async fn install(&self) -> Result<String, String> {
             *self.installs.lock().unwrap() += 1;
-            Ok("✅ Setup 完成 — 1 装好, 0 跳过, 0 失败".into())
+            Ok("✅ Setup 完成 — 1 装好，0 跳过，0 失败".into())
         }
     }
 
@@ -10419,11 +10909,43 @@ mod setup_tests {
         );
     }
 
+    #[test]
+    fn directory_command_changes_only_the_active_project() {
+        use atomcode_capabilities::project_trust::directory::{self, Decision};
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = atomcode_capabilities::ProductDirs::new(tmp.path().join("user"), ".test");
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        directory_command(&dirs, &first, "").unwrap();
+        directory_command(&dirs, &first, "allow extra").unwrap();
+        assert!(directory::list(&dirs).unwrap().is_empty());
+        directory_command(&dirs, &first, "allow").unwrap();
+        assert_eq!(
+            directory::lookup(&dirs, &first).unwrap().unwrap().decision,
+            Some(Decision::Trusted)
+        );
+        assert_eq!(
+            directory::lookup(&dirs, &second).unwrap().unwrap().decision,
+            None
+        );
+        assert!(directory_command(&dirs, &second, "list")
+            .unwrap()
+            .contains("first"));
+        directory_command(&dirs, &first, "revoke").unwrap();
+        assert_eq!(
+            directory::lookup(&dirs, &first).unwrap().unwrap().decision,
+            Some(Decision::Restricted)
+        );
+    }
+
     /// The name is claimed whether or not the agent offers it, so a machine with
     /// the seeds and one without end in the same place.
     #[test]
     fn setup_takes_the_name_from_the_agent_catalog() {
-        assert_eq!(SetupCommands.overrides(), vec!["setup"]);
+        assert_eq!(SetupCommands.overrides(), vec!["setup", "trust"]);
         assert!(SetupCommands.commands().iter().any(|c| c.name == "setup"));
     }
 

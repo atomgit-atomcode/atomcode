@@ -1,4 +1,5 @@
 //! Host-local origin policy/setup data. Execution belongs to the external backend.
+use atomcode_config::i18n::{t, Msg};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -127,23 +128,32 @@ impl Policy {
     fn summary(&self) -> String {
         let origins = self.origins();
         let scope = if origins.is_empty() {
-            "deny all origins".into()
+            t(Msg::CliDenyAllOrigins).into()
         } else {
             origins.join(", ")
         };
         if self.version() == 1 {
             scope
         } else if self.version() == 3 {
-            format!("{scope}; controlled unauthenticated HTTP(S) downloads: {} origin(s); staged uploads: {} origin(s); file-input/CDP denied", self.downloads(), self.uploads())
+            t(Msg::CliControlledUnauthenticatedHttpSDownloadsOrigin {
+                scope: &scope.to_string(),
+                downloads: &self.downloads().to_string(),
+                uploads: &self.uploads().to_string(),
+            })
+            .into_owned()
         } else {
-            format!("{scope}; controlled unauthenticated HTTP(S) downloads: {} origin(s); uploads/CDP denied", self.downloads())
+            t(Msg::CliControlledUnauthenticatedHttpSDownloadsOrigin2 {
+                scope: &scope.to_string(),
+                downloads: &self.downloads().to_string(),
+            })
+            .into_owned()
         }
     }
 }
 
 pub(super) fn normalize(origins: Vec<String>) -> Result<Vec<String>> {
     if origins.len() > 256 {
-        bail!("at most 256 browser origins are permitted");
+        bail!(t(Msg::CliMostBrowserOriginsPermitted));
     }
     let mut canonical = BTreeSet::new();
     for raw in origins {
@@ -155,29 +165,29 @@ pub(super) fn normalize(origins: Vec<String>) -> Result<Vec<String>> {
             || raw.contains(['?', '#', '@', '\\', '*'])
             || authority.is_none_or(|part| part.is_empty() || part.contains('/'))
         {
-            bail!("use exact HTTP(S) origins without paths, credentials, queries or wildcards");
+            bail!(t(Msg::CliUseExactHttpSOriginsWithout));
         }
-        let url = reqwest::Url::parse(&raw).context("invalid browser origin")?;
+        let url = reqwest::Url::parse(&raw).context(t(Msg::CliInvalidBrowserOrigin))?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || url.path() != "/"
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            bail!("use exact HTTP(S) origins without paths, credentials, queries or wildcards");
+            bail!(t(Msg::CliUseExactHttpSOriginsWithout));
         }
         canonical.insert(url.origin().ascii_serialization());
     }
     let result: Vec<_> = canonical.into_iter().collect();
     if policy_json(&result)?.len() > 65536 {
-        bail!("browser origin policy exceeds 64 KiB");
+        bail!(t(Msg::CliBrowserOriginPolicyExceedsKib));
     }
     Ok(result)
 }
 
 fn parse_policy(raw: &str) -> Result<Policy> {
     if raw.len() > 65536 {
-        bail!("saved browser origin policy exceeds 64 KiB");
+        bail!(t(Msg::CliSavedBrowserOriginPolicyExceedsKib));
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -185,10 +195,10 @@ fn parse_policy(raw: &str) -> Result<Policy> {
         version: u64,
         origins: Value,
     }
-    let input: Input = serde_json::from_str(raw).context("invalid browser origin policy")?;
+    let input: Input = serde_json::from_str(raw).context(t(Msg::CliInvalidBrowserOriginPolicy))?;
     match input.version {
         1 => Ok(Policy::V1(normalize(
-            serde_json::from_value(input.origins).context("invalid v1 browser origins")?,
+            serde_json::from_value(input.origins).context(t(Msg::CliInvalidV1BrowserOrigins))?,
         )?)),
         2 | 3 => {
             if input.origins.as_object().is_some_and(|origins| {
@@ -197,12 +207,12 @@ fn parse_policy(raw: &str) -> Result<Policy> {
                         .is_none_or(|fields| fields.values().any(|v| v != "allow" && v != "deny"))
                 })
             }) {
-                bail!("browser permission values must be allow or deny");
+                bail!(t(Msg::CliBrowserPermissionValuesAllowDeny));
             }
             let map: BTreeMap<String, Permissions> = serde_json::from_value(input.origins)
-                .context("invalid versioned browser permissions")?;
+                .context(t(Msg::CliInvalidVersionedBrowserPermissions))?;
             if map.len() > 256 {
-                bail!("at most 256 browser origins are permitted");
+                bail!(t(Msg::CliMostBrowserOriginsPermitted));
             }
             let mut canonical = BTreeMap::new();
             for (raw, permissions) in map {
@@ -212,11 +222,11 @@ fn parse_policy(raw: &str) -> Result<Policy> {
                         || permissions.uploads == Some(Permission::Allow))
                         && permissions.access != Some(Permission::Allow))
                 {
-                    bail!("unsupported or inconsistent browser origin permissions");
+                    bail!(t(Msg::CliUnsupportedInconsistentBrowserOriginPermissions));
                 }
                 let origin = normalize(vec![raw])?.remove(0);
                 if canonical.insert(origin, permissions).is_some() {
-                    bail!("duplicate canonical browser origin");
+                    bail!(t(Msg::CliDuplicateCanonicalBrowserOrigin));
                 }
             }
             let policy = if input.version == 3 {
@@ -225,11 +235,11 @@ fn parse_policy(raw: &str) -> Result<Policy> {
                 Policy::V2(canonical)
             };
             if policy.json()?.len() > 65536 {
-                bail!("browser origin policy exceeds 64 KiB");
+                bail!(t(Msg::CliBrowserOriginPolicyExceedsKib));
             }
             Ok(policy)
         }
-        _ => bail!("unsupported browser origin policy version"),
+        _ => bail!(t(Msg::CliUnsupportedBrowserOriginPolicyVersion)),
     }
 }
 
@@ -239,7 +249,7 @@ fn read_policy(path: &Path) -> Result<Policy> {
     std::fs::File::open(path)?
         .take(65537)
         .read_to_string(&mut raw)
-        .context("cannot read browser policy file")?;
+        .context(t(Msg::CliCannotReadBrowserPolicyFile))?;
     parse_policy(&raw)
 }
 
@@ -258,11 +268,20 @@ fn output(dirs: &atomcode_capabilities::ProductDirs) -> Result<PathBuf> {
 
 fn file(path: &Path, label: &str) -> Result<PathBuf> {
     if !path.is_absolute() {
-        bail!("{label} must be an absolute path");
+        bail!(t(Msg::CliAbsolutePath {
+            label: &label.to_string()
+        }));
     }
-    let resolved = std::fs::canonicalize(path).with_context(|| format!("{label} was not found"))?;
+    let resolved = std::fs::canonicalize(path).with_context(|| {
+        t(Msg::CliNotFound2 {
+            label: &label.to_string(),
+        })
+        .into_owned()
+    })?;
     if !resolved.is_file() {
-        bail!("{label} must be a regular file");
+        bail!(t(Msg::CliRegularFile {
+            label: &label.to_string()
+        }));
     }
     Ok(resolved)
 }
@@ -273,7 +292,7 @@ fn node(entry: Option<&Value>, explicit: Option<&Path>) -> Result<PathBuf> {
         .and_then(Value::as_str);
     Ok(std::fs::canonicalize(
         which::which(explicit.unwrap_or(Path::new(saved.unwrap_or("node"))))
-            .context("Node is not installed; install Node 20+ explicitly")?,
+            .context(t(Msg::CliNodeNotInstalledInstallNodeExplicitly))?,
     )?)
 }
 
@@ -284,7 +303,9 @@ pub(super) fn requirements(entry: Option<&Value>) -> Result<BTreeMap<String, u64
     if entry.get("requiredExperimentalCapabilities").is_some()
         && entry.get("required_experimental_capabilities").is_some()
     {
-        bail!("duplicate required capability fields in browser configuration");
+        bail!(t(
+            Msg::CliDuplicateRequiredCapabilityFieldsBrowserConfiguration
+        ));
     }
     match entry
         .get("requiredExperimentalCapabilities")
@@ -292,7 +313,7 @@ pub(super) fn requirements(entry: Option<&Value>) -> Result<BTreeMap<String, u64
     {
         None => Ok(Default::default()),
         Some(value) => Ok(serde_json::from_value(value.clone())
-            .context("invalid saved browser capability requirements")?),
+            .context(t(Msg::CliInvalidSavedBrowserCapabilityRequirements))?),
     }
 }
 
@@ -306,38 +327,40 @@ fn saved(
     let policy = entry.get("env").and_then(|env| env.get(ENV));
     if entry.get("originScope").is_none() {
         if policy.is_some() || requirements(Some(entry))?.contains_key(CAPABILITY) {
-            bail!("unrecognized saved origin restriction; inspect configuration rather than discarding it");
+            bail!(t(
+                Msg::CliUnrecognizedSavedOriginRestrictionInspectConfiguration
+            ));
         }
         return Ok(None);
     }
     let version = entry["originScope"]
         .as_u64()
-        .context("invalid managed origin scope version")?;
+        .context(t(Msg::CliInvalidManagedOriginScopeVersion))?;
     if ![1, 2, 3].contains(&version) {
-        bail!("unsupported managed origin scope version");
+        bail!(t(Msg::CliUnsupportedManagedOriginScopeVersion));
     }
     if requirements(Some(entry))?.get(CAPABILITY) != Some(&version) {
-        bail!("saved origin scope requires its exact-version MCP connection contract");
+        bail!(t(Msg::CliSavedOriginScopeRequiresExactVersion));
     }
     let args: Vec<String> = serde_json::from_value(entry["args"].clone())
-        .context("invalid saved scoped browser arguments")?;
+        .context(t(Msg::CliInvalidSavedScopedBrowserArguments))?;
     if args.len() != 5
         || args[1] != "--backend-root"
         || args[3] != "--output-dir"
         || Path::new(&args[4]) != output(dirs)?
     {
-        bail!("unrecognized saved scoped browser arguments; inspect configuration");
+        bail!(t(Msg::CliUnrecognizedSavedScopedBrowserArgumentsInspect));
     }
     if !Path::new(&args[0]).is_absolute() || !Path::new(&args[2]).is_absolute() {
-        bail!("saved scoped browser paths must be absolute");
+        bail!(t(Msg::CliSavedScopedBrowserPathsAbsolute));
     }
     let policy = parse_policy(
         policy
             .and_then(Value::as_str)
-            .context("missing saved browser origin policy")?,
+            .context(t(Msg::CliMissingSavedBrowserOriginPolicy))?,
     )?;
     if policy.version() != version {
-        bail!("saved policy and managed scope versions differ");
+        bail!(t(Msg::CliSavedPolicyManagedScopeVersionsDiffer));
     }
     Ok(Some(Scoped {
         script: args[0].clone().into(),
@@ -351,14 +374,14 @@ pub(super) fn describe(
     dirs: &atomcode_capabilities::ProductDirs,
 ) -> Result<String> {
     match saved(entry, dirs)? {
-        None => Ok("Origin scope: not enforced by the stock backend.".into()),
+        None => Ok(t(Msg::CliOriginScopeNotEnforcedStockBackend).into()),
         Some(scope) if scope.policy.version() == 1 && scope.policy.origins().is_empty() => {
-            Ok("Origin scope: deny all origins (configured only).".into())
+            Ok(t(Msg::CliOriginScopeDenyAllOriginsConfigured).into())
         }
-        Some(scope) => Ok(format!(
-            "Origin scope (configured only): {}",
-            scope.policy.summary()
-        )),
+        Some(scope) => Ok(t(Msg::CliOriginScopeConfigured {
+            summary: &scope.policy.summary().to_string(),
+        })
+        .into_owned()),
     }
 }
 
@@ -377,7 +400,7 @@ pub(super) fn prepare(
         || (change.unrestricted_origins
             && (change.origin_backend.is_some() || change.backend_root.is_some()))
     {
-        bail!("browser origin options are mutually exclusive");
+        bail!(t(Msg::CliBrowserOriginOptionsMutuallyExclusive));
     }
     // Explicit stock path plus unrestriction can repair malformed saved scope.
     let previous = if change.unrestricted_origins && server.is_some() {
@@ -394,15 +417,18 @@ pub(super) fn prepare(
             || change.origin_policy_file.is_some());
     let kind = if wants_scope {
         if server.is_some() {
-            bail!("--server selects the stock backend; use --origin-backend and --backend-root for scope");
+            bail!(t(Msg::CliServerSelectsStockBackendUseOrigin));
         }
         let script = change
             .origin_backend
             .as_deref()
             .or_else(|| previous.as_ref().map(|s| s.script.as_path()))
-            .context("first scoped setup requires --origin-backend <absolute backend.cjs path>")?;
-        let root = change.backend_root.as_deref().or_else(|| previous.as_ref().map(|s| s.root.as_path()))
-            .context("first scoped setup requires --backend-root <absolute installed @playwright/mcp directory>")?;
+            .context(t(Msg::CliFirstScopedSetupRequiresOriginBackend))?;
+        let root = change
+            .backend_root
+            .as_deref()
+            .or_else(|| previous.as_ref().map(|s| s.root.as_path()))
+            .context(t(Msg::CliFirstScopedSetupRequiresBackendRoot))?;
         let policy = if let Some(path) = &change.origin_policy_file {
             read_policy(path)?
         } else if change.deny_all_origins {
@@ -410,14 +436,18 @@ pub(super) fn prepare(
         } else if !change.allowed_origins.is_empty() {
             Policy::V1(normalize(change.allowed_origins.clone())?)
         } else {
-            previous.as_ref().context("first scoped setup needs --allow-origin, --deny-all-origins or --origin-policy-file")?.policy.clone()
+            previous
+                .as_ref()
+                .context(t(Msg::CliFirstScopedSetupNeedsAllowOrigin))?
+                .policy
+                .clone()
         };
         if !root.is_absolute() {
-            bail!("--backend-root must be absolute");
+            bail!(t(Msg::CliBackendRootAbsolute));
         }
-        let root = std::fs::canonicalize(root).context("browser backend root was not found")?;
+        let root = std::fs::canonicalize(root).context(t(Msg::CliBrowserBackendRootNotFound))?;
         if !root.is_dir() {
-            bail!("browser backend root must be a directory");
+            bail!(t(Msg::CliBrowserBackendRootDirectory));
         }
         Kind::Scoped(Scoped {
             script: file(script, "--origin-backend")?,
@@ -425,9 +455,16 @@ pub(super) fn prepare(
             policy,
         })
     } else {
-        let stock = server.map(Path::to_path_buf).or_else(|| previous.as_ref().map(|scope| scope.root.join("cli.js")))
-            .or_else(|| entry.and_then(|v| v["args"].get(0)).and_then(Value::as_str).map(PathBuf::from))
-            .context("backend not configured; use --server for stock setup, or --origin-backend/--backend-root and an explicit origin policy")?;
+        let stock = server
+            .map(Path::to_path_buf)
+            .or_else(|| previous.as_ref().map(|scope| scope.root.join("cli.js")))
+            .or_else(|| {
+                entry
+                    .and_then(|v| v["args"].get(0))
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+            })
+            .context(t(Msg::CliBackendConfiguredUseServerStockSetup))?;
         Kind::Stock(file(&stock, "--server")?)
     };
     Ok(Prepared {
@@ -466,7 +503,7 @@ impl Prepared {
             Kind::Stock(server) => Ok(std::iter::once(
                 server
                     .to_str()
-                    .context("backend path must be UTF-8")?
+                    .context(t(Msg::CliBackendPathUtf))?
                     .to_string(),
             )
             .chain(super::OPTIONS.iter().map(|arg| arg.to_string()))
@@ -475,18 +512,18 @@ impl Prepared {
                 scope
                     .script
                     .to_str()
-                    .context("backend path must be UTF-8")?
+                    .context(t(Msg::CliBackendPathUtf))?
                     .into(),
                 "--backend-root".into(),
                 scope
                     .root
                     .to_str()
-                    .context("backend root must be UTF-8")?
+                    .context(t(Msg::CliBackendRootUtf))?
                     .into(),
                 "--output-dir".into(),
                 output(dirs)?
                     .to_str()
-                    .context("artifact path must be UTF-8")?
+                    .context(t(Msg::CliArtifactPathUtf))?
                     .into(),
             ]),
         }
@@ -500,13 +537,16 @@ impl Prepared {
     }
     pub(super) fn summary(&self) -> String {
         match &self.kind {
-            Kind::Stock(_) => "Origin scope: not enforced by the stock backend.".into(),
+            Kind::Stock(_) => t(Msg::CliOriginScopeNotEnforcedStockBackend).into(),
             Kind::Scoped(scope)
                 if scope.policy.version() == 1 && scope.policy.origins().is_empty() =>
             {
-                "Origin scope: deny all origins.".into()
+                t(Msg::CliOriginScopeDenyAllOrigins).into()
             }
-            Kind::Scoped(scope) => format!("Origin scope: {}", scope.policy.summary()),
+            Kind::Scoped(scope) => t(Msg::CliOriginScope {
+                summary: &scope.policy.summary().to_string(),
+            })
+            .into_owned(),
         }
     }
     pub(super) async fn check(&self, dirs: &atomcode_capabilities::ProductDirs) -> Result<()> {
@@ -519,7 +559,7 @@ impl Prepared {
                 let env: BTreeMap<String, String> = serde_json::from_value(self.env(dirs)?)?;
                 let output = super::diagnostic(&self.node, &args, &env).await?;
                 let report: Value = serde_json::from_str(&output)
-                    .context("unsupported scoped browser doctor report")?;
+                    .context(t(Msg::CliUnsupportedScopedBrowserDoctorReport))?;
                 if report["version"].as_u64() != Some(scope.policy.version())
                     || report["kind"] != "doctor"
                     || report["browser_launched"] != false
@@ -542,9 +582,9 @@ impl Prepared {
                         }
                     || report["full_cdp_access"] != "deny"
                 {
-                    bail!(
-                        "unsupported scoped browser doctor contract; no configuration was changed"
-                    );
+                    bail!(t(
+                        Msg::CliUnsupportedScopedBrowserDoctorContractConfiguration
+                    ));
                 }
                 Ok(())
             }

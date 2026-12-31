@@ -17,6 +17,7 @@ use atomcode_coding::{
     UserInput, VisionNotice,
 };
 use atomcode_config::config::Config;
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::fs::{self, File};
 use std::io::Read;
@@ -26,16 +27,22 @@ use std::sync::Arc;
 pub(crate) fn load_headless_image(path: &Path) -> Result<ImageContent> {
     const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
-    let read_error = || format!("cannot read image {}", path.display());
+    let read_error = || {
+        pt(PMsg::CliCannotReadImage {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    };
     let metadata = fs::metadata(path).with_context(read_error)?;
     if !metadata.is_file() {
-        bail!(
-            "cannot read image {}: expected a regular file",
-            path.display()
-        );
+        bail!(pt(PMsg::CliCannotReadImageExpectedRegularFile {
+            path: &path.display().to_string()
+        }));
     }
     if metadata.len() > MAX_IMAGE_BYTES {
-        bail!("image {} exceeds 20 MiB", path.display());
+        bail!(pt(PMsg::CliImageExceedsMib {
+            path: &path.display().to_string()
+        }));
     }
     let mut raw = Vec::new();
     File::open(path)
@@ -44,11 +51,17 @@ pub(crate) fn load_headless_image(path: &Path) -> Result<ImageContent> {
         .read_to_end(&mut raw)
         .with_context(read_error)?;
     if raw.len() as u64 > MAX_IMAGE_BYTES {
-        bail!("image {} exceeds 20 MiB", path.display());
+        bail!(pt(PMsg::CliImageExceedsMib {
+            path: &path.display().to_string()
+        }));
     }
 
-    let (media_type, bytes) = sendable_image(&raw)
-        .map_err(|reason| anyhow::anyhow!("invalid image {}: {reason}", path.display()))?;
+    let (media_type, bytes) = sendable_image(&raw).map_err(|reason| {
+        anyhow::anyhow!(pt(PMsg::CliInvalidImage {
+            path: &path.display().to_string(),
+            reason: &reason.to_string()
+        }))
+    })?;
     Ok(ImageContent {
         media_type,
         data: STANDARD.encode(bytes),
@@ -96,10 +109,7 @@ impl ImagePreprocessor for VlImagePreprocessor {
                     text,
                     images,
                     PreprocessOutcome::Failed {
-                        reason: "no vision: the model does not accept images and the \
-                                 configuration could not be read to find a \
-                                 vision_preprocessor_provider"
-                            .to_string(),
+                        reason: pt(PMsg::CliVisionModelAcceptImagesConfigurationRead).into_owned(),
                     },
                 )
             }
@@ -120,9 +130,7 @@ impl ImagePreprocessor for VlImagePreprocessor {
                 text,
                 images,
                 PreprocessOutcome::Failed {
-                    reason: "no vision: the model does not accept images and no \
-                             vision_preprocessor_provider is configured"
-                        .to_string(),
+                    reason: pt(PMsg::CliVisionModelAcceptImagesVisionPreprocessor).into_owned(),
                 },
             );
         };
@@ -135,7 +143,10 @@ impl ImagePreprocessor for VlImagePreprocessor {
                 text,
                 images,
                 PreprocessOutcome::Failed {
-                    reason: format!("VL provider '{vl_name}' not found in config"),
+                    reason: pt(PMsg::CliVlProviderNotFoundConfig {
+                        vl_name: &vl_name.to_string(),
+                    })
+                    .into_owned(),
                 },
             );
         };
@@ -158,7 +169,10 @@ impl ImagePreprocessor for VlImagePreprocessor {
                     text,
                     images,
                     PreprocessOutcome::Failed {
-                        reason: format!("VL provider '{vl_name}' build failed"),
+                        reason: pt(PMsg::CliVlProviderBuildFailed {
+                            vl_name: &vl_name.to_string(),
+                        })
+                        .into_owned(),
                     },
                 );
             }

@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui.input
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.SkillInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -54,7 +55,7 @@ class SlashCommandsTest {
 
         assertEquals(SlashCommands.BUILT_INS.size, items.size)
         assertEquals(1, items.count { it.name == "/login" })
-        assertEquals("登录 AtomGit", items.first { it.name == "/login" }.description)
+        assertEquals(AtomCodeBundle.message("command.login"), items.first { it.name == "/login" }.description)
     }
 
     @Test

@@ -22,6 +22,7 @@
 //!   and `HostConfig::identity` follow, for the same reason — these answers are
 //!   drawn on a screen and kept in a log (`docs/adr/0021`).
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -421,8 +422,8 @@ impl Providers for ConfigProviders {
                 id,
                 &AccountEdit {
                     headers: None,
-                    protocol: &draft.protocol,
-                    endpoint: &draft.endpoint,
+                    protocol: Some(&draft.protocol),
+                    endpoint: Some(&draft.endpoint),
                     key: draft.key.as_deref(),
                     display_name: Edit::Keep,
                 },
@@ -453,9 +454,9 @@ impl Providers for ConfigProviders {
     }
 
     fn add_models(&self, drafts: &[ModelDraft]) -> Result<Vec<String>, String> {
-        let first = drafts.first().ok_or("No models selected")?;
+        let first = drafts.first().ok_or_else(|| pt(PMsg::CliModelsSelected))?;
         if drafts.iter().any(|draft| draft.account != first.account) {
-            return Err("Models must belong to one account".into());
+            return Err(pt(PMsg::CliModelsBelongOneAccount).into());
         }
         let inputs: Vec<_> = drafts
             .iter()
@@ -474,7 +475,7 @@ impl Providers for ConfigProviders {
             })
             .collect();
         self.book()
-            .add_models(&first.account, &inputs, true)
+            .add_models(&first.account, &inputs)
             .map_err(said)
     }
 
@@ -532,7 +533,7 @@ impl Providers for ConfigProviders {
             .edit_model(
                 id,
                 &ModelEdit {
-                    model: &draft.model,
+                    model: Some(&draft.model),
                     window: draft.window,
                     vision: Edit::from_option(draft.vision),
                     effort: Edit::from_option(draft.effort.as_deref()),

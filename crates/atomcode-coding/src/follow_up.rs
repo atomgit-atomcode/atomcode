@@ -1,6 +1,7 @@
 //! Explicit user-authored follow-ups. Execution is delegated to the existing
 //! automation worker; the foreground runtime keeps its session binding.
 use crate::config::CodingAgentConfig;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_config::schedule::{FollowUpTask, Schedule, ScheduleTask};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -26,38 +27,35 @@ impl NewSession {
     pub fn parse(text: &str, config: &CodingAgentConfig) -> Result<Self, String> {
         let mut options: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if options.prompt.trim().is_empty() || options.prompt.len() > 16384 {
-            return Err("follow-up prompt must contain 1..16384 UTF-8 bytes".into());
+            return Err(t(Msg::RunFollowUpPromptContainUtfBytes).into());
         }
         if !matches!(options.permission_mode.as_str(), "plan" | "accept_edits") {
-            return Err("new-session follow-up mode must be plan or accept_edits".into());
+            return Err(t(Msg::RunNewSessionFollowUpModePlan).into());
         }
         if options
             .context
             .as_ref()
             .is_some_and(|text| text.len() > 65536)
         {
-            return Err(
-                "explicit follow-up context exceeds 65536 UTF-8 bytes; nothing was truncated"
-                    .into(),
-            );
+            return Err(t(Msg::RunExplicitFollowUpContextExceedsUtf).into());
         }
         let cwd = options.cwd.as_deref().unwrap_or(&config.working_dir);
         if cwd.to_str().is_none() {
-            return Err("follow-up cwd must be valid Unicode; refusing a lossy path".into());
+            return Err(t(Msg::RunFollowUpCwdValidUnicodeRefusing).into());
         }
         if !cwd.is_absolute() || !cwd.is_dir() {
-            return Err("follow-up cwd must be an existing absolute directory".into());
+            return Err(t(Msg::RunFollowUpCwdExistingAbsoluteDirectory).into());
         }
-        let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
+        let cwd = atomcode_capabilities::pathnorm::canonicalize(cwd).map_err(|e| e.to_string())?;
         if cwd.to_str().is_none() {
-            return Err("follow-up cwd must be valid Unicode; refusing a lossy path".into());
+            return Err(t(Msg::RunFollowUpCwdValidUnicodeRefusing).into());
         }
         options.cwd = Some(cwd);
         let model = options
             .model
             .get_or_insert_with(|| config.provider_name.clone());
         if model.trim().is_empty() {
-            return Err("follow-up requires a configured model selection".into());
+            return Err(t(Msg::RunFollowUpRequiresConfiguredModelSelection).into());
         }
         options.id = format!("followup-{}", uuid::Uuid::new_v4());
         Ok(options)
@@ -65,7 +63,7 @@ impl NewSession {
     fn task(&self, source_session: &str, source_turn: u64) -> ScheduleTask {
         ScheduleTask {
             id: self.id.clone(),
-            title: "One-shot follow-up / 一次性后续任务".into(),
+            title: t(Msg::FollowUpTitle).into_owned(),
             prompt: format!(
                 "[Automatic follow-up / 自动后续任务 — user preset]\n{}",
                 self.prompt
@@ -107,31 +105,30 @@ impl NewSession {
         let service = config
             .follow_up_service
             .as_ref()
-            .ok_or("host does not support new-session follow-ups")?;
+            .ok_or_else(|| t(Msg::RunHostSupportNewSessionFollowUps))?;
         let receipt = service.call(
             "follow_up_launch",
             serde_json::json!({"task":self.task(source_session, source_turn)}),
             &config.working_dir,
             cancel,
         )?;
-        Ok(format!(
-            "Follow-up / 后续任务 {}: {}{}",
-            self.id,
-            receipt["state"]
+        let launched = t(Msg::FollowUpLaunched {
+            id: &self.id,
+            state: receipt["state"]
                 .as_str()
-                .ok_or("invalid follow-up admission response")?,
-            receipt["error"]
-                .as_str()
-                .map(|error| format!(" — {error}"))
-                .unwrap_or_default()
-        ))
+                .ok_or_else(|| t(Msg::RunInvalidFollowUpAdmissionResponse))?,
+        });
+        Ok(match receipt["error"].as_str() {
+            Some(error) => format!("{launched} — {error}"),
+            None => launched.into_owned(),
+        })
     }
 }
 pub(crate) fn history(config: &CodingAgentConfig, id: Option<&str>) -> Result<String, String> {
     let service = config
         .follow_up_service
         .as_ref()
-        .ok_or("host does not support follow-up history")?;
+        .ok_or_else(|| t(Msg::RunHostNotSupportFollowUpHistory))?;
     let value = service.call(
         "follow_up_history",
         serde_json::json!({"id":id}),

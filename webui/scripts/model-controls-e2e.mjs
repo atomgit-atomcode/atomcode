@@ -45,6 +45,7 @@ const server = createServer(async (req, res) => {
     return json({ ok: true });
   }
   if (path === '/live/provider') return json({ok:true});
+  if (path.startsWith('/model-profiles/') && path.endsWith('/default')) return json({ ok: true, config: {} });
   if (path === '/models') return json(models);
   if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
   if (path === '/config') return json({ providers: [], notifications: { enabled: false } });
@@ -109,8 +110,8 @@ try {
     assert.ok(box.x >= 0 && box.x + box.width <= viewport.width && box.y >= 0 && box.y + box.height <= viewport.height, 'panel fits viewport');
     const anchor = await trigger.boundingBox();
     assert.ok(box.y + box.height <= anchor.y && anchor.y-box.y-box.height<=14, 'card sits directly above the entry');
-    const centered = Math.max(12,Math.min(anchor.x+anchor.width/2-box.width/2,viewport.width-box.width-12));
-    assert.ok(Math.abs(box.x-centered)<2,'card is centered on its trigger unless the viewport edge clamps it: '+JSON.stringify({box,anchor,centered,style:await page.locator('.model-effort-panel').getAttribute('style'),wrapper:await page.locator('.unified-model-selector').boundingBox()}));
+    const aligned = Math.max(12,Math.min(anchor.x+anchor.width-box.width,viewport.width-box.width-12));
+    assert.ok(Math.abs(box.x-aligned)<2,'card ends with its trigger unless the viewport edge clamps it: '+JSON.stringify({box,anchor,aligned,style:await page.locator('.model-effort-panel').getAttribute('style'),wrapper:await page.locator('.unified-model-selector').boundingBox()}));
     await page.locator('.model-effort-stops button').filter({hasText:'Low'}).click();
     await page.waitForFunction(()=>document.querySelector('.model-effort-summary')?.textContent==='Low');
     assert.equal(effortWrites.at(-1).reasoning_effort,'low','clicking a labeled stop changes effort');
@@ -120,7 +121,8 @@ try {
     const label = page.locator('.unified-model-selector .model-selector-label');
     assert.equal(await label.evaluate(el => getComputedStyle(el).textOverflow), 'ellipsis');
     const longTrigger = await trigger.boundingBox();
-    assert.ok(longTrigger.width <= 221, 'the long model name respects the trigger width cap');
+    // A phone gives the model a row of its own.
+    assert.ok(longTrigger.width <= (mobile ? width - 24 : 221), 'the long model name respects the trigger width cap: ' + JSON.stringify(longTrigger));
     assert.ok(await label.evaluate(el => el.scrollWidth > el.clientWidth), 'the long model name is truncated');
     assert.match(await trigger.getAttribute('title'), /glm-5.3-flash-provider-qualified-preview/);
     if (mobile) assert.ok((await trigger.boundingBox()).height >= 44, 'mobile touch target stays accessible');
@@ -136,7 +138,7 @@ try {
     await page.locator('.model-effort-panel').waitFor();
     await page.waitForFunction(()=>document.querySelector('.model-effort-name')?.textContent.includes('lumen-alpha'));
     const shortTrigger = await trigger.boundingBox();
-    assert.ok(shortTrigger.width + 1 < longTrigger.width, `a short model name shrinks the trigger at ${width}px (${shortTrigger.width}px vs ${longTrigger.width}px)`);
+    if (!mobile) assert.ok(shortTrigger.width + 1 < longTrigger.width, `a short model name shrinks the trigger at ${width}px (${shortTrigger.width}px vs ${longTrigger.width}px)`);
     assert.ok(await label.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'the short model name fits');
     assert.equal(await slider.count(),0,'a model without adjustable effort still returns to its card');
     assert.ok(await page.locator('.model-effort-hint').isVisible());
@@ -202,6 +204,7 @@ try {
     models[0].effort_levels = ['low', 'high'];
     await context.close();
   }
+  models[0].reasoning_effort = 'low'; // the widths above left their own choice
   const remote = await browser.newPage({ serviceWorkers: 'block' });
   remote.setDefaultTimeout(6000);
   remote.on('pageerror', error => errors.push(error.message));

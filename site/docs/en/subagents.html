@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.2</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">Home</a>
@@ -58,12 +58,14 @@
 <a class="sl on" href="./subagents.html" aria-current="page"><i>Sa</i><span>Subagents</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
 <a class="sl" href="./skills.html"><i>Sk</i><span>Skills</span></a>
+<a class="sl" href="./hooks.html"><i>Hk</i><span>Hooks</span></a>
 <a class="sl" href="./mcp.html"><i>Mc</i><span>MCP</span></a>
 <a class="sl" href="./plugins.html"><i>Pl</i><span>Plugins</span></a>
 <a class="sl" href="./memory.html"><i>Me</i><span>Memory</span></a>
 <a class="sl" href="./project-instructions.html"><i>Pi</i><span>Project instructions</span></a>
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>Remote access</span></a>
+<a class="sl" href="./acp.html"><i>Ed</i><span>Editors (ACP)</span></a>
 </div>
 <div class="sg" style="--sc:var(--ph)"><div class="sg-t">Help</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>FAQ</span></a>
@@ -76,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Subagents</b><em>5 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Subagents</b><em>7 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="subagents">Subagents</h1>
       <p class="lede">When a task splits cleanly — parallel edits, mechanical repetition, or read-only investigation — the main agent can hand subtasks to short-lived <strong>subagents</strong> through the <code>task</code> tool. Each subagent runs in its own isolated context; the main agent keeps the cross-file reasoning and owns the final result. The <code>task</code> tool is <strong>on by default</strong>.</p>
@@ -159,19 +161,52 @@ You design. Read the existing code first, then propose a design and its trade-of
         </tbody>
       </table></div>
       <p>Use a build that supports these fields when sharing role files. Older builds ignore the new tool-list fields. For a role shared with older builds, keep using the <code>tools:</code> allowlist they understand.</p>
-      <p>Two things to note:</p>
+      <p>Three things to note:</p>
       <ul>
         <li>This <code>permission</code> is not the CLI's <code>--permission-mode</code> (<code>plan</code> / <code>accept_edits</code> / <code>auto</code>); they only share a name. This one decides whether the member may change anything; that one is how the whole session asks for approval.</li>
         <li>This is not Claude Code's agent file format. <code>name</code>, <code>description</code> and <code>user_invocable</code> are not read: the role's name is the file name, and its tools are limited with <code>tools</code>.</li>
+        <li><code>explore</code> and <code>worker</code> are permissions, not roles. <code>teamReadOnlyTools</code> takes the role's name, which is the name of its file.</li>
       </ul>
       <p>A role file that does not parse is skipped and the session starts anyway. You are told once per session which file was skipped and everything that is missing or wrong in it; a file named like a built-in role leaves the built-in in use.</p>
 
       <h3 id="query-skill-documentation-from-a-team-member">Query skill documentation from a Team member</h3>
       <p>In the user-level <code>mcp.json</code>, add a per-role grant to the documentation server. For example, on the <code>docs</code> server, grant the <code>research</code> role one tool:</p>
       <pre><code>"teamReadOnlyTools": {"research": ["search_docs"]}</code></pre>
-      <p>Set <code>tools: read_file, mcp__docs__search_docs</code> in <code>research.md</code>. The server must be connected and advertise <code>readOnlyHint</code> for that tool. User-level grants apply across projects by role name. Grant only trusted read-only implementations. Project MCP configurations cannot issue these grants. Members receive <code>tell_parent</code> automatically.</p>
-      <p>Each query leaves a reference in the lead session without waking the lead. The lead can use <code>team(action="evidence", name="member", reference="reference")</code> to inspect the original arguments, returned text and error status, including after resuming in the same project.</p>
+      <p>In <code>research.md</code>, set <code>allowed_mcp_servers: [docs]</code>, or list single tools with <code>tools: read_file, mcp__docs__search_docs</code>. Write the server's name as <code>mcp.json</code> has it; it need not be in English. The server must be connected and advertise <code>readOnlyHint</code> for that tool. User-level grants apply across projects by role name. Grant only trusted read-only implementations. Project MCP configurations cannot issue these grants. Members receive <code>tell_parent</code> automatically.</p>
+      <p>Both <code>teamReadOnlyTools</code> and the role file are needed: <code>allowed_mcp_servers</code> alone grants no tools. When a delegation leaves out a tool, the lead is told why: the server is not connected, its configuration comes from the project, nothing was granted to this role, or the tool does not declare <code>readOnlyHint</code>. The lead is also told when tools are granted but the role file selects no server; write <code>allowed_mcp_servers: []</code> to leave them out on purpose.</p>
+      <p>A read-only tool may return images, such as a screenshot. The member sees them directly if its model accepts images.</p>
+      <p>Each query leaves a reference in the lead session without waking the lead. The lead can use <code>team(action="evidence", name="member", reference="reference")</code> to inspect the original arguments, returned text and error status, including after resuming in the same project. For images it records only the format and a checksum, not the picture.</p>
       <p>For a Python-only skill, the repository example <code>examples/mcp/skill_docs.py</code> exposes a fixed lookup script over stdio MCP. Install the adapter and trusted skill in a user-controlled location. Configure the server command as <code>uv</code> with arguments <code>run</code>, <code>--script</code>, the absolute adapter path and the absolute path to the installed <code>scripts/search_docs.py</code>. Append <code>--query-option=--query</code> if the script requires a named query argument. The example passes one search string and expects UTF-8 text.</p>
+      <h3 id="let-a-team-member-watch-the-screen">Let a Team member watch the screen</h3>
+      <p>Screenshots and OCR output take up a lot of context. A member can look at the screen instead, so the main conversation receives only the conclusion. First grant the desktop server's tools in the user-level <code>mcp.json</code>. <code>watcher</code> is the role's name, followed by the server's own tool names:</p>
+      <pre><code>{
+  "mcpServers": {
+    "desktop": {
+      "command": "...",
+      "timeout_ms": 120000,
+      "teamReadOnlyTools": {
+        "watcher": ["take_screenshot_with_ocr", "find_text", "wait_for_text"]
+      }
+    }
+  }
+}</code></pre>
+      <p>Then write the role file <code>~/.atomcode/agents/watcher.md</code>:</p>
+      <pre><code>---
+permission: explore
+difficulty: simple
+model: inherit
+when: looking at the screen, or checking whether a window changed
+allowed_mcp_servers: [desktop]
+---
+Look at the screen as the task asks. Prefer OCR and text search; take a screenshot only when they are not enough.
+Report the conclusion only: what you saw, where, and whether it is as expected. Do not repeat whole OCR results.</code></pre>
+      <p>Open a new session and ask the lead, for example, to have watcher check the current window for errors. Note:</p>
+      <ul>
+        <li>A member may use only tools the server declares <code>readOnlyHint: true</code>. Many desktop servers declare none. The delegation result then names the tool, and the server's author has to add the declaration.</li>
+        <li>Clicking, typing and running commands cannot be handed to a member. The main conversation does those, with the usual approval.</li>
+        <li><code>model: inherit</code> gives the member the main conversation's model. Seeing screenshots takes a model that accepts images; OCR text alone does not.</li>
+      </ul>
+
       <h2 id="turning-it-off">Turning it off</h2>
       <p>The <code>task</code> tool is enabled by default. To remove it entirely, set:</p>
       <pre><code>ATOMCODE_SUBAGENT=0 atomcode</code></pre>

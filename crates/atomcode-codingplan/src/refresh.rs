@@ -2,6 +2,7 @@
 use crate::{CatalogChange, Client, DefaultModelPolicy, RefreshOutcome, SetupReport};
 use anyhow::Result;
 use atomcode_config::config::Config;
+use atomcode_config::i18n::{t, Msg};
 use std::{
     path::Path,
     time::{Duration, SystemTime},
@@ -78,7 +79,7 @@ fn persist(
         // Recheck after the network calls, while holding the config writer lock.
         anyhow::ensure!(
             atomcode_auth::current_user(user_dir).is_some_and(|user| user.id == user_id),
-            "CodingPlan account changed during refresh"
+            t(Msg::PlanCodingplanAccountChangedDuringRefresh)
         );
         if serde_json::to_value(&before)? == serde_json::to_value(&*latest)? {
             anyhow::bail!(Unchanged);
@@ -108,7 +109,7 @@ struct Unchanged;
 
 impl std::fmt::Display for Unchanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("configuration unchanged")
+        f.write_str(&t(Msg::PlanConfigurationUnchanged))
     }
 }
 

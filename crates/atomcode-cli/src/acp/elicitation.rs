@@ -33,6 +33,7 @@ use agent_client_protocol::{Client, ConnectionTo};
 use atomcode_capabilities::tools::request_user_input::{
     parse_batch, UserInputMode, UserInputRequest, UserInputResponse,
 };
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::event::AgentCommand;
 use tokio::sync::mpsc;
 
@@ -83,7 +84,7 @@ fn request_message(reqs: &[UserInputRequest]) -> String {
     if reqs.len() == 1 {
         reqs[0].question.clone()
     } else {
-        "Please answer the following questions.".to_string()
+        t(Msg::AcpAnswerQuestions).into_owned()
     }
 }
 

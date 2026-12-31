@@ -1,3 +1,4 @@
+import { ask } from "../lib/ask";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ApiCallError, workbenchRequest } from "../api";
 import {
@@ -7,6 +8,7 @@ import {
   type WorkbenchDraft,
 } from "../lib/workbenchDraft";
 import { useSettings } from "../settings";
+import { canColorWhileEditing, EditorBackdrop } from "./CodeLines";
 
 export function WorkbenchEditor({
   session,
@@ -44,13 +46,15 @@ export function WorkbenchEditor({
     };
   }, []);
   useEffect(() => {
-    if (latest.current) return;
+    if (draftDirty(latest.current)) return;
     let cancelled = false;
     workbenchRequest<{ content: string; revision: string }>(
       "text?" + new URLSearchParams({ session_id: session, path }),
     )
       .then((file) => {
-        if (!cancelled) publish(draftFromFile(file.content, file.revision));
+        // An unchanged draft follows the file, keeping its place; typing has begun
+        // on a changed one, and saving it says if the file is no longer the same.
+        if (!cancelled && !draftDirty(latest.current)) publish({ ...latest.current, ...draftFromFile(file.content, file.revision) });
       })
       .catch((e) => {
         if (!cancelled) setError(String(e));
@@ -66,6 +70,14 @@ export function WorkbenchEditor({
     area.current.setSelectionRange(draft.cursor || 0, draft.cursor || 0);
     area.current.scrollTop = draft.scroll || 0;
   }, [draft]);
+  // The coloured copy behind the text box follows its scroll exactly.
+  const backdrop = useRef<HTMLPreElement>(null);
+  const follow = () => {
+    if (backdrop.current && area.current)
+      backdrop.current.style.transform = `translate(${-area.current.scrollLeft}px, ${-area.current.scrollTop}px)`;
+  };
+  useLayoutEffect(follow, [draft]);
+  const colored = !!draft && canColorWhileEditing(draft.text);
   async function save() {
     const sent = latest.current;
     if (!sent || !draftDirty(sent) || busy || conflict) return;
@@ -95,11 +107,12 @@ export function WorkbenchEditor({
     if (busy) return;
     if (
       draftDirty(latest.current) &&
-      !confirm(
-        zh
-          ? "重新载入会丢弃这个文件的未保存草稿，确定继续？"
-          : "Reload and discard this file’s unsaved draft?",
-      )
+      !(await ask({
+        title: zh ? "丢弃未保存的草稿？" : "Discard the unsaved draft?",
+        body: zh ? "重新载入会用磁盘上的内容替换这份草稿。" : "Reloading replaces this draft with the file on disk.",
+        confirmLabel: zh ? "丢弃并重新载入" : "Discard and reload",
+        cancelLabel: zh ? "继续编辑" : "Keep editing",
+      }))
     )
       return;
     setBusy(true);
@@ -156,6 +169,8 @@ export function WorkbenchEditor({
         </p>
       )}
       {draft ? (
+        <div class={"editor-surface" + (colored ? " is-colored" : "")}>
+        {colored && <pre class="editor-backdrop" ref={backdrop} aria-hidden="true"><EditorBackdrop text={draft.text} path={path} /></pre>}
         <textarea
           ref={area}
           aria-label={zh ? "文件编辑器" : "File editor"}
@@ -179,6 +194,7 @@ export function WorkbenchEditor({
               });
           }}
           onScroll={(event) => {
+            follow();
             if (latest.current)
               publish({
                 ...latest.current,
@@ -207,6 +223,7 @@ export function WorkbenchEditor({
             }
           }}
         />
+        </div>
       ) : (
         !error && (
           <div class="workbench-empty">

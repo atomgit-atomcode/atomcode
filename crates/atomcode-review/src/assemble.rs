@@ -6,6 +6,7 @@ use crate::persona::review_persona;
 use crate::timing::ReviewTiming;
 use atomcode_capabilities::codeintel::lang::Lang;
 use atomcode_capabilities::codeintel::{codeintel_tool_names, register_codeintel_tools};
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -95,7 +96,7 @@ pub fn build_review_agent(cfg: ReviewAgentConfig) -> Result<(Agent, ReportFindin
     // Floored at `stream_timeout` so raising the latter never inverts the two.
     provider_cfg.first_token_timeout = cfg.effective_first_token_timeout();
     let provider = OpenAiCompatProvider::new(provider_cfg)
-        .map_err(|e| format!("provider init failed: {}", e.message))?;
+        .map_err(|e| pt(PMsg::ReviewProviderInitFailed { error: &e.message }).into_owned())?;
     Ok(build_review_agent_with(&cfg, Arc::new(provider)))
 }
 
@@ -144,7 +145,13 @@ pub(crate) fn build_review_agent_inner(
         let indexed = count_indexed_sources(&cfg.working_dir); // cheap: reads git index, no tree walk
         let mount = should_mount_graph(indexed, max_graph_files);
         if !mount {
-            eprintln!("[codeintel] {indexed} indexed source file(s) > {max_graph_files} — code-graph tools disabled (grep only)");
+            eprintln!(
+                "{}",
+                pt(PMsg::ReviewCodeintelIndexedSourceFileSCode {
+                    indexed: &indexed.to_string(),
+                    max_graph_files: &max_graph_files.to_string()
+                })
+            );
         }
         mount
     };

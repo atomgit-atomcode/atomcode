@@ -13,7 +13,8 @@ const meta = { id, name: 'Overnight fixture', working_dir: '/fixture', project_h
 const messages = [{ role: 'user', content: 'Overnight task', created_at: 1700000000000 }];
 for (let i = 0; i < 1000; i++) {
   messages.push({ role: 'assistant', content: i === 5 ? 'prefix '.repeat(80) + 'needle-5' : `step ${i}`, tool_calls: [{ id: `tool-${i}`, name: 'bash', arguments: JSON.stringify({ command: `command-${i}` }) }] });
-  messages.push({ role: 'tool', content: '', tool_result: { call_id: `tool-${i}`, summary: `output-${i} ` + 'data '.repeat(200), success: true } });
+  const content = `output-${i} ` + 'data '.repeat(200) + `\nfull-detail-${i}\n`;
+  messages.push({ role: 'tool', content, tool_result: { call_id: `tool-${i}`, summary: `output-${i} data…`, line_count: 2, success: i !== 0 } });
 }
 let historyMode = false;
 const archivedTurn = { turn_id: 42, user: 'Archived task', assistant: '', undone: false, started_at: 1699999999000, ts: 1699999999500,
@@ -61,6 +62,8 @@ const base = `http://127.0.0.1:${server.address().port}`;
 const heartbeat = setInterval(() => { for (const client of clients) client.write(': ping\n\n'); }, 15000);
 const browser = await e2eLaunch({ executablePath: process.env.TIMELINE_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const errors = [];
+// The paging is of steps, so they are asked for here.
+const listed = () => localStorage.setItem('atomcode.processDetail', 'detailed');
 async function until(check) {
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 25)); }
@@ -69,6 +72,7 @@ async function until(check) {
 try {
   for (const compact of [true, false]) {
     const context = await browser.newContext({ viewport: compact ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, permissions: ['clipboard-read', 'clipboard-write'] });
+    await context.addInitScript(listed);
     await context.addInitScript(() => {
       let copied = '';
       Object.defineProperty(navigator, 'clipboard', { value: {
@@ -144,6 +148,7 @@ try {
     assert.equal(await page.locator('.tool-name-secondary').first().innerText(), reading, 'live events must preserve the old reading page');
     await page.locator('.tool-header').first().click();
     assert.match(await page.locator('.tool-body-grid').first().innerText(), /output-\d+ data/);
+    assert.match(await page.locator('.tool-body-grid').first().innerText(), /full-detail-\d+/, 'archived details retain the second line');
     await page.keyboard.press('Control+f');
     await page.locator('.msg-search-input').fill('needle-5');
     await until(() => page.evaluate(() => document.querySelector('.msg-search-count')?.textContent === '1/1'));
@@ -153,10 +158,17 @@ try {
     await page.locator('.msg-search-close').click();
     await page.locator('.jump-to-bottom').click();
     await page.evaluate(() => navigator.clipboard.writeText('before-copy'));
+    // The two live turns had no message of their own: each is copied alone, and
+    // the recorded turn above them still whole.
     await page.locator('.msg-copy-btn').last().click();
+    await until(() => page.evaluate(async () => (await navigator.clipboard.readText()).includes('new-live-text')));
+    assert.ok(!(await page.evaluate(() => navigator.clipboard.readText())).includes('output-999'));
+    await page.locator('.msg-copy-btn').nth(await page.locator('.msg-copy-btn').count() - 3).click();
     await until(() => page.evaluate(async () => { const text = await navigator.clipboard.readText(); return text.includes('output-0') && text.includes('needle-5') && text.includes('output-999'); }));
     const copied = await page.evaluate(() => navigator.clipboard.readText());
     assert.ok(copied.includes('output-0') && copied.includes('needle-5') && copied.includes('output-999'));
+    assert.ok(copied.includes(messages[2].content), 'copy restores even the first failed tool in full from IndexedDB');
+    assert.ok(copied.includes(messages.at(-1).content), 'copy preserves the final multiline tool result');
     if (!compact) {
       const storage = await page.evaluate(async () => {
         const { createTimelineArchive } = await import('/__timeline_archive.js');
@@ -196,6 +208,7 @@ try {
   // In-flight /chat turns can put a thousand calls into ONE assistant message.
   {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await context.addInitScript(listed);
     const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/?sync=1&session=long-ses'); await page.locator('.tool-body').first().waitFor();
     // Cached session messages can render before the live subscription opens.
@@ -206,6 +219,10 @@ try {
     for (const client of clients) client.write(`data: ${JSON.stringify({ type: 'snapshot', session_id: id, project_hash: 'fixture', working_dir: '/fixture', messages: single })}\n\n`);
     await until(async () => (await page.locator('.tool-name-secondary').last().innerText()).includes('single-999'));
     assert.ok(await page.locator('.tool-body').count() <= 12 * 8);
+    const summary = page.locator('.tool-body').filter({ hasText: 'single-999' });
+    await summary.locator('.tool-header').click();
+    await summary.getByText('single-output-999', { exact: true }).waitFor();
+    assert.match(await summary.locator('.tool-body-row-label').last().innerText(), /输出摘要|Output summary/i);
     console.log('single-assistant 1,000-tool turn: mounted tools', await page.locator('.tool-body').count());
     await context.close();
   }
@@ -213,6 +230,7 @@ try {
   historyMode = true;
   {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await context.addInitScript(listed);
     const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/?sync=1&session=long-ses'); await page.locator('.tool-body').first().waitFor();
     // A closed host must not cause every wheel/touch event at the top to
@@ -257,9 +275,40 @@ try {
     console.log('persisted 400-step turn: automatic inner paging passed');
     await context.close();
   }
+  // Most rounds say nothing. Opened, read back and closed again, all of what was
+  // said is there: a place among the steps is not one among the words.
+  {
+    archivedTurn.steps.forEach((step, i) => { if (i % 80) step.text = ''; });
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
+    await page.goto(base + '/?sync=1&session=long-ses'); await page.getByText('Overnight task').first().waitFor();
+    const viewport = page.locator('.messages-container'); await viewport.hover();
+    const turn = page.locator('[data-history-turn="42"]');
+    await until(async () => { await page.mouse.wheel(0, -300); await page.waitForTimeout(100); return await turn.count() > 0; });
+    const said = () => turn.getByText(/^archive-step-\d+$/).allInnerTexts();
+    const all = [0, 80, 160, 240, 320].map(i => `archive-step-${i}`);
+    await until(async () => (await said()).length === all.length);
+    assert.equal(await turn.locator('.tool-body').count(), 0);
+    const toggle = turn.locator('.turn-process-toggle');
+    await toggle.click();
+    const tools = turn.locator('.tool-run-toggle, .tool-body');
+    await tools.first().waitFor();
+    const segment = () => turn.locator('[data-history-segment]').first().getAttribute('data-history-segment');
+    const from = await segment();
+    await until(async () => {
+      await viewport.evaluate(node => { node.scrollTop = 0; }); await page.waitForTimeout(550); await page.mouse.wheel(0, -300);
+      return await segment() !== from;
+    });
+    await toggle.click();
+    await until(async () => await tools.count() === 0);
+    assert.deepEqual(await said(), all);
+    await context.close();
+    console.log('persisted turn closed again: everything said is still there');
+  }
   historyMode = false;
   // Storage denial must keep data available, with the same DOM bound.
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  await context.addInitScript(listed);
   await context.addInitScript(() => Object.defineProperty(window, 'indexedDB', { get() { throw new DOMException('Denied', 'SecurityError'); } }));
   const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
   await page.goto(base + '/?sync=1&session=long-ses');
@@ -269,6 +318,33 @@ try {
   await until(() => page.evaluate(() => document.querySelector('.msg-search-count')?.textContent === '1/1'));
   console.log('storage-denied fallback: historical search and mounted bounds passed');
   await context.close();
+  // Without them the same night is what was said, from one window to the next.
+  {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
+    await page.goto(base + '/?sync=1&session=long-ses');
+    const viewport = page.locator('.messages-container');
+    await page.getByText('step 999', { exact: true }).waitFor();
+    assert.equal(await page.locator('.tool-body').count(), 0);
+    assert.match(await page.locator('.turn-process-toggle').innerText(), /1000/);
+    await viewport.hover();
+    for (let i = 0; i < 3; i++) {
+      await viewport.evaluate(node => { node.scrollTop = 0; });
+      await page.waitForTimeout(550); await page.mouse.wheel(0, -300);
+    }
+    await until(async () => await page.getByText('step 999', { exact: true }).count() === 0);
+    assert.ok(await page.locator('.timeline-message').count() <= 13);
+    // A hundred rounds of steps later, the last words are still there.
+    await until(() => clients.size > 0);
+    const quiet = [{ role: 'user', content: 'Quiet task', created_at: 1700000000000 }, { role: 'assistant', content: 'said before the steps' },
+      ...Array.from({ length: 100 }, (_, i) => [{ role: 'assistant', content: '', tool_calls: [{ id: `quiet-${i}`, name: 'bash', arguments: '{}' }] },
+        { role: 'tool', content: 'ok', tool_result: { call_id: `quiet-${i}`, summary: 'ok', success: true } }]).flat()];
+    for (const client of clients) client.write(`data: ${JSON.stringify({ type: 'snapshot', session_id: id, project_hash: 'fixture', working_dir: '/fixture', messages: quiet })}\n\n`);
+    await page.getByText('said before the steps', { exact: true }).waitFor();
+    assert.match(await page.locator('.turn-process-toggle').innerText(), /100/);
+    await context.close();
+    console.log('steps away: paging by what was said, never an empty page');
+  }
   assert.deepEqual(errors, []);
 } finally {
   clearInterval(heartbeat); await browser.close();

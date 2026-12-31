@@ -230,7 +230,7 @@ async fn hidden_reasoning_and_unfinished_tool_arguments_do_not_get_a_larger_budg
         assert!(request(&lead, response.clone()).await.0.truncated);
         assert!(!request(&lead, response).await.0.truncated);
         let log = lead.service::<SessionSvc>().unwrap();
-        assert!(log.events().iter().any(|fact| matches!(&fact.event, atomcode_harness::session::SessionEvent::Notice {detail,..} if detail.contains("尚未生成正文或完整工具调用"))));
+        assert!(log.events().iter().any(|fact| matches!(&fact.event, atomcode_harness::session::SessionEvent::Notice {detail,..} if detail.contains("before any answer or complete tool call"))));
         app.stop();
     }
 }

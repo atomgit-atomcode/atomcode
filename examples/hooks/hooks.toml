@@ -1,5 +1,8 @@
-# AtomCode Hooks 配置示例
-# 将此文件保存为 ~/.atomcode/hooks/hooks.toml 或项目 .atomcode/hooks/hooks.toml
+# AtomCode Hooks 配置示例（已废弃）
+
+# 本示例围绕已移除的 TOML 钩子系统书写：运行时不再读取 hooks.toml / [[hooks]]，
+# 请勿按下方示例配置。当前唯一生效的钩子格式是 JSON 版 .hooks.json，权威说明见
+# docs/hooks.md。以下内容保留作历史参考。
 
 [[hooks]]
 name = "log-tool-calls"

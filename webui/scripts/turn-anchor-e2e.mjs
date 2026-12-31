@@ -88,9 +88,9 @@ try {
   if (!sync) {
     await input.fill('Queued follow-up');
     await page.locator('.btn-send').click();
-    await page.locator('.user-message-wrapper.queued').waitFor();
+    await page.locator('.queued-card').filter({hasText:'Queued follow-up'}).waitFor();
     assert.ok(Math.abs((await metrics()).top-before.top)<2,'queueing preserves the reader position');
-    await page.locator('.user-message-wrapper.queued button').evaluate(button => button.click());
+    await page.locator('.queued-card-remove').evaluate(button => button.click());
   }
   await page.locator('.jump-to-bottom').click();
   await page.waitForFunction(() => {
@@ -108,7 +108,7 @@ try {
   await historyLoaded;
   await page.waitForFunction(() => {
     const entries = [...document.querySelectorAll('.turn-nav-node')];
-    const matching = entries.filter(entry => entry.title.includes('New anchored question'));
+    const matching = entries.filter(entry => entry.getAttribute('aria-label').includes('New anchored question'));
     return matching.length === 1 && matching[0].getAttribute('aria-current') === 'location';
   });
   await input.fill('Long prompt\n'+'A line of requirements\n'.repeat(80));

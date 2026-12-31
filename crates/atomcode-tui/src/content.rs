@@ -12,6 +12,7 @@ use crate::i18n::product::{t as pt, Msg as PMsg};
 use crate::i18n::{t, Msg};
 use crate::theme::{self, Role};
 use crate::width;
+use atomcode_capabilities::tools::bash::{failed_exit, polled_status, started_job, PolledStatus};
 use atomcode_capabilities::tools::request_user_input::{
     parse_batch, read_result, ReadAnswer, REQUEST_USER_INPUT_KIND,
 };
@@ -125,7 +126,20 @@ fn wrapped(text: &str, w: u16, style: Style, prefix: &str) -> Vec<Line> {
 
 /// What the user said.
 #[derive(Debug)]
-pub struct UserSaid(pub String);
+pub struct UserSaid {
+    text: String,
+    /// When it was said (ms since the epoch); `0` when nobody recorded it.
+    at_ms: u64,
+}
+
+impl UserSaid {
+    pub fn new(text: String) -> Self {
+        Self::at(text, 0)
+    }
+    pub fn at(text: String, at_ms: u64) -> Self {
+        Self { text, at_ms }
+    }
+}
 
 /// The opening block of a new session: the brand, the mascot, where you are, and
 /// a few commands worth knowing.
@@ -306,15 +320,10 @@ impl Mascot {
 
 /// The pixel cat a terminal without pictures draws in place of `mascot.png`.
 ///
-/// **The same cat as the picture, at the picture's size.** It fills the 18 x 8
-/// cells the image is given ([`crate::terminal_image::MASCOT_WIDTH`] x
-/// [`MASCOT_HEIGHT`](crate::terminal_image::MASCOT_HEIGHT)) at two pixels per
-/// cell, so the welcome block has one shape whichever the terminal shows, and
-/// it carries what makes the picture *that* cat: pointed ears, the headphones,
-/// the pale band with a star for each eye, a smile, a gold jacket. The cat it
-/// replaces was tuix's 9 x 8: two ears and two eyes, which in Terminal.app read
-/// as a box wearing sunglasses — and tuix, the front end it was kept in step
-/// with, is gone.
+/// **It is coarse, and that is the art.** 9 x 4 cells is enough for two ears,
+/// two eyes and a chin. A redraw at the picture's size, with its headphones and
+/// jacket, shipped in v5.3.1 and was taken back: at this resolution the extra
+/// detail reads worse, not better.
 ///
 /// **The palette is literal on purpose.** I first wrote these as roles and it
 /// produced a magenta cat that read as a bug — the reason is worth keeping:
@@ -325,64 +334,24 @@ impl Mascot {
 /// cannot show them.
 impl Default for Mascot {
     fn default() -> Self {
-        Self::from_pixels(
-            &[
-                "...o..........o...",
-                "..ooo........ooo..",
-                "..odoo......oodo..",
-                "..oddooooooooddo..",
-                "..oooooooooooooo..",
-                "gwowwwwwwwwwwwwowg",
-                "gwowwwywwwwywwwowg",
-                "gwowwyyywwyyywwowg",
-                "gwowwwywwwwywwwowg",
-                "gwowwwwwwwwwwwwowg",
-                "..ooooooppoooooo..",
-                "..ooookooookoooo..",
-                "...ooookkkkoooo...",
-                "....oooooooooo....",
-                "...yyyywwwwyyyy...",
-                "..yyyyywwwwyyyyy..",
-            ],
-            [
-                ('o', 202u8), // fur           #ff5f00
-                ('d', 166),   // inner ear     #d75f00
-                ('w', 231),   // band, phones  white
-                ('g', 250),   // phone rim     #bcbcbc
-                ('y', 214),   // stars, jacket #ffaf00
-                ('p', 217),   // nose          #ffafaf
-                ('k', 232),   // smile         near-black
-            ],
-        )
-    }
-}
-
-impl Mascot {
-    /// Art drawn as a picture — one character per pixel, one string per pixel
-    /// row — folded into [`Mascot::rows`]' cells of an upper and a lower pixel.
-    ///
-    /// So the source reads as the cat it draws. A trailing odd row gets a
-    /// transparent lower half.
-    fn from_pixels(pixels: &[&str], palette: impl IntoIterator<Item = (char, u8)>) -> Self {
-        let rows = pixels
-            .chunks(2)
-            .map(|pair| {
-                let upper: Vec<char> = pair[0].chars().collect();
-                let lower: Vec<char> = pair.get(1).map_or_else(Vec::new, |r| r.chars().collect());
-                let width = upper.len().max(lower.len());
-                (0..width)
-                    .flat_map(|x| {
-                        [
-                            upper.get(x).copied().unwrap_or('.'),
-                            lower.get(x).copied().unwrap_or('.'),
-                        ]
-                    })
-                    .collect()
-            })
-            .collect();
         Self {
-            rows,
-            palette: palette.into_iter().collect(),
+            rows: [
+                "oooo.o.o.o.o.ooooo",
+                "ooooooewekooewekoo",
+                "ooooookokoookokooo",
+                "..o.ooooooooooo...",
+            ]
+            .iter()
+            .map(|row| (*row).to_string())
+            .collect(),
+            palette: [
+                ('o', 202u8), // orange        #ff5f00
+                ('e', 166),   // eyebrow       #d75f00
+                ('w', 231),   // highlight     white
+                ('k', 232),   // pupil         near-black
+            ]
+            .into_iter()
+            .collect(),
         }
     }
 }
@@ -539,11 +508,9 @@ impl Content for WelcomeBlock {
         }
 
         // ---- The right column: a heading and the tips ----
-        // A mascot as tall as the picture — the picture, or the pixel cat drawn
-        // at its size — leaves room for a spaced heading and a fifth tip. A
-        // shorter (a fork's) art keeps three random tips plus optional login.
-        let tall_mascot = left.len() >= crate::terminal_image::MASCOT_HEIGHT as usize;
-        let limit = if tall_mascot {
+        let image_mascot = uses_image_mascot(ctx, content_w, self.brand.mascot.as_ref());
+        // Preserve the pixel layout's three random tips plus optional login.
+        let limit = if image_mascot {
             5
         } else {
             3 + usize::from(self.tips.first().is_some_and(|(name, _)| name == "/login"))
@@ -555,7 +522,7 @@ impl Content for WelcomeBlock {
                 width::take_width(&self.heading, content_w),
                 muted(),
             ));
-            if tall_mascot {
+            if image_mascot {
                 right.push(Line::empty());
             }
             let command_w = tips
@@ -1046,21 +1013,24 @@ impl Content for RecapBlock {
     /// The mark and the word, then the recap, all in the receded ink a turn's
     /// figures take — something to read on the way back in, not news.
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        let label = format!("{} ", t(Msg::RecapLabel));
+        let label = t(Msg::RecapLabel);
         wrapped(&self.0, ctx.width, muted(), &label)
     }
 }
 
 impl Content for UserSaid {
     fn reading_text(&self, _ctx: &RenderCtx) -> String {
-        self.0.clone()
+        self.text.clone()
     }
 
     fn kind(&self) -> &'static str {
         "user"
     }
+    fn said_at(&self) -> u64 {
+        self.at_ms
+    }
     fn prompt_header(&self, width: u16) -> Option<Line> {
-        let (_, said) = crate::shell::split_context(&self.0);
+        let (_, said) = crate::shell::split_context(&self.text);
         let mut chars = said.chars();
         let prefix: String = chars.by_ref().take(512).collect();
         let omitted = chars.next().is_some();
@@ -1078,12 +1048,12 @@ impl Content for UserSaid {
     }
 
     fn content_hash(&self) -> ContentHash {
-        hash_of(&["user", &self.0])
+        hash_of(&["user", &self.text])
     }
     /// The pictures this message carries, so a click on it can reopen one. A
     /// user line is the only block a `[Image #N]` marker ever lands in.
     fn image_markers(&self) -> Vec<usize> {
-        crate::attach::markers_in(&self.0)
+        crate::attach::markers_in(&self.text)
     }
     /// A full-width bar, the way `atomcode-tuix` echoes what you typed.
     ///
@@ -1096,7 +1066,7 @@ impl Content for UserSaid {
     /// two blocks — see `host::blank_between`, which is the one place that
     /// decides it for both the painter and the scroll.
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        let (ran, said) = crate::shell::split_context(&self.0);
+        let (ran, said) = crate::shell::split_context(&self.text);
         let mut rows = user_bar(said, ctx.width);
         if !ran.is_empty() && ctx.width > 0 {
             rows.push(Line::default());
@@ -1272,20 +1242,24 @@ pub use atomcode_i18n::product::split_vl_caption;
 pub struct ModelSaid(pub String);
 
 impl ModelSaid {
-    /// Remove only outer blank lines, preserving indentation and Markdown spaces.
     pub(crate) fn display_text(&self) -> &str {
-        let mut offset = 0;
-        let mut start = None;
-        let mut end = 0;
-        for line in self.0.split_inclusive('\n') {
-            if !line.trim().is_empty() {
-                start.get_or_insert(offset);
-                end = offset + line.trim_end_matches(['\r', '\n']).len();
-            }
-            offset += line.len();
-        }
-        start.and_then(|start| self.0.get(start..end)).unwrap_or("")
+        answer_text(&self.0)
     }
+}
+
+/// Remove only outer blank lines, preserving indentation and Markdown spaces.
+fn answer_text(raw: &str) -> &str {
+    let mut offset = 0;
+    let mut start = None;
+    let mut end = 0;
+    for line in raw.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            start.get_or_insert(offset);
+            end = offset + line.trim_end_matches(['\r', '\n']).len();
+        }
+        offset += line.len();
+    }
+    start.and_then(|start| raw.get(start..end)).unwrap_or("")
 }
 
 impl Content for ModelSaid {
@@ -1329,6 +1303,53 @@ impl Content for ModelSaid {
             .find(|l| !l.trim().is_empty())
             .unwrap_or_default();
         Line::styled(width::take_width(first, w as usize), muted())
+    }
+}
+
+/// An ambiguous continuation on the visible channel. Keep its original Markdown
+/// accessible independently of the switch for actual reasoning.
+#[derive(Debug)]
+pub(crate) struct ProcessNote(pub ModelSaid);
+
+impl ProcessNote {
+    pub(crate) const KIND: &'static str = "process_note";
+
+    fn lid(ctx: &RenderCtx, pointer: Glyph) -> Line {
+        // Reserve the last cell for the disclosure marker even on narrow panes.
+        let label = format!("{} {}  ", ctx.caps.g(Glyph::ToolMark), t(Msg::ProcessNote));
+        let mut text = width::take_width(&label, ctx.width.saturating_sub(1) as usize);
+        if ctx.width > 0 {
+            text.push_str(ctx.caps.g(pointer));
+        }
+        Line::styled(text, muted())
+    }
+}
+
+impl Content for ProcessNote {
+    fn kind(&self) -> &'static str {
+        Self::KIND
+    }
+
+    fn content_hash(&self) -> ContentHash {
+        self.0.content_hash()
+    }
+
+    fn append(&mut self, delta: &str) -> bool {
+        self.0.append(delta)
+    }
+
+    fn reading_text(&self, ctx: &RenderCtx) -> String {
+        self.0.reading_text(ctx)
+    }
+
+    fn summary(&self, ctx: &RenderCtx) -> Line {
+        Self::lid(ctx, Glyph::Pointer)
+    }
+
+    fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
+        let mut rows = vec![Self::lid(ctx, Glyph::PointerDown)];
+        rows.extend(self.0.lines(ctx));
+        rows
     }
 }
 
@@ -1437,6 +1458,10 @@ pub(crate) const GUTTER: usize = 2;
 /// row wraps, a lid that took every row of it would cost the run it stands for.
 const FOLDED_ROWS: usize = 2;
 
+/// How wide a command may be on its folded row, however wide the screen is: enough to
+/// tell which one it is. Opening the call shows all of it.
+const FOLDED_COMMAND_CELLS: u16 = 100;
+
 /// One returned picture. Its bytes never become terminal text or attachment IDs.
 #[derive(Debug)]
 pub struct ToolImage {
@@ -1492,6 +1517,26 @@ pub struct ToolCallBlock {
     pub dir: Option<String>,
     /// Latest live activity, never reconstructed from or written to the session log.
     pub progress: Option<String>,
+    /// How the command this call ran, or asked after, failed, when the call
+    /// itself did not: its exit code, or -1 when a signal ended it.
+    pub exit: Option<i32>,
+    /// What the calls before this one say about it.
+    pub about: Option<About>,
+}
+
+/// What a call only names by a number, in the words of the conversation before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum About {
+    /// What the background job it asks after was started for.
+    Job(String),
+    /// The task list as this update leaves it.
+    Todo {
+        done: usize,
+        total: usize,
+        doing: Option<String>,
+        /// The task this update finished.
+        did: Option<String>,
+    },
 }
 
 /// A display category, never a trust or approval decision.
@@ -1527,17 +1572,80 @@ impl ToolCallBlock {
         let Outcome::Ok(text) = &self.outcome else {
             return None;
         };
-        let args: serde_json::Value = serde_json::from_str(&self.args).ok()?;
         let prefix = text.strip_suffix("status: running")?;
+        let args: serde_json::Value = serde_json::from_str(&self.args).ok()?;
         if !prefix.is_empty() {
-            let wait = args.get("wait_ms")?.as_u64()?;
-            let notice = atomcode_capabilities::tools::bash::BashPollTool::wait_clamp_notice(wait)?;
-            if prefix != notice {
+            let wait = args.get("wait_ms").and_then(serde_json::Value::as_u64);
+            if prefix != atomcode_capabilities::tools::bash::BashPollTool::idle_notice(wait)? {
                 return None;
             }
         }
         let job = args.get("job_id")?.as_str()?;
         (!job.is_empty()).then(|| job.to_owned())
+    }
+
+    /// The job this command went on as in the background, and what it was started for.
+    pub(crate) fn background_job(&self) -> Option<(&str, String)> {
+        let Outcome::Ok(text) = &self.outcome else {
+            return None;
+        };
+        if look(&self.name).verb != Some(Verb::Shell) {
+            return None;
+        }
+        let title = || self.reason().unwrap_or_else(|| flatten(&self.subject()));
+        started_job(text).map(|job| (job, title()))
+    }
+
+    /// How the job a poll asked after is, and what it wrote since the last one.
+    fn polled(&self) -> Option<(PolledStatus, &str)> {
+        match &self.outcome {
+            Outcome::Ok(text) if self.name == "bash_poll" => polled_status(text),
+            _ => None,
+        }
+    }
+
+    /// The state of the job a call is about, as its row opens with it.
+    fn job_state(&self) -> Msg<'static> {
+        if self.name == "bash_kill" {
+            return Msg::JobKill;
+        }
+        match self.polled() {
+            Some((PolledStatus::Exited(0), _)) => Msg::JobDone,
+            Some((PolledStatus::Exited(_), _)) => Msg::JobFailed,
+            Some((PolledStatus::Killed, _)) => Msg::JobStopped,
+            Some((PolledStatus::Running, _)) if self.idle_poll_job().is_none() => Msg::JobRunning,
+            _ => Msg::JobWait,
+        }
+    }
+
+    /// The one row of a todo update that is running or went well: how far the list is, or
+    /// what the model said of it where that is not known.
+    ///
+    /// Not for one that FAILED or was INTERRUPTED: it keeps the full shape, so that its
+    /// note is not swallowed. A todo that did not apply is exactly what the reader (and
+    /// the model, re-reading) must be told.
+    fn todo_row(&self) -> Option<String> {
+        if !self.is_todo() || !matches!(self.outcome, Outcome::Pending | Outcome::Ok(_)) {
+            return None;
+        }
+        match &self.about {
+            Some(About::Todo {
+                done,
+                total,
+                doing,
+                did,
+            }) => {
+                let (done, total) = (*done, *total);
+                let said = match (doing, did) {
+                    _ if done == total => t(Msg::TodoAllDone { total }),
+                    (Some(doing), _) => t(Msg::TodoDoing { done, total, doing }),
+                    (None, Some(did)) => t(Msg::TodoDid { done, total, did }),
+                    (None, None) => t(Msg::TodoProgress { done, total }),
+                };
+                Some(flatten(&said))
+            }
+            _ => self.reason(),
+        }
     }
 
     /// Only the editor's explicit no-match result is recoverable here. Permission,
@@ -1580,6 +1688,14 @@ impl ToolCallBlock {
     fn mark(&self, caps: &ShapeCaps) -> (&'static str, Style) {
         match &self.outcome {
             Outcome::Pending => (caps.g(Glyph::Pending), tool()),
+            Outcome::Ok(_) if self.is_failed() => (caps.g(Glyph::Fail), bad()),
+            // Nothing was done yet that green could stand for: a look at a job that goes
+            // on, or a note the agent made for itself.
+            Outcome::Ok(_)
+                if self.is_todo() || matches!(self.polled(), Some((PolledStatus::Running, _))) =>
+            {
+                (caps.g(Glyph::Ok), muted())
+            }
             Outcome::Ok(_) => (caps.g(Glyph::Ok), ok()),
             Outcome::Failed(_) => (caps.g(Glyph::Fail), bad()),
             Outcome::Interrupted => ("—", muted()),
@@ -1614,8 +1730,11 @@ impl ToolCallBlock {
 
     /// Whether this call failed. For the run lid, which shows the last call's
     /// result and would otherwise be silent about a failure earlier in it.
+    ///
+    /// A command that exited with an error counts: running it worked, and what
+    /// it did is what the row is about.
     pub fn is_failed(&self) -> bool {
-        matches!(self.outcome, Outcome::Failed(_))
+        matches!(self.outcome, Outcome::Failed(_)) || self.exit.is_some()
     }
 
     /// Whether this call is still running. The host pulses a running call's `●`
@@ -1631,6 +1750,10 @@ impl ToolCallBlock {
     /// that phrase — see [`lines`](Self::lines).
     fn is_todo(&self) -> bool {
         matches!(self.name.as_str(), "todo" | "todowrite")
+    }
+
+    fn is_external_subagent(&self) -> bool {
+        self.name.starts_with("subagent_")
     }
 
     /// Each question this call asked, with the answer that came back.
@@ -1718,7 +1841,14 @@ impl ToolCallBlock {
             outcome: Outcome::Pending,
             dir: None,
             progress: None,
+            exit: None,
+            about: None,
         }
+    }
+    /// The same call, with what is known about it.
+    pub fn told(mut self, about: Option<About>) -> Self {
+        self.about = about;
+        self
     }
     /// The same call, made in `dir`.
     pub fn ran_in(mut self, dir: impl Into<String>) -> Self {
@@ -1726,7 +1856,21 @@ impl ToolCallBlock {
         self
     }
     pub fn with(&self, outcome: Outcome) -> Self {
+        // A command that ran to its end is a result to the tool, however it
+        // ended; only the text says how.
+        let exit = match &outcome {
+            Outcome::Ok(text) => match self.name.as_str() {
+                "bash" | "pwsh" => failed_exit(text),
+                "bash_poll" => polled_status(text).and_then(|(status, _)| match status {
+                    PolledStatus::Exited(code) if code != 0 => Some(code),
+                    _ => None,
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
         Self {
+            exit,
             call_id: self.call_id.clone(),
             name: self.name.clone(),
             args: self.args.clone(),
@@ -1737,6 +1881,7 @@ impl ToolCallBlock {
             },
             outcome,
             dir: self.dir.clone(),
+            about: self.about.clone(),
         }
     }
 
@@ -1763,6 +1908,9 @@ impl ToolCallBlock {
 
     /// What this call acted on, for display.
     fn subject(&self) -> String {
+        if let Some(About::Job(title)) = &self.about {
+            return title.clone();
+        }
         let subject = subject_of(&self.name, &self.args_without_reason());
         match (&self.dir, look(&self.name).verb) {
             (Some(dir), Some(Verb::Shell)) => {
@@ -1779,11 +1927,16 @@ impl ToolCallBlock {
     fn called(&self, subject: &str) -> String {
         let name = self.display_name();
         if subject.is_empty() {
-            name
-        } else if look(&self.name).verb == Some(Verb::Shell) {
-            format!("{name} {subject}")
-        } else {
-            format!("{name}({subject})")
+            return name;
+        }
+        match look(&self.name).verb {
+            Some(Verb::Shell) => format!("{name} {subject}"),
+            Some(Verb::Job) => t(Msg::JobNamed {
+                state: &name,
+                job: subject,
+            })
+            .into_owned(),
+            _ => format!("{name}({subject})"),
         }
     }
 
@@ -1808,6 +1961,7 @@ impl ToolCallBlock {
     /// otherwise.
     fn display_name(&self) -> String {
         match look(&self.name).verb {
+            Some(Verb::Job) => t(self.job_state()).into_owned(),
             Some(verb) => verb.say(),
             None => display_tool_name(&self.name),
         }
@@ -1870,6 +2024,32 @@ impl ToolCallBlock {
         out
     }
 
+    /// The rows that identify this call when it is folded, with a `…` where some of it is
+    /// left out: a long command used to stop wherever its wrap happened to fall, mid-flag
+    /// or mid-word, and read as if that were the whole of it.
+    fn folded_rows(&self, ctx: &RenderCtx) -> Vec<Line> {
+        let w = ctx.width;
+        let lead = format!("{} ", Caps::default().g(Glyph::ToolMark));
+        let mut rows = self.head(w, &lead, self.mark(&ctx.caps).1, self.folded_reason_style());
+        if self.reason().is_some() {
+            rows.extend(self.subject_line(self.folded_width(w), self.folded_style()));
+        }
+        let cut = rows.len() > FOLDED_ROWS;
+        rows.truncate(FOLDED_ROWS);
+        if let Some(last) = rows.last_mut().filter(|_| cut) {
+            *last = ellipsized(last, w as usize);
+        }
+        rows
+    }
+
+    /// The room for what a folded call acted on, in a pane of `w`.
+    fn folded_width(&self, w: u16) -> u16 {
+        match look(&self.name).verb {
+            Some(Verb::Shell | Verb::Job) => w.min(FOLDED_COMMAND_CELLS),
+            _ => w,
+        }
+    }
+
     /// The first row's style in a folded form: a reason reads in the terminal's
     /// own ink (2026-09-29, the user's call — see `summary_lines`); a call with
     /// no reason keeps the fold grey its one row has always had.
@@ -1906,13 +2086,26 @@ impl ToolCallBlock {
         crate::markdown::wrap_spans(&spans, w, lead, lead_style)
     }
 
-    /// `⎿ what came back` — the line under the head.
+    const DIFF_PREVIEW_LINES: usize = 400;
+
+    /// Keep the source separate so /read can show real lines, including the tail.
+    fn written_file(&self) -> Option<(serde_json::Value, String)> {
+        if self.name != "write_file" || !matches!(self.outcome, Outcome::Ok(_)) {
+            return None;
+        }
+        let mut args: serde_json::Value = serde_json::from_str(&self.args).ok()?;
+        let serde_json::Value::String(content) = args.as_object_mut()?.remove("content")? else {
+            return None;
+        };
+        Some((args, content))
+    }
+
     /// A write/edit call's change as a coloured diff — `edit_file`'s own unified
     /// diff, or `write_file`'s content as all-additions — when it succeeded and
     /// there is a change worth colouring. `None` for every other call and state,
     /// which then renders its result as text.
     fn diff_view(&self, w: u16, wrap: bool) -> Option<crate::diff::Rendered> {
-        const MAX: usize = 400;
+        let max = Self::DIFF_PREVIEW_LINES;
         // The indent the plain result body uses too, so folding one for the other
         // does not shift the column.
         let indent = "     ";
@@ -1920,18 +2113,11 @@ impl ToolCallBlock {
             return None;
         };
         match self.name.as_str() {
-            "edit_file" => crate::diff::render_edit_with_wrap(output, w, indent, MAX, wrap),
+            "edit_file" => crate::diff::render_edit_with_wrap(output, w, indent, max, wrap),
             "write_file" => {
-                let content = serde_json::from_str::<serde_json::Value>(&self.args)
-                    .ok()?
-                    .get("content")?
-                    .as_str()?
-                    .to_string();
-                if content.trim().is_empty() {
-                    return None;
-                }
+                let (_, content) = self.written_file()?;
                 Some(crate::diff::render_written_with_wrap(
-                    &content, w, indent, MAX, wrap,
+                    &content, w, indent, max, wrap,
                 ))
             }
             _ => None,
@@ -1942,7 +2128,19 @@ impl ToolCallBlock {
     /// line: `+N` green, `-M` red, the parens dim. ` (+N -M…)` when the diff was
     /// cut on its way here and the counts cover only what was kept.
     fn diff_count_spans(&self, added: usize, removed: usize, partial: bool) -> Vec<Span> {
-        let close = if partial { "…)" } else { ")" };
+        // Written over an old file, the new one is not a comparison with it.
+        if self.overwrites() {
+            return vec![Span::styled(
+                format!(" ({})", t(Msg::OutcomeLines { lines: added })),
+                muted(),
+            )];
+        }
+        // A write knows the size of the whole file, however much of it is drawn.
+        let close = if partial && self.name != "write_file" {
+            "…)"
+        } else {
+            ")"
+        };
         vec![
             Span::styled(" (".to_string(), muted()),
             Span::styled(
@@ -1958,13 +2156,19 @@ impl ToolCallBlock {
         ]
     }
 
+    /// Whether this call wrote over a file that was there.
+    fn overwrites(&self) -> bool {
+        self.name == "write_file"
+            && matches!(&self.outcome, Outcome::Ok(said) if said.starts_with("Overwrote "))
+    }
+
     fn activity_note(&self) -> (String, Style) {
         if let Some(progress) = self.progress.as_ref().filter(|_| self.is_running()) {
             (progress.clone(), muted())
         } else if let Some(said) = self.unread_page() {
             (t(said).into_owned(), muted())
         } else {
-            outcome_note(&self.outcome)
+            outcome_note(self)
         }
     }
 
@@ -1982,6 +2186,17 @@ impl ToolCallBlock {
             Span::styled(note, note_style),
         ])
         .truncate(w as usize)
+    }
+
+    /// Keep the outcome in words even when the call itself fills the row.
+    fn folded_note(&self, line: &mut Line, note: &str, style: Style, w: usize) {
+        if line.width() + 3 + width::str_width(note) <= w {
+            line.push(Span::styled(format!(" · {note}"), style));
+        } else if self.is_failed() && self.unread_page().is_none() {
+            reserve_status(line, &pt(PMsg::SubagentStatusFailed), style, w);
+        } else if self.is_interrupted() {
+            reserve_status(line, note, style, w);
+        }
     }
 
     /// A run of calls behind one lid.
@@ -2004,7 +2219,7 @@ impl ToolCallBlock {
     /// much ran* is what the row is for and *what broke* is the qualifier on
     /// it.
     ///
-    /// The failure suffix is in the alarm colour. The lid draws the *last*
+    /// Both forms keep the failure count in the alarm colour. The lid draws the *last*
     /// call's outcome and nothing else of the members, so without this a run
     /// whose third call failed and whose fourth succeeded reads exactly like
     /// a run that never failed — and the red on a failed call is the one
@@ -2018,6 +2233,10 @@ impl ToolCallBlock {
     ) -> Vec<Line> {
         if let Some(job) = last.idle_poll_job() {
             let caps = Caps::default();
+            let job = match &last.about {
+                Some(About::Job(title)) => width::elide_middle(title, w as usize / 2),
+                _ => job,
+            };
             return vec![Line::from_spans(vec![
                 Span::styled(format!("{} ", caps.g(Glyph::ToolMark)), fold()),
                 Span::styled(
@@ -2027,6 +2246,21 @@ impl ToolCallBlock {
             ])
             .truncate(w as usize)];
         }
+        let with_failures = |mut line: Line| {
+            if failed > 0 {
+                let suffix = t(Msg::ToolsFailed { failed });
+                let status = suffix.trim_start_matches(" · ");
+                if width::str_width(status) > w as usize {
+                    // Never show only the trailing digits of a count.
+                    return Line::styled(
+                        width::take_width(&pt(PMsg::SubagentStatusFailed), w as usize),
+                        bad(),
+                    );
+                }
+                reserve_status(&mut line, status, bad(), w as usize);
+            }
+            line
+        };
         if live {
             let caps = Caps::default();
             let lead = format!("{}{} ", " ".repeat(GUTTER), caps.g(Glyph::Gutter));
@@ -2035,11 +2269,11 @@ impl ToolCallBlock {
             // about one call, and a second copy of the pairing is how they come
             // to disagree on screen.
             let mut out = last.opening_rows(w, &lead, muted(), last.folded_reason_style(), fold());
-            out.push(last.note_line(w));
+            out.push(with_failures(last.note_line(w)));
             return out;
         }
         let caps = Caps::default();
-        let mut spans = vec![
+        let spans = vec![
             Span::styled(format!("{} ", caps.g(Glyph::ToolMark)), fold()),
             Span::styled(
                 t(match last.activity() {
@@ -2050,14 +2284,21 @@ impl ToolCallBlock {
                 muted(),
             ),
         ];
-        if failed > 0 {
-            spans.push(Span::styled(
-                t(Msg::ToolsFailed { failed }).into_owned(),
-                bad(),
-            ));
-        }
-        vec![Line::from_spans(spans).truncate(w as usize)]
+        vec![with_failures(Line::from_spans(spans).truncate(w as usize))]
     }
+}
+
+/// Give the status the last cells, dropping the separator if necessary.
+fn reserve_status(line: &mut Line, status: &str, style: Style, w: usize) {
+    let room = w.saturating_sub(3 + width::str_width(status));
+    if room < 4 {
+        *line = Line::styled(width::take_width_from_end(status, w), style);
+        return;
+    }
+    if line.width() > room {
+        *line = ellipsized(line, room);
+    }
+    line.push(Span::styled(format!(" · {status}"), style));
 }
 
 /// How a tool call reads in the transcript.
@@ -2082,6 +2323,8 @@ pub enum Verb {
     Memory,
     Plan,
     Ask,
+    /// What a background job does by now, which each call about it says for itself.
+    Job,
 }
 
 impl Verb {
@@ -2092,6 +2335,7 @@ impl Verb {
             Verb::Memory => t(Msg::VerbMemory).into_owned(),
             Verb::Plan => pt(PMsg::TodoPanelTitle).into_owned(),
             Verb::Ask => t(Msg::VerbAsk).into_owned(),
+            Verb::Job => t(Msg::JobWait).into_owned(),
         }
     }
 }
@@ -2158,9 +2402,14 @@ pub fn look(tool: &str) -> Look {
             subject: &[],
             always_open: false,
         },
-        "bash" => Look {
+        "bash" | "bash_start" => Look {
             verb: Some(Verb::Shell),
             subject: &["command"],
+            always_open: false,
+        },
+        "bash_poll" | "bash_kill" => Look {
+            verb: Some(Verb::Job),
+            subject: &["job_id"],
             always_open: false,
         },
         // A write or an edit changed the workspace, and the change is what the
@@ -2374,8 +2623,20 @@ fn answer_words(answer: &ReadAnswer) -> Option<String> {
 }
 
 /// What came back, in a few words.
-fn outcome_note(outcome: &Outcome) -> (String, Style) {
-    match outcome {
+fn outcome_note(call: &ToolCallBlock) -> (String, Style) {
+    if let Some(code) = call.exit {
+        let said = if code < 0 {
+            // No code to give: a signal ended it.
+            pt(PMsg::SubagentStatusFailed)
+        } else {
+            t(Msg::StepExitCode { code })
+        };
+        return (said.into_owned(), bad());
+    }
+    if call.background_job().is_some() {
+        return (t(Msg::RunsInBackground).into_owned(), muted());
+    }
+    match &call.outcome {
         Outcome::Pending => (pt(PMsg::BgStateRunning).into_owned(), muted()),
         Outcome::Interrupted => (t(Msg::OutcomeInterrupted).into_owned(), muted()),
         Outcome::Failed(s) => {
@@ -2392,13 +2653,27 @@ fn outcome_note(outcome: &Outcome) -> (String, Style) {
                 bad(),
             )
         }
+        // Its row says that the job is stopped, and the receipt is for the model.
+        Outcome::Ok(_) if call.name == "bash_kill" => (String::new(), muted()),
         Outcome::Ok(s) if s.trim().is_empty() => {
             (pt(PMsg::SubagentStatusDone).into_owned(), muted())
         }
         Outcome::Ok(s) => {
+            // How the job is has been said already; what is left is what it wrote.
+            let s = match call.polled() {
+                Some(_) if call.idle_poll_job().is_some() => "",
+                Some((_, wrote)) => wrote,
+                None => s,
+            };
             let lines = s.lines().filter(|l| !l.trim().is_empty()).count();
             if lines > 1 {
                 (t(Msg::OutcomeLines { lines }).into_owned(), muted())
+            } else if call.is_external_subagent() {
+                // Bound the work for a folded, possibly very long line. Let
+                // Markdown distinguish list markers from signs such as `-42`.
+                let preview = crate::markdown::render(&clip(s, 120), 120, muted());
+                let text = preview.first().map(Line::plain).unwrap_or_default();
+                (clip(&text, 60), muted())
             } else {
                 (clip(s.trim(), 60), muted())
             }
@@ -2456,6 +2731,9 @@ impl Content for ToolCallBlock {
             Outcome::Ok(text) | Outcome::Failed(text) => text.as_str(),
             _ => "",
         };
+        if let Some((args, content)) = self.written_file() {
+            return format!("{mark} {}({args})\n{body}\n{content}", self.name);
+        }
         format!("{mark} {}({})\n{body}", self.name, self.args)
     }
 
@@ -2478,6 +2756,8 @@ impl Content for ToolCallBlock {
             &tag,
             dir,
         ];
+        let about = self.about.as_ref().map(|about| format!("{about:?}"));
+        fields.extend(about.as_deref());
         if let Some(progress) = self.progress.as_deref().filter(|_| self.is_running()) {
             fields.push(progress);
         }
@@ -2511,23 +2791,13 @@ impl Content for ToolCallBlock {
         }
         let caps = Caps::default();
         let lead = format!("{} ", caps.g(Glyph::ToolMark));
-        // A todo update is a state marker, not a command worth reading: when the
-        // model gave it an intent, that phrase is the whole row — the
+        // A todo update is a state marker, not a command worth reading: the
         // `● 待办("action":…)` line and its 运行中 note are dropped, so a run of
-        // todos reads as its own summaries instead of a wall of JSON. An update
-        // with no intent keeps the ordinary shape: the args are then all it has to
-        // say, and the caller was fine either way.
-        //
-        // Only while running or done cleanly: a FAILED or INTERRUPTED update
-        // keeps the full shape so its `失败 · <error>` / `已中断` note is not
-        // swallowed — a todo that did not apply is exactly what the reader (and
-        // the model, re-reading) must be told, and the red dot alone does not say
-        // what broke.
-        if self.is_todo()
-            && self.reason().is_some()
-            && matches!(self.outcome, Outcome::Pending | Outcome::Ok(_))
-        {
-            return self.head(w, &lead, self.mark(&ctx.caps).1, self.name_style());
+        // todos does not read as a wall of JSON. An update nothing is known about
+        // keeps the ordinary shape: the args are then all it has to say.
+        if let Some(said) = self.todo_row() {
+            let said = [Span::styled(said, self.name_style())];
+            return crate::markdown::wrap_spans(&said, w, &lead, self.mark(&ctx.caps).1);
         }
         let mut out = self.opening_rows(
             w,
@@ -2541,19 +2811,47 @@ impl Content for ToolCallBlock {
             Outcome::Ok(s) | Outcome::Failed(s) => s.as_str(),
             _ => "",
         };
-        // A write/edit shows its change as a coloured, line-numbered diff rather
-        // than the raw result text — the same shape the other front end draws.
-        // The `(+N -M)` count rides the line that NAMES the call (the last opening
-        // row: the subject line when the model gave a reason, the head otherwise),
-        // right after the file, and the line is re-clipped so the suffix cannot
-        // push it past the width.
+        // Keep the count beside the file if it fits; never clip it off a long path.
         if let Some(diff) = self.diff_view(w, ctx.caps.wrap_diff) {
-            if let Some(mut last) = out.pop() {
-                last.spans
-                    .extend(self.diff_count_spans(diff.added, diff.removed, diff.partial));
-                out.push(last.truncate(w as usize));
+            let count =
+                Line::from_spans(self.diff_count_spans(diff.added, diff.removed, diff.partial));
+            if let Some(last) = out
+                .last_mut()
+                .filter(|l| l.width() + count.width() <= w as usize)
+            {
+                last.spans.extend(count.spans);
+            } else {
+                out.extend(crate::markdown::wrap_spans(&count.spans, w, "", muted()));
+            }
+            // Keep the write receipt and warnings outside the preview. The
+            // leading space/+/- of a diff row is significant here.
+            let indent = if w >= 8 { "     " } else { "" };
+            for line in body.lines() {
+                let style = if line.starts_with("WARNING:") || line.starts_with('⚠') {
+                    theme::fg(Role::Warning)
+                } else if self.overwrites() && line.starts_with("Overwrote ") {
+                    muted()
+                } else {
+                    continue;
+                };
+                out.extend(wrapped(line, w, style, indent));
             }
             out.extend(diff.lines);
+            if self.name == "write_file" && diff.partial {
+                let shown = Self::DIFF_PREVIEW_LINES;
+                let first = t(Msg::ViewOnlyFirstLines { lines: shown });
+                let more = t(Msg::SettingsBelow {
+                    below: diff.added - shown,
+                    arrow: "→ /read",
+                });
+                let mark = caps.g(Glyph::Pending);
+                out.extend(wrapped(
+                    &format!("{mark} {first} · {more}"),
+                    w,
+                    muted(),
+                    indent,
+                ));
+            }
             return out;
         }
         let non_empty = body.lines().filter(|l| !l.trim().is_empty()).count();
@@ -2562,6 +2860,30 @@ impl Content for ToolCallBlock {
             // Pending / interrupted / a call that returned nothing: the short
             // status note (`运行中` / `已中断` / `完成`) is all there is to say.
             0 => out.push(self.note_line(w)),
+            // External agents return an answer. Keep the tool gutter and line
+            // count outside the document so indentation cannot turn it into code.
+            _ if self.is_external_subagent() && matches!(self.outcome, Outcome::Ok(_)) => {
+                let prefix = if non_empty == 1 {
+                    gutter.as_str()
+                } else {
+                    out.push(self.note_line(w));
+                    "     "
+                };
+                let indent = width::str_width(prefix) as u16;
+                let (prefix, indent) = if w >= indent + 2 {
+                    (prefix, indent)
+                } else {
+                    ("", 0)
+                };
+                let rows = crate::markdown::render(answer_text(body), w - indent, Style::new());
+                let padding = " ".repeat(indent as usize);
+                for (i, mut row) in rows.into_iter().enumerate() {
+                    let lead = if i == 0 { prefix } else { &padding };
+                    row.spans
+                        .insert(0, Span::styled(lead, muted()).decoration());
+                    out.push(row);
+                }
+            }
             // A single-line result rides one gutter line, shown WHOLE and wrapped
             // rather than clipped — an image-attachment note or a one-line message
             // is never cut off at the edge. A failure keeps its `失败 ·` word and
@@ -2623,15 +2945,7 @@ impl Content for ToolCallBlock {
             if ctx.width == 0 {
                 return Vec::new();
             }
-            let lead = format!("{} ", Caps::default().g(Glyph::ToolMark));
-            let mut rows = self.opening_rows(
-                ctx.width,
-                &lead,
-                self.mark(&ctx.caps).1,
-                self.folded_reason_style(),
-                self.folded_style(),
-            );
-            rows.truncate(FOLDED_ROWS);
+            let mut rows = self.folded_rows(ctx);
             rows.push(self.note_line(ctx.width));
             return rows;
         }
@@ -2705,27 +3019,29 @@ impl Content for ToolCallBlock {
             );
             return rows;
         }
+        let w = ctx.width;
+        // A todo update folds to the row it opens as — there is no `待办(args)` line
+        // or result to leave out (see `lines`) — recessed to the fold grey, and one
+        // row however long the task's name is.
+        if let Some(said) = self.todo_row().filter(|_| w > 0) {
+            let row = Line::from_spans(vec![
+                Span::styled(
+                    format!("{} ", Caps::default().g(Glyph::ToolMark)),
+                    self.mark(&ctx.caps).1,
+                ),
+                Span::styled(said, self.folded_style()),
+            ]);
+            return vec![if row.width() > w as usize {
+                ellipsized(&row, w as usize)
+            } else {
+                row
+            }];
+        }
         if self.reason().is_none() {
             return vec![self.summary(ctx)];
         }
-        let w = ctx.width;
         if w == 0 {
             return Vec::new();
-        }
-        let caps = Caps::default();
-        let lead = format!("{} ", caps.g(Glyph::ToolMark));
-        // A todo update folds to the intent row it opens as — there is no
-        // `待办(args)` line or result to leave out (see `lines`), recessed to the
-        // fold grey and capped like any other fold so a paragraph-length intent
-        // cannot grow the wall it was meant to shrink. The outcome guard matches
-        // `lines`: a failed/interrupted update keeps the full shape below so its
-        // note survives folding too.
-        if self.is_todo() && matches!(self.outcome, Outcome::Pending | Outcome::Ok(_)) {
-            return self
-                .head(w, &lead, self.mark(&ctx.caps).1, self.folded_style())
-                .into_iter()
-                .take(FOLDED_ROWS)
-                .collect();
         }
         // The `●` head carries the call's outcome even folded (green done / red
         // failed / muted running), the same as the unexplained `summary`.
@@ -2738,39 +3054,22 @@ impl Content for ToolCallBlock {
         // grey left no order inside the block, and the longer, denser command
         // row was the one the eye landed on. A running call keeps its colour
         // either way (`folded_style`); done is the dot's to say.
-        let opening = self.opening_rows(
-            w,
-            &lead,
-            self.mark(&ctx.caps).1,
-            self.folded_reason_style(),
-            self.folded_style(),
-        );
-        let cut = opening.len() > FOLDED_ROWS;
-        let mut rows: Vec<Line> = opening.into_iter().take(FOLDED_ROWS).collect();
-        // Rows left out are said to be: a long command used to stop wherever
-        // its wrap happened to fall — mid-flag, mid-word — and read as if that
-        // were the whole of it.
-        if cut {
-            if let Some(last) = rows.last_mut() {
-                *last = ellipsized(last, w as usize);
-            }
-        }
-        if matches!(self.outcome, Outcome::Ok(_)) {
+        let mut rows = self.folded_rows(ctx);
+        // That a command goes on in the background is not its result, which it has yet
+        // to give.
+        let settled = matches!(self.outcome, Outcome::Ok(_)) && !self.is_failed();
+        if settled && self.background_job().is_none() {
             return rows;
         }
         let (note, note_style) = self.activity_note();
         if note.is_empty() {
             return rows;
         }
-        // Capped to a share of the row, then dropped if the row has no room left
-        // for it: the call below is what the reader is scanning for, and at a
-        // width where both cannot fit the one that identifies the call wins.
+        // The detail can give way to the call, but a failure or interruption
+        // must still be legible without colour.
         let note = clip(&note, (w as usize / 3).clamp(12, 48));
         if let Some(last) = rows.last_mut() {
-            if last.width() + 3 + width::str_width(&note) <= w as usize {
-                last.spans
-                    .push(Span::styled(format!(" · {note}"), note_style));
-            }
+            self.folded_note(last, &note, note_style, w as usize);
         }
         rows
     }
@@ -2794,7 +3093,6 @@ impl Content for ToolCallBlock {
     fn summary(&self, ctx: &RenderCtx) -> Line {
         let w = ctx.width;
         let style = self.folded_style();
-        let name = self.display_name();
         // An answered question's note is what was answered, not the sentence the
         // model was told it in.
         let (note, note_style) = match self.exchange() {
@@ -2826,23 +3124,15 @@ impl Content for ToolCallBlock {
         let full = flatten(&self.subject());
         let has_subject = !full.is_empty();
         // What is already spoken for: the two-cell indent (where the mark used to
-        // be), the tool's name, the parentheses, and the ` · ` before the note.
-        let fixed = 2
-            + width::str_width(&name)
-            + if !has_subject {
-                0
-            } else if look(&self.name).verb == Some(Verb::Shell) {
-                1
-            } else {
-                2
-            }
+        // be), what stands around the subject, and the ` · ` before the note.
+        let fixed = 2 + width::str_width(&self.called("-")) - 1
             + if note.is_empty() {
                 0
             } else {
                 3 + width::str_width(&note)
             };
         let subject = if has_subject {
-            width::elide_middle(&full, (w as usize).saturating_sub(fixed))
+            width::elide_middle(&full, (self.folded_width(w) as usize).saturating_sub(fixed))
         } else {
             String::new()
         };
@@ -2858,17 +3148,23 @@ impl Content for ToolCallBlock {
         // folding changes how much you see, not what you are looking at. A verb
         // replaces the tool name when the name is machinery rather than meaning:
         // `$ cargo test` reads; `bash {"command":…}` does not.
-        let mut spans = vec![Span::styled(
-            format!("{} ", Caps::default().g(Glyph::ToolMark)),
-            self.mark(&ctx.caps).1,
-        )];
-        spans.push(Span::styled(self.called(&subject), style));
+        let mut line = Line::from_spans(vec![
+            Span::styled(
+                format!("{} ", Caps::default().g(Glyph::ToolMark)),
+                self.mark(&ctx.caps).1,
+            ),
+            Span::styled(self.called(&subject), style),
+        ]);
         if !note.is_empty() {
-            spans.push(Span::styled(format!(" · {note}"), note_style));
+            if self.is_failed() || self.is_interrupted() {
+                self.folded_note(&mut line, &note, note_style, w as usize);
+            } else {
+                line.push(Span::styled(format!(" · {note}"), note_style));
+            }
         }
         // Belt and braces at the widths where nothing fits: content must never
         // draw wider than it was given.
-        Line::from_spans(spans).truncate(w as usize)
+        line.truncate(w as usize)
     }
 
     /// Skills are never folded: loading one changes how the agent behaves for
@@ -2985,13 +3281,13 @@ pub struct SkillBlock {
 
 impl SkillBlock {
     fn lid(&self, ctx: &RenderCtx, hint: PMsg) -> Line {
-        let w = ctx.width as usize;
         let gutter = format!("{} ", ctx.caps.g(Glyph::Gutter));
-        let mut line = Line::styled(format!("  {gutter}Skill: {}", self.name), muted());
-        let hint = format!("  {}", pt(hint));
-        let room = w.saturating_sub(line.width());
-        line.push(Span::styled(width::take_width(&hint, room), tail_ink()));
-        line.truncate(w)
+        let mut line = Line::styled(format!("  {gutter}Skill"), muted());
+        if !self.name.is_empty() {
+            line.push(Span::styled(format!(": {}", self.name), muted()));
+        }
+        line.push(Span::styled(format!("  {}", pt(hint)), tail_ink()));
+        line
     }
 }
 
@@ -3005,13 +3301,15 @@ impl Content for SkillBlock {
     }
 
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        let mut out = vec![self.lid(ctx, PMsg::LidCollapseHint)];
+        let lid = self.lid(ctx, PMsg::LidCollapseHint);
+        let mut out = crate::markdown::wrap_spans(&lid.spans, ctx.width, "", muted());
         out.extend(wrapped(&self.text, ctx.width, Style::new(), "     "));
         out
     }
 
     fn summary(&self, ctx: &RenderCtx) -> Line {
         self.lid(ctx, PMsg::LidExpandHint)
+            .truncate(ctx.width as usize)
     }
 }
 
@@ -3033,6 +3331,25 @@ pub struct InjectedBlock {
     pub result: bool,
 }
 
+/// Whether `line` is the title a delegated review opens with, in whichever
+/// language it was started.
+fn is_review_title(line: &str) -> bool {
+    use atomcode_i18n::product::{t_with, Locale, Msg};
+    [Locale::En, Locale::ZhCn].into_iter().any(|locale| {
+        let title = t_with(
+            locale,
+            Msg::ReviewTitle {
+                scope: "\u{1}",
+                depth: "",
+            },
+        );
+        title
+            .split('\u{1}')
+            .next()
+            .is_some_and(|lead| line.starts_with(lead))
+    })
+}
+
 /// Recognize the host's review assignment envelope, including stored reviews.
 /// The model still receives the original text from the session log.
 pub fn review_assignment_title(text: &str) -> Option<&str> {
@@ -3044,7 +3361,7 @@ pub fn review_assignment_title(text: &str) -> Option<&str> {
         text.strip_prefix(marker)?
     };
     let (title, rest) = assignment.split_once('\n')?;
-    if !title.starts_with("代码审查 · ")
+    if !is_review_title(title)
         || !rest.starts_with("Review the requested changes: call the `code_review` tool with ")
         || !rest.ends_with(
             "The originating conversation owns all follow-up work, including work requested above.",
@@ -3208,6 +3525,7 @@ pub const INJECTIONS: &[(&str, &str)] = &[
     ("reminder", "injected:reminder"),
     ("memory", "injected:memory"),
     ("continuation", "injected:continuation"),
+    ("nudge", "injected:nudge"),
     ("compaction", "injected:compaction"),
     ("peer", "injected:peer"),
     ("background", "injected:background"),
@@ -3286,6 +3604,7 @@ pub const ENVIRONMENTAL_INJECTIONS: &[&str] = &[
     "injected:reminder",
     "injected:memory",
     "injected:continuation",
+    "injected:nudge",
     "injected:compaction",
 ];
 
@@ -3587,8 +3906,7 @@ impl Content for CommandSaid {
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
         let w = ctx.width;
         // 不 refused 的那种是"我说了一件事"(`/review 已经在后台启动…`),在对话里该读
-        // 得像一句话而不是一条会淡掉的提示:正常前景色,前头带一个圆点。refused 仍旧
-        // 是红字 —— "这是你的答复"和"这件事没做成"必须一眼分得开,那一条没动。
+        // 得像一句话而不是一条会淡掉的提示:正常前景色,前头带一个圆点。空指令文件只需提醒，读取失败仍用红字。
         let style = match self.refused {
             true => bad(),
             false => Style::new(),
@@ -3963,8 +4281,11 @@ impl TurnStats {
             fmt_dur(self.elapsed_ms),
             t(Msg::TurnRounds { steps: self.steps }).into_owned(),
             t(Msg::TurnTools { tools: self.tools }).into_owned(),
-            format!("{} tokens", fmt_tokens(billable)),
         ];
+        // A provider that reports no usage has not said the turn was free.
+        if self.prompt > 0 || self.completion > 0 {
+            parts.push(format!("{} tokens", fmt_tokens(billable)));
+        }
         if with_cached {
             if let Some(pct) = self.cache_pct() {
                 parts.push(t(Msg::TurnCached { pct }).into_owned());
@@ -4304,7 +4625,29 @@ impl Content for TurnEndBlock {
         }
         let w = ctx.width;
         let caps = Caps::default();
-        let (mark, said, style) = turn_end_note(self.stop, self.done_index, self.open_items);
+        let (mark, mut said, style) = turn_end_note(self.stop, self.done_index, self.open_items);
+        // The service did nothing wrong: the conversation outgrew the window.
+        if self.stop == StopReason::ProviderError
+            && self
+                .error
+                .as_deref()
+                .is_some_and(crate::provider_notice::advises_context_full)
+        {
+            said = t(Msg::StopContextFull).into_owned();
+        }
+        // A run that ended with its process, closed on the next open: nothing
+        // failed, and the line says all there is.
+        let unfinished = self.stop == StopReason::InternalError
+            && self
+                .error
+                .as_deref()
+                .is_some_and(crate::provider_notice::is_unfinished_run);
+        let (mark, style) = if unfinished {
+            said = t(Msg::StopUnfinished).into_owned();
+            (Glyph::Interrupted, muted())
+        } else {
+            (mark, style)
+        };
         let clean = matches!(self.stop, StopReason::Stopped) && self.open_items == 0;
         let open_items_stop = matches!(self.stop, StopReason::Stopped) && self.open_items > 0;
         // When it ended rides beside the word for a clean finish
@@ -4362,7 +4705,7 @@ impl Content for TurnEndBlock {
         // provider sentence wrapped there was a block of it. Wrapped to the
         // width however long it is, so a cause is never cut to nothing. Before
         // the figures, which are what it cost and not why it stopped.
-        if let Some(error) = &self.error {
+        if let Some(error) = self.error.as_ref().filter(|_| !unfinished) {
             let gutter = format!("  {} ", caps.g(Glyph::Gutter));
             out.extend(wrapped(error, w, Style::new(), &gutter));
         }
@@ -4402,6 +4745,25 @@ mod tests {
             idle(u64::MAX, format!("{note}status: exited (code 0)")),
             None
         );
+    }
+
+    /// The advice a quiet short wait carries is the tool's, not the job's output.
+    #[test]
+    fn a_quiet_short_poll_folds_with_the_advice_it_carries() {
+        use super::{Outcome, ToolCallBlock};
+        use atomcode_capabilities::tools::bash::BashPollTool;
+        let idle = |args: serde_json::Value, text: String| {
+            ToolCallBlock::pending("poll", "bash_poll", args.to_string())
+                .with(Outcome::Ok(text))
+                .idle_poll_job()
+        };
+        let short = serde_json::json!({"job_id":"bg-1","wait_ms":60_000});
+        let note = BashPollTool::short_wait_notice(Some(60_000)).unwrap();
+        let quiet = format!("{note}status: running");
+        assert_eq!(idle(short.clone(), quiet.clone()).as_deref(), Some("bg-1"));
+        assert_eq!(idle(short, format!("{note}built\nstatus: running")), None);
+        let default_wait = serde_json::json!({"job_id":"bg-1"});
+        assert_eq!(idle(default_wait, quiet), None, "that call never gets it");
     }
 
     /// A stamp from another day says which day: a bare `HH:MM` would read
@@ -4944,7 +5306,7 @@ mod tests {
     fn an_address_a_command_says_is_a_link_on_every_row_it_wraps_onto() {
         let url = "https://mcp.linear.app/authorize?response_type=code&client_id=2aRtnaX2z9oqKLsZ&state=fdd43d4a-a686-4a8e-a010-2daa9a3cce54";
         let said = CommandSaid {
-            text: format!("浏览器没有打开的话,复制这个链接去打开:{url}"),
+            text: format!("浏览器没有打开的话，复制这个链接去打开：{url}"),
             refused: false,
         };
         let lines = said.lines(&wctx(40, false));
@@ -4998,7 +5360,7 @@ mod tests {
             .iter()
             .position(|row| row.contains("Ctrl+R"))
             .unwrap_or_else(|| panic!("{rows:#?}"));
-        let column = width::str_width(&rows[first][..rows[first].find("搜索").unwrap()]);
+        let column = width::str_width(rows[first].split_once("搜索").unwrap().0);
         let continued: Vec<&String> = rows[first + 1..]
             .iter()
             .take_while(|row| !row.contains("Up / Down"))
@@ -5031,7 +5393,7 @@ mod tests {
     #[test]
     fn a_welcome_note_sits_under_the_working_directory_and_the_model() {
         let mut block = welcome();
-        block.note = Some("按键提示:全部按键见 /keys".into());
+        block.note = Some("按键提示：全部按键见 /keys".into());
         let lines = block.lines(&crate::block::RenderCtx::bare(100));
         let rows: Vec<String> = lines.iter().map(|l| l.plain()).collect();
         let at = |needle: &str| {
@@ -5270,20 +5632,14 @@ mod tests {
             assert!(lines.iter().any(|line| line.contains("Esc")));
             lines
                 .iter()
-                // More half blocks on a row than the mascot is wide: the QR code.
-                .any(|line| {
-                    line.chars().filter(|ch| *ch == '▀').count()
-                        > crate::terminal_image::MASCOT_WIDTH as usize
-                })
+                .any(|line| line.chars().filter(|ch| *ch == '▀').count() > 9)
         };
         assert!(shows_qr(40));
         assert!(!shows_qr(12));
     }
 
     #[test]
-    fn a_tall_mascot_spaces_the_heading_and_shows_a_fifth_tip() {
-        // The picture and the pixel cat are the same 8 rows, so they lay the
-        // tips out alike; only a shorter (a fork's) art keeps the compact form.
+    fn image_welcome_spaces_the_heading_and_shows_a_fifth_tip() {
         let mut block = welcome();
         block.tips = (1..=5)
             .map(|n| (format!("/tip{n}"), "description".into()))
@@ -5293,19 +5649,7 @@ mod tests {
         let mut image_ctx = pixel_ctx;
         image_ctx.caps.graphics = crate::caps::Graphics::ITerm2;
         let image = block.lines(&image_ctx);
-        let short = WelcomeBlock {
-            tips: block.tips.clone(),
-            brand: std::sync::Arc::new(Brand {
-                mascot: Some(Mascot {
-                    rows: vec!["oooo".into(), "oooo".into()],
-                    palette: [('o', 202u8)].into_iter().collect(),
-                }),
-                ..Brand::default()
-            }),
-            ..welcome()
-        };
-        let short = short.lines(&pixel_ctx);
-        for (rows, gap, fifth) in [(&pixel, 2, true), (&image, 2, true), (&short, 1, false)] {
+        for (rows, gap, fifth) in [(&pixel, 1, false), (&image, 2, true)] {
             let heading = rows
                 .iter()
                 .position(|row| row.plain().contains("上手提示"))
@@ -5331,6 +5675,30 @@ mod tests {
                 graphics: crate::caps::Graphics::None,
                 wrap_diff: true,
             },
+        }
+    }
+
+    #[test]
+    fn process_note_marker_stays_muted_and_visible_in_narrow_and_ascii_panes() {
+        let note = ProcessNote(ModelSaid::default());
+        for (unicode, dot, closed, open) in [(true, "●", "▸", "▾"), (false, "*", ">", "v")] {
+            for width in 0..=20 {
+                let mut ctx = wctx(width, false);
+                ctx.caps.unicode = unicode;
+                for (row, marker) in [
+                    (note.summary(&ctx), closed),
+                    (note.lines(&ctx).remove(0), open),
+                ] {
+                    assert!(row.width() <= width as usize);
+                    assert!(row.spans.iter().all(|span| span.style == muted()));
+                    if width > 0 {
+                        assert!(row.plain().ends_with(marker));
+                    }
+                    if width > 1 {
+                        assert!(row.plain().starts_with(dot));
+                    }
+                }
+            }
         }
     }
 
@@ -5446,15 +5814,10 @@ mod tests {
                 .expect("image placement");
             assert_eq!((image.rect.w, image.rect.h), (18, 8));
             assert!(!rows.iter().any(|row| row.plain().contains('▀')));
-            // Too narrow for the picture is too narrow for the pixel cat as
-            // well: they are the same size, and a sliced cat is worse than none.
             ctx.width = 20;
             let narrow = welcome().lines(&ctx);
             assert!(narrow.iter().all(|row| row.image.is_none()));
-            assert!(!narrow.iter().any(|row| row.plain().contains('▀')));
-            ctx.width = 22;
-            let fits = welcome().lines(&ctx);
-            assert!(fits.iter().any(|row| row.image.is_some()));
+            assert!(narrow.iter().any(|row| row.plain().contains('▀')));
             ctx.width = 80;
             let mut custom = welcome();
             std::sync::Arc::make_mut(&mut custom.brand)
@@ -5476,39 +5839,41 @@ mod tests {
     }
 
     #[test]
-    fn the_pixel_cat_takes_the_pictures_place_exactly() {
-        // Same footprint as `mascot.png`, so a terminal without pictures gets
-        // the same welcome shape; checked against the shipped value.
+    fn the_mascot_is_the_small_orange_cat() {
+        // Checked against the shipped value rather than a transcription of it.
         let art = Mascot::default();
-        assert_eq!(art.cells(), crate::terminal_image::MASCOT_WIDTH as usize);
-        assert_eq!(
-            art.rows.len(),
-            crate::terminal_image::MASCOT_HEIGHT as usize
-        );
+        let cells = art.cells();
+        for (i, row) in art.rows.iter().enumerate() {
+            assert_eq!(
+                row.chars().count(),
+                cells * 2,
+                "row {i} is not {cells} cells of two pixels"
+            );
+            assert!(
+                row.chars()
+                    .all(|c| c == '.' || art.palette.contains_key(&c)),
+                "row {i} has a legend character the palette does not colour"
+            );
+        }
         assert_eq!(
             art.palette.get(&'o'),
             Some(&202),
             "orange fur, stated, not a role"
         );
+        assert_eq!(art.palette.get(&'e'), Some(&166), "dark-orange eyebrow");
+        assert_eq!(art.palette.get(&'w'), Some(&231), "white highlight");
+        assert_eq!(art.palette.get(&'k'), Some(&232), "black pupil");
         assert_eq!(art.palette.get(&'.'), None, "transparent, not a colour");
-        // Two star eyes on the band: the stars' colour appears in exactly two
-        // places above the jacket rows.
-        let stars = art.palette[&'y'];
-        let face: Vec<_> = (0..art.cells())
-            .filter(|&x| {
-                (2..5).any(|row| {
-                    art.cell(&art.rows[row], x).0 == Some(stars)
-                        || art.cell(&art.rows[row], x).1 == Some(stars)
-                })
-            })
-            .collect();
-        assert_eq!(face, [5, 6, 7, 10, 11, 12], "a star per eye: {face:?}");
-    }
 
-    #[test]
-    fn pixel_rows_fold_into_upper_and_lower_halves() {
-        let art = Mascot::from_pixels(&["ab", "cd", "e"], [('a', 1u8)]);
-        assert_eq!(art.rows, ["acbd", "e."]);
+        // What makes the art a cat: one white highlight per eye, eyebrows
+        // above them. If the bytes are ever edited, this says what they must keep.
+        let eyes = &art.rows[1];
+        assert_eq!(eyes.matches('w').count(), 2, "one highlight per eye");
+        assert_eq!(
+            eyes.matches('e').count(),
+            4,
+            "an eyebrow per eye, 2 cells wide"
+        );
     }
 
     /// The identity is data: a build that calls itself something else says so,
@@ -5751,7 +6116,7 @@ mod tests {
     #[test]
     fn a_welcome_note_of_two_lines_is_two_lines_under_the_block() {
         let mut block = welcome();
-        block.note = Some("按键提示:全部按键见 /keys\n已更新到 v5.2.2:全新架构".into());
+        block.note = Some("按键提示：全部按键见 /keys\n已更新到 v5.2.2：全新架构".into());
         let rows: Vec<String> = block
             .lines(&crate::block::RenderCtx::bare(100))
             .iter()
@@ -5876,7 +6241,8 @@ mod tests {
 
     #[test]
     fn the_art_source_is_well_formed() {
-        // If the art is ever edited, this says what the reader below assumes.
+        // If the art is ever edited, this says
+        // what the reader below assumes.
         let art = Mascot::default();
         let cells = art.cells();
         for (i, row) in art.rows.iter().enumerate() {
@@ -5887,8 +6253,8 @@ mod tests {
             );
             assert!(
                 row.chars()
-                    .all(|c| c == '.' || art.palette.contains_key(&c)),
-                "row {i} has a legend character the palette does not colour"
+                    .all(|c| matches!(c, '.' | 'o' | 'e' | 'w' | 'k')),
+                "row {i} has a legend character nobody draws"
             );
         }
     }
@@ -5925,7 +6291,7 @@ mod tests {
             .map(|l| l.plain())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("模型服务错误"), "{text}");
+        assert!(text.contains("模型请求失败"), "{text}");
         assert!(
             text.contains("nodename nor servname"),
             "the cause must reach the screen:\n{text}"
@@ -5951,7 +6317,7 @@ mod tests {
         };
         let lines = short.lines(&crate::block::RenderCtx::bare(100));
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].plain().contains("模型服务错误"));
+        assert!(lines[0].plain().contains("模型请求失败"));
         assert!(!lines[0].plain().contains("quota reached"));
         assert_eq!(lines[1].plain().trim_end(), "  ⎿ quota reached");
         let cause = lines[1]
@@ -6026,7 +6392,7 @@ mod tests {
         );
 
         let internal = drawn(StopReason::InternalError);
-        assert!(internal.contains("内部错误"), "{internal}");
+        assert!(internal.contains("内部出错"), "{internal}");
         let unsound = drawn(StopReason::InvariantViolated);
         assert!(
             unsound.contains("不宜再续"),
@@ -6052,7 +6418,7 @@ mod tests {
         );
 
         let failed = drawn(StopReason::ProviderError);
-        assert!(failed.contains("模型服务错误"), "{failed}");
+        assert!(failed.contains("模型请求失败"), "{failed}");
 
         // Every reason is one of two outcomes, and the mark says which. The clean
         // end wears the `✻` sparkle; nothing cut short does.
@@ -6152,6 +6518,30 @@ mod tests {
         );
     }
 
+    /// The same for the tokens: a provider that reports no usage at all has not
+    /// said the turn was free. The rest of the line is known and stays.
+    #[test]
+    fn a_turn_without_a_usage_report_has_no_token_figure() {
+        let block = TurnEndBlock {
+            stop: StopReason::Stopped,
+            error: None,
+            stats: TurnStats {
+                steps: 2,
+                tools: 1,
+                elapsed_ms: 1_200,
+                ..TurnStats::default()
+            },
+            done_index: 0,
+            open_items: 0,
+            ended_at: None,
+        };
+        let text = drawn(&block, 80);
+        assert!(!text.contains("tokens"), "{text:?}");
+        for want in ["1.2s", "2 轮", "1 工具"] {
+            assert!(text.contains(want), "{want} missing from {text:?}");
+        }
+    }
+
     /// A turn the log recorded nothing about — cut before its first request —
     /// is drawn exactly as it was before there were figures to draw. (Not a
     /// self-cancel, which draws no separator at all now — a provider that died
@@ -6170,7 +6560,7 @@ mod tests {
         let lines = block.lines(&crate::block::RenderCtx::bare(80));
         assert_eq!(lines.len(), 1, "nothing to say means no extra row");
         let text = drawn(&block, 80);
-        assert!(text.contains("模型服务错误"), "{text:?}");
+        assert!(text.contains("模型请求失败"), "{text:?}");
         for absent in ["轮", "工具", "tokens", "缓存"] {
             assert!(!text.contains(absent), "{absent} in {text:?}");
         }
@@ -6283,7 +6673,7 @@ mod tests {
     #[test]
     fn content_never_draws_wider_than_it_was_given() {
         let items: Vec<Box<dyn Content>> = vec![
-            Box::new(UserSaid(
+            Box::new(UserSaid::new(
                 "a fairly long user message with 中文 and 🙂".into(),
             )),
             Box::new(ModelSaid("answer ".repeat(20))),
@@ -6295,6 +6685,8 @@ mod tests {
                 outcome: Outcome::Failed("no such file or directory".into()),
                 dir: None,
                 progress: None,
+                exit: None,
+                about: None,
             }),
             Box::new(NoticeBlock {
                 detail: "rate limited; waiting 30s".into(),
@@ -6379,6 +6771,8 @@ mod tests {
             ),
             dir: None,
             progress: None,
+            exit: None,
+            about: None,
         };
         let lines = block.lines(&crate::block::RenderCtx::bare(80));
         let naming = lines
@@ -6399,6 +6793,8 @@ mod tests {
             ),
             dir: None,
             progress: None,
+            exit: None,
+            about: None,
         };
         let lines = block.lines(&crate::block::RenderCtx::bare(80));
         // The `(+N -M)` count rides the naming line, right after the file — not a
@@ -6441,6 +6837,8 @@ mod tests {
             outcome: Outcome::Ok(format!("@@ -0,0 +1 @@\n+{text}")),
             dir: None,
             progress: None,
+            exit: None,
+            about: None,
         };
         let wrap = crate::block::RenderCtx::bare(30);
         let clip = crate::block::RenderCtx {
@@ -6466,13 +6864,16 @@ mod tests {
 
     #[test]
     fn a_write_file_call_renders_its_content_as_green_additions() {
+        let _locale = atomcode_i18n::test_lock();
         let block = ToolCallBlock {
             call_id: "c".into(),
             name: "write_file".into(),
             args: r#"{"file_path":"a.html","content":"<h1>hi</h1>\nbye"}"#.into(),
-            outcome: Outcome::Ok("Wrote a.html".into()),
+            outcome: Outcome::Ok("Created a.html (15 bytes, 2 lines)".into()),
             dir: None,
             progress: None,
+            exit: None,
+            about: None,
         };
         let lines = block.lines(&crate::block::RenderCtx::bare(80));
         let naming = lines
@@ -6489,6 +6890,7 @@ mod tests {
             .map(|l| l.plain())
             .collect::<Vec<_>>()
             .join("\n");
+        assert!(!text.contains("Created"), "the diff says it: {text}");
         assert!(
             text.contains("+ <h1>hi</h1>") && text.contains("+ bye"),
             "the written content as additions: {text}"
@@ -6500,6 +6902,101 @@ mod tests {
                 .flat_map(|l| &l.spans)
                 .any(|s| s.style.fg == green),
             "an added row is green"
+        );
+    }
+
+    #[test]
+    fn an_overwrite_keeps_old_and_new_counts_and_both_warnings() {
+        let receipt = "Overwrote task.ps1 (was 80 lines, now 1 lines, -79)";
+        let shrink = "⚠ WARNING: file shrank by 99%. Verify no important content was lost.";
+        let encoding = "WARNING: This PowerShell script contains non-ASCII text without a BOM.";
+        let block = ToolCallBlock::pending(
+            "c",
+            "write_file",
+            r#"{"file_path":"task.ps1","content":"echo 你好"}"#,
+        )
+        .with(Outcome::Ok(format!("{receipt}\n{shrink}\n{encoding}")));
+        let rows = block.lines(&RenderCtx::bare(100));
+        let text = rows.iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+        assert!(
+            text.contains(receipt) && text.contains("+ echo 你好"),
+            "{text}"
+        );
+        assert!(!text.contains("+1 -0"), "{text}");
+        for warning in [shrink, encoding] {
+            assert!(
+                rows.iter().flat_map(|row| &row.spans).any(|span| {
+                    span.text == warning && span.style.fg == Some(Color::role(Role::Warning))
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_write_preview_counts_the_whole_file_and_read_keeps_every_line() {
+        let _locale = atomcode_i18n::test_lock();
+        let content = format!(
+            "{}last line\n",
+            "long enough to wrap on a narrow screen\n".repeat(406)
+        );
+        let args = serde_json::json!({"file_path": "out", "content": content}).to_string();
+        let block =
+            ToolCallBlock::pending("c", "write_file", args).with(Outcome::Ok("Wrote out".into()));
+        let ctx = RenderCtx::bare(80);
+        let rows = block.lines(&ctx);
+        let text = rows.iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+        assert!(rows[0].plain().ends_with("(+407 -0)"), "{text}");
+        assert!(!text.contains("last line"));
+        let tail = rows.last().unwrap().plain();
+        assert!(
+            tail.contains(t(Msg::ViewOnlyFirstLines { lines: 400 }).as_ref()),
+            "{tail}"
+        );
+        let more = t(Msg::SettingsBelow {
+            below: 7,
+            arrow: "→ /read",
+        });
+        assert!(tail.contains(more.as_ref()), "{tail}");
+        let read = block.reading_text(&ctx);
+        assert!(read.contains("Wrote out") && read.ends_with(&content));
+        assert_eq!(read.matches("last line").count(), 1);
+    }
+
+    #[test]
+    fn an_empty_overwrite_still_reports_zero_and_the_shrink_warning() {
+        let _locale = atomcode_i18n::test_lock();
+        let block =
+            ToolCallBlock::pending("c", "write_file", r#"{"file_path":"a.rs","content":""}"#).with(
+                Outcome::Ok("Overwrote a.rs\n⚠ WARNING: file shrank by 100%.".into()),
+            );
+        let rows = block.lines(&RenderCtx::bare(20));
+        assert!(rows.iter().all(|row| row.width() <= 20));
+        let text = rows.iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+        assert!(
+            text.contains(t(Msg::OutcomeLines { lines: 0 }).as_ref()),
+            "{text}"
+        );
+        assert!(text.contains("WARNING:") && text.contains("100%"), "{text}");
+    }
+
+    #[test]
+    fn an_edit_warning_survives_the_diff_without_promoting_source_lines() {
+        let block = ToolCallBlock::pending("c", "edit_file", r#"{"file_path":"a.rs"}"#)
+            .with(Outcome::Ok("Edited a.rs\n@@ -1,2 +1,2 @@\n WARNING: in the file\n-old\n+new\nWARNING: from the tool".into()));
+        let rows = block.lines(&RenderCtx::bare(80));
+        let warnings: Vec<_> = rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .filter(|span| span.style.fg == Some(Color::role(Role::Warning)))
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(warnings, ["WARNING: from the tool"]);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.plain().contains("in the file"))
+                .count(),
+            1
         );
     }
 
@@ -6530,6 +7027,72 @@ mod tests {
         let _ = a.summary(&crate::block::RenderCtx::bare(10));
         assert_eq!(a.content_hash(), ModelSaid("hello".into()).content_hash());
         assert_ne!(a.content_hash(), ModelSaid("hellp".into()).content_hash());
+    }
+
+    #[test]
+    fn external_subagent_answers_render_markdown_but_keep_the_source() {
+        let ctx = crate::block::RenderCtx::bare(80);
+        for (name, body) in [
+            ("subagent_codex", "**通过**"),
+            (
+                "subagent_claude_review",
+                "## 结果\n\n- **通过** `check`\n\n```\n**literal**\n```",
+            ),
+        ] {
+            let call = ToolCallBlock::pending("c", name, "{}").with(Outcome::Ok(body.into()));
+            let lines = call.lines(&ctx);
+            assert!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.text == "通过" && span.style.bold),
+                "{lines:?}"
+            );
+            let open = lines.iter().map(Line::plain).collect::<Vec<_>>().join("\n");
+            assert!(
+                !open.contains("**通过**") && !open.contains("## ") && !open.contains("`check`")
+            );
+            if body.contains('\n') {
+                assert!(
+                    open.contains("结果") && open.contains("check") && open.contains("**literal**")
+                );
+            } else {
+                assert!(open.contains("⎿ 通过"));
+                let folded = call.summary(&ctx).plain();
+                assert!(folded.contains("通过") && !folded.contains("**"));
+            }
+            assert!(call.reading_text(&ctx).ends_with(body));
+            for width in [1, 4, 12, 24] {
+                let narrow = crate::block::RenderCtx::bare(width);
+                assert!(call
+                    .lines(&narrow)
+                    .iter()
+                    .all(|line| line.width() <= width as usize));
+            }
+        }
+    }
+
+    #[test]
+    fn folded_external_subagent_result_keeps_a_negative_sign() {
+        let ctx = crate::block::RenderCtx::bare(80);
+        let call = ToolCallBlock::pending("c", "subagent_codex", "{}")
+            .with(Outcome::Ok("-42 `items`".into()));
+        assert!(call.summary(&ctx).plain().contains("-42 items"));
+    }
+
+    #[test]
+    fn external_subagent_errors_and_ordinary_tool_output_stay_literal() {
+        let ctx = crate::block::RenderCtx::bare(80);
+        for (name, outcome) in [
+            ("subagent_codex", Outcome::Failed("**diagnostic**".into())),
+            ("bash", Outcome::Ok("## header\n**diagnostic**".into())),
+        ] {
+            let call = ToolCallBlock::pending("c", name, "{}").with(outcome);
+            assert!(call
+                .lines(&ctx)
+                .iter()
+                .any(|line| line.plain().contains("**diagnostic**")));
+        }
     }
 
     #[test]
@@ -7289,7 +7852,7 @@ mod tests {
             "{}\n\n分析下这个项目",
             crate::shell::as_context("rm -rf pelican-bike.html", "")
         );
-        let rows: Vec<String> = UserSaid(text)
+        let rows: Vec<String> = UserSaid::new(text)
             .lines(&crate::block::RenderCtx::bare(60))
             .iter()
             .map(Line::plain)
@@ -7426,6 +7989,7 @@ mod tests {
                 outside: false,
                 source_turn: None,
             },
+            InjectionOrigin::InternalNudge,
         ];
         for origin in &every {
             let kind = origin_kind(origin);
@@ -7457,6 +8021,7 @@ mod tests {
             );
             assert_ne!(*kind, origin_kind(&every[4]), "a peer report opens hidden");
         }
+        assert!(ENVIRONMENTAL_INJECTIONS.contains(&origin_kind(&InjectionOrigin::InternalNudge)));
         assert!(
             ENVIRONMENTAL_INJECTIONS.len() < INJECTIONS.len(),
             "the group gesture and `all` are the same gesture, so nothing is hidden by default"
@@ -7495,7 +8060,7 @@ mod tests {
         let b = InjectedBlock {
             kind: "injected:background",
             origin: "来自后台".into(),
-            text: "后台「审查」的结果回来了:\n\n**没有发现问题**".into(),
+            text: "后台「审查」的结果回来了：\n\n**没有发现问题**".into(),
             result: true,
         };
         let ctx = crate::block::RenderCtx::bare(60);
@@ -7508,7 +8073,10 @@ mod tests {
             !folded.contains("没有发现问题"),
             "the report waits: {folded:?}"
         );
-        assert!(!folded.contains("回来了:"), "no dangling colon: {folded:?}");
+        assert!(
+            !folded.contains("回来了："),
+            "no dangling colon: {folded:?}"
+        );
 
         let open: Vec<String> = b.lines(&ctx).iter().map(|l| l.plain()).collect();
         assert_eq!(open[0], "● 后台「审查」的结果回来了");
@@ -7656,6 +8224,117 @@ mod tests {
         );
     }
 
+    /// On a wide screen a long command used to reach from one edge to the other.
+    #[test]
+    fn a_folded_command_leaves_a_wide_screen_room_and_opens_whole() {
+        let _locale = crate::i18n::test_lock();
+        let command = "cargo nextest run -p atomcode-config ".repeat(8) + "--last";
+        for (args, rows) in [
+            (
+                serde_json::json!({"command": command, "intent": "跑测试"}),
+                2,
+            ),
+            (serde_json::json!({ "command": command }), 1),
+        ] {
+            for tool in ["bash", "bash_start"] {
+                let call = ToolCallBlock::pending("c", tool, args.to_string())
+                    .with(Outcome::Ok("a\nb".into()));
+                let ctx = RenderCtx::bare(200);
+                let folded = call.summary_lines(&ctx);
+                assert_eq!(folded.len(), rows, "{folded:?}");
+                let last = folded.last().unwrap();
+                assert!(last.plain().contains('…'), "{last:?}");
+                assert!(
+                    last.width() <= FOLDED_COMMAND_CELLS as usize + 2,
+                    "{last:?}"
+                );
+                let open: String = call.lines(&ctx).iter().map(|l| l.plain()).collect();
+                assert!(open.contains("--last") && !open.contains('…'), "{open}");
+            }
+        }
+        let path = format!("{}/last.rs", "a_directory".repeat(14));
+        let read = serde_json::json!({"file_path": path, "intent": "看代码"}).to_string();
+        let read = ToolCallBlock::pending("c", "read_file", read).with(Outcome::Ok("a".into()));
+        let folded = read.summary_lines(&RenderCtx::bare(200));
+        assert!(folded[1].plain().contains("last.rs"), "a path stays whole");
+    }
+
+    /// The tool that ran it has nothing to report, so the row does.
+    #[test]
+    fn a_command_that_failed_is_red_and_says_how_wherever_it_ran() {
+        let _locale = crate::i18n::test_lock();
+        let ctx = RenderCtx::bare(100);
+        let ran = |name: &str, args: &str, output: &str| {
+            ToolCallBlock::pending("c", name, args).with(Outcome::Ok(output.into()))
+        };
+        let explained = r#"{"command":"make","intent":"构建"}"#;
+        let bare = r#"{"command":"make"}"#;
+        let poll = r#"{"job_id":"bg-1"}"#;
+        for (step, said) in [
+            (ran("bash", explained, "OUTPUT\n[exit code 7]"), "退出码 7"),
+            (ran("bash", bare, "OUTPUT\n[exit code 7]"), "退出码 7"),
+            (ran("bash", bare, "[process terminated by signal]"), "失败"),
+            (
+                ran("bash_poll", poll, "status: exited (code 2)"),
+                "退出码 2",
+            ),
+        ] {
+            assert!(step.is_failed());
+            let rows = step.summary_lines(&ctx);
+            assert_eq!(rows[0].spans[0].style, bad());
+            let note = rows.last().unwrap().spans.last().unwrap();
+            assert!(note.text.contains(said) && note.style == bad(), "{rows:?}");
+            assert_eq!(step.lines(&ctx)[0].spans[0].style, bad());
+            assert!(step.reading_text(&ctx).starts_with('✗'));
+        }
+        for fine in [
+            ran(
+                "bash",
+                bare,
+                "[exit code 1: no match or false, not a failure]",
+            ),
+            ran("bash_poll", poll, "status: exited (code 0)"),
+            ran("read_file", r#"{"file_path":"a"}"#, "[exit code 7]"),
+        ] {
+            assert!(!fine.is_failed());
+            assert_eq!(fine.summary_lines(&ctx)[0].spans[0].style, ok());
+        }
+    }
+
+    #[test]
+    fn a_narrow_group_never_shows_only_the_last_digit_of_a_failure_count() {
+        let last = ToolCallBlock::pending("c", "read_file", "{}").with(Outcome::Ok("ok".into()));
+        for live in [true, false] {
+            let rows = ToolCallBlock::group_lines(&last, 13, 12, live, 6);
+            assert_eq!(rows.last().unwrap().plain(), "失败");
+            let rows = ToolCallBlock::group_lines(&last, 13, 12, live, 7);
+            assert_eq!(rows.last().unwrap().plain(), "12 失败");
+        }
+    }
+
+    #[test]
+    fn narrow_folds_keep_failures_and_interruptions_in_words() {
+        for args in [
+            r#"{"path":"src/some/very/long/file.rs"}"#,
+            r#"{"path":"src/some/very/long/file.rs","intent":"checking the implementation"}"#,
+        ] {
+            for (outcome, label) in [
+                (Outcome::Failed("permission denied".into()), "失败"),
+                (Outcome::Interrupted, "已中断"),
+            ] {
+                let call = ToolCallBlock::pending("c", "read_file", args).with(outcome);
+                for w in 6..=36 {
+                    let rows = call.summary_lines(&RenderCtx::bare(w));
+                    assert!(rows.iter().all(|row| row.width() <= w as usize));
+                    assert!(
+                        rows.iter().any(|row| row.plain().contains(label)),
+                        "w={w}: {rows:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A successful call folds without its result; a call that is still running,
     /// was interrupted, or failed still says so — on the second row, not a third.
     ///
@@ -7713,11 +8392,11 @@ mod recap_block_tests {
         let lines = block.lines(&RenderCtx::bare(40));
         assert!(lines.len() > 1, "wraps: {lines:?}");
         assert!(
-            lines[0].plain().starts_with("※ 回顾: 正在修"),
+            lines[0].plain().starts_with("※ 回顾：正在修"),
             "{:?}",
             lines[0].plain()
         );
-        let indent = crate::width::str_width("※ 回顾: ");
+        let indent = crate::width::str_width("※ 回顾：");
         assert!(
             lines[1].plain().starts_with(&" ".repeat(indent)),
             "{:?}",
@@ -7746,6 +8425,8 @@ mod unread_page_display_tests {
             outcome: Outcome::Failed(result.into()),
             dir: None,
             progress: None,
+            exit: None,
+            about: None,
         }
     }
 
@@ -7851,6 +8532,8 @@ mod edit_mismatch_display_tests {
             outcome: Outcome::Failed(detail.into()),
             dir: None,
             progress: None,
+            exit: None,
+            about: None,
         };
         assert!(!block.always_open());
         let hash = block.content_hash();
@@ -7882,6 +8565,8 @@ mod edit_mismatch_display_tests {
                 outcome,
                 dir: None,
                 progress: None,
+                exit: None,
+                about: None,
             };
             assert!(block.always_open());
         }
@@ -7893,7 +8578,7 @@ mod prompt_header_tests {
     use super::*;
     #[test]
     fn prompt_summary_is_one_sanitized_row_with_width_aware_elision() {
-        let prompt = UserSaid("\x1b[31m中文问题\r\n后续内容 ".repeat(100));
+        let prompt = UserSaid::new("\x1b[31m中文问题\r\n后续内容 ".repeat(100));
         let hash = prompt.content_hash();
         let header = prompt.prompt_header(20).unwrap();
         assert!(header.width() <= 20);
@@ -7912,7 +8597,7 @@ mod user_clipboard_tests {
     fn user_prompt_is_decoration_but_literal_chevrons_and_indents_are_text() {
         let ctx = RenderCtx::bare(40);
         for text in ["你好世界", "❯ literal", "  indented"] {
-            let user = UserSaid(text.into());
+            let user = UserSaid::new(text.into());
             let lines = user.lines(&ctx);
             assert_eq!(lines[0].selected_text(0, 40).trim_end(), text);
             assert_eq!(user.reading_text(&ctx), text);
@@ -7925,7 +8610,7 @@ mod user_clipboard_tests {
             let header = user.prompt_header(40).unwrap();
             assert_eq!(header.selected_text(0, 40).trim_end(), text.trim_start());
         }
-        let user = UserSaid("abcdefghij".into());
+        let user = UserSaid::new("abcdefghij".into());
         let lines = user.lines(&RenderCtx::bare(6));
         assert!(lines.len() > 1);
         let copied: String = lines

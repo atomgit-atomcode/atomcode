@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.actions.openAtomCodeSettings
 import com.atomcode.jetbrains.session.SessionWorkspace
 import com.intellij.icons.AllIcons
@@ -12,8 +13,10 @@ import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 
-internal const val PRIMARY_TITLE_ACTION_TEXT = "Session History"
-internal const val PRIMARY_TITLE_ACTION_DESCRIPTION = "Open AtomCode session history"
+internal val PRIMARY_TITLE_ACTION_TEXT: String
+    get() = AtomCodeBundle.message("history.short")
+internal val PRIMARY_TITLE_ACTION_DESCRIPTION: String
+    get() = AtomCodeBundle.message("history.open")
 
 class AtomCodeToolWindowFactory : ToolWindowFactory {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
@@ -70,14 +73,14 @@ internal fun createPrimaryTitleAction(): AnAction =
 
 internal fun createTitleActions(): List<AnAction> =
     listOf(
-        object : AnAction("New Tab", "Open a new chat tab", AllIcons.General.Add) {
+        object : AnAction(AtomCodeBundle.message("tab.newTitle"), AtomCodeBundle.message("tab.newAbout"), AllIcons.General.Add) {
             override fun getActionUpdateThread() = ActionUpdateThread.BGT
             override fun actionPerformed(e: AnActionEvent) {
                 e.project?.let { openAtomCodeChatTab(it, newTab = true) }
             }
         },
         createPrimaryTitleAction(),
-        object : AnAction("Settings", "Open AtomCode settings", AllIcons.General.GearPlain) {
+        object : AnAction(AtomCodeBundle.message("settings.title"), AtomCodeBundle.message("settings.about"), AllIcons.General.GearPlain) {
             override fun getActionUpdateThread() = ActionUpdateThread.BGT
             override fun actionPerformed(e: AnActionEvent) {
                 e.project?.let { p ->

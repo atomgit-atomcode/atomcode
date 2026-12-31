@@ -11,6 +11,8 @@ const messages = [{ role: 'user', content: 'Check the resource boundary' }, { ro
 const clients = new Set();
 let baseline = 3;
 let replayCompression = false;
+let replayDrafts = [];
+const actions = [];
 const snapshot = () => ({ type: 'snapshot', session_id: id, session_name: meta.name, project_hash: 'fixture', working_dir: '/fixture', provider: 'fixture', model: 'fixture', mode: 'build', summary_count: baseline, messages });
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname;
@@ -19,6 +21,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
     res.write(`data: ${JSON.stringify(snapshot())}\n\n`);
     res.write('data: {"type":"state","running":false}\n\n');
+    if (replayDrafts.length) res.write(`data: ${JSON.stringify({type:'queue_changed',items:replayDrafts})}\n\n`);
     if (replayCompression) res.write('data: {"type":"context_compacting","active":true,"elapsed_ms":98000,"utilization":0.8}\n\n');
     clients.add(res); req.on('close', () => clients.delete(res)); return;
   }
@@ -29,6 +32,15 @@ const server = createServer(async (req, res) => {
   if (path === '/projects/fixture/sessions/' + id) return json({ ...meta, messages, summary_count: baseline });
   if (path.endsWith('/transcript')) return json({ session_id: id, turns: [] });
   if (path === '/live/compact' || path === '/live/stop') return json({ accepted: true });
+  if (path === '/live/queue/action') {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const action = JSON.parse(body);
+    actions.push(action);
+    replayDrafts = replayDrafts.filter(d => d.client_input_id !== action.client_input_id);
+    emit({type:'queue_changed', items:replayDrafts});
+    return json({applied:true});
+  }
   if (path === '/live/message') return json({ accepted: true, disposition: 'queued', generation: 1, turn_id: 1 });
   if (path === '/live/switch_session') return json({ ok: true });
   if (path === '/live/mode') return json({ mode: 'build' });
@@ -58,6 +70,22 @@ try {
     const footer = page.locator('.input-footer');
     if (width < 600) await page.locator('.message-input').click();
     await page.getByText('The resource read boundary is ready.').waitFor();
+    // The same late-join stream also restores the queue before a turn starts.
+    replayDrafts = ['draft-a','draft-b'].map(client_input_id => ({
+      client_input_id, text: 'Unsent ' + client_input_id + '\nsecond line', images: 1, recovered: true,
+    }));
+    actions.length = 0;
+    await page.reload();
+    if (width < 600) await page.locator('.message-input').click();
+    const cards = page.locator('.queued-card');
+    await cards.nth(1).getByText(/Recovered draft/).waitFor();
+    assert.deepEqual(actions, []);
+    await cards.first().getByRole('button', {name:'Discard'}).click();
+    await cards.nth(1).waitFor({state:'detached'});
+    await cards.first().getByRole('button', {name:'Send'}).click();
+    await cards.first().waitFor({state:'detached'});
+    assert.deepEqual(actions.map(a => [a.session_id,a.action,a.client_input_id]),
+      [[id,'remove','draft-a'],[id,'steer','draft-b']]);
     const footerCount = footer.getByText(/Summarized \d+ times/);
     assert.equal(await footerCount.count(), 0);
     emit({ type: 'tokens', prompt: 420000, completion: 100, total: 420100 });
@@ -149,7 +177,7 @@ try {
     await page.close();
   }
   assert.deepEqual(errors, []);
-  console.log('Passed: no footer count, live progress outside footer, replay deduplication, reconnect and fresh-session reset, at 1200/390px.');
+  console.log('Passed: recovered draft send/discard, no footer count, live progress outside footer, replay deduplication, reconnect and fresh-session reset, at 1200/390px.');
 } finally {
   await browser.close(); for (const client of clients) client.end(); await new Promise(resolve => server.close(resolve));
 }

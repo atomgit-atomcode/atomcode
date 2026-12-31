@@ -264,9 +264,14 @@ mode = "follow_system"
 #   ATOMCODE_GOAL_MAX_ROUNDS=300
 #   ATOMCODE_GOAL_MAX_DURATION_SECS=0
 # /loop 使用 [loop_config] 的 max_rounds，并可由 ATOMCODE_LOOP_MAX_ROUNDS 覆盖；0 表示不设上限。
-# 内嵌 code_review 在父回合等待期间有自己的默认保险（200 轮/900 秒），均可覆盖，0 为关闭：
+# 内嵌 code_review 默认每次审查调用最多 200 轮，整次审查共用 900 秒。0 关闭对应的通用限制。
 #   ATOMCODE_REVIEW_MAX_ROUNDS=200
 #   ATOMCODE_REVIEW_MAX_DURATION_SECS=900
+# 大改动分批审查时，每批按带行号的补丁大小和文件数取较高档，普通审查为 12/16/20 轮
+# （每 16 KiB 或 4 个文件一档，最多三档），深度审查各加 4 轮。单条发现的复核最多 12 轮。
+# 轮次配置低于分批上限时取较小值，设为 0 仍保留分批上限。总时长设为 0 时，分批审查共用 600 秒。
+# 轮次耗尽、输入超限或等待响应头超时时，只对能完整拆分的失败批次重试一次。
+# 所有批次、重试和复核共用原截止时间。未完成的批次会列出原因，已发现的问题去重保留。
 # 约 5 分钟开始软提醒收尾，不会因此终止；deep 与 verify 共用同一时间预算。
 # 工具返回的截断阈值见下方 [tools.output]；环境变量优先于配置文件：
 #   ATOMCODE_TOOL_OUTPUT_THRESHOLD_BYTES=204800
@@ -315,6 +320,11 @@ eager = "auto"
 # 场景（财报、全市场筛选）可调高阈值。单位字节，不设置时为 51200，取值限制在
 # 46080–4194304。VS Code 扩展等拿不到自定义环境变量的部署用这里配置；
 # 设置了 ATOMCODE_TOOL_OUTPUT_THRESHOLD_BYTES 时以环境变量为准。修改后需重启当前 runtime。
+# 后台命令（含超时后转入后台的命令）保留最近 256 KiB 的实时输出。启用输出存储时，
+# 超出该窗口的内容用匿名临时文件暂存，每个任务最多保存前 16 MiB 原始输出。
+# 在上述上限内，bash_poll 运行中可取回本次遗漏的内容，结束时可取回整个长任务的输出。
+# 超限时会提示可能的缺口，最后一次轮询中未展示的缓冲区尾部可单独取回。
+# 每个分段最多 4 MiB，从各段的 offset=0 开始用 fetch_output 读取。
 # [tools.output]
 # threshold_bytes = 204800
 
@@ -354,6 +364,9 @@ eager = "auto"
 #   <工作目录>/.atomcode/settings.json、.atomcode/settings.local.json
 # 用户目录遵循 ATOMCODE_HOME；项目文件只查当前工作目录，不向上查找。
 # settings.json 适合提交到仓库共享，settings.local.json 适合个人本地配置。
+# 项目目录里的文件随仓库而来：其中的 deny 始终生效，allow 须先在项目目录运行 atomcode trust
+# 查看并授权才生效，文件内容一变就要重新授权。在审批时选择「保存到项目」会自动授权写入后的文件；
+# 如果文件里已有未授权的 allow，则不提供保存选项。用户目录和 config.toml 里的规则不受影响。
 #
 # {
 #   "permissions": {
@@ -386,7 +399,30 @@ eager = "auto"
 max_concurrent = 3      # 并发子 agent 上限（下限 1）
 max_rounds = 200        # 单个子任务模型轮次高水位（0=不设上限）
 
-# 可选的只读外部子代理。使用各 CLI 自己已配置的登录和模型。
+# 原生外部子代理默认关闭，需安装相应 CLI 并在本机登录。以下开关和同名自定义配置二选一。
+# codex = "read-only"
+# claude = "read-only"
+#
+# Codex 和 Claude Code 单次调用可指定 model、reasoning_effort 和 timeout_secs。
+# 省略时沿用配置，默认超时 1800 秒。单次超时只能缩短，推理级别需由 CLI 和模型支持。
+# [[subagent.external]]
+# name = "codex"
+# kind = "codex"            # Claude Code 使用 "claude-code"
+# permission = "read-only"
+# model = "your-model-id"
+# reasoning_effort = "high"
+# timeout_secs = 1800
+#
+# 超过内联长度的报告用 fetch_output 分段读取，最终输出和协议响应均有 1 MiB 上限。
+# 共用产品目录的原生可写外部代理每个 Git 工作树只运行一个，并行写入请使用独立 worktree。
+# 直接从 shell 启动的程序不参与互斥。提交审查会对比当前会话写入的内容与暂存内容：
+# 当前会话自己的命令、子代理造成的改动和 Git 换行转换不算差异，部分暂存、后台命令或 Hook
+# 事后的格式化仍可能触发提示。恢复会话时不会重建写入摘要。
+#
+# read-only 的 Claude Code 不经审批就能运行，所以不加载项目里的 Hook、权限和 CLAUDE.md，
+# 不启动 MCP 服务，也只有 Read、Grep、Glob 三个工具。需要的项目约定和 git diff 写进任务文本。
+#
+# 其他可选的只读外部子代理。使用各 CLI 自己已配置的登录和模型。
 # Grok Build 的只读沙箱支持 macOS / Linux。
 # [[subagent.external]]
 # name = "grok"
@@ -470,6 +506,8 @@ theme = "auto"
 
 # Autonomous goals: bounded recovery while this runtime remains alive.
 # /loop quota waits share these provider-recovery limits (not the evaluator tier).
+# A /loop round the provider failed is tried again with the same delays, never sooner
+# than the cadence; max_attempts failures in a row end the loop.
 # Known quota resets are verified before resuming the interrupted iteration;
 # refreshing the plan can bring that verification forward without resetting limits.
 # Existing goal round/time caps still apply. 0 attempts disables that retry tier.
@@ -500,6 +538,7 @@ theme = "auto"
 # follow_symlinks = false
 # timeout_secs = 30     # 1..300 seconds
 # max_entries = 100000 # 1..1000000 visited entries
+# threads = 8          # 1..8 files Grep reads at once; 1 on a slow hard disk
 
 # Schemas of AtomGit and other low-frequency built-ins (scheduled tasks, debug,
 # patch files) are discovered through builtin_search by default. Set tool_search
@@ -541,6 +580,16 @@ theme = "auto"
 # model = "your-fast-model"
 # context_window = 64000
 # capable_model = 0
+# A dedicated cheap summariser is its own account + model entry; point
+# `summary_model` below at it (any id defined under [models.<id>]).
+# [provider_accounts.cheap]
+# provider = "openai"
+# base_url = "https://your-gateway.example/v1"
+# api_key = "${MY_GATEWAY_API_KEY}"
+# [models."cheap/summary"]
+# account = "cheap"
+# model = "your-cheap-summary-model"
+# context_window = 128000
 
 # =============================================================================
 # Context compaction (optional)
@@ -553,7 +602,16 @@ theme = "auto"
 #                             # back heavy), or "auto" (also fold old tool output first — model-free,
 #                             # so no summary bill). A resumed session's first request rides the whole
 #                             # stored history at the cold rate; this is the one moment to act on it.
-# Both are omitted by default and apply after the agent is rebuilt.
+# summary_model = "cheap/summary" # Optional model-selection id that writes the compaction summaries,
+#                                 # so the drain bill lands on a cheap account instead of the
+#                                 # conversation's paid one. The id must exist under [models.<id>]
+#                                 # (see the cheap/summary entry above). When it is unknown, or its
+#                                 # model does not answer, the conversation model writes that summary
+#                                 # and a notice says why. Omitted: the conversation model,
+#                                 # exactly as before this setting existed. ADR 0015 warns
+#                                 # the summary model must not be *too* cheap — a bad summary makes
+#                                 # the main conversation carry wrong memory from then on.
+# All four are omitted by default and apply after the agent is rebuilt.
 # stub_recent_budget only adjusts the retained span when compaction is triggered;
 # it does not trigger compaction earlier or cap total prompt tokens. The gentle
 # stub policy keeps the active user turn and exempts read_file results.

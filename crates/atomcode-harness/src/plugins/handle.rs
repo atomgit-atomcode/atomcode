@@ -349,16 +349,20 @@ impl Projector {
             }
 
             SessionEvent::Usage { turn, round, usage } => {
-                self.last_prompt_tokens = usage.prompt;
+                // Zero is a provider that left the figure out: the context is as
+                // last measured, as in a round without a report.
+                if usage.prompt > 0 {
+                    self.last_prompt_tokens = usage.prompt;
+                }
                 self.usage_round = Some((*turn, *round));
                 vec![AgentEvent::Usage(MessageMeta {
                     tokens: *usage,
                     ctx_window: self.ctx_window,
-                    used_tokens: usage.prompt,
+                    used_tokens: self.last_prompt_tokens,
                     utilization: if self.ctx_window == 0 {
                         0.0
                     } else {
-                        usage.prompt as f32 / self.ctx_window as f32
+                        self.last_prompt_tokens as f32 / self.ctx_window as f32
                     },
                     round: *round,
                     turn_id: *turn,
@@ -411,11 +415,16 @@ impl Projector {
                 retry,
                 ..
             } => {
+                // Shrinking the history to fit is the harness's own work: it is
+                // on record, and no driver has anything to do about it.
+                if matches!(notice, crate::session::NoticeKind::OverflowCompacted) {
+                    return Vec::new();
+                }
                 vec![match notice {
                     crate::session::NoticeKind::RateLimited => AgentEvent::RateLimited {
                         reset_at_display: detail.clone(),
                         reset_label: detail.clone(),
-                        secs_until_reset: None,
+                        secs_until_reset: retry.as_ref().map(|retry| retry.backoff_secs),
                         auto_resuming: true,
                         server_message: Some(detail.clone()),
                     },
@@ -445,12 +454,6 @@ impl Projector {
                         },
                         None => AgentEvent::Warning(detail.clone()),
                     },
-                    // Compaction is not a recovery the protocol names; it stays
-                    // a warning rather than being forced into a shape that means
-                    // something else.
-                    crate::session::NoticeKind::OverflowCompacted => {
-                        AgentEvent::Warning(detail.clone())
-                    }
                     // A warning in the kernel protocol too: nothing is being
                     // recovered, the person is being told to ask for the rest.
                     crate::session::NoticeKind::OutputLeftCutOff => {
@@ -470,7 +473,8 @@ impl Projector {
                         self.compacting = Some(trigger.clone());
                         AgentEvent::CompactionStarted { trigger }
                     }
-                    crate::session::NoticeKind::CompactionDegraded
+                    crate::session::NoticeKind::OverflowCompacted
+                    | crate::session::NoticeKind::CompactionDegraded
                     | crate::session::NoticeKind::ConfigSkipped
                     | crate::session::NoticeKind::MemberNotRestored
                     | crate::session::NoticeKind::SessionInterrupted
@@ -733,6 +737,18 @@ impl Asker {
         }
     }
 
+    /// Whether Auto mode answers this approval without showing it to anyone.
+    ///
+    /// The coding runtime answers it at its own boundary, by this same rule: a
+    /// request that needs the person's explicit word is shown even in Auto.
+    fn settled_by_mode(&self, payload: &Value) -> bool {
+        payload["requires_explicit_approval"] != true
+            && self
+                .ctx
+                .service::<crate::seams::ModesSvc>()
+                .is_some_and(|modes| modes.auto.load(Ordering::Acquire))
+    }
+
     /// One round-trip. `None` means no answer arrived, which every caller must
     /// read as a refusal — never as consent.
     async fn request(&self, kind: &str, mut payload: Value) -> Option<Value> {
@@ -774,6 +790,9 @@ impl Asker {
             .insert(id, (asker, tx));
         let includes_review = kind == APPROVAL_KIND && crate::exec::add_review_reason(&mut payload);
         let one_time_review = includes_review && payload["requires_explicit_approval"] == true;
+        let announced = (kind == APPROVAL_KIND && !self.settled_by_mode(&payload))
+            .then(|| serde_json::from_value::<ApprovalRequest>(payload.clone()).ok())
+            .flatten();
         let sent = match self.events.lock().expect("events poisoned").as_ref() {
             Some(events) => events.send(AgentEvent::Request {
                 id,
@@ -807,6 +826,14 @@ impl Asker {
             }
         }
         let _outstanding = Outstanding(self, id);
+        // Said once the driver has it, from the asking agent's own context, so
+        // whoever supervises that agent hears it.
+        if let Some(request) = &announced {
+            asking
+                .as_ref()
+                .unwrap_or(&self.ctx)
+                .emit::<crate::events::ApprovalRequested>(request);
+        }
         // Zero is "wait for the answer": a person at the terminal is not auto-denied
         // for stepping away, which is what a host with nobody bounded asks for.
         let wait = async {
@@ -867,7 +894,7 @@ impl ApprovalPolicy for Asker {
         let scope = tool.always_grant_scope(&call.arguments);
         let one_call = crate::exec::requires_one_call_review(call);
         let grantable = !one_call && scope != crate::seams::NEVER_GRANT;
-        let key = format!("{}::{scope}", tool.name());
+        let key = atomcode_kernel::tool::grant_key(tool.name(), &scope, tool.as_ref());
         // A host that keeps the session's grants past this tree (the coding
         // runtime rebuilds it on undo) provides them; otherwise they live here.
         let kept = self.ctx.service::<crate::seams::GrantsSvc>();
@@ -925,7 +952,8 @@ impl ApprovalPolicy for Asker {
             .ctx
             .service::<crate::seams::ModesSvc>()
             .is_some_and(|modes| modes.auto.load(std::sync::atomic::Ordering::Acquire));
-        if auto {
+        // A call-scoped review must record the actual answer, even in Auto.
+        if auto && !one_call {
             crate::agent::record_asked(&self.ctx, &question);
             crate::agent::record_answered_by(
                 &self.ctx,
@@ -1080,23 +1108,12 @@ impl UserQuestions for Asker {
         call_id: Option<&str>,
     ) -> crate::seams::QuestionReply {
         use crate::seams::QuestionReply;
-        let request = UserInputRequest {
-            // Who is asking belongs in the header, where a driver draws it
-            // without having to parse the sentence for a name.
-            header: match &question.asker {
-                Some(who) => format!("Question · {who}"),
-                None => "Question".into(),
-            },
-            question: question.prompt.clone(),
-            mode: if question.options.is_empty() {
-                UserInputMode::Text
-            } else {
-                UserInputMode::Single
-            },
-            // `label` carries the value, because that is what comes back and
-            // what the caller compares against; the wording rides along as the
-            // description, for a driver with nothing better to show.
-            options: question
+        // Drivers return the label, so put the stable value there and
+        // keep the human-readable wording in the description.
+        let mut payload = build_question_payload(
+            question.asker.as_deref(),
+            &question.prompt,
+            question
                 .options
                 .iter()
                 .map(|answer| UserInputOption {
@@ -1104,9 +1121,7 @@ impl UserQuestions for Asker {
                     description: Some(answer.label.clone()),
                 })
                 .collect(),
-            custom: true,
-        };
-        let mut payload = serde_json::to_value(&request).unwrap_or(Value::Null);
+        );
         if let Some(call_id) = call_id {
             if let Some(object) = payload.as_object_mut() {
                 object.insert("question_call_id".into(), Value::String(call_id.into()));
@@ -2597,16 +2612,67 @@ pub fn replay(events: &[SessionEvent], ctx_window: u32) -> Vec<AgentEvent> {
 /// Ask a driver a question through a handle's protocol, for a caller that has
 /// the handle rather than the context.
 pub fn question_payload(question: &str, options: &[String]) -> Value {
-    json!({
-        "header": "Question",
-        "question": question,
-        "mode": if options.is_empty() { "text" } else { "single" },
-        "options": options
+    build_question_payload(
+        None,
+        question,
+        options
             .iter()
-            .map(|label| json!({ "label": label }))
-            .collect::<Vec<_>>(),
-        "custom": true,
+            .map(|label| UserInputOption {
+                label: label.clone(),
+                description: None,
+            })
+            .collect(),
+    )
+}
+
+fn build_question_payload(
+    asker: Option<&str>,
+    question: &str,
+    options: Vec<UserInputOption>,
+) -> Value {
+    json!(UserInputRequest {
+        header: match asker {
+            Some(who) => format!("Question · {who}"),
+            None => "Question".into(),
+        },
+        question: question.into(),
+        mode: if options.is_empty() {
+            UserInputMode::Text
+        } else {
+            UserInputMode::Single
+        },
+        options,
+        custom: true,
     })
+}
+
+#[test]
+fn question_payload_keeps_wire_modes_and_return_values() {
+    assert_eq!(
+        question_payload("why?", &[]),
+        json!({
+            "header":"Question","question":"why?","mode":"text","options":[],"custom":true
+        })
+    );
+    assert_eq!(
+        question_payload("pick", &["yes".into()]),
+        json!({
+            "header":"Question","question":"pick","mode":"single","options":[{"label":"yes"}],"custom":true
+        })
+    );
+    let named = build_question_payload(
+        Some("reviewer"),
+        "pick",
+        vec![UserInputOption {
+            label: "yes".into(),
+            description: Some("Approve".into()),
+        }],
+    );
+    assert_eq!(named["header"], "Question · reviewer");
+    assert_eq!(
+        named["options"],
+        json!([{"label":"yes","description":"Approve"}])
+    );
 }
 
 #[cfg(test)]
@@ -2843,5 +2909,50 @@ mod asking_tests {
         let id = *asker.pending.lock().unwrap().keys().next().unwrap();
         assert!(asker.answer(id, json!("allow")));
         assert_eq!(lead.await.unwrap(), Some(json!("allow")));
+    }
+    /// `approval/requested` is said when a person is really asked: not for an
+    /// approval Auto mode settles, and still for one that needs the person's
+    /// explicit word. Other kinds of question are not approvals.
+    #[tokio::test]
+    async fn an_approval_is_announced_only_when_someone_is_asked() {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::empty(),
+        );
+        let ctx = app.context();
+        let modes = crate::seams::Modes::default();
+        let auto = modes.auto.clone();
+        let _modes = ctx
+            .provide::<crate::seams::ModesSvc>(Arc::new(modes))
+            .unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let sink = heard.clone();
+        let _listener =
+            ctx.on_emit::<crate::events::ApprovalRequested>(move |request: &ApprovalRequest| {
+                sink.lock().unwrap().push(request.call_id.clone());
+            });
+        let (events, mut driver) = mpsc::unbounded_channel();
+        let asker = Arc::new(Asker::new(ctx.clone(), events, Duration::ZERO));
+        let answering = asker.clone();
+        tokio::spawn(async move {
+            while let Some(event) = driver.recv().await {
+                if let AgentEvent::Request { id, .. } = event {
+                    answering.answer(id, json!({"decision": "allow"}));
+                }
+            }
+        });
+        let ask = |id: &str| json!({"call_id": id, "tool": "bash", "args": "{}"});
+
+        asker.request(APPROVAL_KIND, ask("asked")).await;
+        asker
+            .request(REQUEST_USER_INPUT_KIND, ask("question"))
+            .await;
+        auto.store(true, Ordering::Release);
+        asker.request(APPROVAL_KIND, ask("auto")).await;
+        let mut explicit = ask("explicit");
+        explicit["requires_explicit_approval"] = true.into();
+        asker.request(APPROVAL_KIND, explicit).await;
+
+        assert_eq!(*heard.lock().unwrap(), ["asked", "explicit"]);
     }
 }

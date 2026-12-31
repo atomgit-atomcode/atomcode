@@ -1,3 +1,4 @@
+import { SaidError, pageText } from './httpFailure.ts';
 import { apiFetch } from './transport.ts';
 import { getToken } from '../api.ts';
 export type Rule = { kind: 'daily'; time: string } | { kind: 'weekly'; weekday: number; time: string } | { kind: 'hourly' } | { kind: 'interval'; every_minutes: number } | { kind: 'cron'; expr: string };
@@ -30,7 +31,7 @@ async function request<T>(path: string, body?: unknown, signal?: AbortSignal): P
 }
 export async function listSchedules(signal?: AbortSignal) {
   const rows = await request<ScheduleEntry[]>('/schedules', undefined, signal);
-  if (!Array.isArray(rows) || rows.some(row => !row?.task || typeof row.revision !== 'string' || typeof row.task.title !== 'string' || typeof row.task.prompt !== 'string' || typeof row.task.cwd !== 'string' || typeof row.task.enabled !== 'boolean' || !row.task.schedule)) throw new Error('Invalid automation catalog response');
+  if (!Array.isArray(rows) || rows.some(row => !row?.task || typeof row.revision !== 'string' || typeof row.task.title !== 'string' || typeof row.task.prompt !== 'string' || typeof row.task.cwd !== 'string' || typeof row.task.enabled !== 'boolean' || !row.task.schedule)) throw new SaidError(pageText('net.invalid'));
   return rows;
 }
 export function scheduleHistory(id: string, signal?: AbortSignal, cursor?: number) { return request<{events:RunEvent[];next_cursor:number|null}>(`/schedules/${encodeURIComponent(id)}/history${cursor === undefined ? '' : '?cursor='+cursor}`, undefined, signal); }

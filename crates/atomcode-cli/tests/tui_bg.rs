@@ -259,6 +259,7 @@ fn start(
                 request_user_input: true,
                 session: SessionMode::Fresh,
                 tools: true,
+                read_only: false,
                 skill_dirs: Some(Vec::new()),
                 plugin_skill_dirs: Vec::new(),
                 mcp: false,
@@ -273,9 +274,11 @@ fn start(
                 // what the launcher does (`spawn_native_cli_runtime`).
                 review: true,
                 subagents: SubagentPolicy::Disabled,
+                grants: None,
                 rate_limit_source: None,
                 review_delegate: Some(review_home.delegate_for(&front_end)),
                 front_end: Some(front_end),
+                restrict_undecided_projects: false,
                 host_plugins: Default::default(),
                 identity: Default::default(),
             },
@@ -699,6 +702,65 @@ async fn bg_drop_cancels_a_running_one() {
     rig.quit().await;
 }
 
+/// A saved trust change can make the temporary exception unnecessary here,
+/// but it cannot make that session's Auto safe to copy into another one.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(atomcode_home)]
+async fn project_auto_is_not_inherited_after_a_saved_trust_change() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+    use atomcode_host_api::Mode;
+    let rig = Rig::new().await;
+    let parent = rig.client.root();
+    let control = rig.control();
+    let root = rig.project.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    control
+        .call(HostCommand::EnableAutoForProject {
+            session: parent.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        control
+            .call(HostCommand::Mode {
+                session: parent.clone()
+            })
+            .await,
+        Ok(HostReply::Mode {
+            mode: Some(Mode::Auto),
+            temporary_project_access: true
+        })
+    ));
+    directory::set(&dirs, &root, &root, Decision::Trusted).unwrap();
+    let HostReply::Backgrounded { session: child, .. } = control
+        .call(HostCommand::StartBackground {
+            text: "slow job".into(),
+            scope: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a background session")
+    };
+    control
+        .call(HostCommand::Foreground {
+            session: parent,
+            target: child.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        control.call(HostCommand::Mode { session: child }).await,
+        Ok(HostReply::Mode {
+            mode: Some(Mode::Ask),
+            temporary_project_access: false
+        })
+    );
+    rig.quit().await;
+}
+
 /// New tasks use the parent's live mode, not the spawn factory's defaults.
 /// A later change on the parent never silently raises a child's permissions.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -756,7 +818,7 @@ async fn background_tasks_and_reviews_snapshot_the_parents_live_mode() {
             .unwrap();
         assert!(matches!(
             control.call(HostCommand::Mode { session: child }).await.unwrap(),
-            HostReply::Mode { mode: Some(actual) } if actual == expected
+            HostReply::Mode { mode: Some(actual), .. } if actual == expected
         ));
         rig.quit().await;
     }
@@ -1040,7 +1102,7 @@ async fn opening_bg_list_paints_the_latest_history_without_intermediate_replay()
     rig.term.type_line("/background");
     rig.until("fresh foreground", |rig| rig.client.root() != target)
         .await;
-    rig.term.type_line("/bg list");
+    // `/background` brings the list up by itself, on the session just moved.
     rig.until_screen(&t(Msg::BgPlaceholder)).await;
     let before = rig.term.frame_count();
     rig.term.press(KeyPress {
@@ -1420,6 +1482,195 @@ async fn a_question_arriving_during_resume_preparation_keeps_its_foreground() {
     rig.quit().await;
 }
 
+async fn a_session_whose_log_stopped_taking_writes() -> (Rig, String, std::path::PathBuf) {
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    let log = stop_taking_writes(&rig, &session).await;
+    (rig, session, log)
+}
+
+/// Stop the front session the way a full disk does: its log takes no more.
+async fn stop_taking_writes(rig: &Rig, session: &str) -> std::path::PathBuf {
+    rig.term.type_line("kept words");
+    rig.until_screen("answer 1").await;
+    rig.until("the first turn settled", |rig| rig.client.root_settled())
+        .await;
+    let log = atomcode_capabilities::session::SessionManager::for_project(
+        rig.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .events_path(session)
+    .unwrap();
+    read_only(&log, true);
+    rig.term.type_line("lost words");
+    rig.until_screen("可能没有保存成功").await;
+    log
+}
+
+fn ctrl_u() -> KeyPress {
+    KeyPress {
+        key: Key::Char('u'),
+        mods: Mods::CTRL,
+    }
+}
+
+fn read_only(log: &std::path::Path, on: bool) {
+    let mut permissions = std::fs::metadata(log).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(on);
+    std::fs::set_permissions(log, permissions).unwrap();
+}
+
+/// The window is not finished with: once the log can be written, the next
+/// message opens the same session again and is answered in it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn a_message_after_the_log_recovers_reopens_the_same_session() {
+    let (rig, session, log) = a_session_whose_log_stopped_taking_writes().await;
+    // Still refused while the cause is there, and the window survives that too.
+    rig.term.type_line("too early");
+    rig.until("the retry was tried", |rig| {
+        rig.spawn_started.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    read_only(&log, false);
+    rig.term.press(ctrl_u());
+    rig.term.type_line("words after recovery");
+    rig.until("the message is in the same session's log", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("words after recovery"))
+    })
+    .await;
+    rig.until("the turn finished", |rig| rig.client.root_settled())
+        .await;
+    assert_eq!(rig.client.root(), session);
+    rig.until_screen("kept words").await;
+    rig.until_screen("words after recovery").await;
+    let stored = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        stored.matches("words after recovery").count(),
+        1,
+        "sent once"
+    );
+    assert!(rig.background().await.is_empty());
+    rig.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn a_new_session_can_start_after_the_log_stopped_taking_writes() {
+    let (rig, session, log) = a_session_whose_log_stopped_taking_writes().await;
+    rig.term.press(ctrl_u());
+    rig.term.type_line("/new");
+    rig.until("another session is in front", |rig| {
+        rig.client.root() != session
+    })
+    .await;
+    rig.term.type_line("fresh words");
+    rig.until_screen("fresh words").await;
+    read_only(&log, false);
+    rig.term.type_line(&format!("/resume {session}"));
+    rig.until("the first session is back", |rig| {
+        rig.client.root() == session
+    })
+    .await;
+    rig.until_screen("kept words").await;
+    rig.quit().await;
+}
+
+/// A reopening that itself fails leaves the window able to try again, in the
+/// mode it was in: a retry must not turn plan mode into one that edits.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn a_failed_reopening_can_be_tried_again_in_the_same_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |bits| std::fs::Permissions::from_mode(bits);
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    rig.control()
+        .call(HostCommand::SetMode {
+            session: session.clone(),
+            mode: atomcode_host_api::Mode::Plan,
+        })
+        .await
+        .unwrap();
+    let log = stop_taking_writes(&rig, &session).await;
+    std::fs::set_permissions(&log, mode(0o000)).unwrap();
+    if std::fs::read(&log).is_ok() {
+        return; // Running as root: nothing here can be made unreadable.
+    }
+    rig.term.press(ctrl_u());
+    rig.term.type_line("too early");
+    rig.until_screen("too early").await;
+    rig.until("the refused words are back in the line", |rig| {
+        rig.spawn_started.load(Ordering::SeqCst) == 1 && rig.term.text().contains("/session")
+    })
+    .await;
+    std::fs::set_permissions(&log, mode(0o600)).unwrap();
+    rig.term.press(ctrl_u());
+    // Both are typed before the screen can have moved to the reopened session.
+    rig.term.type_line("first after recovery");
+    rig.term.type_line("second after recovery");
+    rig.until("both messages are in the log", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("second after recovery"))
+    })
+    .await;
+    rig.until("the turns finished", |rig| rig.client.root_settled())
+        .await;
+    let stored = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        stored.find("first after recovery").unwrap()
+            < stored.find("second after recovery").unwrap(),
+        "sent in the order they were typed"
+    );
+    assert_eq!(rig.client.root(), session);
+    let now = rig
+        .control()
+        .call(HostCommand::Mode {
+            session: session.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            now,
+            HostReply::Mode {
+                mode: Some(atomcode_host_api::Mode::Plan),
+                ..
+            }
+        ),
+        "{now:?}"
+    );
+    rig.quit().await;
+}
+
+/// A browser following the terminal follows the reopened session too.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn a_shared_session_reopens_for_the_browser_as_well() {
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    share(&rig).await;
+    let log = stop_taking_writes(&rig, &session).await;
+    read_only(&log, false);
+    rig.term.press(ctrl_u());
+    rig.term.type_line("words after recovery");
+    rig.until("the message is in the same session's log", |_| {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("words after recovery"))
+    })
+    .await;
+    rig.until("the turn finished", |rig| rig.client.root_settled())
+        .await;
+    assert_eq!(rig.client.root(), session);
+    assert_eq!(
+        atomcode_daemon::native_live::binding().unwrap().session_id,
+        session
+    );
+    atomcode::tui_share::detach().unwrap();
+    rig.quit().await;
+}
+
 async fn a_restored_history() -> (Rig, String) {
     let rig = Rig::new().await;
     changed_repo(rig.project.path());
@@ -1478,7 +1729,7 @@ async fn goal_can_start_after_a_history_session_is_resumed() {
 async fn the_other_runtime_commands_work_after_a_history_session_is_resumed() {
     let (rig, history) = a_restored_history().await;
     rig.term.type_line("/policy how");
-    rig.until_screen("现在没有卡住的策略边界要你决定").await;
+    rig.until_screen("现在没有等你决定的策略边界").await;
     rig.term.type_line("/worktree list");
     rig.until_screen("← 当前").await;
     let project =
@@ -1508,7 +1759,7 @@ async fn the_other_runtime_commands_work_after_a_history_session_is_resumed() {
         Ok(HostReply::Autonomy { running: Some(running) }) if running.kind == "loop")
     );
     rig.term.type_line("/loop stop");
-    rig.until_screen("循环停了").await;
+    rig.until_screen("循环已停止").await;
     rig.until("stopping the loop cancelled its turn", |rig| {
         rig.client.root_settled()
     })
@@ -1831,50 +2082,12 @@ async fn shared_question_id() -> u64 {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(atomcode_home)]
 async fn shared_navigation_prepares_the_target_project_before_resuming() {
-    use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
-    use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+    use atomcode_capabilities::session::SessionManager;
     let (rig, original) = a_history_and_fresh_foreground().await;
     let old = rig.client.root();
-    let project = tempfile::tempdir().unwrap();
+    let (project, target) = a_foreign_project_session().await;
     let dirs = atomcode_coding::config::product_dirs_from_env();
     let manager = SessionManager::for_project(project.path(), &dirs);
-    let target = "foreign-webui-session";
-    let lease = manager.acquire_lease(target).unwrap();
-    let mut header = SessionHeader::new(target);
-    header.cwd = Some(project.path().to_string_lossy().into_owned());
-    let mut meta = SessionMeta::new(
-        target,
-        project.path().to_string_lossy(),
-        atomcode_capabilities::session::now_ms(),
-    );
-    meta.owner = StorageOwner::Native;
-    meta.message_count = 1;
-    meta.turn_count = 1;
-    manager
-        .create_event_session(&lease, &header, &meta)
-        .unwrap();
-    manager
-        .append_events(
-            &lease,
-            &[
-                LoggedEvent {
-                    seq: 1,
-                    at: 0,
-                    event: SessionEvent::TurnStart { turn: 1 },
-                },
-                LoggedEvent {
-                    seq: 2,
-                    at: 0,
-                    event: SessionEvent::UserMessage {
-                        turn: 1,
-                        text: "FOREIGN PROJECT HISTORY".into(),
-                        images: vec![],
-                    },
-                },
-            ],
-        )
-        .unwrap();
-    drop(lease);
     let old_bucket = SessionManager::project_hash(rig.project.path(), &dirs);
     let target_bucket = SessionManager::project_hash(project.path(), &dirs);
     share(&rig).await;
@@ -2137,6 +2350,11 @@ async fn webui_joining_a_dequeued_tui_turn_sees_its_prompt_once() {
 /// A stored conversation belonging to another project: its own working
 /// directory and its own storage bucket, leased while it is written and
 /// released before the caller navigates to it.
+///
+/// Its turn is a finished one. Opening a session whose last message has no
+/// answer sends that message again, and a session left while it is answering
+/// goes on in the background with its lease: whether it was still held would
+/// then depend on how fast the disk is.
 async fn a_foreign_project_session() -> (tempfile::TempDir, &'static str) {
     use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
     use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
@@ -2153,7 +2371,7 @@ async fn a_foreign_project_session() -> (tempfile::TempDir, &'static str) {
         atomcode_capabilities::session::now_ms(),
     );
     meta.owner = StorageOwner::Native;
-    meta.message_count = 1;
+    meta.message_count = 2;
     meta.turn_count = 1;
     manager
         .create_event_session(&lease, &header, &meta)
@@ -2174,6 +2392,28 @@ async fn a_foreign_project_session() -> (tempfile::TempDir, &'static str) {
                         turn: 1,
                         text: "FOREIGN PROJECT HISTORY".into(),
                         images: vec![],
+                    },
+                },
+                LoggedEvent {
+                    seq: 3,
+                    at: 0,
+                    event: SessionEvent::AssistantMessage {
+                        turn: 1,
+                        round: 1,
+                        text: "a finished answer".into(),
+                        reasoning: String::new(),
+                        tool_calls: vec![],
+                        reasoning_blocks: vec![],
+                        meta: None,
+                    },
+                },
+                LoggedEvent {
+                    seq: 4,
+                    at: 0,
+                    event: SessionEvent::TurnEnd {
+                        turn: 1,
+                        stop: atomcode_kernel::event::StopReason::Stopped,
+                        error: None,
                     },
                 },
             ],
@@ -3937,4 +4177,71 @@ async fn resubscribe_replays_a_request_before_the_phase_watch_catches_up() {
     .expect("resubscribe replays the request despite the lagging phase");
     background.shutdown_all().await;
     handle.shutdown().await.unwrap();
+}
+
+/// What the session kept of its queue, once whoever ran it has let go of it.
+async fn kept_queue(rig: &Rig, session: &str) -> Vec<String> {
+    let store = atomcode_capabilities::session::SessionManager::for_project(
+        rig.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    for _ in 0..400 {
+        if let Ok(lease) = store.acquire_lease(session) {
+            let kept: Option<serde_json::Value> = store.read_queued_inputs(&lease).unwrap();
+            return kept
+                .iter()
+                .flat_map(|kept| kept["items"].as_array().unwrap())
+                .map(|item| item["input"]["text"].as_str().unwrap().to_string())
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the session was never let go of");
+}
+
+/// **Quitting keeps what was queued** (issue #1935). Leaving stops the turn
+/// first, and a stop hands `/queue` lines back to the composer — which is
+/// closing. They went with it, without a word.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn quitting_keeps_what_was_queued_for_the_next_time() {
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    rig.term.type_line("slow task");
+    rig.until("the slow turn reached the model", |rig| {
+        rig.script.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    rig.term.type_line("/queue and then this");
+    rig.until_screen("1. and then this").await;
+    rig.term.type_line("/quit");
+    rig.until("the screen quit", |rig| rig.running.is_finished())
+        .await;
+    assert_eq!(kept_queue(&rig, &session).await, ["and then this"]);
+}
+
+/// The same for a session out of view, which has no composer to begin with:
+/// stopping it keeps its queue.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(atomcode_home)]
+async fn stopping_a_background_session_keeps_what_was_queued_in_it() {
+    let rig = Rig::new().await;
+    let session = rig.client.root();
+    rig.term.type_line("slow task");
+    rig.until("the slow turn reached the model", |rig| {
+        rig.script.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    rig.term.type_line("/queue and then this");
+    rig.until_screen("1. and then this").await;
+    rig.term.type_line("/bg");
+    rig.until_screen(&t(Msg::BgPanelMoved)).await;
+    rig.control()
+        .call(HostCommand::DropBackground {
+            target: session.clone(),
+        })
+        .await
+        .expect("dropped");
+    assert_eq!(kept_queue(&rig, &session).await, ["and then this"]);
+    rig.quit().await;
 }

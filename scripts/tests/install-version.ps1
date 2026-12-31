@@ -30,8 +30,8 @@ try {
         @{ ApiFails=$true; Manifest=@{version='v9.8.5'}; Expected='v9.8.5'; Calls=2 },
         @{ Api=@{}; Manifest=@{version='v9.8.5-beta.1'}; Expected='v9.8.5-beta.1'; Calls=2 },
         @{ Api=@{tag_name='../../bad'}; Manifest=@{version='v9.8.5'}; Expected='v9.8.5'; Calls=2 },
-        @{ ApiFails=$true; ManifestFails=$true; Fails=$true; Calls=2 },
-        @{ Api=@{}; Manifest=@{version='broken'}; Fails=$true; Calls=2 }
+        @{ ApiFails=$true; ManifestFails=$true; Fails=$true; Calls=3 },
+        @{ Api=@{}; Manifest=@{version='broken'}; Fails=$true; Calls=3 }
     )
     foreach ($Case in $Cases) {
         $env:ATOMCODE_VERSION = $Case.Override

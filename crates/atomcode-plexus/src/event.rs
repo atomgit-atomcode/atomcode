@@ -110,7 +110,7 @@ impl<'a, E: Event> Next<'a, E> {
                                 .handle(
                                     args,
                                     Next {
-                                        has_wrappers: true,
+                                        has_wrappers: next.has_wrappers || !listener.keeps_result(),
                                         ..next
                                     },
                                 )
@@ -136,6 +136,13 @@ pub trait Waterfall<E: Event>: Send + Sync + 'static {
     /// A skipped listener never receives the continuation or the result.
     fn should_wrap(&self, _args: &E::Args) -> bool {
         true
+    }
+
+    /// Whether the result is always handed on exactly as the rest of the chain gave
+    /// it: such a listener only does something before and after, and is not counted
+    /// among the result wrappers the terminal is told about.
+    fn keeps_result(&self) -> bool {
+        false
     }
 
     async fn handle(&self, args: &mut E::Args, next: Next<'_, E>) -> E::Output;

@@ -1,3 +1,4 @@
+import { ask } from '../lib/ask';
 import { canReplacePairing } from '../lib/relayDraft';
 import { useEffect, useState } from 'preact/hooks';
 import { connectionChoices, relayPairingTarget, forgetRelayPairing, pairedDevice } from '../lib/transport';
@@ -48,12 +49,12 @@ export function AuthRequired({ recovering = false, checking = false, relayStatus
             ? <button type="button" class="btn-auth-retry" onClick={() => setReplaceLink(true)}>
                 {t('auth.relay.changed')}
               </button>
-            : <form class="relay-pair" onSubmit={event => {
+            : <form class="relay-pair" onSubmit={async event => {
             event.preventDefault();
             const input = event.currentTarget.querySelector('input')!;
             const target = relayPairingTarget(input.value, location.origin);
             if (!target) { setInvalid(true); return; }
-            if (!canReplacePairing()) return;
+            if (!(await canReplacePairing())) return;
             input.value = '';
             history.replaceState(null, '', target);
             location.reload();
@@ -83,7 +84,7 @@ export function ForgetDevice() {
   const [failed, setFailed] = useState(false);
   return <>
     <button class="btn" disabled={busy} onClick={async () => {
-      if (!window.confirm(t('remote.confirmForget'))) return;
+      if (!(await ask({ title: t('remote.forget'), body: t('remote.confirmForget'), confirmLabel: t('remote.forget'), cancelLabel: t('common.cancel') }))) return;
       setBusy(true);
       try { await forgetRelayPairing(); }
       catch { setFailed(true); }

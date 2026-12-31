@@ -25,6 +25,7 @@
 //!   layout but never mounted" become findings instead of surprises.
 //! * A third crate adds a panel with a `View` impl and a row. No edit here.
 
+use atomcode_i18n::product::{t, Msg};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -682,7 +683,12 @@ impl Plugin for BrandRow {
                         (Some(c), None) => {
                             legend.insert(c, colour);
                         }
-                        _ => return Err(format!("palette key `{key}` is not a single character")),
+                        _ => {
+                            return Err(t(Msg::TuiPaletteKeyNotSingleCharacter {
+                                key: &key.to_string(),
+                            })
+                            .into_owned())
+                        }
                     }
                 }
                 Some(crate::content::Mascot {

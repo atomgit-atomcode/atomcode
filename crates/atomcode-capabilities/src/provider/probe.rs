@@ -15,8 +15,8 @@
 //! and a probe that fails on a working account teaches people to ignore it.
 
 use super::openai_compat::{
-    build_account_http_client_with_proxy, display_endpoint, extract_error_detail,
-    names_a_missing_model, provider_error_code, version_suggestion,
+    build_account_http_client_with_proxy, chat_output_limit_field, display_endpoint,
+    extract_error_detail, names_a_missing_model, provider_error_code, version_suggestion,
 };
 use std::time::Duration;
 
@@ -275,6 +275,15 @@ fn names_a_probe_validation_refusal(detail: &str) -> bool {
         .any(|needle| detail.contains(needle))
 }
 
+fn probe_body(base_url: &str, model: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "model": model.unwrap_or("atomcode-probe"),
+        "messages": [],
+        (chat_output_limit_field(base_url)): 1,
+        "stream": false,
+    })
+}
+
 /// Ask `base_url` once. `Err` is a transport failure, with its reason.
 async fn ask(
     client: &reqwest::Client,
@@ -282,12 +291,7 @@ async fn ask(
     target: &ProbeTarget,
 ) -> Result<Seen, String> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let body = serde_json::json!({
-        "model": target.model.as_deref().unwrap_or("atomcode-probe"),
-        "messages": [],
-        "max_tokens": 1,
-        "stream": false,
-    });
+    let body = probe_body(base_url, target.model.as_deref());
     let mut request = client.post(&url).timeout(PROBE_TIMEOUT).json(&body);
     if let Some(key) = target.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
         request = request.bearer_auth(key.trim());
@@ -400,6 +404,20 @@ mod tests {
             api_key: Some("sk-test".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn chat_output_limit_probe_keeps_empty_messages_and_one_token() {
+        let official = probe_body("https://api.openai.com/v1", Some("m"));
+        assert_eq!(
+            official,
+            serde_json::json!({
+                "model": "m", "messages": [], "stream": false, "max_completion_tokens": 1
+            })
+        );
+        let compatible = probe_body("https://gateway.example/v1", None);
+        assert_eq!(compatible["max_tokens"], 1);
+        assert!(compatible.get("max_completion_tokens").is_none());
     }
 
     #[test]

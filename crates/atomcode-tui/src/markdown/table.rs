@@ -1,11 +1,7 @@
-//! GFM tables, laid out as a full box grid.
-//!
-//! A table is drawn the way most readers expect one: an outer box, a vertical
+//! GFM tables, drawn as a full grid: a border on every side, a vertical
 //! border between the columns, and a horizontal rule between every pair of rows
 //! (`┌┬┐ │…│ ├┼┤ └┴┘`). The header is told from the body by its bold text, not by
-//! a heavier rule. This replaces the earlier borderless form — segmented rules
-//! and no verticals — which rendered on more hosts but read as a list of
-//! dividers; the compatibility that form bought is kept by other means (below).
+//! a heavier rule.
 //!
 //! The column maths are `atomcode-tuix`'s, and so are the three tiers, which the
 //! box did not change: the **natural grid** at the columns' own widths; a
@@ -25,8 +21,8 @@
 //! East Asian *Ambiguous*, so a CJK host may draw them two cells wide — the very
 //! error that first drove tuix to drop the box.
 //!
-//! Everything above [`render`] works on strings and widths only; the mapping to
-//! styles happens in the last step of each tier.
+//! The stream keeps the parsed cells, column measurements and layout of
+//! complete rows. A changing last row is tried against them, then discarded.
 
 use crate::frame::{Line, Span, Style};
 use crate::width;
@@ -155,46 +151,259 @@ fn is_box_vertical(c: char) -> bool {
     c == '\u{2502}' || c == '\u{2551}'
 }
 
-/// Lay a buffered table block out at `w`.
-///
-/// `None` when the block turns out not to be a table: a real GFM table requires
-/// a delimiter row, and detection buffers any pipe-splitting line. The caller
-/// then reads the buffered lines as ordinary markdown, so a paragraph with a
-/// literal `|` comes out as prose rather than as a box.
-pub(super) fn render(rows: &[String], w: u16, base: Style) -> Option<Vec<Line>> {
-    let parsed: Vec<Vec<String>> = rows.iter().map(|r| split_row(r)).collect();
-    if parsed.len() < 2 || !parsed.iter().any(|r| is_separator(r)) {
-        return None;
+#[cfg(test)]
+thread_local! {
+    pub(super) static PARSED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Complete source rows only. A delimiter may arrive after several pipe
+/// lines, so we keep their canonical form for the ordinary-prose fallback.
+#[derive(Debug, Default)]
+pub(super) struct Table {
+    source_rows: Vec<String>,
+    rows: Vec<Vec<Cell>>,
+    delimiter: bool,
+    columns: Vec<Column>,
+    span_count: usize,
+    layout: Layout,
+}
+
+#[derive(Debug)]
+struct Cell {
+    line: Line,
+    width: usize,
+    token: usize,
+    blank: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Column {
+    natural: usize,
+    floor: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Tier {
+    Natural(Vec<usize>),
+    Folded(Vec<usize>),
+    #[default]
+    Flat,
+}
+
+/// How far the previous render got under these column constraints. No
+/// rendered lines are stored here. They already sit in the live block.
+#[derive(Debug, Default)]
+struct Layout {
+    columns: Vec<Column>,
+    tier: Tier,
+    complete: usize,
+    affected: usize,
+    prefix_lines: usize,
+    labeled: bool,
+    starved: bool,
+}
+
+impl Table {
+    pub(super) fn is_empty(&self) -> bool {
+        self.source_rows.is_empty()
     }
-    let ncols = effective_ncols(&parsed);
-    if ncols == 0 {
-        // Nothing but delimiter rows: there is no table to draw. `None` rather
-        // than an empty block, so the lines are not silently dropped.
-        return None;
+
+    /// Limit both text and allocation-heavy short cells. Charge at least one
+    /// span per cell, including empty trailing cells outside the grid.
+    pub(super) fn cacheable(&self, bytes: usize) -> bool {
+        bytes <= 256 * 1024
+            && self.source_rows.len() <= 8192
+            && self.span_count <= 32768
+            && self.layout.columns.len() <= 32768
     }
-    let mut natural = vec![0usize; ncols];
-    for row in &parsed {
-        if is_separator(row) {
-            continue;
+
+    pub(super) fn push(&mut self, source: String, base: Style) {
+        #[cfg(test)]
+        PARSED_ROWS.set(PARSED_ROWS.get() + 1);
+        let cells = split_row(&source);
+        self.source_rows.push(source);
+        if is_separator(&cells) {
+            self.delimiter = true;
+            return;
         }
-        for (j, cell) in row.iter().enumerate().take(ncols) {
-            natural[j] = natural[j].max(visible_width(cell, base));
+        let style = if self.rows.is_empty() {
+            base.bold()
+        } else {
+            base
+        };
+        // Ignore trailing empty cells, but keep at least one per row.
+        let count = cells
+            .iter()
+            .rposition(|s| !s.is_empty())
+            .map_or(1, |i| i + 1);
+        if count > self.columns.len() {
+            self.columns.resize(count, Column::default());
         }
+        let mut row = Vec::with_capacity(cells.len());
+        for (j, text) in cells.into_iter().enumerate() {
+            let line = Line::from_spans(inline(&text, style));
+            let width = line.width();
+            let token = match line.spans.as_slice() {
+                [span] => longest_token_width(&span.text),
+                _ => longest_token_width(&line.plain()),
+            };
+            if let Some(column) = self.columns.get_mut(j) {
+                column.natural = column.natural.max(width);
+                column.floor = column.floor.max(token.clamp(4, 16).min(width));
+            }
+            self.span_count += line.spans.len().max(1);
+            row.push(Cell {
+                line,
+                width,
+                token,
+                blank: text.is_empty(),
+            });
+        }
+        self.rows.push(row);
     }
-    let natural_row = natural.iter().sum::<usize>() + chrome_width(ncols);
-    let budget = (w as usize).saturating_sub(RIGHT_GUARD);
-    if natural_row > budget {
-        // Middle tier: keep the grid by shrinking wide columns and folding their
-        // cells, so a table that is only somewhat too wide does not collapse
-        // straight to a vertical list.
-        if let Some(shrunk) = fit_columns(&parsed, &natural, ncols, budget, base) {
-            if !too_starved(&parsed, &shrunk, base) {
-                return Some(wrapped_grid(&parsed, &shrunk, base));
+
+    /// Draw this frame with the last, incomplete row included. It may still
+    /// change its number of cells, its widths, or even be a delimiter.
+    pub(super) fn flush(
+        &mut self,
+        partial: Option<String>,
+        out: &mut Vec<Line>,
+        w: u16,
+        base: Style,
+    ) -> usize {
+        if self.is_empty() && partial.is_none() {
+            return 0;
+        }
+        let complete = self.rows.len();
+        let saved = partial.map(|row| {
+            let saved = (self.columns.clone(), self.delimiter, self.span_count);
+            self.push(row, base);
+            saved
+        });
+        let reused = if self.delimiter && !self.rows.is_empty() {
+            self.draw(complete, out, w, base)
+        } else {
+            // A paragraph containing a pipe may still become a table later.
+            self.layout = Layout::default();
+            for row in &self.source_rows {
+                out.extend(super::ordinary_line(row.trim_start(), 0, w, base));
+            }
+            0
+        };
+        if let Some(saved) = saved {
+            (self.columns, self.delimiter, self.span_count) = saved;
+            self.source_rows.pop();
+            self.rows.truncate(complete);
+        }
+        reused
+    }
+
+    fn draw(&mut self, complete: usize, out: &mut Vec<Line>, w: u16, base: Style) -> usize {
+        let layout = &mut self.layout;
+        if layout.columns != self.columns {
+            let tier = fit_columns(&self.columns, (w as usize).saturating_sub(RIGHT_GUARD));
+            // A wider cell can leave the *fitted* widths unchanged.
+            if layout.tier != tier || layout.columns.len() != self.columns.len() {
+                *layout = Layout {
+                    tier,
+                    ..Layout::default()
+                };
+            }
+            layout.columns.clone_from(&self.columns);
+        }
+
+        // A changing ratio of cramped rows can switch a folded grid to flat
+        // records or back, even when no column changed size.
+        let starved = if let Tier::Folded(widths) = &layout.tier {
+            for row in self.rows[layout.complete..complete]
+                .iter()
+                .skip(usize::from(layout.complete == 0))
+            {
+                layout.affected += usize::from(cramped(row, widths));
+            }
+            let affected = layout.affected
+                + usize::from(
+                    complete > 0
+                        && self
+                            .rows
+                            .get(complete)
+                            .is_some_and(|row| cramped(row, widths)),
+                );
+            let body = self.rows.len() - 1;
+            let threshold = if body == 1 {
+                1
+            } else {
+                2.max(body.div_ceil(3))
+            };
+            affected >= threshold
+        } else {
+            false
+        };
+
+        let header = &self.rows[0];
+        let labeled = self.rows.len() == 1 || !header.iter().all(|cell| cell.blank);
+        let (start, reused) = if labeled == layout.labeled && starved == layout.starved {
+            (layout.complete, layout.prefix_lines)
+        } else {
+            (0, 0)
+        };
+        let grid = match &layout.tier {
+            Tier::Natural(widths) => Some((widths, false)),
+            Tier::Folded(widths) if !starved => Some((widths, true)),
+            _ => None,
+        };
+        let initial = out.len();
+        let mut prefix_lines = reused;
+        for (i, row) in self.rows.iter().enumerate().skip(start) {
+            if let Some((widths, folded)) = grid {
+                if i == 0 {
+                    out.push(border_line(widths, TOP_L, TOP_MID, TOP_R));
+                } else if i > 1 || labeled {
+                    out.push(border_line(widths, MID_L, MID_X, MID_R));
+                }
+                if i > 0 || labeled {
+                    grid_row(row, widths, folded, base, out);
+                }
+            } else if i > 0 {
+                if i > 1 {
+                    out.push(Line::empty());
+                }
+                flat_row(
+                    row,
+                    labeled.then_some(header.as_slice()),
+                    self.columns.len(),
+                    w,
+                    base,
+                    out,
+                );
+            }
+            if i + 1 == complete {
+                prefix_lines = reused + (out.len() - initial);
             }
         }
-        return Some(flat(&parsed, w, base));
+        if let Some((widths, _)) = grid {
+            out.push(border_line(widths, BOT_L, BOT_MID, BOT_R));
+        }
+        layout.complete = complete;
+        layout.prefix_lines = prefix_lines;
+        layout.labeled = labeled;
+        layout.starved = starved;
+        reused
     }
-    Some(aligned(&parsed, &natural, base))
+}
+
+#[cfg(test)]
+fn render(rows: &[String], w: u16, base: Style) -> Option<Vec<Line>> {
+    let mut table = Table::default();
+    for row in rows {
+        table.push(row.clone(), base);
+    }
+    if !table.delimiter || table.rows.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    table.flush(None, &mut out, w, base);
+    Some(out)
 }
 
 /// Split a row on `|`, honouring:
@@ -259,40 +468,6 @@ fn is_separator(row: &[String]) -> bool {
         .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
 }
 
-/// The table's real column count: the widest content row, less any trailing
-/// column that is empty in every content row. Models do emit a stray extra `|`
-/// or an over-long delimiter (`|---|---|---|`), and counting the separator row's
-/// width then paints a ghost column of blanks down the right edge. Always keeps
-/// at least one column.
-fn effective_ncols(parsed: &[Vec<String>]) -> usize {
-    let content: Vec<&Vec<String>> = parsed.iter().filter(|r| !is_separator(r)).collect();
-    let mut n = content.iter().map(|r| r.len()).max().unwrap_or(0);
-    while n > 1
-        && content
-            .iter()
-            .all(|r| r.get(n - 1).is_none_or(|c| c.trim().is_empty()))
-    {
-        n -= 1;
-    }
-    n
-}
-
-/// One cell as it will be drawn, at `base`.
-fn cell_line(cell: &str, base: Style) -> Line {
-    Line::from_spans(inline(cell, base))
-}
-
-/// Cells a cell will occupy once drawn — the renderer's answer, not a second
-/// parser's.
-fn visible_width(cell: &str, base: Style) -> usize {
-    cell_line(cell, base).width()
-}
-
-/// Visible text of a cell — again the renderer's answer.
-fn visible_plain(cell: &str, base: Style) -> String {
-    cell_line(cell, base).plain()
-}
-
 /// Width of the longest whitespace-delimited token: a column's shrink floor, so
 /// a column is not squeezed narrower than its widest unbreakable word. A run of
 /// CJK has no interior space and counts as one token; the caller caps the floor,
@@ -321,6 +496,19 @@ fn word_wrap(plain: &str, max: usize) -> Vec<String> {
         if tw > max {
             // Cannot fit on any line: break it by grapheme, and keep the
             // trailing partial as the current line so following words pack on.
+            // Chinese goes on in the row it is in, where a long name starts its own.
+            let mut token = token;
+            if !cur.is_empty() && token.starts_with(width::is_cjk) {
+                let head = width::take_width(token, max.saturating_sub(cur_w + 1));
+                if let Some(rest) = token
+                    .strip_prefix(head.as_str())
+                    .filter(|_| !head.is_empty())
+                {
+                    cur.push(' ');
+                    cur.push_str(&head);
+                    token = rest;
+                }
+            }
             if !cur.is_empty() {
                 lines.push(std::mem::take(&mut cur));
                 cur_w = 0;
@@ -351,102 +539,48 @@ fn word_wrap(plain: &str, max: usize) -> Vec<String> {
     lines
 }
 
-/// Per-column widths that fit `budget` with the gutters and padding included,
-/// or `None` when the columns cannot be squeezed that far even at their floors —
-/// then the caller uses the flat fallback.
-///
-/// Floors are each column's longest token clamped to `[MIN_COL, TOKEN_CAP]`:
-/// identifiers are not broken mid-word, while one enormous token cannot veto the
-/// whole grid.
-fn fit_columns(
-    parsed: &[Vec<String>],
-    natural: &[usize],
-    ncols: usize,
-    budget: usize,
-    base: Style,
-) -> Option<Vec<usize>> {
-    const MIN_COL: usize = 4;
-    const TOKEN_CAP: usize = 16;
-    let content_budget = budget.checked_sub(chrome_width(ncols))?;
-    if content_budget == 0 {
-        return None;
+/// The token floors are accumulated alongside natural widths. A single
+/// enormous token cannot veto folding a column, and already short columns
+/// need no extra padding.
+fn fit_columns(columns: &[Column], budget: usize) -> Tier {
+    let Some(content_budget) = budget.checked_sub(chrome_width(columns.len())) else {
+        return Tier::Flat;
+    };
+    let mut widths: Vec<_> = columns.iter().map(|c| c.natural).collect();
+    let mut total: usize = widths.iter().sum();
+    if total <= content_budget {
+        return Tier::Natural(widths);
     }
-    let mut floors = vec![MIN_COL; ncols];
-    for row in parsed {
-        if is_separator(row) {
-            continue;
-        }
-        for (j, cell) in row.iter().enumerate().take(ncols) {
-            let token = longest_token_width(&visible_plain(cell, base));
-            floors[j] = floors[j].max(token.min(TOKEN_CAP));
-        }
-    }
-    // A column already narrower than its floor stays where it is.
-    for (floor, nat) in floors.iter_mut().zip(natural) {
-        *floor = (*floor).min(*nat);
-    }
-    if floors.iter().sum::<usize>() > content_budget {
-        return None;
+    if columns.iter().map(|c| c.floor).sum::<usize>() > content_budget {
+        return Tier::Flat;
     }
     // Shave the widest still-shrinkable column until the row fits.
-    let mut cols = natural.to_vec();
-    let mut total: usize = cols.iter().sum();
     while total > content_budget {
         let mut widest: Option<usize> = None;
-        for j in 0..ncols {
-            if cols[j] > floors[j] && widest.is_none_or(|b| cols[j] > cols[b]) {
+        for j in 0..columns.len() {
+            if widths[j] > columns[j].floor && widest.is_none_or(|b| widths[j] > widths[b]) {
                 widest = Some(j);
             }
         }
-        // `None` is unreachable: the floor sum fits, so a shave is always available.
-        let j = widest?;
-        cols[j] -= 1;
+        let j = widest.expect("the floors fit");
+        widths[j] -= 1;
         total -= 1;
     }
-    Some(cols)
+    Tier::Folded(widths)
 }
 
-/// Whether the folded grid would be so cramped that flat records read better.
-///
-/// Fragmented tokens, several cramped cells, or a catastrophically tall row all
-/// count against the grid; one exceptional row is not enough to flatten a large
-/// otherwise-useful table, which is why the threshold scales with the body.
-fn too_starved(parsed: &[Vec<String>], col_widths: &[usize], base: Style) -> bool {
-    const MIN_SCANNABLE_WIDTH: usize = 12;
-    const CRAMPED_CELL_LINES: usize = 4;
-    const CATASTROPHIC_CELL_LINES: usize = 7;
-
-    // The first content row is the header; readability is judged on the body.
-    let body: Vec<&Vec<String>> = parsed.iter().filter(|r| !is_separator(r)).skip(1).collect();
-    if body.is_empty() {
-        return false;
+/// A row counts against the folded grid if its tokens fragment, multiple
+/// cells are cramped, or one cell becomes catastrophically tall.
+fn cramped(row: &[Cell], widths: &[usize]) -> bool {
+    let mut cramped = 0;
+    for (cell, &cw) in row.iter().zip(widths) {
+        let height = fold_cell(cell, cw).len();
+        cramped += usize::from(height >= 4);
+        if cramped >= 2 || height > 8 || (cw < 12 && (height >= 7 || cell.token > cw)) {
+            return true;
+        }
     }
-    let affected = body
-        .iter()
-        .filter(|row| {
-            let mut cramped = 0usize;
-            let mut catastrophic = false;
-            let mut fragmented = false;
-            let mut tallest = 1usize;
-            for (j, &cw) in col_widths.iter().enumerate() {
-                let cell = row.get(j).map(String::as_str).unwrap_or("");
-                let plain = visible_plain(cell, base);
-                let height = word_wrap(&plain, cw).len();
-                tallest = tallest.max(height);
-                cramped += usize::from(height >= CRAMPED_CELL_LINES);
-                catastrophic |= cw < MIN_SCANNABLE_WIDTH && height >= CATASTROPHIC_CELL_LINES;
-                fragmented |= cw < MIN_SCANNABLE_WIDTH
-                    && plain.split_whitespace().any(|t| width::str_width(t) > cw);
-            }
-            fragmented || cramped >= 2 || catastrophic || tallest > 8
-        })
-        .count();
-    let threshold = if body.len() == 1 {
-        1
-    } else {
-        2.max(body.len().div_ceil(3))
-    };
-    affected >= threshold
+    false
 }
 
 /// A horizontal border across all columns: `left`, then a run of `─` for each
@@ -466,47 +600,13 @@ fn border_line(col_widths: &[usize], left: &str, junction: &str, right: &str) ->
     Line::styled(s, fence())
 }
 
-/// The separator below a row: the bottom border after the last row, an inner
-/// `├┼┤` rule between every other pair — the full grid the reader chose.
-fn separator_below(i: usize, rows: usize, col_widths: &[usize]) -> Line {
-    if i + 1 == rows {
-        border_line(col_widths, BOT_L, BOT_MID, BOT_R)
-    } else {
-        border_line(col_widths, MID_L, MID_X, MID_R)
-    }
-}
-
-/// Rows of a table that are not delimiter rows.
-fn data_rows(parsed: &[Vec<String>]) -> Vec<&Vec<String>> {
-    parsed.iter().filter(|r| !is_separator(r)).collect()
-}
-
-/// The rows to draw, and whether the first of them is a header.
-///
-/// GFM requires a header row, and a table with nothing to label its columns with
-/// — a `key：value` record list — is written with an empty one. Taken as a header
-/// it is drawn as a blank bold row with a `├┼┤` rule around nothing, which is a
-/// box that says "table" and then says nothing at all.
-///
-/// So an all-blank first row is not a header: it is dropped, and the first row
-/// left is body. Only when a row is left — a table that is nothing but a blank
-/// header keeps the box it had, rather than collapsing to one border.
-fn rows_and_header(parsed: &[Vec<String>]) -> (Vec<&Vec<String>>, bool) {
-    let rows = data_rows(parsed);
-    let blank_head = rows.len() > 1 && rows[0].iter().all(|cell| cell.trim().is_empty());
-    (
-        rows.into_iter().skip(usize::from(blank_head)).collect(),
-        !blank_head,
-    )
-}
-
 /// One content cell inside its borders: left pad, the cell, the fill to the
 /// column width, right pad. The caller draws the `│` between cells; this is just
 /// what sits in one column.
-fn padded_cell(spans: &mut Vec<Span>, content: Vec<Span>, used: usize, cw: usize, base: Style) {
+fn padded_cell(spans: &mut Vec<Span>, content: &[Span], used: usize, cw: usize, base: Style) {
     let fill = cw.saturating_sub(used);
     spans.push(Span::styled(" ".repeat(PAD), base));
-    spans.extend(content);
+    spans.extend_from_slice(content);
     if fill > 0 {
         spans.push(Span::styled(" ".repeat(fill), base));
     }
@@ -514,109 +614,82 @@ fn padded_cell(spans: &mut Vec<Span>, content: Vec<Span>, used: usize, cw: usize
     spans.push(Span::styled(VERT.to_string(), fence()));
 }
 
-/// The natural grid: a full box, every row at the columns' natural widths, the
-/// header set in bold (the body's colour, not a highlight), and `├┼┤` rules
-/// between every pair of rows.
-fn aligned(parsed: &[Vec<String>], col_widths: &[usize], base: Style) -> Vec<Line> {
-    let (rows, labeled) = rows_and_header(parsed);
-    let mut out = vec![border_line(col_widths, TOP_L, TOP_MID, TOP_R)];
-    for (i, row) in rows.iter().enumerate() {
-        let style = if labeled && i == 0 { base.bold() } else { base };
-        let mut spans = vec![Span::styled(VERT.to_string(), fence())];
-        for (j, &cw) in col_widths.iter().enumerate() {
-            let cell = cell_line(row.get(j).map(String::as_str).unwrap_or(""), style);
-            let used = cell.width();
-            padded_cell(&mut spans, cell.spans, used, cw, base);
+/// Plain cells use the grid's word packing. Mixed spans use the shared
+/// Markdown wrapper, which preserves style and OSC 8 targets on every piece.
+fn fold_cell(cell: &Cell, cw: usize) -> Vec<Line> {
+    if let [span] = cell.line.spans.as_slice() {
+        return word_wrap(&span.text, cw)
+            .into_iter()
+            .map(|text| Line::from_spans(vec![span.recut(text)]))
+            .collect();
+    }
+    wrap_spans(&cell.line.spans, cw as u16, "", Style::new())
+}
+
+/// Emit one logical row. The tallest cell determines its height. A shorter
+/// cell gets padding on the remaining lines, keeping the borders aligned.
+fn grid_row(row: &[Cell], widths: &[usize], folded: bool, base: Style, out: &mut Vec<Line>) {
+    let wrapped = if folded {
+        row.iter()
+            .zip(widths)
+            .map(|(cell, &cw)| fold_cell(cell, cw))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    for k in 0..height {
+        let mut spans = Vec::with_capacity(1 + 5 * widths.len());
+        spans.push(Span::styled(VERT, fence()));
+        for (j, &cw) in widths.iter().enumerate() {
+            let (content, used) = if folded {
+                wrapped
+                    .get(j)
+                    .and_then(|lines| lines.get(k))
+                    .map(|line| (line.spans.as_slice(), line.width()))
+                    .unwrap_or_default()
+            } else {
+                row.get(j)
+                    .map(|cell| (cell.line.spans.as_slice(), cell.width))
+                    .unwrap_or_default()
+            };
+            padded_cell(&mut spans, content, used, cw, base);
         }
         out.push(Line::from_spans(spans));
-        out.push(separator_below(i, rows.len(), col_widths));
     }
-    out
 }
 
-/// The folded grid: cells wrapped to shrunk column widths, tallest cell sets the
-/// row's height.
-///
-/// Cells are drawn as plain text here, not as their inline spans. Folding styled
-/// spans means re-padding each wrapped line to keep the columns aligned, and the
-/// gain — bold inside a table that is already degraded — is not worth the
-/// alignment risk. The visible text is identical either way, which is all this
-/// tier promises.
-fn wrapped_grid(parsed: &[Vec<String>], col_widths: &[usize], base: Style) -> Vec<Line> {
-    let ncols = col_widths.len();
-    let (rows, labeled) = rows_and_header(parsed);
-    let mut out = vec![border_line(col_widths, TOP_L, TOP_MID, TOP_R)];
-    for (i, row) in rows.iter().enumerate() {
-        let style = if labeled && i == 0 { base.bold() } else { base };
-        let wrapped: Vec<Vec<String>> = (0..ncols)
-            .map(|j| {
-                let cell = row.get(j).map(String::as_str).unwrap_or("");
-                word_wrap(&visible_plain(cell, base), col_widths[j])
-            })
-            .collect();
-        // A tall cell makes the row several lines; the shorter columns are blank
-        // on the lines they have run out of, so their borders still line up.
-        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        for k in 0..height {
-            let mut spans = vec![Span::styled(VERT.to_string(), fence())];
-            for (j, &cw) in col_widths.iter().enumerate() {
-                let text = wrapped[j].get(k).map(String::as_str).unwrap_or("");
-                let used = width::str_width(text);
-                padded_cell(
-                    &mut spans,
-                    vec![Span::styled(text.to_string(), style)],
-                    used,
-                    cw,
-                    base,
-                );
-            }
-            out.push(Line::from_spans(spans));
-        }
-        out.push(separator_below(i, rows.len(), col_widths));
-    }
-    out
-}
-
-/// The floor: one `header：value` line per cell, records separated by a blank
-/// line, labels right-padded so the values line up into a column. No content is
-/// dropped — the lines are folded to `w` on the way out, which is this tier's
-/// whole justification.
-fn flat(parsed: &[Vec<String>], w: u16, base: Style) -> Vec<Line> {
-    let ncols = effective_ncols(parsed);
-    let (mut rows, labeled) = rows_and_header(parsed);
-    // The labels are the header's own cells. A table without a header has none to
-    // label with, and a bare `：` in front of every value is a separator between
-    // nothing and something.
-    let headers: Vec<String> = match labeled {
-        true => rows.remove(0).iter().cloned().collect(),
-        false => Vec::new(),
-    };
-    let label_w = headers
-        .iter()
-        .map(|h| visible_width(h, base))
+/// On narrow screens each cell becomes a labeled record. An empty header
+/// supplies no labels, so there is no bare colon before its values.
+fn flat_row(
+    row: &[Cell],
+    header: Option<&[Cell]>,
+    ncols: usize,
+    w: u16,
+    base: Style,
+    out: &mut Vec<Line>,
+) {
+    let label_w = header
+        .into_iter()
+        .flatten()
+        .map(|cell| cell.width)
         .max()
         .unwrap_or(0);
-    let mut out = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if i > 0 {
-            out.push(Line::empty());
-        }
-        for j in 0..ncols {
-            let mut spans: Vec<Span> = Vec::new();
-            if let Some(header) = headers.get(j) {
-                let label = cell_line(header, base.bold());
-                let pad = label_w.saturating_sub(label.width());
-                spans.extend(label.spans);
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), base));
-                }
-                spans.push(Span::styled("：", base));
+    for j in 0..ncols {
+        let mut spans = Vec::new();
+        if let Some(label) = header.and_then(|h| h.get(j)) {
+            spans.extend_from_slice(&label.line.spans);
+            let pad = label_w - label.width;
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), base));
             }
-            spans.extend(cell_line(row.get(j).map(String::as_str).unwrap_or(""), base).spans);
-            out.extend(wrap_spans(&spans, w, "", base));
+            spans.push(Span::styled("：", base));
         }
+        if let Some(cell) = row.get(j) {
+            spans.extend_from_slice(&cell.line.spans);
+        }
+        out.extend(wrap_spans(&spans, w, "", base));
     }
-    out
 }
 
 #[cfg(test)]
@@ -970,8 +1043,8 @@ mod tests {
     }
 
     /// The flat records tier styles its header labels the same way the grid
-    /// does: bold, not highlighted. The grid test above only exercises `aligned`
-    /// (the rows fit at width 40); a narrow width drops to `flat`, and without
+    /// does: bold, not highlighted. The grid test above only exercises the
+    /// natural grid. A narrow width drops to flat records, and without
     /// this a revert of just that tier's header style would ship unseen.
     #[test]
     fn the_flat_tier_header_label_is_bold_and_not_highlighted() {
@@ -1030,17 +1103,19 @@ mod tests {
     /// pair of rows, a bottom border, and every content row closed on both edges.
     #[test]
     fn both_grid_tiers_draw_a_full_box() {
-        let parsed: Vec<Vec<String>> = ["| h1 | h2 |", "|---|---|", "| a | b |", "| c | d |"]
-            .iter()
-            .map(|r| split_row(r))
-            .collect();
-        let widths = [2usize, 2];
-        let tiers = [
-            ("natural", aligned(&parsed, &widths, Style::new())),
-            ("folded", wrapped_grid(&parsed, &widths, Style::new())),
+        let rows = [
+            "| h1 | h2 |",
+            "|---|---|",
+            "| a | a longer value in this cell |",
+            "| c | d |",
         ];
-        for (tier, lines) in tiers {
-            let plain: Vec<String> = lines.iter().map(Line::plain).collect();
+        for (tier, width) in [("natural", 80), ("folded", 30)] {
+            let plain = drawn(&rows, width);
+            if tier == "natural" {
+                assert_eq!(plain.len(), 7, "three rows, four rules");
+            } else {
+                assert!(plain.len() > 7, "the long cell must wrap");
+            }
             assert!(
                 plain[0].starts_with('┌') && plain[0].ends_with('┐'),
                 "{tier}: no top border: {plain:?}"
@@ -1049,8 +1124,9 @@ mod tests {
                 plain.last().unwrap().starts_with('└') && plain.last().unwrap().ends_with('┘'),
                 "{tier}: no bottom border: {plain:?}"
             );
-            // A full grid: an inner `├┼┤` rule between the header and the body AND
-            // between the two body rows — two of them.
+            // An inner `├┼┤` rule between the header and the body AND between the
+            // two body rows — two of them.
+            assert!(plain[2].starts_with('├'));
             let inner = plain
                 .iter()
                 .filter(|l| l.starts_with('├') && l.contains('┼'))
@@ -1092,8 +1168,9 @@ mod tests {
     fn a_stray_trailing_empty_cell_is_trimmed_from_the_grid() {
         let cells = split_row("| a | b | |");
         assert_eq!(cells, ["a", "b", ""]);
-        let parsed = vec![cells];
-        assert_eq!(effective_ncols(&parsed), 2);
+        let mut table = Table::default();
+        table.push("| a | b | |".to_owned(), Style::new());
+        assert_eq!(table.columns.len(), 2);
     }
 
     #[test]
@@ -1178,6 +1255,45 @@ mod tests {
             out.iter().any(|l| l.contains("alpha")),
             "the body was lost: {out:?}"
         );
+    }
+
+    #[test]
+    fn a_folded_grid_keeps_links_emphasis_and_column_alignment() {
+        let label = "中文资料说明文件与示例链接";
+        let url = "https://example.org/reference";
+        let text = format!("| k | value |\n|---|---|\n| a | **bold** [{label}]({url}) `code` |");
+        let lines = super::super::render(&text, 30, Style::new());
+        assert!(lines[0].plain().starts_with('┌'));
+        assert!(lines.len() > 5, "the value should wrap");
+        assert!(lines.iter().all(|line| line.width() == lines[0].width()));
+        let linked: Vec<_> = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.link.as_deref() == Some(url))
+            .collect();
+        assert!(linked.len() > 1, "the link spans multiple rows");
+        assert_eq!(
+            linked
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            label
+        );
+        assert!(lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| span.text == "bold" && span.style.bold));
+        assert!(lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| span.text == "code" && span.style == super::super::code()));
+        for w in 1..=60 {
+            let rows = super::super::render(&text, w, Style::new());
+            assert!(
+                rows.iter().all(|line| line.width() <= usize::from(w)),
+                "{w}: {rows:?}"
+            );
+        }
     }
 
     #[test]

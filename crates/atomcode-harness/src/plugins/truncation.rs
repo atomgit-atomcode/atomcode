@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_config::config::{DEFAULT_REASONING_STOP_RETRIES, MAX_REASONING_STOP_RETRIES};
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::provider::ReasoningEffort;
 use atomcode_kernel::session::RetryAttempt;
 use atomcode_kernel::tool::ToolResult;
@@ -37,7 +38,7 @@ use crate::events::{
     ToolsExecuteBatch, TurnStart, TurnStarted,
 };
 use crate::seams::SessionSvc;
-use crate::session::{InjectionOrigin, LoggedEvent, Provenance, SessionEvent, SessionLog};
+use crate::session::{LoggedEvent, Provenance, SessionEvent, SessionLog};
 
 const RESUME_NUDGE: &str = "\
 Output limit hit — your last response was cut off before finishing. If the task is already \
@@ -187,10 +188,6 @@ impl Default for Row {
     }
 }
 
-/// What the person is told when a turn ends with its answer still cut off.
-const LEFT_CUT_OFF: &str =
-    "模型这次回复达到了长度上限，内容可能没写完。可以让它「继续」，会接着把剩下的部分补完。";
-
 /// A provider refusing the request because of its output-token field — the
 /// raised budget exceeds this endpoint's own limit.
 fn rejects_output_budget(error: &RequestError) -> bool {
@@ -328,7 +325,7 @@ impl OnTruncation {
         &self,
         attempts: u32,
         limit: u32,
-        response: &ModelResponse,
+        response: &mut ModelResponse,
         req: &ModelRequest,
         state: &Arc<Mutex<RecoveryState>>,
     ) -> bool {
@@ -378,15 +375,7 @@ impl OnTruncation {
                 state.lock().unwrap_or_else(|e| e.into_inner()).next_effort = lower;
             }
             if go_on {
-                crate::session::commit(
-                    &self.ctx,
-                    &session,
-                    SessionEvent::Injected {
-                        turn: session.current_turn(),
-                        text: resume_nudge(response).to_string(),
-                        origin: InjectionOrigin::Continuation,
-                    },
-                );
+                response.note_after = Some(resume_nudge(response).to_string());
             }
             return go_on;
         }
@@ -396,17 +385,16 @@ impl OnTruncation {
             SessionEvent::Notice {
                 turn: session.current_turn(),
                 notice: crate::session::NoticeKind::OutputLeftCutOff,
-                detail: if response.ended_in_reasoning {
-                    "模型这次只输出了思考，没有给出正文或工具调用，本轮已结束。".to_string()
+                detail: t(if response.ended_in_reasoning {
+                    Msg::OutputOnlyReasoning
                 } else if reasoning_only(response) {
-                    "模型思考已达到输出上限，尚未生成正文。可以调整输出预算或思考强度后重试。"
-                        .to_string()
+                    Msg::OutputReasoningHitLimit
                 } else if no_visible_progress(response) {
-                    "模型输出已达到长度上限，尚未生成正文或完整工具调用。可以调整输出预算后重试。"
-                        .to_string()
+                    Msg::OutputHitLimitEmpty
                 } else {
-                    LEFT_CUT_OFF.to_string()
-                },
+                    Msg::OutputLeftCutOff
+                })
+                .into_owned(),
                 retry: None,
             },
         );
@@ -465,7 +453,7 @@ impl Waterfall<AgentRequest> for OnTruncation {
                     SessionEvent::Notice {
                         turn: session.current_turn(),
                         notice: crate::session::NoticeKind::OutputTruncated,
-                        detail: format!("服务商不接受把输出预算提高到 {budget}，已退回原预算重发"),
+                        detail: t(Msg::OutputBudgetRefused { budget }).into_owned(),
                         retry: None,
                     },
                 );
@@ -502,7 +490,7 @@ impl Waterfall<AgentRequest> for OnTruncation {
                 .seen
                 .min(self.max_continuations);
             response.truncated = self
-                .give_up(attempts, self.max_continuations, &response, req, &state)
+                .give_up(attempts, self.max_continuations, &mut response, req, &state)
                 .await;
             return Ok(response);
         }
@@ -538,7 +526,7 @@ impl Waterfall<AgentRequest> for OnTruncation {
                 .give_up(
                     attempt.saturating_sub(1).min(limit),
                     limit,
-                    &response,
+                    &mut response,
                     req,
                     &state,
                 )
@@ -560,11 +548,12 @@ impl Waterfall<AgentRequest> for OnTruncation {
             .unwrap_or(false);
 
         let raised = if reasoning_only(&response) && !response.ended_in_reasoning {
-            let window = crate::agent::scoped(&self.ctx)
-                .service::<crate::seams::LlmSvc>()
-                .map_or(0, |provider| provider.context_window());
+            let provider = crate::agent::scoped(&self.ctx).service::<crate::seams::LlmSvc>();
+            let window = provider.as_ref().map_or(0, |p| p.context_window());
             raised_output_budget(
-                req.options.max_tokens,
+                req.options
+                    .max_tokens
+                    .or_else(|| provider.and_then(|p| p.default_max_output_tokens())),
                 self.max_reasoning_output_tokens,
                 window,
             )
@@ -595,20 +584,22 @@ impl Waterfall<AgentRequest> for OnTruncation {
                 SessionEvent::Notice {
                     turn: session.current_turn(),
                     notice: crate::session::NoticeKind::OutputTruncated,
-                    detail: format!(
-                        "{}（连续恢复第 {attempt}/{limit} 次）",
-                        if let Some(budget) = raised {
-                            format!("模型思考达到输出上限，正在把输出预算提高到 {budget} 后继续")
+                    detail: t(Msg::OutputResuming {
+                        what: &t(if let Some(budget) = raised {
+                            Msg::OutputResumeRaised { budget }
                         } else if response.ended_in_reasoning {
-                            "模型思考后没有给出正文，正在请它直接推进任务".to_string()
+                            Msg::OutputResumeAnswerless
                         } else if reasoning_only(&response) {
-                            "模型思考达到输出上限，正在请求直接推进任务".to_string()
+                            Msg::OutputResumeReasoningLimit
                         } else if no_visible_progress(&response) {
-                            "输出达到上限，尚无正文或完整工具调用，正在请求直接推进任务".to_string()
+                            Msg::OutputResumeEmptyLimit
                         } else {
-                            "输出被截断，正在请模型接着写".to_string()
-                        },
-                    ),
+                            Msg::OutputResumeCutOff
+                        }),
+                        attempt,
+                        limit,
+                    })
+                    .into_owned(),
                     retry: Some(RetryAttempt {
                         attempt,
                         max_attempts: limit,
@@ -616,22 +607,17 @@ impl Waterfall<AgentRequest> for OnTruncation {
                     }),
                 },
             );
-            crate::session::commit(
-                &self.ctx,
-                &session,
-                SessionEvent::Injected {
-                    turn: session.current_turn(),
-                    text: if cut_a_call {
-                        TRUNCATED_CALL_COACH.to_string()
-                    } else if ended_in_reasoning && attempt > 1 {
-                        SECOND_REASONING_STOP_NUDGE.to_string()
-                    } else {
-                        resume_nudge(&response).to_string()
-                    },
-                    origin: InjectionOrigin::Continuation,
-                },
-            );
         }
+        response.note_after = Some(
+            if cut_a_call {
+                TRUNCATED_CALL_COACH
+            } else if ended_in_reasoning && attempt > 1 {
+                SECOND_REASONING_STOP_NUDGE
+            } else {
+                resume_nudge(&response)
+            }
+            .to_string(),
+        );
         // Kept cut off so the loop asks once more.
         response.truncated = true;
         Ok(response)

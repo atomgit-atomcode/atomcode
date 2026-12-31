@@ -79,7 +79,7 @@ impl Service {
                     "id":uuid::Uuid::new_v4().to_string(),"title":args["title"],"prompt":args["prompt"],"schedule":args["schedule"],
                     "cwd":working_dir,"permission_mode":args.get("permission_mode").cloned().unwrap_or(json!("plan"))
                 }))?;
-                task.cwd = std::fs::canonicalize(working_dir)?
+                task.cwd = atomcode_capabilities::pathnorm::canonicalize(working_dir)?
                     .to_string_lossy()
                     .into_owned();
                 if task.permission_mode == "auto" {

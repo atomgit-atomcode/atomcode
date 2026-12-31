@@ -34,6 +34,9 @@ pub struct State {
     pub session_cached: u64,
     pub tool_calls: u32,
     pub last_stop: Option<String>,
+    /// The model has answered, so a context still at zero is one the provider
+    /// does not report rather than an empty one.
+    pub answered: bool,
 }
 
 pub struct Status;
@@ -97,7 +100,11 @@ impl View for Status {
                 // with it. A max would stay pinned at the pre-compaction peak, a stale
                 // over-100% red long after the context came back down. This mirrors the
                 // live line (`modules::live`), which already tracks the latest request.
-                state.prompt_tokens = usage.prompt;
+                // A prompt of zero is a provider that sent the report without the
+                // figure, so what the row knows stands.
+                if usage.prompt > 0 {
+                    state.prompt_tokens = usage.prompt;
+                }
                 state.completion_tokens += usage.completion;
                 // The cached share belongs to one request, so it is the last
                 // reading rather than a max: a hit rate is only meaningful against
@@ -106,6 +113,7 @@ impl View for Status {
                 state.session_prompt += u64::from(usage.prompt);
                 state.session_cached += u64::from(usage.cached);
             }
+            SessionEvent::AssistantMessage { .. } => state.answered = true,
             SessionEvent::StepEnd { tool_calls, .. } => state.tool_calls += tool_calls,
             SessionEvent::TurnEnd { stop, .. } => state.last_stop = Some(format!("{stop:?}")),
             _ => {}
@@ -162,11 +170,8 @@ impl View for Status {
         let footer = &vp.moment.footer;
         let sep_style = footer.separator.map_or(dim, |c| Style::new().fg(c));
 
-        // How much this session may do without asking — at the head of the row
-        // by default, which is where tuix draws its mode badge and where the eye
-        // lands first. `None` for `ask`, where every session starts: a badge for
-        // it would be permanent chrome and would stop meaning "somebody changed
-        // something".
+        // The mode leads the default row unless a directory restriction takes
+        // precedence. The default mode (ask) needs no badge.
         let mode = footer
             .shows(Field::Mode)
             .then(|| mode_badge(vp.moment.mode, caps))
@@ -190,13 +195,8 @@ impl View for Status {
         // warning gold so "it is still going" reads at a glance. The phase comes
         // from the injected tick, never a clock (docs/adr/0008). The live line
         // already says a turn is stopping.
-        let working = match vp.moment.activity {
-            Activity::Working => true,
-            Activity::Idle => vp.moment.goal_evaluating(),
-            Activity::Stopping => false,
-        };
-        let activity =
-            working.then(|| Part::kept(working_indicator(vp.moment), theme::fg(Role::Warning)));
+        let activity = cat_running(vp.moment)
+            .then(|| Part::kept(working_indicator(vp.moment), theme::fg(Role::Warning)));
         // A repeating `/loop` still reports here. `/goal` deliberately does not:
         // its compact `Goal active` badge lives on the tip row above the
         // composer, where autonomous goal state is visible without squeezing
@@ -329,7 +329,7 @@ impl View for Status {
                         .into_owned();
                     if merged {
                         let label = format!("{project} [{branch}]");
-                        (label.clone(), label, project, Some(branch))
+                        (label, project.clone(), project, Some(branch))
                     } else {
                         let base = path_basename(&cwd_full).to_owned();
                         (cwd_full, base, project, Some(branch))
@@ -355,12 +355,14 @@ impl View for Status {
             }
         };
 
-        // What the model is carrying now: the last request's prompt, or — when a
-        // fold has shrunk the view since it was reported — what the fold left.
+        // What the model is carrying now: the last request's prompt, or — once a
+        // compaction or an undo took history out and before the next request
+        // reports — what the host says is left.
         // Green, shifting to yellow then red as the window fills toward the
         // auto-compaction threshold. Only what means something: it appears once
-        // there are tokens or a window to report, never as a bare zero.
-        let used = gauge_tokens(state, vp.moment);
+        // there are tokens or a window to report, never as a bare zero, and not
+        // as an empty context after answers nobody reported the size of.
+        let used = vp.moment.ctx_left.unwrap_or(state.prompt_tokens);
         let ctx_style = match ctx_fill_pct(used, vp.moment.ctx_window) {
             p if p >= 90 => theme::fg(Role::Error),
             p if p >= 70 => theme::fg(Role::Warning),
@@ -368,6 +370,19 @@ impl View for Status {
         };
 
         let mut parts: Vec<Part> = Vec::new();
+        // The lead's directory can require approval even in auto mode. Put
+        // that warning first so it outlasts the mode on narrow terminals.
+        if merged
+            && vp.moment.member_cwd.is_none()
+            && vp.moment.project_trusted == Some(false)
+            && !(vp.moment.mode == Some(atomcode_host_api::Mode::Auto)
+                && vp.moment.temporary_project_access)
+        {
+            parts.push(Part::kept(
+                t(Msg::TrustStatusRestricted).into_owned(),
+                theme::fg(Role::Warning),
+            ));
+        }
         let mut shell_hint = shell_hint;
         let (mut mode, mut member, mut activity, mut autonomy, mut allowance) =
             (mode, member, activity, autonomy, allowance);
@@ -408,20 +423,22 @@ impl View for Status {
                     .and_then(|(_, _, _, branch)| branch.clone())
                     .map(|branch| Part::extra(branch, branch_style)),
                 Field::Quota => quota_part(&vp.moment.quota),
-                Field::Ctx => (used > 0 || vp.moment.ctx_window > 0).then(|| {
-                    let text = format_ctx_usage(used as usize, vp.moment.ctx_window as usize);
-                    let full = match text.split_once(" · ") {
-                        Some((usage, count)) => {
-                            vec![(usage.to_string(), ctx_style), (format!(" · {count}"), dim)]
+                Field::Ctx => {
+                    (used > 0 || (vp.moment.ctx_window > 0 && !state.answered)).then(|| {
+                        let text = format_ctx_usage(used as usize, vp.moment.ctx_window as usize);
+                        let full = match text.split_once(" · ") {
+                            Some((usage, count)) => {
+                                vec![(usage.to_string(), ctx_style), (format!(" · {count}"), dim)]
+                            }
+                            None => vec![(text, ctx_style)],
+                        };
+                        Part {
+                            full,
+                            short: None,
+                            fit: Fit::Drop(1),
                         }
-                        None => vec![(text, ctx_style)],
-                    };
-                    Part {
-                        full,
-                        short: None,
-                        fit: Fit::Drop(1),
-                    }
-                }),
+                    })
+                }
                 Field::Cache => {
                     cache_indicator(state.session_cached, state.session_prompt).map(|text| Part {
                         full: vec![(text, theme::fg(Role::Warning))],
@@ -532,11 +549,9 @@ impl View for Status {
         Height::Fixed(1)
     }
 
-    /// The spinner needs frames; nothing else here does. Asking always is fine
-    /// because an idle screen renders identically each time — the host repaints
-    /// what changed, and nothing changed.
-    fn tick() -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_millis(110))
+    /// The cat needs frames while it runs; nothing else here does.
+    fn tick(_: &State, moment: &Moment) -> Option<std::time::Duration> {
+        cat_running(moment).then_some(crate::module::SPINNER_FRAME)
     }
 }
 
@@ -592,23 +607,6 @@ fn ctx_fill_pct(used: u32, window: u32) -> u64 {
         0
     } else {
         (used as u64).saturating_mul(100) / window as u64
-    }
-}
-
-/// The context the row reports: the last request's prompt, or — once a fold has
-/// shrunk the view and before the next request reports — what the fold left,
-/// scaled by the byte ratio the compaction measured. The same estimate the
-/// runtime keeps for itself, so the row and the runtime agree on the size.
-///
-/// The record goes when a request reports a prompt of its own
-/// (`Host::absorb_logged`), so a fold's ratio is never applied to a reading that
-/// already contains it.
-fn gauge_tokens(state: &State, moment: &Moment) -> u32 {
-    match moment.ctx_shrunk_since_reading {
-        Some((base, now)) if base > 0 && now < base => {
-            ((state.prompt_tokens as u128 * now as u128) / base as u128) as u32
-        }
-        _ => state.prompt_tokens,
     }
 }
 
@@ -958,6 +956,16 @@ fn working_frame(unicode: bool, tick: u64) -> &'static str {
     frames[(tick as usize) % frames.len()]
 }
 
+/// Whether the cat is on the row. `render` and `tick` both ask this, so a cat
+/// that is drawn is a cat that moves.
+fn cat_running(m: &Moment) -> bool {
+    match m.activity {
+        Activity::Working => true,
+        Activity::Idle => m.goal_evaluating(),
+        Activity::Stopping => false,
+    }
+}
+
 /// What the status line says while a turn is in flight.
 ///
 /// The cat, not the words: it replaced `{spinner} 运行中` wholesale on this row,
@@ -1043,8 +1051,9 @@ impl View for Mascot {
         Height::Fixed(1)
     }
 
-    fn tick() -> Option<std::time::Duration> {
-        Some(std::time::Duration::from_millis(180))
+    fn tick(mood: &Mood, moment: &Moment) -> Option<std::time::Duration> {
+        (mood_frames(*mood, moment.caps.unicode).len() > 1)
+            .then_some(std::time::Duration::from_millis(180))
     }
 }
 
@@ -1053,6 +1062,22 @@ mod tests {
     use super::*;
     use crate::frame::Rect;
     use crate::moment::Moment;
+
+    #[test]
+    fn the_row_asks_for_frames_only_while_its_cat_runs() {
+        for (activity, moves) in [
+            (Activity::Idle, false),
+            (Activity::Working, true),
+            (Activity::Stopping, false),
+        ] {
+            let moment = Moment {
+                activity,
+                ..Moment::default()
+            };
+            let tick = <Status as crate::module::View>::tick(&Default::default(), &moment);
+            assert_eq!(tick.is_some(), moves, "{activity:?}");
+        }
+    }
 
     #[test]
     fn summary_count_does_not_occupy_the_status_token_segment() {
@@ -1132,7 +1157,8 @@ mod tests {
     /// The recovery tip has its own row above the composer.
     #[test]
     fn the_model_slot_reports_unconfigured_without_repeating_the_tip() {
-        let why = "还没有可用的 provider——在 atomcode 终端里用 /login 登录,或用 /provider 添加一个";
+        let why =
+            "还没有可用的 provider——在 atomcode 终端里用 /login 登录，或用 /provider 添加一个";
         let unready = Moment {
             cwd: "~/work/project".into(),
             unready: Some(why.into()),
@@ -1563,14 +1589,7 @@ mod tests {
         );
     }
 
-    /// The badge is the *first* thing on the row, not the last.
-    ///
-    /// Where tuix draws it, and the reason is the row's own reading order: the
-    /// mode is the one part a person *did* — the rest (model, directory, how
-    /// full the window is) is what the session *is*. At the tail it sat beside
-    /// the exit hint and the spinner, which are the row's transient half, and a
-    /// badge that moved about as they came and went would be one a reader has
-    /// to hunt for.
+    /// Without a directory warning the mode stays ahead of the other fields.
     #[test]
     fn the_mode_badge_leads_the_row() {
         let caps = crate::caps::Caps::default();
@@ -1805,7 +1824,7 @@ mod tests {
     }
 
     /// A compaction is not a request, so the row cannot wait for one to report
-    /// the drop: it stands on the fold's own byte ratio until a reading lands.
+    /// the drop: it stands on what the host says is left until a reading lands.
     #[test]
     fn the_context_gauge_drops_at_the_fold_rather_than_a_request_later() {
         use atomcode_kernel::stream::TokenUsage;
@@ -1820,9 +1839,7 @@ mod tests {
         let line = Status::render(&st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
         assert!(line.contains("700.0K/1M tok (70%)"), "{line:?}");
 
-        // The fold: the compaction measured the view shrinking to a fifth of its
-        // bytes, and no request has reported since.
-        m.note_fold(2_500_000, 500_000);
+        m.ctx_left = Some(140_000);
         let line = Status::render(&st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
         assert!(line.contains("140.0K/1M tok (14%)"), "{line:?}");
 
@@ -1841,9 +1858,55 @@ mod tests {
                 },
             },
         );
-        m.ctx_shrunk_since_reading = None;
+        m.context_was_read();
         let line = Status::render(&st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
         assert!(line.contains("150.0K/1M tok (15%)"), "{line:?}");
+    }
+
+    /// Some gateways send the usage report with the prompt left at zero. That is
+    /// not an empty context.
+    #[test]
+    fn a_report_without_a_prompt_leaves_the_gauge_standing() {
+        use atomcode_kernel::stream::TokenUsage;
+        let mut st = State::default();
+        for prompt in [32_000, 0] {
+            Status::absorb(
+                &mut st,
+                &SessionEvent::Usage {
+                    turn: 1,
+                    round: 1,
+                    usage: TokenUsage {
+                        prompt,
+                        completion: 10,
+                        cached: 0,
+                    },
+                },
+            );
+        }
+        let m = Moment {
+            ctx_window: 128_000,
+            ..Default::default()
+        };
+        let row =
+            |st: &State| Status::render(st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
+        assert!(row(&st).contains("32.0K/128K tok (25%)"), "{:?}", row(&st));
+
+        // Never reported at all: empty before the first answer, unknown after.
+        let mut st = State::default();
+        assert!(row(&st).contains("0/128K tok (0%)"), "{:?}", row(&st));
+        Status::absorb(
+            &mut st,
+            &SessionEvent::AssistantMessage {
+                turn: 1,
+                round: 1,
+                text: "done".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                reasoning_blocks: vec![],
+                meta: None,
+            },
+        );
+        assert!(!row(&st).contains("tok"), "{:?}", row(&st));
     }
 
     #[test]
@@ -2324,6 +2387,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn project_trust_only_warns_for_restricted_directories() {
+        use crate::i18n::{set_locale, test_lock, Locale};
+
+        let _locale = test_lock();
+        let st = State {
+            model: "demo".into(),
+            ..Default::default()
+        };
+        for locale in [Locale::ZhCn, Locale::En] {
+            set_locale(locale);
+            let mut m = Moment {
+                cwd: format!("~/{}project", "long-directory/".repeat(6)),
+                mode: Some(atomcode_host_api::Mode::Auto),
+                ctx_window: 128_000,
+                ..Default::default()
+            };
+            let plain = draw::<Status>(&st, 180, &m);
+            m.project_trusted = Some(true);
+            let trusted = draw::<Status>(&st, 180, &m);
+            assert_eq!(trusted, plain, "trust must not add a badge or separator");
+            assert!(trusted.contains("auto"), "{trusted}");
+
+            m.project_trusted = Some(false);
+            let warning = t(Msg::TrustStatusRestricted);
+            let line = draw::<Status>(&st, 96, &m);
+            assert!(line.starts_with(warning.as_ref()), "{line}");
+            assert!(line.contains("auto") && line.contains("project"), "{line}");
+            assert!(!line.contains("long-directory"), "{line}");
+
+            let narrow = draw::<Status>(&st, 18, &m);
+            assert!(narrow.starts_with(warning.as_ref()), "{narrow}");
+            assert!(!narrow.contains("auto"), "{narrow}");
+
+            m.temporary_project_access = true;
+            let auto = draw::<Status>(&st, 96, &m);
+            assert!(
+                auto.contains("auto") && !auto.contains(warning.as_ref()),
+                "{auto}"
+            );
+            m.mode = Some(atomcode_host_api::Mode::Ask);
+            let restricted = draw::<Status>(&st, 96, &m);
+            assert!(restricted.starts_with(warning.as_ref()), "{restricted}");
+
+            m.member_cwd = Some("~/member".into());
+            let member = draw::<Status>(&st, 96, &m);
+            assert!(!member.contains(warning.as_ref()), "{member}");
+        }
+    }
+
     /// A narrow row shrinks the cwd to its project name and then drops the
     /// figures, in that order — the model is the one thing it never takes away.
     #[test]
@@ -2349,6 +2462,19 @@ mod tests {
         assert!(
             line.contains("atomcode") && !line.contains("workspace"),
             "the cwd shrank to its project name: {line:?}"
+        );
+        let (_temp, src) = checkout("feature/a-branch-too-long-for-this-row");
+        let m = Moment { cwd: src, ..m };
+        let narrow = draw::<Status>(&st, 40, &m);
+        assert!(
+            narrow.contains("glm5.3-flash-pro") && narrow.contains("project"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("feature/"), "{narrow}");
+        let wide = draw::<Status>(&st, 160, &m);
+        assert!(
+            wide.contains("project [feature/a-branch-too-long-for-this-row]"),
+            "{wide}"
         );
     }
 

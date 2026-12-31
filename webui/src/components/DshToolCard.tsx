@@ -95,6 +95,10 @@ const openedCommands = new WeakSet<object>();
 const noContributors: DshCardAssets[] = [];
 const frameSource = '/?dsh-frame';
 
+// Sandboxed frames don't inherit the DSH shell's theme. Tooltips mounted on
+// document.body need opaque colors even outside #root. Let plugin themes win.
+const tooltipDefaults = '<style>:where(:root){--dsw-alias-tooltip-bg:#292b2f;--dsw-static-neutral-00:#fff}</style>';
+
 function useFrameBootstrap(frame: {current: HTMLIFrameElement | null}, html: string) {
   useLayoutEffect(() => {
     let sent: HTMLIFrameElement | null = null;
@@ -117,6 +121,7 @@ function useCardDocument(sessionId: string, callId: string, toolName: string, as
     const attr = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
     const inline = (js: string) => '<script>' + js.replace(/<\/script/gi, '<\\/script') + '</script>';
     const html = '<!doctype html><html lang="' + lang + '"><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; base-uri \'none\'; form-action \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; font-src data: blob:; img-src data: blob:; media-src data: blob:">' +
+      tooltipDefaults +
       '<div id="root" data-session="' + attr(sessionId) + '" data-command-surface="' + attr(commandSurface) + '" data-routes="' + Boolean(generation && digest && !contributors.length) + '" data-module="' + attr(name) + '" data-contributors="' + attr(JSON.stringify(contributors.map(c => c.name))) + '" data-token="' + token + '"></div><style>' +
       style.replace(/<\/style/gi, '<\\/style') + '</style>' + inline(script) + inline(source) + contributors.map(c => inline(c.source)).join('');
     return { html, token };

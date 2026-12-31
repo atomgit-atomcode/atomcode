@@ -2,16 +2,21 @@ import { pairedDevice, relayPage } from '../lib/transport';
 import { ForgetDevice } from './AuthRequired';
 import { listRemoteDevices, revokeRemoteDevice, type RemoteDevice } from '../api';
 import { SessionSettingsSection, useDshBrowserCatalog } from './DshCardCatalog';
+import { WorkingMark } from './Loading';
 import { ModalOverlay } from './ModalOverlay';
-// Individual settings dialogs: theme, language, notifications, remote access.
-// Model settings live in ./ModelProviders.
-// Each is opened on its own from the sidebar settings menu.
+// The pages of the settings dialog: general, notifications, remote access, DSH
+// plugins. Model settings live in ./ModelProviders.
 
 import { ComponentChildren } from 'preact';
 import DOMPurify from 'dompurify';
 import { useEffect, useId, useState, useRef } from 'preact/hooks';
 import { readDshIndex, type DshMarketTarget, listDshPackages, installDshRuntime, trustDshPackage, changeDshModelAccess, changeDshPackage, type DshPackage, getTunnelStatus, startTunnelRelay, TunnelStatus } from '../api';
-import { useSettings, Theme, FontScale } from '../settings';
+import { useSettings, BODY_SIZES, PROCESS_DETAILS, type Theme, type FontScale, type SettingsSection } from '../settings';
+import { Segmented, SettingRow, SettingsNav, Switch } from './SettingsShell';
+import { CloseIcon } from './icons';
+import { ask } from '../lib/ask';
+import { copyToClipboard } from '../lib/clipboard';
+import { showToast } from '../lib/toast';
 import { Lang } from '../i18n';
 import {
   loadPrefs,
@@ -24,175 +29,72 @@ import {
 /** Shared modal chrome for the settings dialogs. */
 function SettingsModal({
   title,
-  wide,
-  movable,
   cardClass,
-  hideFooter,
+  section,
   onClose,
   children,
 }: {
   title: string;
-  wide?: boolean;
-  movable?: boolean;
+  section: SettingsSection;
   cardClass?: string;
-  // 弹窗自带底部操作（如「添加模型」的 关闭/添加）时隐藏这里的页脚关闭，避免重复。
-  hideFooter?: boolean;
   onClose: () => void;
   children: ComponentChildren;
 }) {
   const { t } = useSettings();
-  const card = useRef<HTMLDivElement>(null);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const drag = useRef<{ pointer: number; x: number; y: number; bounds: DOMRect; offset: typeof offset }>();
-  useEffect(() => {
-    if (!movable) return;
-    const reset = () => { drag.current = undefined; setOffset({ x: 0, y: 0 }); };
-    const keepInView = new ResizeObserver(() => {
-      const bounds = card.current?.getBoundingClientRect();
-      if (!bounds) return;
-      const dx = Math.max(0, -bounds.left) - Math.max(0, bounds.right - innerWidth);
-      const dy = Math.max(0, -bounds.top) - Math.max(0, bounds.bottom - innerHeight);
-      if (dx || dy) setOffset(previous => ({ x: previous.x + dx, y: previous.y + dy }));
-    });
-    if (card.current) keepInView.observe(card.current);
-    window.addEventListener('resize', reset);
-    return () => { keepInView.disconnect(); window.removeEventListener('resize', reset); };
-  }, [movable]);
-  const move = movable ? {
-    onPointerDown(event: PointerEvent) {
-      if (drag.current || event.button !== 0 || !event.isPrimary ||
-          !matchMedia('(min-width: 769px) and (pointer: fine)').matches ||
-          (event.target instanceof Element && event.target.closest('button'))) return;
-      const bounds = card.current?.getBoundingClientRect();
-      if (!bounds) return;
-      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-      drag.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, bounds, offset };
-    },
-    onPointerMove(event: PointerEvent) {
-      const start = drag.current;
-      if (start?.pointer !== event.pointerId) return;
-      setOffset({
-        x: start.offset.x + Math.max(-start.bounds.left, Math.min(innerWidth - start.bounds.right, event.clientX - start.x)),
-        y: start.offset.y + Math.max(-start.bounds.top, Math.min(innerHeight - start.bounds.bottom, event.clientY - start.y)),
-      });
-    },
-    onLostPointerCapture(event: PointerEvent) {
-      if (drag.current?.pointer === event.pointerId) drag.current = undefined;
-    },
-  } : undefined;
   return (
-    <ModalOverlay>
-      <div ref={card} class={'modal-card' + (wide ? '' : ' modal-card-sm') + (cardClass ? ` ${cardClass}` : '')}
-        style={movable && (offset.x || offset.y) ? { transform: `translate(${offset.x}px, ${offset.y}px)` } : undefined}>
-        <div class="modal-header" {...move}>
-          <span>⚙</span>
+    <ModalOverlay class="settings-overlay">
+      <div class={'modal-card settings-shell' + (cardClass ? ` ${cardClass}` : '')}>
+        <div class="modal-header">
           <h3>{title}</h3>
           <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>
-            ×
+            <CloseIcon />
           </button>
         </div>
+        <SettingsNav current={section} onClose={onClose} />
         <div class="modal-body">{children}</div>
-        {!hideFooter && (
-          <div class="modal-footer">
-            <button class="btn" onClick={onClose}>
-              {t('settings.close')}
-            </button>
-          </div>
-        )}
       </div>
     </ModalOverlay>
   );
 }
 
-export function ThemeDialog({ onClose }: { onClose: () => void }) {
-  const { theme, setTheme, fontScale, setFontScale, festive, setFestive, t } = useSettings();
-  const options: { value: Theme; label: string }[] = [
-    { value: 'light', label: t('settings.theme.light') },
-    { value: 'dark', label: t('settings.theme.dark') },
-    { value: 'system', label: t('settings.theme.system') },
-  ];
-  // Grouped with the theme rather than given a menu entry of its own: both
-  // answer "how should this look", and one dialog keeps the sidebar short.
-  const scales: { value: FontScale; label: string }[] = [
-    { value: 'small', label: t('settings.fontScale.small') },
-    { value: 'normal', label: t('settings.fontScale.normal') },
-    { value: 'large', label: t('settings.fontScale.large') },
-    { value: 'xlarge', label: t('settings.fontScale.xlarge') },
-  ];
+/** Appearance, language and how much a conversation shows, on one page. */
+export function GeneralDialog({ onClose }: { onClose: () => void }) {
+  const { theme, setTheme, lang, setLang, bodySize, setBodySize, fontScale, setFontScale,
+    processDetail, setProcessDetail, festive, setFestive, t } = useSettings();
   return (
-    <SettingsModal title={t('settings.menuTheme')} onClose={onClose}>
-      <div class="field-group">
-        <span class="modal-label">{t('settings.theme')}</span>
-        <div class="segmented">
-          {options.map((o) => (
-            <button
-              key={o.value}
-              class={'segmented-btn' + (theme === o.value ? ' active' : '')}
-              onClick={() => setTheme(o.value)}
-              type="button"
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div class="field-group">
-        <span class="modal-label">{t('settings.fontScale')}</span>
-        <div class="segmented">
-          {scales.map((o) => (
-            <button
-              key={o.value}
-              class={'segmented-btn' + (fontScale === o.value ? ' active' : '')}
-              onClick={() => setFontScale(o.value)}
-              type="button"
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div class="field-group">
-        <span class="modal-label">{t('settings.festive')}</span>
-        <div class="segmented">
-          {[true, false].map((on) => (
-            <button
-              key={String(on)}
-              class={'segmented-btn' + (festive === on ? ' active' : '')}
-              onClick={() => setFestive(on)}
-              type="button"
-            >
-              {t(on ? 'settings.festive.on' : 'settings.festive.off')}
-            </button>
-          ))}
-        </div>
-      </div>
-    </SettingsModal>
-  );
-}
-
-export function LanguageDialog({ onClose }: { onClose: () => void }) {
-  const { lang, setLang, t } = useSettings();
-  const options: { value: Lang; label: string }[] = [
-    { value: 'zh', label: '中文' },
-    { value: 'en', label: 'English' },
-  ];
-  return (
-    <SettingsModal title={t('settings.menuLang')} onClose={onClose}>
-      <div class="field-group">
-        <span class="modal-label">{t('settings.language')}</span>
-        <div class="segmented">
-          {options.map((o) => (
-            <button
-              key={o.value}
-              class={'segmented-btn' + (lang === o.value ? ' active' : '')}
-              onClick={() => setLang(o.value)}
-              type="button"
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      </div>
+    <SettingsModal section="general" title={t('settings.menuGeneral')} onClose={onClose}>
+      <SettingRow title={t('settings.theme')} hint={t('settings.themeHint')}>
+        <Segmented<Theme> label={t('settings.theme')} value={theme} onChange={setTheme} options={[
+          { value: 'system', label: t('settings.theme.system') },
+          { value: 'light', label: t('settings.theme.light') },
+          { value: 'dark', label: t('settings.theme.dark') },
+        ]} />
+      </SettingRow>
+      <SettingRow title={t('settings.language')} hint={t('settings.languageHint')}>
+        <Segmented<Lang> label={t('settings.language')} value={lang} onChange={setLang} options={[
+          { value: 'zh', label: '中文' },
+          { value: 'en', label: 'English' },
+        ]} />
+      </SettingRow>
+      <SettingRow title={t('settings.bodySize')} hint={t('settings.bodySizeHint')}>
+        <Segmented label={t('settings.bodySize')} value={bodySize} onChange={setBodySize}
+          options={BODY_SIZES.map(value => ({ value, label: String(value) }))} />
+      </SettingRow>
+      <SettingRow title={t('settings.fontScale')} hint={t('settings.fontScaleHint')}>
+        <Segmented<FontScale> label={t('settings.fontScale')} value={fontScale} onChange={setFontScale} options={[
+          { value: 'small', label: t('settings.fontScale.small') },
+          { value: 'normal', label: t('settings.fontScale.normal') },
+          { value: 'large', label: t('settings.fontScale.large') },
+          { value: 'xlarge', label: t('settings.fontScale.xlarge') },
+        ]} />
+      </SettingRow>
+      <SettingRow title={t('settings.detail')} hint={t('settings.detailHint')}>
+        <Segmented label={t('settings.detail')} value={processDetail} onChange={setProcessDetail}
+          options={PROCESS_DETAILS.map(value => ({ value, label: t(`settings.detail.${value}`) }))} />
+      </SettingRow>
+      <SettingRow title={t('settings.festive')} hint={t('settings.festiveHint')}>
+        <Switch label={t('settings.festive')} checked={festive} onChange={() => setFestive(!festive)} />
+      </SettingRow>
     </SettingsModal>
   );
 }
@@ -238,41 +140,32 @@ export function NotificationsDialog({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <SettingsModal title={t('settings.notifications.title')} onClose={onClose}>
+    <SettingsModal section="notifications" title={t('settings.menuNotifications')} onClose={onClose}>
       <div class="field-group">
         {!supported && (
           <div class="field-hint">{t('settings.notifications.unsupported')}</div>
         )}
-        <div class="field-row">
-          <span class="modal-label">{t('settings.notifications.enabled')}</span>
-          <input
-            type="checkbox"
-            checked={prefs.enabled}
-            disabled={!supported}
-            onChange={toggleEnabled}
-          />
-        </div>
+        <SettingRow title={t('settings.notifications.enabled')} hint={t('settings.notifications.enabledHint')}>
+          <Switch label={t('settings.notifications.enabled')} checked={prefs.enabled} disabled={!supported}
+            onChange={() => void toggleEnabled()} />
+        </SettingRow>
         {prefs.enabled && supported && (
           <>
-            <div class="field-row">
-              <span class="modal-label">{t('settings.notifications.backgroundOnly')}</span>
+            <SettingRow title={t('settings.notifications.backgroundOnly')}>
+              <Switch label={t('settings.notifications.backgroundOnly')} checked={prefs.backgroundOnly}
+                onChange={() => setPrefs({ ...prefs, backgroundOnly: !prefs.backgroundOnly })} />
+            </SettingRow>
+            <SettingRow title={t('settings.notifications.minDuration')}>
               <input
-                type="checkbox"
-                checked={prefs.backgroundOnly}
-                onChange={() => setPrefs({ ...prefs, backgroundOnly: !prefs.backgroundOnly })}
-              />
-            </div>
-            <div class="field-row">
-              <span class="modal-label">{t('settings.notifications.minDuration')}</span>
-              <input
+                class="menu-input setting-number"
                 type="number"
                 min={0}
                 step={1}
+                aria-label={t('settings.notifications.minDuration')}
                 value={prefs.minDurationSecs}
-                disabled={!prefs.enabled}
                 onInput={(e) => setMinDurationSecs((e.target as HTMLInputElement).value)}
               />
-            </div>
+            </SettingRow>
           </>
         )}
         <div class="field-hint">
@@ -319,7 +212,7 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => () => { request.current?.abort(); }, []);
 
   if (pairedDevice()) return (
-    <SettingsModal title={t('remote.title')} onClose={onClose}>
+    <SettingsModal section="remote" title={t('remote.title')} onClose={onClose}>
       <p>{t('remote.paired')}</p>
       <ForgetDevice />
     </SettingsModal>
@@ -345,18 +238,19 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
   function copy() {
     const url = status?.remote_url;
     if (!url) return;
-    navigator.clipboard?.writeText(url).then(() => {
+    void copyToClipboard(url).then(done => {
+      if (!done) { showToast(t('code.copyFailed'), 'error'); return; }
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });
   }
 
   return (
-    <SettingsModal title={t('remote.title')} onClose={onClose}>
+    <SettingsModal section="remote" title={t('remote.title')} onClose={onClose}>
       <div class="field-group remote-access">
         <p class="field-hint">{t('remote.intro')}</p>
 
-        {loading && <div class="modal-loading">{t('remote.loading')}</div>}
+        {loading && <div class="modal-loading" role="status"><WorkingMark />{t('remote.loading')}</div>}
 
         {!loading && status && (
           <>
@@ -404,7 +298,7 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
             <span>{device.name === 'MicroMessenger' ? t('remote.wechat') : device.name} · {device.id.slice(-6)}
               <br />{t('remote.expires')} {new Date(device.expires * 1000).toLocaleString()}</span>
             <button class="btn" onClick={async () => {
-              if (!window.confirm(t('remote.confirmRevoke'))) return;
+              if (!(await ask({ title: t('remote.revoke'), body: t('remote.confirmRevoke'), confirmLabel: t('remote.revoke'), cancelLabel: t('common.cancel') }))) return;
               try {
                 await revokeRemoteDevice(device.id);
                 setDevices(current => current.filter(d => d.id !== device.id));
@@ -515,7 +409,7 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
   const setupError = error.includes('DSH requires Node >=24.9') || error.includes('fetch the pinned DSH runtime with Node 24.9')
     ? t('plugins.nodeRequired')
     : error.includes('Runtime download returned HTTP 404') ? t('plugins.runtimeUnavailable') : null;
-  return <SettingsModal title={t('plugins.title')} wide movable cardClass="dsh-plugin-dialog" onClose={onClose}>
+  return <SettingsModal section="plugins" title={t('plugins.title')} cardClass="dsh-plugin-dialog" onClose={onClose}>
     <form class="field-group" onSubmit={e => {
       e.preventDefault();
       if (!spec.trim() || installing) return;

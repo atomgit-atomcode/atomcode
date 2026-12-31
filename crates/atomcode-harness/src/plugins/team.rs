@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use atomcode_config::i18n::{t, Msg};
 use atomcode_kernel::provider::ReasoningEffort;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use atomcode_plexus::{Context, Plugin};
@@ -74,6 +75,10 @@ struct Role {
     tools: Option<Vec<String>>,
     denied_tools: Vec<String>,
     allowed_mcp_servers: Option<Vec<String>>,
+    /// MCP tools the file names by a server name no tool can be published
+    /// under, as (published, written). The lists above hold the published
+    /// names; whoever wrote the file is told of the one they wrote.
+    written_queries: Vec<(String, String)>,
     /// A selection id this role should run on, overriding `difficulty`.
     ///
     /// `difficulty` says "cheap or the conversation's", which is all a generic
@@ -99,6 +104,17 @@ struct Role {
     effort: Option<ReasoningEffort>,
 }
 
+impl Role {
+    /// `text` with MCP tools called what this role's file calls them.
+    fn as_written(&self, text: String) -> String {
+        self.written_queries
+            .iter()
+            .fold(text, |text, (published, written)| {
+                text.replace(published, written)
+            })
+    }
+}
+
 fn built_in(
     id: &str,
     permission: Permission,
@@ -116,6 +132,7 @@ fn built_in(
         tools: None,
         denied_tools: Vec::new(),
         allowed_mcp_servers: None,
+        written_queries: Vec::new(),
         // Built-in roles name no model: which models exist is a fact about the
         // deployment, and a shipped default naming one would be wrong everywhere
         // but where it was written.
@@ -308,13 +325,15 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut lines = text.lines();
     let Some(first) = lines.next() else {
-        return Err(format!("{}: empty", path.display()));
+        return Err(format!("{}: {}", path.display(), t(Msg::RoleFileEmpty)));
     };
     if first.trim() != "---" {
         return Err(format!(
-            "{}: a role file begins with `---`; this one begins with `{}`",
+            "{}: {}",
             path.display(),
-            beginning_of(first)
+            t(Msg::RoleFileNoHeader {
+                first: &beginning_of(first)
+            })
         ));
     }
     let mut permission = None;
@@ -327,7 +346,7 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
     let mut difficulty_said = false;
     let mut when = String::new();
     let mut tools: Option<Vec<String>> = None;
-    let mut denied_tools = None;
+    let mut denied_tools: Option<Vec<String>> = None;
     let mut allowed_mcp_servers = None;
     let mut model = None;
     let mut body = String::new();
@@ -353,9 +372,8 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
                     match value {
                         "explore" => permission = Some(Permission::Explore),
                         "worker" => permission = Some(Permission::Worker),
-                        other => problems.push(format!(
-                            "permission must be explore or worker, not `{other}`"
-                        )),
+                        other => problems
+                            .push(t(Msg::RolePermissionInvalid { value: other }).into_owned()),
                     }
                 }
                 "difficulty" => {
@@ -364,7 +382,7 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
                         "simple" => difficulty = Some(Difficulty::Simple),
                         "hard" => difficulty = Some(Difficulty::Hard),
                         other => problems
-                            .push(format!("difficulty must be simple or hard, not `{other}`")),
+                            .push(t(Msg::RoleDifficultyInvalid { value: other }).into_owned()),
                     }
                 }
                 // A typo here would be a member that quietly thinks at the
@@ -373,10 +391,13 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
                 // too rather than falling back to no opinion.
                 "effort" => match ReasoningEffort::from_config(Some(value)) {
                     Some(level) => effort = Some(level),
-                    None => problems.push(format!(
-                        "effort must be one of {}, not `{value}`",
-                        REASONING_EFFORT_LEVELS.join(", ")
-                    )),
+                    None => problems.push(
+                        t(Msg::RoleEffortInvalid {
+                            levels: &REASONING_EFFORT_LEVELS.join(", "),
+                            value,
+                        })
+                        .into_owned(),
+                    ),
                 },
                 "when" => when = value.to_string(),
                 // Not validated here: the catalog is a runtime fact and this
@@ -390,11 +411,9 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
                         _ => &mut tools,
                     };
                     if slot.is_some() {
-                        problems.push(format!(
-                            "duplicate `{key}` list (tools and allowed_tools are aliases)"
-                        ));
+                        problems.push(t(Msg::RoleListDuplicate { key }).into_owned());
                     } else if key != "tools" && !(value.starts_with('[') && value.ends_with(']')) {
-                        problems.push(format!("`{key}` must be an inline list, such as []"));
+                        problems.push(t(Msg::RoleListNotInline { key }).into_owned());
                     } else {
                         *slot = Some(
                             value
@@ -416,26 +435,37 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
         }
     }
     if in_front {
-        return Err(format!("{}: frontmatter never closed", path.display()));
+        return Err(format!(
+            "{}: {}",
+            path.display(),
+            t(Msg::RoleHeaderNotClosed)
+        ));
+    }
+    let mut written_queries = Vec::new();
+    for name in [&mut tools, &mut denied_tools]
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        match query::published_name(name) {
+            Ok(Some(published)) => {
+                written_queries.push((published.clone(), std::mem::replace(name, published)));
+            }
+            Ok(None) => {}
+            Err(problem) => problems.push(problem),
+        }
     }
     let persona = body.trim().to_string();
     if persona.is_empty() {
-        problems.push("no persona after the frontmatter".to_string());
+        problems.push(t(Msg::RolePersonaMissing).into_owned());
     }
     // Missing fields name the values they take: the person writing the file
     // should not have to find them by trying.
     if !permission_said {
-        problems.push(
-            "`permission` is required: explore (looks, changes nothing) or worker (may edit \
-             files inside its scope)"
-                .to_string(),
-        );
+        problems.push(t(Msg::RolePermissionMissing).into_owned());
     }
     if !difficulty_said {
-        problems.push(
-            "`difficulty` is required: simple (the fast model) or hard (the strong one)"
-                .to_string(),
-        );
+        problems.push(t(Msg::RoleDifficultyMissing).into_owned());
     }
     let (Some(permission), Some(difficulty), true) = (permission, difficulty, problems.is_empty())
     else {
@@ -450,13 +480,16 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
             .find(|tool| !allowed.contains(tool) && !query::is_query_name(tool))
         {
             return Err(format!(
-                "{}: a {} member may not have `{extra}`; tools can only narrow its permissions. tell_parent and tell_sibling are provided automatically; omit them from tools. Choose a granted read-only MCP query or one of: {}",
+                "{}: {}",
                 path.display(),
-                match permission {
-                    Permission::Explore => "explore",
-                    Permission::Worker => "worker",
-                },
-                allowed.join(", ")
+                t(Msg::RoleToolNotAllowed {
+                    permission: match permission {
+                        Permission::Explore => "explore",
+                        Permission::Worker => "worker",
+                    },
+                    tool: extra,
+                    allowed: &allowed.join(", "),
+                })
             ));
         }
     }
@@ -469,6 +502,7 @@ fn parse_role_file(path: &Path) -> Result<Role, String> {
         tools,
         denied_tools: denied_tools.unwrap_or_default(),
         allowed_mcp_servers,
+        written_queries,
         model,
         from_project: false,
         effort,
@@ -552,7 +586,11 @@ fn load_roles(dirs: &[RoleDir]) -> Result<(Vec<Role>, Vec<(String, String)>), St
                     // the built-in in place — said, so "left out" is not read
                     // as the role being gone.
                     let reason = if roles.iter().any(|r| r.id == id) {
-                        format!("{reason} (the built-in `{id}` is used instead)")
+                        t(Msg::RoleBuiltInUsed {
+                            why: &reason,
+                            role: &id,
+                        })
+                        .into_owned()
                     } else {
                         reason
                     };
@@ -679,9 +717,8 @@ struct Member {
     /// The files it may write, for a writing member sharing the lead's
     /// workspace. Empty for a reader or a member with a checkout of its own.
     scope: Vec<String>,
-    /// The lead's turn that delegated it. A turn the person interrupts and
-    /// has undone takes its members with it; a member brought back by a resume
-    /// has none.
+    /// The lead's turn that delegated it. A turn the person takes back takes its
+    /// members with it.
     delegated_in: Option<u64>,
     /// When it ended a turn on a final report and went idle; cleared when the
     /// lead tells it more. A full team makes room by stopping the member that
@@ -728,7 +765,7 @@ impl crate::commands::CatalogCommand for StopMember {
         atomcode_kernel::agent::CommandDescription {
             name: "stop".into(),
             usage: None,
-            summary: "Stop this team member. Its log is kept, and says it was stopped.".into(),
+            summary: t(Msg::CmdCatalogStopMember).into_owned(),
             target: atomcode_kernel::agent::CommandTarget::Agent,
             ..Default::default()
         }
@@ -752,13 +789,18 @@ impl crate::commands::CatalogCommand for StopMember {
             .expect("leads poisoned")
             .get(agent.session_id())
             .cloned()
-            .ok_or_else(|| format!("{} is not on a team any more", agent.session_id()))?;
+            .ok_or_else(|| {
+                t(Msg::TeamNotAMember {
+                    session: agent.session_id(),
+                })
+                .into_owned()
+            })?;
         let lead = self
             .team
             .ctx
             .service::<AgentsSvc>()
             .and_then(|agents| agents.by_session(&lead_session))
-            .ok_or_else(|| format!("`{name}`'s lead is gone"))?;
+            .ok_or_else(|| t(Msg::TeamLeadGone { name: &name }).into_owned())?;
         // Whether it has the lead's work in hand and has not reported on it: a
         // lead waiting on that result must hear, or it waits for good
         // (`docs/adr/0023` §8).
@@ -773,7 +815,13 @@ impl crate::commands::CatalogCommand for StopMember {
         let said = working_for_lead
             .then(|| session.latest_assistant_text(turn))
             .flatten();
-        let stopped = self.team.stop(&lead, Some(&name)).await?;
+        let stopped = match self.team.stop_members(&lead, Some(&name)).await {
+            Ok(stopped) => stopped,
+            Err(_) if agent.status() != crate::agent::AgentStatus::Idle => {
+                return Err(t(Msg::TeamMemberStillStopping { name: &name }).into_owned());
+            }
+            Err(error) => return Err(error),
+        };
         if owes {
             lead.send_from(
                 format!(
@@ -790,11 +838,38 @@ impl crate::commands::CatalogCommand for StopMember {
         } else {
             lead.note(
                 format!("[the person stopped {name}]"),
-                crate::session::InjectionOrigin::TeamNote { member: name },
+                crate::session::InjectionOrigin::TeamNote {
+                    member: name.clone(),
+                },
             );
         }
-        Ok(stopped)
+        let mut said = t(Msg::TeamMemberStopped { name: &name }).into_owned();
+        for member in &stopped {
+            let left = match &member.left {
+                Left::Nothing => continue,
+                Left::Branch(branch) => t(Msg::TeamBranchKept { branch }),
+                Left::Worktree(Some(error)) => t(Msg::TeamWorktreeNotRemoved { error }),
+                Left::Worktree(None) => t(Msg::TeamWorktreeLeft),
+            };
+            said.push('\n');
+            said.push_str(&left);
+        }
+        Ok(said)
     }
+}
+
+/// A member that was stopped, and what of its own checkout is still there.
+struct StoppedMember {
+    name: String,
+    left: Left,
+}
+
+enum Left {
+    Nothing,
+    /// The checkout is gone, its branch is kept.
+    Branch(String),
+    /// The checkout is still there: removing it failed, or there was no shell.
+    Worktree(Option<String>),
 }
 
 /// Whether `event` is the lead's message to a member, in `turn`.
@@ -807,6 +882,38 @@ fn from_lead_in(event: &SessionEvent, turn: u64, lead_session: &str) -> bool {
             ..
         } if *t == turn && from == lead_session
     )
+}
+
+/// The last turn in a member's `log`, when it was the lead's work and nothing said in it
+/// or about it reached the lead. `true` with it when that turn came to its end.
+fn unreported_turn(
+    member: &str,
+    log: &[crate::session::LoggedEvent],
+    lead: &Agent,
+) -> Option<(u64, bool)> {
+    let turn = log.iter().map(|event| event.event.turn()).max()?;
+    let asked = log
+        .iter()
+        .find(|event| from_lead_in(&event.event, turn, lead.session_id()))?;
+    let ended = log
+        .iter()
+        .any(|event| matches!(event.event, SessionEvent::TurnEnd { turn: t, .. } if t == turn));
+    // What it said before it was cut off is not a report on the whole.
+    let since = if ended { asked.at } else { log.last()?.at };
+    let told = lead.session().events().iter().any(|event| {
+        matches!(
+            &event.event,
+            SessionEvent::Injected {
+                origin: crate::session::InjectionOrigin::Peer { from, source_turn, .. },
+                ..
+            } if from == member
+                && match source_turn {
+                    Some(told) => ended && *told == turn,
+                    None => event.at >= since,
+                }
+        )
+    });
+    (!told).then_some((turn, ended))
 }
 
 /// The member's reporting channel, addressed only to its lead.
@@ -988,6 +1095,8 @@ struct MemberSpec {
     lane: Vec<String>,
     worktree: Option<(PathBuf, String)>,
     peer_target: Option<(String, AgentId)>,
+    /// The lead's turn that delegated it, when the lead's log says.
+    delegated_in: Option<u64>,
 }
 
 impl TeamTool {
@@ -1031,8 +1140,21 @@ impl TeamTool {
                         "role `{role_id}` was skipped because its file is invalid: {why}"
                     );
                 }
+                // Someone who granted it tools meant it to exist.
+                let granted = lead
+                    .ctx()
+                    .service::<crate::seams::McpSvc>()
+                    .is_some_and(|mcp| mcp.team_grants().iter().any(|(_, to)| *to == role_id));
+                let missing_file = if granted {
+                    format!(
+                        " (mcp.json grants `{role_id}` tools in teamReadOnlyTools, but a role is \
+                         its file: there is no `agents/{role_id}.md`)"
+                    )
+                } else {
+                    String::new()
+                };
                 format!(
-                    "unknown role `{role_id}`; roles: {}",
+                    "unknown role `{role_id}`{missing_file}; roles: {}",
                     self.roles
                         .iter()
                         .map(|r| r.id.as_str())
@@ -1044,20 +1166,28 @@ impl TeamTool {
             .iter()
             .filter(|name| query::is_query_name(name))
         {
-            if !lead
-                .ctx()
-                .service::<ToolsSvc>()
-                .is_some_and(|tools| tools.get(query).is_some())
-                || !lead
+            let refusal = match lead.ctx().service::<crate::seams::McpSvc>() {
+                None => Some("MCP is not available in this session".to_string()),
+                Some(registry) => registry.team_query_refusal(query, &role.id),
+            }
+            .or_else(|| {
+                let published = lead
                     .ctx()
-                    .service::<crate::seams::McpSvc>()
-                    .is_some_and(|registry| registry.team_query_info(query, &role.id).is_some())
-                || lead
-                    .ctx()
-                    .service::<crate::seams::OutputArtifactsSvc>()
+                    .service::<ToolsSvc>()
+                    .is_some_and(|tools| tools.get(query).is_some());
+                (!published).then(|| "it is turned off in this session".to_string())
+            })
+            .or_else(|| {
+                let storage = lead.ctx().service::<crate::seams::OutputArtifactsSvc>();
+                storage
                     .is_none()
-            {
-                return Err(format!("Query `{query}` for role `{}` needs a connected, published MCP tool with readOnlyHint, a user/driver teamReadOnlyTools grant for this role, and output storage.", role.id));
+                    .then(|| "this session has no output storage".to_string())
+            });
+            if let Some(why) = refusal {
+                return Err(role.as_written(format!(
+                    "Role `{}` cannot use query `{query}`: {why}.",
+                    role.id
+                )));
             }
         }
         let task = args
@@ -1240,6 +1370,23 @@ impl TeamTool {
         } else {
             ""
         };
+        // Said now for the same reason, and because only a person can fix it.
+        let withheld = match lead.ctx().service::<ToolsSvc>() {
+            Some(catalog) => {
+                let registry = lead.ctx().service::<crate::seams::McpSvc>();
+                query::withheld(&role, &self.roles, registry.as_deref(), &catalog)
+            }
+            None => Vec::new(),
+        };
+        let withheld = if withheld.is_empty() {
+            String::new()
+        } else {
+            role.as_written(format!(
+                " Some MCP tools are not available to it: {}. Tell the user if the task needs \
+                 them.",
+                withheld.join("; ")
+            ))
+        };
         // The member stopped to seat this one, said where the lead reads it.
         let made_room = made_room
             .map(|old| {
@@ -1250,7 +1397,7 @@ impl TeamTool {
             })
             .unwrap_or_default();
         let report = format!(
-            "delegated to `{name}` ({}{}{read_only}){}.{direct_handoff}{made_room} It will report through `tell_parent`. {follow_up}",
+            "delegated to `{name}` ({}{}{read_only}){}.{withheld}{direct_handoff}{made_room} It will report through `tell_parent`. {follow_up}",
             role.id,
             match &named {
                 Some(model) => format!(" on {model}"),
@@ -1277,6 +1424,7 @@ impl TeamTool {
                 lane,
                 worktree,
                 peer_target,
+                delegated_in: Some(lead.session().current_turn()),
             },
             false,
         )
@@ -1292,6 +1440,7 @@ impl TeamTool {
         &self,
         lead: &Arc<Agent>,
         member: crate::session::MemberHeader,
+        delegated_in: Option<u64>,
     ) -> Result<(), String> {
         let role = self
             .roles
@@ -1327,6 +1476,7 @@ impl TeamTool {
                 lane,
                 worktree,
                 peer_target: None,
+                delegated_in,
             },
             true,
         )
@@ -1341,17 +1491,46 @@ impl TeamTool {
         let Ok(children) = store.children(lead.session_id()).await else {
             return;
         };
+        let events = lead.session().events();
+        let kept: std::collections::HashSet<_> =
+            atomcode_kernel::session::events_after_rewinds(&events)
+                .map(|event| event.seq)
+                .collect();
         for header in children {
+            // Delegated in a turn an undo or a rewind took back: the lead does not know
+            // it exists, and nobody asked for its work.
+            let delegating = events.iter().rfind(|event| {
+                matches!(event.event, SessionEvent::TurnStart { .. })
+                    && event.at <= header.created_at
+            });
+            if delegating.is_some_and(|turn| !kept.contains(&turn.seq)) {
+                continue;
+            }
+            let delegated_in = delegating.map(|turn| turn.event.turn());
             // A task child has a parent too; only a member has a header saying
             // what it was delegated with.
             let Some(member) = header.member.clone() else {
                 continue;
             };
-            let stopped = store.load(&header.id).await.ok().is_some_and(|events| {
-                events
-                    .iter()
-                    .any(|e| matches!(e.event, SessionEvent::Stopped { .. }))
-            });
+            // A rebuild starts these agents before the ones they replace are gone, and a
+            // member's log has one writer. Its work there ends first.
+            let mut replacing = false;
+            for _ in 0..300 {
+                if !store.in_use(&header.id).await {
+                    break;
+                }
+                replacing = true;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // Not to be used after all: these agents went instead.
+                let here = self.ctx.service::<AgentsSvc>();
+                if here.and_then(|agents| agents.get(lead.id())).is_none() {
+                    return;
+                }
+            }
+            let log = store.load(&header.id).await.unwrap_or_default();
+            let stopped = log
+                .iter()
+                .any(|e| matches!(e.event, SessionEvent::Stopped { .. }));
             let known = self
                 .members
                 .by_lead
@@ -1363,7 +1542,7 @@ impl TeamTool {
                 continue;
             }
             let name = member.name.clone();
-            if let Err(e) = self.restore(lead, member).await {
+            if let Err(e) = self.restore(lead, member, delegated_in).await {
                 // Straight into the lead's log: only a resumed lead restores,
                 // and a resumed session's file is already there to be written
                 // (a fresh one's is not — see the skipped-roles notice). Not
@@ -1375,11 +1554,65 @@ impl TeamTool {
                     SessionEvent::Notice {
                         turn: log.current_turn(),
                         notice: crate::session::NoticeKind::MemberNotRestored,
-                        detail: format!("team member `{name}` was not brought back: {e}"),
+                        detail: t(Msg::TeamMemberNotRestored {
+                            name: &name,
+                            error: &e,
+                        })
+                        .into_owned(),
                         retry: None,
                     },
                 );
+                continue;
             }
+            self.say_what_was_left(lead, &name, &log, replacing);
+        }
+    }
+
+    /// Tell a lead what it is still waiting to hear from a member brought back idle: the
+    /// turn it was on ended with the agents that ran it, and so did its report.
+    fn say_what_was_left(
+        &self,
+        lead: &Arc<Agent>,
+        name: &str,
+        log: &[crate::session::LoggedEvent],
+        replacing: bool,
+    ) {
+        let member = {
+            let all = self.members.by_lead.lock().expect("members poisoned");
+            all.get(lead.session_id())
+                .and_then(|mine| mine.get(name))
+                .map(|member| member.agent.clone())
+        };
+        let Some(member) = member else { return };
+        let Some((turn, ended)) = unreported_turn(member.session_id(), log, lead) else {
+            return;
+        };
+        let said = member
+            .session()
+            .latest_assistant_text(turn)
+            .unwrap_or_else(|| "(it had said nothing yet)".into());
+        let what = if ended {
+            "ended, and you were not told"
+        } else {
+            "was cut off, so what you asked of it may be unfinished"
+        };
+        let report = format!(
+            "[{name} was reloaded with this session. Its turn {turn} {what}. It is idle: \
+             `tell` it to go on, or stop it]\n{said}"
+        );
+        if replacing {
+            // The lead was told this report would wake it, and it is still waiting.
+            lead.send_from(report, member.team_message_origin());
+        } else {
+            // Opening a session starts nothing by itself.
+            lead.note(
+                report,
+                crate::session::InjectionOrigin::Peer {
+                    from: member.session_id().into(),
+                    source_turn: None,
+                    outside: false,
+                },
+            );
         }
     }
 
@@ -1402,6 +1635,7 @@ impl TeamTool {
             lane,
             worktree,
             peer_target,
+            delegated_in,
         } = spec;
         let lead_session = lead.session_id().to_string();
         {
@@ -1707,7 +1941,7 @@ impl TeamTool {
                     told,
                     last_write_refusal_turn: None,
                     scope,
-                    delegated_in: (!resuming).then(|| lead.session().current_turn()),
+                    delegated_in,
                     done_since: Mutex::new(None),
                     _driven: driven,
                 },
@@ -1885,14 +2119,36 @@ impl TeamTool {
             .join("\n")
     }
 
+    /// `stop`, as the model reads it.
     async fn stop(&self, lead: &Arc<Agent>, name: Option<&str>) -> Result<String, String> {
+        let stopped = self.stop_members(lead, name).await?;
+        if stopped.is_empty() {
+            return Ok("no members".into());
+        }
+        let stopped: Vec<String> = stopped
+            .into_iter()
+            .map(|StoppedMember { name, left }| match left {
+                Left::Nothing => name,
+                Left::Branch(branch) => format!("{name} (branch `{branch}` kept)"),
+                Left::Worktree(Some(e)) => format!("{name} (worktree not removed: {e})"),
+                Left::Worktree(None) => format!("{name} (worktree left in place: no shell)"),
+            })
+            .collect();
+        Ok(format!("stopped: {}", stopped.join(", ")))
+    }
+
+    async fn stop_members(
+        &self,
+        lead: &Arc<Agent>,
+        name: Option<&str>,
+    ) -> Result<Vec<StoppedMember>, String> {
         let agents = self.ctx.require::<AgentsSvc>().map_err(|e| e.to_string())?;
         let lifecycle = self.members.lifecycle(lead.session_id());
         let _transition = lifecycle.lock().await;
         let taken: Vec<(String, Arc<Agent>)> = {
             let all = self.members.by_lead.lock().expect("members poisoned");
             let Some(mine) = all.get(lead.session_id()) else {
-                return Ok("no members".into());
+                return Ok(Vec::new());
             };
             let names: Vec<String> = match name {
                 Some(n) => vec![n.to_string()],
@@ -1927,11 +2183,15 @@ impl TeamTool {
             // Its log says it was stopped, last, before it goes: a resume of the
             // lead reads that and leaves it where it is (`docs/adr/0024` §13).
             // Last means after the turn it was cancelled out of has unwound.
+            // What is queued behind that turn would open the next one.
+            agent.stand_down();
             agent.cancel();
             for _ in 0..500 {
                 if agent.status() == crate::agent::AgentStatus::Idle {
                     break;
                 }
+                // A turn that had taken its message just before.
+                agent.cancel();
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             if agent.status() != crate::agent::AgentStatus::Idle {
@@ -1959,7 +2219,7 @@ impl TeamTool {
                 .get_mut(lead.session_id())
                 .and_then(|mine| mine.remove(&n))
                 .ok_or_else(|| format!("member `{n}` disappeared while stopping"))?;
-            let mut note = n.clone();
+            let mut left = Left::Nothing;
             if let Some((dir, branch)) = &member.worktree {
                 // The checkout goes; the branch stays for the lead.
                 let repo = lead
@@ -1968,24 +2228,23 @@ impl TeamTool {
                     .or_else(|| lead.ctx().service::<FsSvc>().map(|f| f.root()));
                 match (lead.ctx().service::<ShellSvc>(), repo) {
                     (Some(shell), Some(repo)) => {
-                        if let Err(e) = git(
+                        left = match git(
                             &shell,
                             &repo,
                             &format!("git worktree remove --force '{}'", dir.display()),
                         )
                         .await
                         {
-                            note.push_str(&format!(" (worktree not removed: {e})"));
-                        } else {
-                            note.push_str(&format!(" (branch `{branch}` kept)"));
-                        }
+                            Err(e) => Left::Worktree(Some(e.to_string())),
+                            Ok(_) => Left::Branch(branch.clone()),
+                        };
                     }
-                    _ => note.push_str(" (worktree left in place: no shell)"),
+                    _ => left = Left::Worktree(None),
                 }
             }
-            stopped.push(note);
+            stopped.push(StoppedMember { name: n, left });
         }
-        Ok(format!("stopped: {}", stopped.join(", ")))
+        Ok(stopped)
     }
 
     async fn wait_for_member(
@@ -2391,7 +2650,7 @@ impl Plugin for TeamPlugin {
                         })
                         .collect();
                     for (id, why) in &skipped {
-                        let detail = format!("team role `{id}` was left out: {why}");
+                        let detail = t(Msg::RoleLeftOut { role: id, why }).into_owned();
                         if said.contains(&detail) {
                             continue;
                         }
@@ -2498,8 +2757,34 @@ impl Plugin for TeamPlugin {
         let finish_ctx = ctx.clone();
         let finish_members = members.clone();
         let _ = ctx.on_emit::<SessionEventCommitted>(move |committed: &Committed| {
-            if let SessionEvent::Interrupted { turn, undone: true } = &committed.event {
-                // A lead's turn taken back takes back the members it delegated.
+            // A lead's turns taken back — one stopped and undone, or all from the one an
+            // `/undo` or a rewind goes to — take back the members they delegated.
+            let first_undone = match &committed.event {
+                SessionEvent::Interrupted { undone: true, .. } => Some(None),
+                SessionEvent::Rewound { to, scope, .. } if scope.takes_back_conversation() => {
+                    Some(Some(*to))
+                }
+                _ => None,
+            };
+            if let Some(first_undone) = first_undone {
+                let Some(lead) = finish_ctx
+                    .service::<AgentsSvc>()
+                    .and_then(|agents| agents.by_session(&committed.session))
+                else {
+                    return;
+                };
+                let undone: std::collections::HashSet<u64> = match first_undone {
+                    None => [committed.event.turn()].into(),
+                    Some(to) => lead
+                        .session()
+                        .events()
+                        .iter()
+                        .filter(|e| {
+                            e.seq >= to && matches!(e.event, SessionEvent::TurnStart { .. })
+                        })
+                        .map(|e| e.event.turn())
+                        .collect(),
+                };
                 let delegated: Vec<String> = finish_members
                     .by_lead
                     .lock()
@@ -2507,17 +2792,13 @@ impl Plugin for TeamPlugin {
                     .get(&committed.session)
                     .map(|mine| {
                         mine.iter()
-                            .filter(|(_, m)| m.delegated_in == Some(*turn))
+                            .filter(|(_, m)| {
+                                m.delegated_in.is_some_and(|turn| undone.contains(&turn))
+                            })
                             .map(|(name, _)| name.clone())
                             .collect()
                     })
                     .unwrap_or_default();
-                let Some(lead) = finish_ctx
-                    .service::<AgentsSvc>()
-                    .and_then(|agents| agents.by_session(&committed.session))
-                else {
-                    return;
-                };
                 for name in delegated {
                     let team = finish_team.clone();
                     let lead = lead.clone();

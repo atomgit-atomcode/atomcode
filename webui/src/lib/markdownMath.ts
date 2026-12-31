@@ -9,7 +9,6 @@
 // - 反引号 guard：合法行内公式不含反引号。匹配体含反引号即放弃，
 //   整段回退给 codespan/text 处理，避免 `` `${FOO}` … `${BAR}` `` 两个
 //   代码 span 之间的文本被当成公式（claude.ai 的已知 bug）。
-import katex from 'katex';
 import type { RendererExtension, Tokens, TokenizerExtension } from 'marked';
 
 /** 一次数学定界符匹配的结果（不含渲染）。 */
@@ -92,18 +91,25 @@ export function matchBlockMath(src: string): MathMatch | null {
   return { raw: m[0], tex: tex.trim(), display: true };
 }
 
-/** KaTeX 渲染；失败时降级为转义后的原文，绝不吞内容。 */
-function renderKatex(tex: string, display: boolean, raw: string): string {
+/** 只用到 KaTeX 的这一个入口；由调用方提供，这里不直接 import（见 mathEngine.ts）。 */
+export interface MathEngine {
+  renderToString(tex: string, options: { displayMode: boolean; throwOnError: boolean; strict: 'ignore'; trust: boolean }): string;
+}
+
+const escapeRaw = (raw: string) => raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** KaTeX 渲染；尚未加载或渲染失败时显示转义后的原文，绝不吞内容。 */
+function renderKatex(engine: MathEngine | null, tex: string, display: boolean, raw: string): string {
+  if (!engine) return `<code class="math-pending">${escapeRaw(raw)}</code>`;
   try {
-    return katex.renderToString(tex, {
+    return engine.renderToString(tex, {
       displayMode: display,
       throwOnError: true,
       strict: 'ignore',
       trust: false,
     });
   } catch {
-    const esc = raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    return `<code class="math-fallback">${esc}</code>`;
+    return `<code class="math-fallback">${escapeRaw(raw)}</code>`;
   }
 }
 
@@ -128,7 +134,7 @@ interface MathToken extends Tokens.Generic {
 }
 
 /** 供 marked.use({ extensions }) 注册的数学扩展（块级 + 行内）。 */
-export function createMathExtensions(): (TokenizerExtension & RendererExtension)[] {
+export function createMathExtensions(engine: () => MathEngine | null): (TokenizerExtension & RendererExtension)[] {
   const blockMath: TokenizerExtension & RendererExtension = {
     name: 'mathBlock',
     level: 'block',
@@ -150,7 +156,7 @@ export function createMathExtensions(): (TokenizerExtension & RendererExtension)
     },
     renderer(token: Tokens.Generic) {
       const t = token as MathToken;
-      return renderKatex(t.math, t.display, t.raw);
+      return renderKatex(engine(), t.math, t.display, t.raw);
     },
   };
 
@@ -176,7 +182,7 @@ export function createMathExtensions(): (TokenizerExtension & RendererExtension)
     },
     renderer(token: Tokens.Generic) {
       const t = token as MathToken;
-      return renderKatex(t.math, t.display, t.raw);
+      return renderKatex(engine(), t.math, t.display, t.raw);
     },
   };
 

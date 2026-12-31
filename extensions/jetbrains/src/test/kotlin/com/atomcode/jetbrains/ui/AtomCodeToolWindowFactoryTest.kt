@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.intellij.icons.AllIcons
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -8,8 +9,8 @@ import kotlin.test.assertSame
 class AtomCodeToolWindowFactoryTest {
     @Test
     fun `primary title action opens session history`() {
-        assertEquals("Session History", PRIMARY_TITLE_ACTION_TEXT)
-        assertEquals("Open AtomCode session history", PRIMARY_TITLE_ACTION_DESCRIPTION)
+        assertEquals(AtomCodeBundle.message("history.short"), PRIMARY_TITLE_ACTION_TEXT)
+        assertEquals(AtomCodeBundle.message("history.open"), PRIMARY_TITLE_ACTION_DESCRIPTION)
     }
 
     @Test
@@ -22,7 +23,7 @@ class AtomCodeToolWindowFactoryTest {
     @Test
     fun `title actions put new tab before session history and settings`() {
         assertEquals(
-            listOf("New Tab", "Session History", "Settings"),
+            listOf(AtomCodeBundle.message("tab.newTitle"), AtomCodeBundle.message("history.short"), AtomCodeBundle.message("settings.title")),
             createTitleActions().map { it.templatePresentation.text },
         )
     }

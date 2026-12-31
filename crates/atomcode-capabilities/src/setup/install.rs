@@ -5,6 +5,7 @@
 use crate::setup::error::{SetupError, SetupResult};
 use crate::setup::fs_atomic::atomic_write;
 use crate::setup::types::*;
+use atomcode_i18n::product::{t, Msg};
 use std::path::PathBuf;
 
 /// The block appended to `.gitignore`: the project dir's machine-local subdir.
@@ -61,9 +62,14 @@ impl InstalledTxn {
         project_dir_name: &str,
     ) -> SetupResult<()> {
         let path = project_root.join(".gitignore");
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        // Bytes: a comment in GBK is not UTF-8, and the file is appended to, not replaced.
+        let existing = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(SetupError::Io(error)),
+        };
         let local = format!("{project_dir_name}/local");
-        let already = existing.lines().any(|l| {
+        let already = String::from_utf8_lossy(&existing).lines().any(|l| {
             let l = l.trim();
             let l = l.strip_prefix("**/").unwrap_or(l);
             l == local || l.strip_suffix('/') == Some(local.as_str())
@@ -77,11 +83,11 @@ impl InstalledTxn {
         }
         let block = gitignore_block(project_dir_name);
         let new_content = if existing.is_empty() {
-            block.trim_start().to_string()
+            block.trim_start().as_bytes().to_vec()
         } else {
-            format!("{existing}{block}")
+            [&existing, block.as_bytes()].concat()
         };
-        atomic_write(&path, new_content.as_bytes(), 0o644).map_err(SetupError::Other)?;
+        atomic_write(&path, &new_content, 0o644).map_err(SetupError::Other)?;
         self.writes
             .push(FileWrite::AppendGitignore { path, backup_path });
         Ok(())
@@ -113,10 +119,10 @@ impl InstalledTxn {
         if failed.is_empty() {
             RollbackOutcome::Clean
         } else {
-            let hint = format!(
-                "Some files were not restored. Backup remains at {} — restore manually with `cp -r`",
-                self.backup_dir.display()
-            );
+            let hint = t(Msg::CapSomeFilesRestoredBackupRemainsRestore {
+                backup_dir: &self.backup_dir.display().to_string(),
+            })
+            .into_owned();
             RollbackOutcome::Partial {
                 restored,
                 failed,
@@ -195,6 +201,22 @@ mod tests {
         txn.append_gitignore(dir.path(), ".ours").unwrap();
         let content = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
         assert!(content.contains(".ours/local/"));
+        std::mem::forget(txn);
+    }
+
+    #[test]
+    fn a_gitignore_in_another_encoding_keeps_its_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".gitignore");
+        // "# 编译产物" in GBK.
+        let before = b"# \xb1\xe0\xd2\xeb\xb2\xfa\xce\xef\ntarget/\n";
+        std::fs::write(&path, before).unwrap();
+        let mut txn =
+            InstalledTxn::new(dir.path().to_path_buf(), &dir.path().join(".ours")).unwrap();
+        txn.append_gitignore(dir.path(), ".ours").unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(after.starts_with(before));
+        assert!(String::from_utf8_lossy(&after).contains(".ours/local/"));
         std::mem::forget(txn);
     }
 

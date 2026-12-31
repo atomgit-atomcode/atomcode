@@ -243,7 +243,7 @@ async function verify() {
     await sheet.getByRole('button',{name:'Close sheet'}).click();
     await divider.waitFor({state:'detached'});
     await page.getByRole('button',{name:'Exit workspace fullscreen',exact:true}).click();
-    await page.getByRole('navigation',{name:'Workspace views'}).getByRole('button',{name:'Start',exact:true}).click();
+    await page.getByRole('button',{name:'Open a new tab',exact:true}).click();
     await page.frameLocator('iframe[title="Clock input"]').getByRole('button',{name:'Open clock panel'}).click();
     await divider.waitFor({state:'visible'});
     assert.equal(await resource.getAttribute('data-tab-id'),resourceId);
@@ -689,7 +689,7 @@ async function verify() {
   await page.frameLocator('iframe[title="Clock sheet"]:visible').getByRole('button',{name:'Close sheet'}).click();
   await sheetTabs.nth(2).waitFor({state:'detached'});
   assert.equal(await page.locator('iframe[title="Clock sheet"]').count(),2);
-  await page.getByRole('navigation',{name:'Workspace views'}).getByRole('button',{name:'Start',exact:true}).click();
+  await page.getByRole('button',{name:'Open a new tab',exact:true}).click();
   // A terminal can be allocated while a retained plugin keeps the collapsed
   // workbench mounted. Deliver that allocation after closing and reopening.
   let holdTerminal, reportTerminal;
@@ -986,7 +986,7 @@ async function verify() {
     if (!skip) {
       await card.locator('.user-input-textarea').fill('amber-fixture');
       if (command === 'batch-question') {
-        await card.getByRole('button', {name:'→',exact:true}).click();
+        await card.getByRole('button', {name:/^(→|Next|下一题)$/}).click();
         await page.locator('.interaction-dock-card').filter({hasText:'Which region?'}).locator('textarea').fill('north-fixture');
       }
     }

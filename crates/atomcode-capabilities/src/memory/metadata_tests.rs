@@ -114,9 +114,12 @@ fn invalid_metadata_unknown_ids_and_ambiguous_legacy_ids_do_not_rewrite_source()
     assert!(store.update("missing", &patch).is_err());
     let future = "- fact <!-- atomcode-memory:v9 {} -->\n";
     fs::write(store.path(), future).unwrap();
-    assert!(store.remember("new fact", &Default::default()).is_err());
-    assert!(store.remove_matching("fact").is_err());
+    assert!(store.load().is_empty(), "an unknown version is not used");
+    assert!(store.remove_matching("fact").unwrap().is_empty());
     assert_eq!(store.full_text().unwrap(), future);
+    store.remember("new fact", &Default::default()).unwrap();
+    assert!(store.full_text().unwrap().starts_with(future));
+    assert_eq!(store.load(), ["new fact"]);
     fs::write(store.path(), [0xff, 0xfe]).unwrap();
     assert!(store.append("no overwrite").is_err());
     assert_eq!(fs::read(store.path()).unwrap(), [0xff, 0xfe]);
@@ -355,7 +358,8 @@ fn malformed_expiry_is_not_treated_as_permanent_and_cannot_be_overwritten() {
         .unwrap()
         .replace("2026-10-21T00:00:00Z", "not-a-timestamp");
     fs::write(store.path(), &broken).unwrap();
-    assert!(store.entries().is_err());
+    assert!(store.entries().unwrap().is_empty());
+    assert!(store.load().is_empty());
     assert!(store
         .update(
             &entry.metadata.id,
@@ -410,4 +414,84 @@ fn managed_edits_cannot_grow_memory_past_the_review_limit() {
         .to_string()
         .contains("1 MiB"));
     assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+/// What a merge, a hand edit or a newer version can leave in the file.
+#[test]
+fn one_bad_line_costs_that_line_and_not_the_file() {
+    let _locale = atomcode_i18n::test_lock();
+    atomcode_i18n::set_locale(atomcode_i18n::Locale::En);
+    for bad in [
+        r#"- LOST <!-- atomcode-memory:v1 {"id":"m-2","author":"someone"} -->"#,
+        r#"- LOST <!-- atomcode-memory:v1 {"id":"m-2" -->"#,
+        "LOST: a line ends with <!-- atomcode-memory:v1 ... -->",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path().join("memory.md"));
+        let empty = MemoryStore::new(dir.path().join("empty.md"));
+        let text = format!("- BEFORE\n{bad}\n- AFTER\n");
+        fs::write(store.path(), &text).unwrap();
+        let context = MemoryContext::load(&empty, &store, &empty, "p", &dir.path().join("none"));
+        assert!(context.prompt.contains("- BEFORE\n- AFTER\n"), "{bad}");
+        assert!(!context.prompt.contains("LOST"), "{bad}");
+        assert!(context.warning.unwrap().contains("1 read errors"), "{bad}");
+        let problem = context.scopes[1].problem().unwrap();
+        assert!(problem.contains("line(s) 2 "), "{problem}");
+        assert!(context.scopes[0].problem().is_none());
+
+        store.remember("ADDED", &Default::default()).unwrap();
+        assert_eq!(store.remove_matching("BEFORE").unwrap(), ["BEFORE"]);
+        let after = store.full_text().unwrap();
+        assert!(
+            after.starts_with(&format!("{bad}\n- AFTER\n- ADDED")),
+            "{after}"
+        );
+    }
+}
+
+#[test]
+fn both_sides_of_a_merge_are_used_until_one_is_removed() {
+    let line = |text: &str| format!("- {text} <!-- atomcode-memory:v1 {{\"id\":\"m-1\"}} -->\n");
+    for text in [
+        format!("{}{}", line("OLD wording"), line("NEW wording")),
+        format!(
+            "<<<<<<< HEAD\n{}=======\n{}>>>>>>> theirs\n",
+            line("OLD wording"),
+            line("NEW wording")
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(dir.path().join("memory.md"));
+        fs::write(store.path(), &text).unwrap();
+        assert_eq!(store.load(), ["OLD wording", "NEW wording"]);
+        let pin = MemoryPatch {
+            pinned: Some(true),
+            ..Default::default()
+        };
+        let refused = store.update("m-1", &pin).unwrap_err().to_string();
+        assert!(refused.contains("ambiguous"), "{refused}");
+        assert_eq!(store.full_text().unwrap(), text, "nothing was guessed");
+        store.remove_matching("OLD").unwrap();
+        assert!(store.update("m-1", &pin).unwrap().metadata.pinned);
+    }
+}
+
+#[test]
+fn a_file_larger_than_the_window_names_its_bad_lines_by_their_place_in_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(dir.path().join("memory.md"));
+    let empty = MemoryStore::new(dir.path().join("empty.md"));
+    let mut text =
+        String::from("- PINNED <!-- atomcode-memory:v1 {\"id\":\"m-1\",\"pinned\":true} -->\n");
+    text.push_str(&format!("- {}\n", "x".repeat(70 * 1024))); // line 2: too long to use
+    text.push_str("- bad <!-- atomcode-memory:v1 {} -->\n"); // line 3
+    text.push_str(&"- ordinary\n".repeat(7000));
+    text.push_str("- bad <!-- atomcode-memory:v1 {} -->\n"); // line 7004
+    fs::write(store.path(), text).unwrap();
+    let context = MemoryContext::load(&store, &empty, &empty, "p", &dir.path().join("none"));
+    assert!(context.scopes[0].limited);
+    assert_eq!(context.scopes[0].error, None);
+    assert_eq!(context.scopes[0].damaged, [2, 3, 7004]);
+    assert!(context.prompt.contains("- PINNED\n"));
+    assert!(context.prompt.contains("- ordinary\n"));
 }

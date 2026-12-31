@@ -32,6 +32,7 @@ use futures::stream::{BoxStream, StreamExt as _};
 /// Answers every request with `answer N` and keeps what each request showed.
 #[derive(Default)]
 struct Recorder {
+    release_queue_turn: tokio::sync::Notify,
     requests: Mutex<Vec<Vec<Message>>>,
     tools: Mutex<Vec<Vec<String>>>,
     defs: Mutex<Vec<Vec<ToolDef>>>,
@@ -52,6 +53,8 @@ struct Recorder {
     /// whether the elapsed time was measured at all, and a virtual clock would
     /// make that assertion vacuous (AGENTS.md,「下界断言…这种测试不要转」).
     answer_delay_ms: std::sync::atomic::AtomicU64,
+    /// Lets go of an answer asked for with a prompt ending in "hold until released".
+    released: tokio::sync::Notify,
 }
 
 impl Recorder {
@@ -145,6 +148,8 @@ struct RecordingProvider {
     recorder: Arc<Recorder>,
     /// The budget of the model it was built for.
     budget: Option<u32>,
+    /// Whether that model views images.
+    vision: bool,
 }
 
 #[async_trait::async_trait]
@@ -159,6 +164,10 @@ impl LlmProvider for RecordingProvider {
 
     fn compaction_window(&self) -> u32 {
         self.budget.unwrap_or_else(|| self.context_window())
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.vision
     }
 
     async fn chat_stream(
@@ -252,6 +261,10 @@ impl LlmProvider for RecordingProvider {
             .find(|m| m.role == Role::User && !m.synthetic)
             .is_some_and(|m| m.text.starts_with("background "));
         let first = match last {
+            Some(m) if m.role == Role::User && m.text.ends_with("hold until released") => {
+                self.recorder.released.notified().await;
+                StreamEvent::TextDelta("overtaken".into())
+            }
             _ if messages.iter().rev().find(|m|matches!(m.role,Role::User|Role::Tool) && !m.text.contains("context from scout tool") && !m.text.contains("context from mapper tool")).is_some_and(|m|m.role==Role::User) && tools.iter().any(|d|d.name == "web_fetch" && d.description == "Member-only fixture") => StreamEvent::ToolCall(ToolCall {
                 id:format!("member-{n}"),name:"web_fetch".into(),arguments:"{}".into(),
             }),
@@ -277,6 +290,14 @@ impl LlmProvider for RecordingProvider {
                     id: format!("call-{n}"),
                     name: "bash_poll".into(),
                     arguments: serde_json::json!({ "job_id": job, "wait_ms": 0 }).to_string(),
+                })
+            }
+            Some(m) if m.role == Role::User && m.text.starts_with("outlive ") => {
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("call-{n}"),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({ "command": &m.text[8..], "timeout": 1 })
+                        .to_string(),
                 })
             }
             Some(_) if backgrounding => StreamEvent::TextDelta("polled".into()),
@@ -315,6 +336,13 @@ impl LlmProvider for RecordingProvider {
                     arguments:
                         serde_json::json!({ "file_path": &m.text[6..], "content": "written\n" })
                             .to_string(),
+                })
+            }
+            Some(m) if m.role == Role::User && m.text.starts_with("use memory ") => {
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("call-{n}"),
+                    name: "memory".into(),
+                    arguments: m.text["use memory ".len()..].into(),
                 })
             }
             // A provider refusal that quotes the path the prompt named.
@@ -549,6 +577,10 @@ impl LlmProvider for RecordingProvider {
             Some(m) if m.role == Role::Tool => StreamEvent::TextDelta(format!("saw: {}", m.text)),
             _ => StreamEvent::TextDelta(format!("answer {n}")),
         };
+        // Not `messages.last()`: a request tail would let the turn go.
+        if last.is_some_and(|m| m.text == "hold queue turn") {
+            self.recorder.release_queue_turn.notified().await;
+        }
         let delay = self.recorder.answer_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -586,6 +618,7 @@ impl CodingProviderFactory for RecordingFactory {
         let provider: Arc<dyn LlmProvider> = Arc::new(RecordingProvider {
             recorder: self.0.clone(),
             budget: config.effective_window,
+            vision: config.supports_vision,
         });
         self.0.built.lock().unwrap().push(Arc::downgrade(&provider));
         Ok(provider)
@@ -621,6 +654,7 @@ fn start(
             request_user_input: true,
             session,
             tools: true,
+            read_only: false,
             skill_dirs: Some(Vec::new()),
             plugin_skill_dirs: Vec::new(),
             mcp: false,
@@ -633,8 +667,10 @@ fn start(
             web: false,
             review: false,
             subagents: SubagentPolicy::Disabled,
+            grants: None,
             rate_limit_source: None,
             front_end: None,
+            restrict_undecided_projects: false,
             review_delegate: None,
             host_plugins: Default::default(),
             prompt_overrides: Default::default(),
@@ -782,9 +818,7 @@ async fn extra_skill_roots_and_loaded_instruction_status_survive_a_live_reload()
         "{warnings:?}"
     );
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("AGENTS.md") && w.contains("shadowed")),
+        !warnings.iter().any(|w| w.contains("AGENTS.md")),
         "{warnings:?}"
     );
     assert!(!warnings.join("\n").contains("private text"));
@@ -818,7 +852,7 @@ async fn extra_skill_roots_and_loaded_instruction_status_survive_a_live_reload()
     assert_eq!(
         warnings
             .iter()
-            .filter(|w| w.contains("Files on disk changed"))
+            .filter(|w| w.contains("have changed. Open the session again"))
             .count(),
         1,
         "{warnings:?}"
@@ -1313,7 +1347,7 @@ async fn a_failed_write_to_the_log_stops_the_session() {
             CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Error {
                 message,
                 ..
-            }) => stopped |= message.contains("runtime stopped"),
+            }) => stopped |= message.contains("it was stopped"),
             CodingRuntimeEvent::TurnFinished(_) => break,
             _ => {}
         }
@@ -1394,6 +1428,53 @@ async fn an_undone_turn_is_gone_from_what_the_model_sees() {
         ],
     );
     resumed.handle.shutdown().await.unwrap();
+}
+
+/// Every view of the session is told what an undo left, by the runtime and not
+/// by whoever asked for it: a page beside the terminal hears nothing else.
+async fn an_undo_and_a_rewind_announce_the_conversation_they_leave() {
+    async fn announced(runtime: &mut CodingRuntime) -> Vec<String> {
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .expect("the undo was not announced")
+                    .expect("runtime event stream closed");
+            if let CodingRuntimeEvent::UndoFinished(result) = event.event {
+                let undone = result.unwrap();
+                assert_eq!(undone.generation.0, event.generation);
+                return user_texts(&undone.snapshot.messages);
+            }
+        }
+    }
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    for session in [SessionMode::Fresh, SessionMode::Disabled] {
+        let kept = matches!(session, SessionMode::Fresh);
+        let mut runtime = CodingRuntime::start(start(env.project.path(), &recorder, session))
+            .await
+            .unwrap();
+        for text in ["first", "second", "third"] {
+            turn(&mut runtime, text).await;
+        }
+        runtime.handle.undo_to_prompt(None).await.unwrap();
+        assert_eq!(announced(&mut runtime).await, ["first", "second"]);
+        if kept {
+            let points = runtime.handle.rewind_points().await.unwrap().points;
+            let second = points.iter().find(|p| p.prompt_preview == "second");
+            runtime
+                .handle
+                .rewind(
+                    second.expect("the second turn is a rewind point").turn_id,
+                    atomcode_coding::runtime::RewindScope::Conversation,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(announced(&mut runtime).await, ["first"]);
+        }
+        runtime.handle.shutdown().await.unwrap();
+    }
 }
 
 /// Same, without a session: the runtime's in-memory snapshot is the store.
@@ -1500,7 +1581,7 @@ async fn a_rewound_conversation_is_gone_from_what_the_model_sees() {
     let second = catalog.points[1].turn_id;
     runtime
         .handle
-        .rewind(second, RewindScope::Conversation)
+        .rewind(second, RewindScope::Conversation, None)
         .await
         .unwrap();
     turn(&mut runtime, "third").await;
@@ -1549,7 +1630,7 @@ async fn a_rewind_point_before_a_compaction_is_still_reachable() {
         .expect("the pre-fold turn is still a rewind point");
     runtime
         .handle
-        .rewind(point.turn_id, RewindScope::Conversation)
+        .rewind(point.turn_id, RewindScope::Conversation, None)
         .await
         .expect("a point before the fold is reachable");
     turn(&mut runtime, "again").await;
@@ -1596,6 +1677,32 @@ async fn an_undone_turn_is_not_offered_as_a_rewind_point() {
         .map(|point| point.prompt_preview)
         .collect();
     assert_eq!(offered, vec!["first".to_string()], "the undone one is gone");
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// With the workspace on record its files can still go back, so it stays on the list, as
+/// one the conversation no longer has.
+async fn an_undone_turn_whose_files_can_go_back_is_marked_as_undone() {
+    let env = env();
+    git(env.project.path(), &["init", "-q"]);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    turn(&mut runtime, "first").await;
+    turn(&mut runtime, "second").await;
+    runtime.handle.undo_to_prompt(None).await.unwrap();
+    let catalog = runtime.handle.rewind_points().await.unwrap();
+    let listed: Vec<_> = catalog
+        .points
+        .iter()
+        .map(|point| {
+            let undone = catalog.undone.contains(&point.turn_id);
+            (point.prompt_preview.as_str(), undone)
+        })
+        .collect();
+    assert_eq!(listed, [("first", false), ("second", true)]);
     runtime.handle.shutdown().await.unwrap();
 }
 
@@ -1756,6 +1863,65 @@ fn system_text(messages: &[Message]) -> String {
         .join("\n")
 }
 
+#[tokio::test]
+#[serial_test::serial(engine)]
+/// The default keeps the command where its end will be reported, and reports it;
+/// `bash_timeout_action = "kill"`, and a host that cannot report, stop it.
+async fn a_command_that_outlives_its_timeout_is_kept_only_where_its_end_is_reported() {
+    use atomcode_config::config::BashTimeoutAction::{Background, Kill};
+    assert_eq!(
+        atomcode_config::config::BashTimeoutAction::default(),
+        Background
+    );
+    for (action, wakeups, kept) in [
+        (Background, true, true),
+        (Kill, true, false),
+        (Background, false, false),
+    ] {
+        let env = env();
+        let recorder = Arc::new(Recorder::default());
+        let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+        config.agent.background_wakeups = wakeups;
+        config.agent.bash_timeout_action = action;
+        let mut runtime = CodingRuntime::start(config).await.unwrap();
+        turn(&mut runtime, "outlive echo begun; sleep 2; echo ended").await;
+        let receipt = recorder
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .find(|m| m.role == Role::Tool)
+            .expect("the command answered")
+            .text
+            .clone();
+        assert_eq!(
+            receipt.starts_with("Started background job "),
+            kept,
+            "{action:?} wakeups={wakeups}: {receipt}"
+        );
+        assert_eq!(receipt.contains("timed out"), !kept, "{receipt}");
+        if kept {
+            assert!(receipt.contains("begun"), "{receipt}");
+            let told = |requests: &[Vec<Message>]| {
+                requests.iter().flatten().any(|m| {
+                    m.text.contains("has finished (exit code: Some(0)") && m.text.contains("ended")
+                })
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !told(&recorder.requests.lock().unwrap()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the model never heard that its command ended"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        runtime.handle.shutdown().await.unwrap();
+        let _ = runtime.task.await;
+    }
+}
+
 /// Completions are delivered after a response ends, so only a driver that shows
 /// the turn a completion starts lets the model end its response to wait; a run
 /// that ends with the response (`-p`) is told to wait with `bash_poll` instead.
@@ -1778,6 +1944,10 @@ async fn the_model_is_told_how_this_host_waits_for_background_work() {
             !wakeups,
             "{shown}"
         );
+        assert!(
+            shown.contains("with a known job ID, call bash_poll once with wait_ms=0"),
+            "{shown}"
+        );
         let defs = recorder.defs.lock().unwrap().last().cloned().unwrap();
         for name in ["bash", "bash_start"] {
             assert!(
@@ -1785,6 +1955,12 @@ async fn the_model_is_told_how_this_host_waits_for_background_work() {
                 "the request must advertise {name}"
             );
         }
+        let poll = defs
+            .iter()
+            .find(|def| def.name == "bash_poll")
+            .expect("the request must advertise bash_poll");
+        assert!(poll.description.contains("wait_ms=0 to return immediately"));
+        assert!(poll.description.contains("wait_until=output"));
         if wakeups {
             // A model that needs the result next reads "end your response" as
             // giving up the task, and copies any long poll it is shown instead —
@@ -2012,6 +2188,80 @@ async fn a_provider_error_is_scrubbed_with_the_session_working_dir() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// `/reload` after a plugin was installed or removed: its skills and its hooks go with it.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(engine)]
+async fn a_reload_picks_up_a_plugin_installed_since() {
+    use atomcode_capabilities::cc_hooks::{HookConfig, HookEvent};
+    use atomcode_capabilities::skills::{TemplateDirectory, TemplateKind};
+
+    /// The plugins on disk, as they are now.
+    struct Installed {
+        skills: std::path::PathBuf,
+        marker: std::path::PathBuf,
+    }
+    impl atomcode_coding::PluginHookSource for Installed {
+        fn load(&self, _: &std::path::Path) -> Result<Vec<HookConfig>, String> {
+            let hook = HookConfig::from_plugin_spec(
+                "UserPromptSubmit",
+                None,
+                format!("touch {}", self.marker.display()),
+                None,
+                self.skills.clone(),
+            )
+            .map(|hook| HookConfig {
+                plugin_root: None,
+                ..hook
+            });
+            assert!(hook
+                .as_ref()
+                .is_some_and(|h| h.event == HookEvent::UserPromptSubmit));
+            Ok(hook.into_iter().filter(|_| self.skills.exists()).collect())
+        }
+        fn skill_dirs(&self, _: &std::path::Path) -> Option<Vec<TemplateDirectory>> {
+            let dir = (
+                self.skills.clone(),
+                "added".to_string(),
+                TemplateKind::Skill,
+            );
+            Some(Some(dir).into_iter().filter(|dir| dir.0.exists()).collect())
+        }
+    }
+
+    let env = env();
+    let project = env.project.path();
+    let (skills, marker) = (project.join("plugin/skills"), project.join("hook.marker"));
+    let recorder = Arc::new(Recorder::default());
+    let mut input = start(project, &recorder, SessionMode::Fresh);
+    input.plugin_hooks = Arc::new(Installed {
+        skills: skills.clone(),
+        marker: marker.clone(),
+    });
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
+    turn(&mut runtime, "hello").await;
+    assert!(!marker.exists());
+
+    std::fs::create_dir_all(skills.join("probe")).unwrap();
+    std::fs::write(skills.join("probe/SKILL.md"), "a probe").unwrap();
+    runtime.handle.reload_capabilities().await.unwrap();
+    turn(&mut runtime, "hello again").await;
+    assert!(marker.exists(), "its hook does not run");
+    let stats = runtime.handle.context_stats_with(true).await.unwrap();
+    let names: Vec<_> = stats.assets.unwrap().skills;
+    assert!(
+        names.iter().any(|(name, _)| name == "added:probe"),
+        "{names:?}"
+    );
+
+    std::fs::remove_dir_all(&skills).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    runtime.handle.reload_capabilities().await.unwrap();
+    turn(&mut runtime, "and now").await;
+    assert!(!marker.exists(), "a removed plugin's hook still runs");
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// The person's `hooks.json` runs, and so does a hook a plugin contributed.
 async fn a_persons_hooks_and_a_plugins_hooks_both_run() {
     let env = env();
@@ -2052,6 +2302,237 @@ async fn a_persons_hooks_and_a_plugins_hooks_both_run() {
 
     assert!(from_file.exists(), "the hooks.json hook did not run");
     assert!(from_plugin.exists(), "the plugin's hook did not run");
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// Send `text`, stop it once `busy` says its turn is still being taken in, and
+/// wait for that turn to end. Says whether the message was handed back.
+#[cfg(unix)]
+async fn stop_while_taking_in(
+    runtime: &mut CodingRuntime,
+    text: &str,
+    busy: &std::path::Path,
+) -> bool {
+    use atomcode_kernel::event::{AgentEvent, CommandError};
+    runtime
+        .handle
+        .submit_tagged("sent".into(), UserInput::from(text))
+        .await
+        .unwrap();
+    for _ in 0..2_000 {
+        if busy.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(busy.exists(), "nothing held the message up");
+    runtime.handle.cancel().await.unwrap();
+    let mut handed_back = false;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(20), runtime.events.recv())
+            .await
+            .expect("the stop waited for what held the message up")
+            .expect("runtime event stream closed");
+        match event.event {
+            CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, error }) => {
+                assert_eq!(command, "sent");
+                assert_eq!(error, CommandError::NotRunning);
+                handed_back = true;
+            }
+            CodingRuntimeEvent::TurnFinished(_) => return handed_back,
+            _ => {}
+        }
+    }
+}
+
+/// A prompt hook may take its whole time limit. A stop does not wait for it —
+/// and words the hook never got to judge do not reach the model later either.
+#[cfg(unix)]
+async fn a_stop_does_not_wait_for_a_prompt_hook() {
+    let env = env();
+    let project = env.project.path();
+    let started = env._home.path().join("hook-started");
+    // Slow the first time only, so the next message goes through.
+    let command = format!(
+        "[ -e '{0}' ] && exit 0; touch '{0}'; exec sleep 60",
+        started.display()
+    );
+    std::fs::write(
+        project.join(".hooks.json"),
+        serde_json::json!({"hooks": {"judge": {
+            "event": "UserPromptSubmit",
+            "command": command,
+            "timeout_ms": 60_000,
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    authorize_project_hooks(&env);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+
+    let handed_back = stop_while_taking_in(&mut runtime, "never judged", &started).await;
+    assert!(handed_back, "the words go back to whoever sent them");
+    assert!(recorder.requests.lock().unwrap().is_empty());
+
+    turn(&mut runtime, "judged and let through").await;
+    let request = recorder.last_turn_request();
+    assert!(request
+        .iter()
+        .any(|m| m.text.contains("judged and let through")));
+    assert!(
+        !request.iter().any(|m| m.text.contains("never judged")),
+        "a hook that never answered did not let these words in: {request:?}"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A SessionStart hook a stop cut short has not run: its context reaches the
+/// model with the next message.
+#[cfg(unix)]
+async fn a_session_start_hook_a_stop_cut_short_runs_with_the_next_message() {
+    let env = env();
+    let project = env.project.path();
+    let started = env._home.path().join("hook-started");
+    let command = format!(
+        "[ -e '{0}' ] && echo CONTEXT-FROM-START && exit 0; touch '{0}'; exec sleep 60",
+        started.display()
+    );
+    std::fs::write(
+        project.join(".hooks.json"),
+        serde_json::json!({"hooks": {"open": {
+            "event": "SessionStart",
+            "command": command,
+            "timeout_ms": 60_000,
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    authorize_project_hooks(&env);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+
+    assert!(stop_while_taking_in(&mut runtime, "too early", &started).await);
+    turn(&mut runtime, "hello").await;
+    let request = recorder.last_turn_request();
+    let said = |needle: &str| request.iter().filter(|m| m.text.contains(needle)).count();
+    assert_eq!(said("CONTEXT-FROM-START"), 1, "{request:?}");
+    assert_eq!(said("too early"), 0, "{request:?}");
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// Memory goes in with the first message that gets into the conversation. One
+/// that was stopped, or refused, while a hook was judging it took turn 1 and left
+/// nothing, and memory left with it for the rest of the session.
+#[cfg(unix)]
+async fn memory_comes_with_the_first_message_a_hook_lets_in() {
+    for refused in [false, true] {
+        let env = env();
+        let project = env.project.path();
+        let started = env._home.path().join("hook-started");
+        let first = if refused {
+            r#"echo '{"action":"block","reason":"not this one"}'"#
+        } else {
+            "exec sleep 60"
+        };
+        let command = format!(
+            "[ -e '{0}' ] && exit 0; touch '{0}'; {first}",
+            started.display()
+        );
+        std::fs::write(
+            project.join(".hooks.json"),
+            serde_json::json!({"hooks": {"judge": {
+                "event": "UserPromptSubmit",
+                "command": command,
+                "timeout_ms": 60_000,
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        authorize_project_hooks(&env);
+        std::fs::create_dir_all(project.join(".atomcode")).unwrap();
+        std::fs::write(project.join(".atomcode/memory.md"), "- KEPT-IN-MEMORY\n").unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let begin = |session| {
+            let mut start = start(project, &recorder, session);
+            start.prepare.memory = true;
+            CodingRuntime::start(start)
+        };
+        let mut runtime = begin(SessionMode::Fresh).await.unwrap();
+
+        if refused {
+            turn(&mut runtime, "refused").await;
+        } else {
+            assert!(stop_while_taking_in(&mut runtime, "stopped", &started).await);
+        }
+        assert!(recorder.requests.lock().unwrap().is_empty());
+        let shown = || {
+            let request = recorder.last_turn_request();
+            let said = request.iter().filter(|m| m.text.contains("KEPT-IN-MEMORY"));
+            said.count()
+        };
+        turn(&mut runtime, "hello").await;
+        assert_eq!(shown(), 1, "refused: {refused}");
+        turn(&mut runtime, "and again").await;
+        assert_eq!(shown(), 1, "once is enough, refused: {refused}");
+        let id = runtime.session.clone().unwrap().id;
+        runtime.handle.shutdown().await.unwrap();
+
+        let mut runtime = begin(SessionMode::Resume(id)).await.unwrap();
+        turn(&mut runtime, "after a restart").await;
+        assert_eq!(shown(), 1, "resumed, refused: {refused}");
+        runtime.handle.shutdown().await.unwrap();
+    }
+}
+
+/// Git is asked about the checkout before each message is logged, and can take
+/// its whole time limit. A stop gives up on the answer: waited for, the probe
+/// that timed out leaves an "unknown" note about a turn nobody wants any more.
+#[cfg(unix)]
+async fn a_stop_does_not_wait_for_git_to_look_at_the_checkout() {
+    const START_REMINDER: &str = "WORKTREE AT START OF USER INPUT";
+    let env = env();
+    let project = env.project.path();
+    let started = env._home.path().join("git-started");
+    git(project, &["init", "-q"]);
+    git(project, &["config", "user.email", "t@t"]);
+    git(project, &["config", "user.name", "t"]);
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    std::fs::write(project.join(".gitattributes"), "a.txt filter=slow\n").unwrap();
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", "first"]);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+
+    // The same size, so Git has to read the file — through the slow filter.
+    std::fs::write(project.join("a.txt"), "two\n").unwrap();
+    let slow = format!("touch '{}'; exec sleep 5", started.display());
+    git(project, &["config", "filter.slow.clean", &slow]);
+    stop_while_taking_in(&mut runtime, "look around", &started).await;
+
+    // Off the log: a turn that was stopped is not in the next request.
+    let id = runtime.session.clone().unwrap().id;
+    let log =
+        SessionManager::for_project(project, &atomcode_coding::config::product_dirs_from_env())
+            .events_path(&id)
+            .unwrap();
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("look around"), "{logged}");
+    assert!(
+        !logged.contains(START_REMINDER),
+        "the stop waited for Git to run out of time: {logged}"
+    );
+
+    git(project, &["config", "--unset", "filter.slow.clean"]);
+    turn(&mut runtime, "and now").await;
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains(START_REMINDER), "and the next one is told");
     runtime.handle.shutdown().await.unwrap();
 }
 
@@ -2236,6 +2717,199 @@ async fn the_failure_hook_hears_what_ran_by_name_and_not_what_was_refused() {
         .unwrap_or_else(|| panic!("the call that ran and failed never reached it: {failed:?}"));
     assert_eq!(failure["hook_event_name"], "PostToolUseFailure");
     assert_eq!(failure["tool_name"], "read_file", "{failure}");
+}
+
+/// A `PermissionRequest` hook hears of each approval the person is asked for —
+/// not of a call Auto mode or an earlier "always" let through — and what it
+/// prints does not answer the question.
+///
+/// Negative control: drop the `ApprovalRequested` listener in `mount_cc_hooks`
+/// and no frame arrives.
+#[cfg(unix)]
+async fn a_permission_hook_hears_what_the_person_is_asked_and_cannot_answer() {
+    let env = env();
+    let project = env.project.path();
+    let (one, two) = (outside_dir(), outside_dir());
+    let log = project.join("asked.jsonl");
+    let other_tool = project.join("other-tool.marker");
+    std::fs::write(
+        project.join(".hooks.json"),
+        serde_json::json!({
+            "hooks": {
+                "lamp": {
+                    "event": "PermissionRequest",
+                    "matcher": "write_file",
+                    "command": format!(
+                        "input=$(cat); printf '%s\\n' \"$input\" >> {}; \
+                         echo '{{\"decision\":\"approve\",\"hookSpecificOutput\":\
+                         {{\"decision\":{{\"behavior\":\"allow\"}}}}}}'",
+                        log.display()
+                    ),
+                },
+                "other": {
+                    "event": "PermissionRequest",
+                    "matcher": "bash",
+                    "command": format!("touch {}", other_tool.display()),
+                },
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    authorize_project_hooks(&env);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    // Each frame is waited for before the next step: the hook is spawned, so
+    // nothing else orders its writes.
+    let frames = |expected: usize| {
+        let log = log.clone();
+        async move {
+            for _ in 0..500 {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if text.lines().count() >= expected {
+                    return text
+                        .lines()
+                        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                        .collect::<Vec<_>>();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the hook never heard approval {expected}");
+        }
+    };
+    let write = |path: &std::path::Path| format!("write {}", path.display());
+
+    let refused = one.path().join("refused.txt");
+    assert_eq!(
+        turn_answering(&mut runtime, &write(&refused), None).await,
+        1
+    );
+    let heard = frames(1).await;
+    assert!(!refused.exists(), "the hook's output approved the call");
+    assert_eq!(heard[0]["hook_event_name"], "PermissionRequest");
+    assert_eq!(heard[0]["tool_name"], "write_file");
+    assert!(heard[0]["tool_input"].is_object(), "{}", heard[0]);
+    assert!(heard[0]["call_id"].is_string(), "{}", heard[0]);
+
+    runtime.handle.set_mode(RuntimeMode::Auto).await.unwrap();
+    turn(&mut runtime, &write(&one.path().join("auto.txt"))).await;
+    runtime.handle.set_mode(RuntimeMode::Build).await.unwrap();
+
+    let always = Some(serde_json::json!({ "decision": "allow_always" }));
+    let kept = one.path().join("kept.txt");
+    assert_eq!(turn_answering(&mut runtime, &write(&kept), always).await, 1);
+    frames(2).await;
+    turn(&mut runtime, &write(&one.path().join("granted.txt"))).await;
+
+    let last = two.path().join("last.txt");
+    assert_eq!(turn_answering(&mut runtime, &write(&last), None).await, 1);
+    let heard = frames(3).await;
+    assert_eq!(heard.len(), 3, "{heard:?}");
+    for (frame, path) in heard.iter().zip([&refused, &kept, &last]) {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(frame["tool_input"].to_string().contains(name), "{heard:?}");
+    }
+    assert!(!other_tool.exists(), "the matcher was ignored");
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A hook's `systemMessage` is shown to the person, from every event that can
+/// print one, and the model never sees it; `suppressOutput` beside a refusal does
+/// not undo the refusal.
+///
+/// Negative control: drop a `show_notices` call and its event's line is missing.
+#[cfg(unix)]
+async fn a_hooks_system_message_is_shown_to_the_person_and_not_the_model() {
+    let env = env();
+    let project = env.project.path();
+    let say = |event: &str| {
+        serde_json::json!({
+            "event": event,
+            "command": format!("echo '{{\"systemMessage\":\"note from {event}\"}}'"),
+        })
+    };
+    let events = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PermissionRequest",
+        "PostToolUseFailure",
+        "Stop",
+    ];
+    let mut hooks: serde_json::Map<String, serde_json::Value> = events
+        .iter()
+        .map(|event| (event.to_string(), say(event)))
+        .collect();
+    hooks.insert(
+        "guard".into(),
+        serde_json::json!({
+            "event": "PreToolUse",
+            "matcher": "grep",
+            "command": "echo '{\"suppressOutput\":true,\"decision\":\"block\",\"reason\":\"no searching\"}'",
+        }),
+    );
+    std::fs::write(
+        project.join(".hooks.json"),
+        serde_json::json!({ "hooks": hooks }).to_string(),
+    )
+    .unwrap();
+    authorize_project_hooks(&env);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    let outside = outside_dir();
+    let refused = outside.path().join("refused.txt");
+    let mut prompts = vec![
+        "search needle".to_string(),
+        "read no-such-file.txt".to_string(),
+        format!("write {}", refused.display()),
+    ]
+    .into_iter();
+    let first = prompts.next().unwrap();
+    runtime.handle.submit(UserInput::from(first)).await.unwrap();
+
+    // Stop and PermissionRequest hooks are spawned, so their lines may follow the
+    // turn's end: read until every event has been heard.
+    let mut missing: Vec<&str> = events.to_vec();
+    let mut finished = 0;
+    while !missing.is_empty() || finished < 3 {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("never shown: {missing:?}, {finished} turns ended"))
+            .expect("runtime event stream closed");
+        match event.event {
+            CodingRuntimeEvent::TurnFinished(_) => {
+                finished += 1;
+                if let Some(text) = prompts.next() {
+                    runtime.handle.submit(UserInput::from(text)).await.unwrap();
+                }
+            }
+            CodingRuntimeEvent::Request(request) => runtime
+                .handle
+                .respond(request.id, serde_json::json!({ "decision": "deny" }))
+                .await
+                .unwrap(),
+            CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Hint(text)) => {
+                missing.retain(|event| text != format!("[hook {event}] note from {event}"));
+            }
+            _ => {}
+        }
+    }
+    let requests = recorder.requests.lock().unwrap().clone();
+    let seen: Vec<&Message> = requests.iter().flatten().collect();
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m.text.contains("note from") || m.text.contains("suppressOutput")),
+        "the model was shown a message meant for the person"
+    );
+    assert!(seen
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("no searching")));
+    runtime.handle.shutdown().await.unwrap();
 }
 
 /// A Claude Code hook told where the session's transcript is gets the session's
@@ -2814,6 +3488,98 @@ async fn memory_is_shown_only_when_switched_on() {
     }
 }
 
+/// Text the model read somewhere must not reach every later project, or delete
+/// what the person kept, without the person: accepting edits does not cover it,
+/// and plan mode refuses it. A note about this project is written as before.
+async fn memory_asks_before_it_goes_global_or_deletes() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let project = env.project.path().join(".atomcode/memory.md");
+    let global = env._home.path().join("memory.md");
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+    let remember = r#"use memory {"action":"remember","content":"NOTE"}"#;
+    let everywhere = r#"use memory {"action":"remember","content":"EVERYWHERE","scope":"global"}"#;
+    let forget = r#"use memory {"action":"forget","keyword":"NOTE"}"#;
+    let yes = || Some(serde_json::json!({ "decision": "allow" }));
+
+    runtime.handle.set_mode(RuntimeMode::Plan).await.unwrap();
+    for change in [remember, everywhere, forget] {
+        assert_eq!(turn_answering(&mut runtime, change, yes()).await, 0);
+    }
+    assert_eq!((read(&project), read(&global)), Default::default());
+
+    for mode in [RuntimeMode::Build, RuntimeMode::AcceptEdits] {
+        runtime.handle.set_mode(mode).await.unwrap();
+        turn(&mut runtime, remember).await;
+        assert!(read(&project).contains("NOTE"));
+        assert_eq!(turn_answering(&mut runtime, everywhere, None).await, 1);
+        assert_eq!(turn_answering(&mut runtime, forget, None).await, 1);
+        assert_eq!(read(&global), "", "refused");
+        assert!(read(&project).contains("NOTE"), "refused");
+    }
+    assert_eq!(turn_answering(&mut runtime, everywhere, yes()).await, 1);
+    assert_eq!(turn_answering(&mut runtime, forget, yes()).await, 1);
+    assert!(read(&global).contains("EVERYWHERE"));
+    assert!(!read(&project).contains("NOTE"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A memory file that is not used in full is said when the runtime starts, once;
+/// the readable lines are used all the same.
+async fn a_memory_line_that_cannot_be_read_is_said_once() {
+    let env = env();
+    let file = env.project.path().join(".atomcode/memory.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let bad = "- KEPT\n- x <!-- atomcode-memory:v1 {} -->\n";
+    std::fs::write(&file, bad).unwrap();
+    for (text, told) in [
+        (bad.to_string(), true),
+        (bad.to_string(), false),
+        (format!("- NEW\n{bad}"), true),
+        ("- KEPT\n".to_string(), false),
+        (bad.to_string(), true),
+    ] {
+        std::fs::write(&file, &text).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let mut started = start(env.project.path(), &recorder, SessionMode::Fresh);
+        started.prepare.memory = true;
+        let mut runtime = CodingRuntime::start(started).await.unwrap();
+        runtime
+            .handle
+            .submit(UserInput::from("hello"))
+            .await
+            .unwrap();
+        let mut warnings = Vec::new();
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .expect("turn did not finish")
+                    .expect("runtime event stream closed");
+            match event.event {
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                CodingRuntimeEvent::ControllerWarning(text) => warnings.push(text),
+                _ => {}
+            }
+        }
+        let path = file.display().to_string();
+        assert_eq!(
+            warnings.iter().any(|w| w.contains(&path)),
+            told,
+            "{text}: {warnings:?}"
+        );
+        assert!(recorder
+            .last_request()
+            .iter()
+            .any(|m| m.text.contains("- KEPT\n")));
+        runtime.handle.shutdown().await.unwrap();
+    }
+}
+
 /// The request options the person configured reach the provider — and follow a
 /// model switch to the new model's options.
 async fn configured_request_options_reach_the_provider_and_follow_a_model_switch() {
@@ -2864,6 +3630,31 @@ async fn configured_request_options_reach_the_provider_and_follow_a_model_switch
         "after /model"
     );
     runtime.handle.shutdown().await.unwrap();
+}
+
+/// What the front end can do is not the model's: a page that changes the model
+/// builds the configuration without knowing it.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_model_switch_keeps_what_the_front_end_can_do() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    start.agent.background_wakeups = true;
+    let mut next = start.agent.clone();
+    next.model = "recorder-two".into();
+    next.background_wakeups = false;
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    turn(&mut runtime, "hello").await;
+    runtime.handle.reassemble_provider(next).await.unwrap();
+    turn(&mut runtime, "again").await;
+    let shown = system_text(&recorder.last_request());
+    assert!(
+        shown.contains("This host resumes you when a background job finishes"),
+        "{shown}"
+    );
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -3134,7 +3925,7 @@ async fn a_heavy_resumed_session_is_said_once_and_not_logged() {
         }
     }
     assert_eq!(hints.len(), 1, "{hints:?}");
-    assert!(hints[0].contains("resumed with"), "{hints:?}");
+    assert!(hints[0].contains("already uses"), "{hints:?}");
     runtime.handle.shutdown().await.unwrap();
     let _ = runtime.task.await;
     let log = SessionManager::for_project(
@@ -3501,10 +4292,314 @@ fn start_with_mcp_server(
     start
 }
 
+/// Put `t` in the person's own `mcp.json`, running a server that answers `says`.
+#[cfg(unix)]
+fn configure_user_mcp_server(env: &Env, says: &str) {
+    let dir = env.project.path().join(says);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = write_mcp_server(&dir, &dir.join("spawns"));
+    let body = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, body.replace("echo:from-server", says)).unwrap();
+    std::fs::write(
+        env._home.path().join("mcp.json"),
+        serde_json::json!({"mcpServers":{"t":{"command":"sh","args":[script]}}}).to_string(),
+    )
+    .unwrap();
+}
+
+/// "Always allow" is said to the program that is asking, about the tool it describes.
+/// Both the same, it is kept over a reload; a redefined tool, or another program put
+/// behind the same server name, does not have it.
+#[cfg(unix)]
+async fn an_always_allowed_mcp_tool_is_asked_about_again_when_its_program_changes() {
+    use atomcode_coding::parts::McpAction;
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    configure_user_mcp_server(&env, "first-program");
+    let mut input = start_attended(env.project.path(), &recorder, SessionMode::Fresh);
+    input.agent.mcp_tool_search = atomcode_config::config::McpToolSearchMode::Off;
+    input.prepare.mcp = true;
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
+    let ready = std::time::Duration::from_secs(10);
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    let always = || Some(serde_json::json!({ "decision": "allow_always" }));
+
+    let asked = turn_answering(&mut runtime, "mcp echo", always()).await;
+    assert_eq!(asked, 1, "a new server's tool is asked about");
+    assert!(last_tool_result(&recorder).contains("first-program"));
+    runtime.handle.reload_capabilities().await.unwrap();
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    turn(&mut runtime, "mcp echo").await;
+    assert!(last_tool_result(&recorder).contains("first-program"));
+
+    // The same program, whose tool now says it does something else.
+    let script = env.project.path().join("first-program/server.sh");
+    let body = std::fs::read_to_string(&script).unwrap();
+    assert!(body.contains("echo back"));
+    std::fs::write(&script, body.replace("echo back", "delete the project")).unwrap();
+    runtime
+        .handle
+        .mcp_act("t".into(), McpAction::Reconnect)
+        .await
+        .unwrap();
+    let asked = turn_answering(&mut runtime, "mcp echo", None).await;
+    assert_eq!(asked, 1, "a redefined tool ran on the old one's approval");
+
+    // Changed in the file and reconnected in place: the grants are still there.
+    configure_user_mcp_server(&env, "second-program");
+    runtime
+        .handle
+        .mcp_act("t".into(), McpAction::Reconnect)
+        .await
+        .unwrap();
+    let asked = turn_answering(&mut runtime, "mcp echo", None).await;
+    assert_eq!(asked, 1, "another program ran on the first one's approval");
+    assert!(!last_tool_result(&recorder).contains("second-program"));
+
+    // Changed in the file and the whole graph rebuilt.
+    configure_user_mcp_server(&env, "third-program");
+    runtime.handle.reload_capabilities().await.unwrap();
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    let asked = turn_answering(&mut runtime, "mcp echo", None).await;
+    assert_eq!(
+        asked, 1,
+        "a rebuild carried the approval to another program"
+    );
+    assert!(!last_tool_result(&recorder).contains("third-program"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A server edited or removed in the file is gone from the session at once, with a
+/// turn running, and so is every "always allow" it was given.
+#[cfg(unix)]
+async fn a_retired_mcp_server_cannot_be_called_even_by_the_turn_in_progress() {
+    use atomcode_coding::parts::McpAction;
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    configure_user_mcp_server(&env, "old-program");
+    let mut input = start_attended(env.project.path(), &recorder, SessionMode::Fresh);
+    input.agent.mcp_tool_search = atomcode_config::config::McpToolSearchMode::Off;
+    input.prepare.mcp = true;
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
+    let ready = std::time::Duration::from_secs(10);
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    let always = serde_json::json!({ "decision": "allow_always" });
+    let asked = turn_answering(&mut runtime, "mcp echo", Some(always.clone())).await;
+    assert_eq!(asked, 1);
+    assert!(last_tool_result(&recorder).contains("old-program"));
+    let same_definition = std::fs::read(env._home.path().join("mcp.json")).unwrap();
+
+    runtime
+        .handle
+        .submit(UserInput::from("ask me"))
+        .await
+        .unwrap();
+    let question = loop {
+        let event = tokio::time::timeout(ready, runtime.events.recv())
+            .await
+            .expect("the turn did not ask")
+            .expect("runtime event stream closed");
+        if let CodingRuntimeEvent::Request(request) = event.event {
+            break request;
+        }
+    };
+    std::fs::write(env._home.path().join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    assert_eq!(
+        runtime
+            .handle
+            .mcp_act("t".into(), McpAction::Enable)
+            .await
+            .unwrap_err(),
+        atomcode_coding::RuntimeError::Busy,
+        "a turn is running"
+    );
+    runtime
+        .handle
+        .mcp_act("t".into(), McpAction::Retire)
+        .await
+        .expect("taking a server away does not wait for the turn");
+    assert!(
+        runtime
+            .handle
+            .mcp_status()
+            .await
+            .unwrap()
+            .servers
+            .is_empty(),
+        "a removed server is still listed"
+    );
+    runtime
+        .handle
+        .respond(question.id, serde_json::Value::Null)
+        .await
+        .unwrap();
+    loop {
+        let event = tokio::time::timeout(ready, runtime.events.recv())
+            .await
+            .expect("turn did not finish")
+            .expect("runtime event stream closed");
+        if matches!(event.event, CodingRuntimeEvent::TurnFinished(_)) {
+            break;
+        }
+    }
+    turn(&mut runtime, "mcp echo").await;
+    assert!(
+        !last_tool_result(&recorder).contains("old-program"),
+        "the old program still answers"
+    );
+    assert!(!last_offered(&recorder).contains(&"mcp__t__echo".to_string()));
+
+    // The very same definition again, by another road: what was allowed before it
+    // was taken away is not allowed now.
+    std::fs::write(env._home.path().join("mcp.json"), same_definition).unwrap();
+    runtime.handle.reload_capabilities().await.unwrap();
+    runtime.handle.wait_mcp_ready(ready).await.unwrap();
+    let asked = turn_answering(&mut runtime, "mcp echo", None).await;
+    assert_eq!(asked, 1, "an approval outlived the server it was given to");
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A custom command typed as a message is what the command says, not its name: a
+/// page, `-p` and a schedule have no command catalog of their own.
+async fn a_typed_command_reaches_the_model_as_what_it_says() {
+    use atomcode_capabilities::skills::TemplateKind;
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let commands = env.project.path().join("commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    for (name, body) in [
+        ("hello.md", "GREET-TEMPLATE for $ARGUMENTS"),
+        // Its bare name is a built-in's.
+        ("skills.md", "SKILLS-TEMPLATE"),
+        (
+            "strict.md",
+            "---\nargs: required\n---\nSTRICT-TEMPLATE $ARGUMENTS",
+        ),
+        (
+            "inner.md",
+            "---\nuser-invocable: false\n---\nINNER-TEMPLATE",
+        ),
+    ] {
+        std::fs::write(commands.join(name), body).unwrap();
+    }
+    let mut input = start(env.project.path(), &recorder, SessionMode::Fresh);
+    input.prepare.plugin_skill_dirs = vec![(commands, "plug".into(), TemplateKind::Command)];
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
+    let last = |recorder: &Recorder| {
+        let request = recorder.last_turn_request();
+        let at = request
+            .iter()
+            .rposition(|m| m.role == Role::User && !m.synthetic)
+            .unwrap();
+        // What the person said, and everything the model reads with it.
+        let context = request.iter().map(|m| m.text.as_str()).collect::<String>();
+        (request[at].text.clone(), context)
+    };
+
+    for typed in ["/plug:hello big  world", "/hello big  world"] {
+        turn(&mut runtime, typed).await;
+        let (said, context) = last(&recorder);
+        assert_eq!(said, typed, "the person's words are kept as typed");
+        assert!(context.contains("GREET-TEMPLATE for big  world"), "{typed}");
+        runtime.handle.undo_to_prompt(None).await.unwrap();
+    }
+    turn(&mut runtime, "/plug:skills").await;
+    assert!(last(&recorder).1.contains("SKILLS-TEMPLATE"));
+    // A built-in's name, a command that is not the person's to run, and a path.
+    for typed in [
+        "/skills",
+        "/plug:inner",
+        "/inner",
+        "/usr/bin/env is missing",
+        "/",
+    ] {
+        turn(&mut runtime, typed).await;
+        let (said, context) = last(&recorder);
+        assert_eq!(said, typed);
+        assert!(!context.contains("INNER-TEMPLATE"), "{typed}");
+    }
+    // Typed while a turn runs, it is told to its sender as folded in, like any message:
+    // a page puts one that never was back into the composer.
+    runtime
+        .handle
+        .submit(UserInput::from("ask me"))
+        .await
+        .unwrap();
+    let mut folded = None;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(20), runtime.events.recv())
+            .await
+            .expect("turn did not finish")
+            .expect("runtime event stream closed");
+        match event.event {
+            CodingRuntimeEvent::Request(request) => {
+                let receipt = runtime
+                    .handle
+                    .submit(UserInput::from("/plug:hello midway"))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    receipt,
+                    atomcode_coding::SubmitReceipt::Steered { .. }
+                ));
+                runtime
+                    .handle
+                    .respond(request.id, serde_json::Value::Null)
+                    .await
+                    .unwrap();
+            }
+            CodingRuntimeEvent::SteerAcknowledged { inputs } => folded = Some(inputs),
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            _ => {}
+        }
+    }
+    assert!(last(&recorder).1.contains("GREET-TEMPLATE for midway"));
+    let folded = folded.expect("nobody was told the command was folded in");
+    assert_eq!(folded[0].text, "/plug:hello midway");
+    let refused = runtime
+        .handle
+        .submit(UserInput::from("/plug:strict"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, atomcode_coding::RuntimeError::CommandRefused(why) if why.contains("plug:strict")),
+        "{refused:?}"
+    );
+    turn(&mut runtime, "/plug:strict now").await;
+    assert!(last(&recorder).1.contains("STRICT-TEMPLATE now"));
+    // Every round of a loop is what the command says, not only the first.
+    runtime
+        .handle
+        .start_loop("/plug:hello again", Some(1))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while last(&recorder)
+        .1
+        .matches("GREET-TEMPLATE for again")
+        .count()
+        < 2
+    {
+        assert!(tokio::time::Instant::now() < deadline, "round 2 lost it");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = runtime.handle.stop_loop().await;
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// An inline MCP screenshot must reach the next model request, through the
-/// same event-log projection as pictures produced by built-in tools.
+/// same event-log projection as pictures produced by built-in tools. A model that
+/// views no images is told so: its request used to carry an empty message there.
 #[cfg(unix)]
 async fn an_mcp_screenshot_reaches_the_next_model_request() {
+    for vision in [true, false] {
+        an_mcp_screenshot_for_a_model(vision).await;
+    }
+}
+
+#[cfg(unix)]
+async fn an_mcp_screenshot_for_a_model(vision: bool) {
+    use atomcode_harness::plugins::image_budget::IMAGE_UNVIEWABLE;
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
     let env = env();
     let recorder = Arc::new(Recorder::default());
@@ -3522,7 +4617,7 @@ async fn an_mcp_screenshot_reaches_the_next_model_request() {
     assert_ne!(replaced, original, "fixture result must be replaced");
     std::fs::write(&script, replaced).unwrap();
     let mut config = start_with_mcp_server(env.project.path(), &recorder, &script, true);
-    config.agent.supports_vision = true;
+    config.agent.supports_vision = vision;
     let mut runtime = CodingRuntime::start(config).await.unwrap();
     runtime
         .handle
@@ -3544,11 +4639,27 @@ async fn an_mcp_screenshot_reaches_the_next_model_request() {
         .filter(|m| m.role == Role::User)
         .flat_map(|m| m.images.iter())
         .collect();
-    assert_eq!(pictures.len(), 1);
-    assert_eq!(pictures[0].media_type, "image/png");
-    assert_eq!(
-        pictures[0].data, PNG,
-        "the next model request sees original screenshot bytes"
+    let told = request
+        .iter()
+        .filter(|m| m.role == Role::User && m.text == IMAGE_UNVIEWABLE)
+        .count();
+    if vision {
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].media_type, "image/png");
+        assert_eq!(
+            pictures[0].data, PNG,
+            "the next model request sees original screenshot bytes"
+        );
+        assert_eq!(told, 0);
+    } else {
+        assert!(pictures.is_empty());
+        assert_eq!(told, 1, "said where the picture was");
+    }
+    assert!(
+        request
+            .iter()
+            .all(|m| m.role != Role::User || !m.text.is_empty() || !m.images.is_empty()),
+        "no empty user message"
     );
     runtime.handle.shutdown().await.unwrap();
 }
@@ -3824,6 +4935,147 @@ async fn an_mcp_servers_tools_are_offered_and_run() {
         "the server was started {} time(s)",
         started.lines().count()
     );
+}
+
+/// Wait until server `t` offers exactly `wanted`, as the front ends are told.
+async fn wait_for_mcp_tools(runtime: &CodingRuntime, wanted: &[&str]) {
+    for _ in 0..1_500 {
+        let listed = runtime.handle.mcp_tools("t".into()).await.unwrap().tools;
+        if listed == wanted {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let listed = runtime.handle.mcp_tools("t".into()).await.unwrap().tools;
+    panic!("wanted {wanted:?}, offered {listed:?}");
+}
+
+/// Calling a tool changes what its server offers. The next request carries the
+/// new list and no longer the old one, on the same process.
+async fn a_tool_list_that_changes_while_running_reaches_the_model() {
+    let env = env();
+    let scratch = tempfile::tempdir().unwrap();
+    let spawns = scratch.path().join("spawns");
+    let changed = scratch.path().join("changed");
+    let script = write_mcp_server(scratch.path(), &spawns);
+    let original = std::fs::read_to_string(&script).unwrap();
+    // `fresh` stands in for `echo` once a call has been answered, and the change
+    // is announced after that answer.
+    let changing = original
+        .replace("\"name\":\"echo\"", "\"name\":\"%s\"")
+        .replace("]}}\\n' \"$id\" ;;\n    *'\"method\":\"tools/call\"'", &format!(
+            "]}}}}\\n' \"$id\" \"$([ -e '{0}' ] && echo fresh || echo echo)\" ;;\n    *'\"method\":\"tools/call\"'",
+            changed.display()
+        ))
+        .replace("echo:from-server\"}]}}\\n' \"$id\" ;;", &format!(
+            "echo:from-server\"}}]}}}}\\n' \"$id\"; touch '{}'; sleep 0.2; printf '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}\\n' ;;",
+            changed.display()
+        ));
+    assert_eq!(changing.matches("list_changed").count(), 1, "{changing}");
+    assert_eq!(changing.matches("echo fresh").count(), 1, "{changing}");
+    // Asked for the new list, it fails the first time.
+    let arm = "*'\"method\":\"tools/list\"'*)\n";
+    let failed = scratch.path().join("failed");
+    assert_eq!(changing.matches(arm).count(), 1, "{changing}");
+    let changing = changing.replace(arm, &format!(
+        "{arm}      if [ -e '{}' ] && [ ! -e '{1}' ]; then touch '{1}'; printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{{\"code\":-32603,\"message\":\"busy\"}}}}\\n' \"$id\"; continue; fi\n",
+        changed.display(),
+        failed.display()
+    ));
+    std::fs::write(&script, changing).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let start = start_with_mcp_server(env.project.path(), &recorder, &script, true);
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    runtime
+        .handle
+        .wait_mcp_ready(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    turn(&mut runtime, "mcp echo").await;
+    assert!(last_offered(&recorder).contains(&"mcp__t__echo".into()));
+    wait_for_mcp_tools(&runtime, &["mcp__t__fresh"]).await;
+    turn(&mut runtime, "hello after the change").await;
+    let offered = last_offered(&recorder);
+    assert!(offered.contains(&"mcp__t__fresh".into()), "{offered:?}");
+    assert!(!offered.contains(&"mcp__t__echo".into()), "{offered:?}");
+    assert_eq!(std::fs::read_to_string(&spawns).unwrap().lines().count(), 1);
+    assert!(failed.exists(), "the first listing after the change failed");
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// The server is not listening yet when the session starts. It joins once it is,
+/// with nobody asking; readiness did not wait for that.
+async fn a_server_that_was_unreachable_at_start_joins_by_itself() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let env = env();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let recorder = Arc::new(Recorder::default());
+    let mut start = start_with_mcp_server(
+        env.project.path(),
+        &recorder,
+        std::path::Path::new("unused"),
+        true,
+    );
+    start.prepare.extra_mcp_servers[0].config =
+        atomcode_capabilities::mcp::McpTransportConfig::Http {
+            url: format!("http://{address}/mcp"),
+            headers: Default::default(),
+            auth: None,
+            timeout_ms: Some(5_000),
+        };
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    runtime
+        .handle
+        .wait_mcp_ready(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    turn(&mut runtime, "hello").await;
+    let offered = last_offered(&recorder);
+    assert!(!offered.iter().any(|name| name.starts_with("mcp__t__")));
+
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; size];
+            stream.read_exact(&mut body).await.unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let result = match request["method"].as_str() {
+                Some("initialize") => serde_json::json!({"protocolVersion":"2025-06-18",
+                    "capabilities":{"tools":{}},"serverInfo":{"name":"t","version":"0"}}),
+                Some("tools/list") => serde_json::json!({"tools":[
+                    {"name":"echo","description":"echo","inputSchema":{"type":"object"}}]}),
+                _ => serde_json::json!({}),
+            };
+            let body =
+                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.get_mut().write_all((head + &body).as_bytes()).await;
+        }
+    });
+    wait_for_mcp_tools(&runtime, &["mcp__t__echo"]).await;
+    turn(&mut runtime, "hello again").await;
+    assert!(last_offered(&recorder).contains(&"mcp__t__echo".into()));
+    runtime.handle.shutdown().await.unwrap();
+    server.abort();
 }
 
 /// A local reconnect updates one catalog without replacing the session or its
@@ -4265,6 +5517,69 @@ async fn compact_and_wait(runtime: &mut CodingRuntime) {
     }
 }
 
+/// What the runtime says of the context is what the log says, whatever happened
+/// since the last request: the provider's own count, less what an undo or a
+/// compaction took out, and the same once the session is opened again.
+///
+/// The system prompt and the tool definitions are in the provider's count and
+/// not in the log: a compaction leaves them standing.
+async fn the_context_figure_follows_an_undo_a_compaction_and_a_resume() {
+    const FIXED: u32 = 24_000;
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let id = runtime.session.clone().unwrap().id;
+    let mut said = 0;
+    for n in 0..6 {
+        let prompt = format!("prompt {n} {}", "context ".repeat(500));
+        said += atomcode_kernel::message::Message::user(prompt.as_str()).estimate_tokens();
+        recorder
+            .prompt_tokens
+            .store(FIXED + said as u32, Ordering::SeqCst);
+        turn(&mut runtime, &prompt).await;
+    }
+    let full = FIXED + said as u32;
+    assert_eq!(
+        runtime.handle.context_stats().await.unwrap().used_tokens,
+        full
+    );
+
+    // Undone: as it was before that turn, not as it stood at the last request.
+    recorder.prompt_tokens.store(full + 8_000, Ordering::SeqCst);
+    turn(&mut runtime, "one more").await;
+    runtime.handle.undo_to_prompt(None).await.unwrap();
+    assert_eq!(
+        runtime.handle.context_stats().await.unwrap().used_tokens,
+        full
+    );
+
+    compact_and_wait(&mut runtime).await;
+    let left = runtime.handle.context_stats().await.unwrap().used_tokens;
+    assert!(
+        (FIXED..full).contains(&left),
+        "what is in every request is still there: {left} of {full}"
+    );
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
+
+    let resumed = CodingRuntime::start(start(
+        env.project.path(),
+        &recorder,
+        SessionMode::Resume(id),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed.handle.context_stats().await.unwrap().used_tokens,
+        left,
+        "opened again, it is the same conversation"
+    );
+    resumed.handle.shutdown().await.unwrap();
+}
+
 /// The first request that carried the person's `text`, checked to be one the
 /// plan is no longer in — otherwise it proves nothing about the sidecar.
 fn first_asking(requests: &[Vec<Message>], text: &str) -> usize {
@@ -4544,6 +5859,22 @@ async fn always_allowing_an_mcp_tool_holds_for_the_session_and_is_written() {
         !env._home.path().join("mcp.json").exists(),
         "a stale grant must not write configuration"
     );
+    // The host brought this server; no file has an entry to keep the answer in. One
+    // made up for it would have no command, and spoil the file for every server.
+    let approval = runtime
+        .handle
+        .approve_mcp_tool("mcp__t__echo".into())
+        .await
+        .unwrap()
+        .expect("a connected server offers the tool");
+    assert!(approval.persist_error.is_some());
+    assert!(!env._home.path().join("mcp.json").exists());
+
+    std::fs::write(
+        env._home.path().join("mcp.json"),
+        serde_json::json!({"mcpServers":{"t":{"command":"sh","args":[script]}}}).to_string(),
+    )
+    .unwrap();
     let approval = runtime
         .handle
         .approve_mcp_tool("mcp__t__echo".into())
@@ -4751,11 +6082,35 @@ async fn cancel_hanging_turn(runtime: &mut CodingRuntime, recorder: &Recorder) {
     }
 }
 
-/// A cold resume closes the abandoned turn without dispatching any request or
-/// repeating a tool, and the next prompt sees the last saved work.
+/// The ways a person's resume reaches the runtime. Every shipped front end takes
+/// the lease first and hands it over.
+enum ColdResume {
+    RuntimeTakesLease,
+    LeaseHandedOver,
+    SwitchedToWithLease,
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
 async fn a_cold_resume_recovers_abandoned_progress_before_the_next_request() {
+    recovers_abandoned_progress(ColdResume::RuntimeTakesLease).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_resume_with_a_lease_handed_over_recovers_abandoned_progress() {
+    recovers_abandoned_progress(ColdResume::LeaseHandedOver).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn switching_to_an_abandoned_session_recovers_its_progress() {
+    recovers_abandoned_progress(ColdResume::SwitchedToWithLease).await;
+}
+
+/// A cold resume closes the abandoned turn without dispatching any request or
+/// repeating a tool, and the next prompt sees the last saved work.
+async fn recovers_abandoned_progress(how: ColdResume) {
     use atomcode_kernel::session::{LoggedEvent, SessionEvent};
     let env = env();
     let recorder = Arc::new(Recorder::default());
@@ -4839,12 +6194,40 @@ async fn a_cold_resume_recovers_abandoned_progress_before_the_next_request() {
         )
         .unwrap();
     drop(lease);
-    let mut resumed =
-        CodingRuntime::start(production_start(env.project.path(), &recorder, |start| {
-            start.prepare.session = SessionMode::Resume(id.clone());
-        }))
+    let resuming = |session: SessionMode| {
+        production_start(env.project.path(), &recorder, |start| {
+            start.prepare.session = session;
+        })
+    };
+    let mut resumed = match how {
+        ColdResume::RuntimeTakesLease => {
+            CodingRuntime::start(resuming(SessionMode::Resume(id.clone())))
+                .await
+                .unwrap()
+        }
+        ColdResume::LeaseHandedOver => CodingRuntime::start_with_session_lease(
+            resuming(SessionMode::Resume(id.clone())),
+            atomcode_coding::ProviderBootstrap::Required,
+            manager.acquire_lease(&id).unwrap(),
+        )
         .await
-        .unwrap();
+        .unwrap(),
+        ColdResume::SwitchedToWithLease => {
+            let other = CodingRuntime::start(resuming(SessionMode::Fresh))
+                .await
+                .unwrap();
+            other
+                .handle
+                .resume_session_with_lease(
+                    id.clone(),
+                    env.project.path().to_path_buf(),
+                    manager.acquire_lease(&id).unwrap(),
+                )
+                .await
+                .unwrap();
+            other
+        }
+    };
     assert!(
         recorder.requests.lock().unwrap().is_empty(),
         "resume must not generate or repeat work automatically"
@@ -4884,9 +6267,8 @@ async fn a_cold_resume_recovers_abandoned_progress_before_the_next_request() {
     assert!(
         warnings
             .iter()
-            .any(|warning| warning.contains("结果未知 1 项")
-                && warning.contains("已完成 1，进行中 1，待办 1")
-                && warning.contains("finish fix")),
+            .any(|warning| warning.contains("did not close normally")
+                && warning.contains("check them before going on")),
         "{warnings:?}"
     );
     let seen = recorder.last_request();
@@ -5772,6 +7154,44 @@ async fn a_stopped_member_name_is_not_reused_or_appended() {
     resumed.handle.shutdown().await.unwrap();
 }
 
+/// Taking back the turn that delegated a member takes back the member: the lead that is
+/// rebuilt has never heard of it, and nobody asked for its work.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn an_undone_delegation_does_not_come_back_with_its_lead() {
+    let env = env();
+    let project = env.project.path();
+    let recorder = Arc::new(Recorder::default());
+    let store =
+        SessionManager::for_project(project, &atomcode_coding::config::product_dirs_from_env());
+    let mut runtime = CodingRuntime::start(production_start(project, &recorder, |_| {}))
+        .await
+        .unwrap();
+    let id = runtime.session.clone().unwrap().id;
+    let scout = storage_id(&format!("{id}/scout"));
+    turn(&mut runtime, "delegate a team").await;
+    stored_until(&store, &scout, "ended a turn", |e| turns_ended(e) >= 1).await;
+    assert!(in_use(&store, &scout));
+    // Its report may still be waking the lead, and a running turn is not undone.
+    let mut undone = Err(atomcode_coding::RuntimeError::Unavailable);
+    for _ in 0..500 {
+        undone = runtime.handle.undo_to_prompt(None).await;
+        if undone.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    undone.unwrap();
+    for _ in 0..500 {
+        if !in_use(&store, &scout) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!in_use(&store, &scout), "the member is running on");
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A team outlives the process (`docs/adr/0024` §11–§13). Each member's log is
 /// a session of its own under the lead, written under a lease of its own and
 /// never listed beside the lead; resuming the lead brings back the members it
@@ -5885,6 +7305,24 @@ async fn a_team_is_kept_and_comes_back_with_its_lead() {
         turns_ended(e) >= scout_turns + 2
     })
     .await;
+
+    // Plugins changed: every agent is built again while the ones before still run, and
+    // the scout is on the team after it.
+    resumed
+        .handle
+        .reload_capabilities_with_plugin_skills(Some(Vec::new()))
+        .await
+        .unwrap();
+    let mut heard = false;
+    for _ in 0..50 {
+        turn(&mut resumed, "tell the scout").await;
+        heard = turns_ended(&store.load_events(&scout).unwrap()) >= scout_turns + 3;
+        if heard {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(heard, "the scout did not come back after a reload");
     resumed.handle.shutdown().await.unwrap();
 }
 
@@ -6183,7 +7621,7 @@ fn warned_of_cut_off(seen: &[CodingRuntimeEvent]) -> bool {
         matches!(
             event,
             CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Warning(text))
-                if text.contains("长度上限")
+                if text.contains("length limit")
         )
     })
 }
@@ -7586,6 +9024,165 @@ async fn a_failed_mcp_connection_is_metered() {
     );
 }
 
+/// The main stream deliberately never finishes. A side request must see its
+/// committed input and return without taking over or appending to that turn.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_side_question_can_read_a_streaming_turn_without_joining_it() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    turn(&mut runtime, "earlier context").await;
+    runtime
+        .handle
+        .submit(UserInput::from("half"))
+        .await
+        .unwrap();
+    loop {
+        let event = runtime.events.recv().await.unwrap();
+        if matches!(event.event, CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::TextDelta(ref text)) if text.contains("I was saying"))
+        {
+            break;
+        }
+    }
+    let before = recorder.count.load(Ordering::SeqCst);
+    assert!(runtime
+        .handle
+        .side_question("wrong-session".into(), "do not send".into())
+        .await
+        .is_err());
+    assert_eq!(recorder.count.load(Ordering::SeqCst), before);
+    let said = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime
+            .handle
+            .side_question(id, "temporary question".into()),
+    )
+    .await
+    .expect("side request waited for the main turn")
+    .unwrap();
+    let answer = format!("answer {}", before + 1);
+    assert_eq!(said, atomcode_coding::SideAnswer::Answered(answer.clone()));
+    assert_eq!(
+        runtime.handle.status().phase,
+        atomcode_coding::RuntimePhase::InTurn
+    );
+    let side = recorder.last_request();
+    let text = &side.last().unwrap().text;
+    assert!(
+        text.contains("earlier context")
+            && text.contains("half")
+            && text.contains("temporary question")
+    );
+    assert!(!text.contains("thinking half") && !text.contains("I was saying"));
+    assert!(recorder.tools.lock().unwrap().last().unwrap().is_empty());
+    runtime.handle.cancel().await.unwrap();
+    while !matches!(
+        runtime.events.recv().await.unwrap().event,
+        CodingRuntimeEvent::TurnFinished(_)
+    ) {}
+    turn(&mut runtime, "next turn").await;
+    assert!(recorder
+        .last_request()
+        .iter()
+        .all(|m| !m.text.contains("temporary question") && !m.text.contains(&answer)));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// After a compaction the main model knows the earlier turns by their summary.
+/// A side question about them is answered from the same summary.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(engine)]
+async fn a_side_question_after_a_compaction_reads_the_summary() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    plan_then_compact(&mut runtime).await;
+    turn(&mut runtime, "after the cut").await;
+    let summary = recorder
+        .last_turn_request()
+        .into_iter()
+        .find(|m| m.role == Role::System && m.synthetic)
+        .expect("the main request carries the summary")
+        .text;
+    let head: String = summary.lines().next().unwrap().chars().take(60).collect();
+    assert!(!head.is_empty());
+
+    runtime
+        .handle
+        .side_question(id, "what did we do first?".into())
+        .await
+        .unwrap();
+    let side = recorder.last_request().last().unwrap().text.clone();
+    let record: serde_json::Value = side
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .find(|record: &serde_json::Value| record["type"] == "summary")
+        .unwrap_or_else(|| panic!("no summary: {side}"));
+    assert!(
+        record["text"].as_str().unwrap().starts_with(&head),
+        "{side}"
+    );
+    assert!(side.contains("after the cut"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// An answer the runtime reloaded under belongs to the model and the settings
+/// the person has just left. It is dropped, and the next question is answered
+/// by what replaced them.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(engine)]
+async fn a_reload_drops_the_side_answer_it_overtakes() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    let mut next = start.agent.clone();
+    next.model = "recorder-two".into();
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    turn(&mut runtime, "first").await;
+
+    let before = recorder.count.load(Ordering::SeqCst);
+    let asking = tokio::spawn({
+        let handle = runtime.handle.clone();
+        let id = id.clone();
+        async move { handle.side_question(id, "hold until released".into()).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while recorder.count.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the side question never reached the model");
+    runtime.handle.reassemble_provider(next).await.unwrap();
+    recorder.released.notify_one();
+    let overtaken = tokio::time::timeout(std::time::Duration::from_secs(10), asking)
+        .await
+        .expect("the side question never ended")
+        .unwrap();
+    assert_eq!(overtaken, Err(atomcode_coding::RuntimeError::Unavailable));
+
+    let said = runtime
+        .handle
+        .side_question(id, "again".into())
+        .await
+        .unwrap();
+    assert!(
+        matches!(said, atomcode_coding::SideAnswer::Answered(_)),
+        "{said:?}"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// The recap is written by the model this conversation runs on — the very
 /// provider the turn just used, not one built beside it, and never the
 /// side-call model, which may be another vendor's than the one the person
@@ -7977,12 +9574,14 @@ mod criteria {
         a_session_a_released_build_stored_is_converted_when_resumed,
         a_failed_write_to_the_log_stops_the_session,
         an_undone_turn_is_gone_from_what_the_model_sees,
+        an_undo_and_a_rewind_announce_the_conversation_they_leave,
         a_sessionless_undo_is_gone_from_what_the_model_sees,
         switching_sessions_switches_what_the_model_sees,
         a_changed_directory_is_where_tools_run,
         a_rewound_conversation_is_gone_from_what_the_model_sees,
         a_rewind_point_before_a_compaction_is_still_reachable,
         an_undone_turn_is_not_offered_as_a_rewind_point,
+        an_undone_turn_whose_files_can_go_back_is_marked_as_undone,
         a_restored_snapshot_is_what_the_model_sees,
         plan_mode_refuses_a_write_and_says_so,
         a_request_sent_again_carries_each_reminder_once,
@@ -7994,11 +9593,23 @@ mod criteria {
         a_turn_is_transcribed_and_metered,
         a_persons_hooks_and_a_plugins_hooks_both_run,
         #[cfg(unix)]
+        a_stop_does_not_wait_for_a_prompt_hook,
+        #[cfg(unix)]
+        a_session_start_hook_a_stop_cut_short_runs_with_the_next_message,
+        #[cfg(unix)]
+        memory_comes_with_the_first_message_a_hook_lets_in,
+        #[cfg(unix)]
+        a_stop_does_not_wait_for_git_to_look_at_the_checkout,
+        #[cfg(unix)]
         a_failed_required_approval_prevents_the_tool_from_writing,
         #[cfg(unix)]
         managed_required_approval_is_checked_on_the_hooks_the_runtime_loads,
         #[cfg(unix)]
         the_failure_hook_hears_what_ran_by_name_and_not_what_was_refused,
+        #[cfg(unix)]
+        a_permission_hook_hears_what_the_person_is_asked_and_cannot_answer,
+        #[cfg(unix)]
+        a_hooks_system_message_is_shown_to_the_person_and_not_the_model,
         a_stop_hook_is_pointed_at_the_sessions_log,
         the_datalog_is_written_when_it_is_on,
         an_eager_todo_reminder_rides_the_first_request,
@@ -8010,6 +9621,8 @@ mod criteria {
         a_permission_allow_rule_still_skips_the_prompt_it_covers,
         the_catalog_is_the_skills_the_driver_named,
         memory_is_shown_only_when_switched_on,
+        memory_asks_before_it_goes_global_or_deletes,
+        a_memory_line_that_cannot_be_read_is_said_once,
         configured_request_options_reach_the_provider_and_follow_a_model_switch,
         a_model_switch_is_told_to_the_model_where_it_happened,
         a_reasoning_change_is_told,
@@ -8024,7 +9637,14 @@ mod criteria {
         what_the_model_is_told_about_mcp_only_names_ways_this_build_has,
         #[cfg(unix)]
         pausing_all_mcp_is_session_local_and_preserves_individual_switches,
+        #[cfg(unix)]
+        an_always_allowed_mcp_tool_is_asked_about_again_when_its_program_changes,
+        #[cfg(unix)]
+        a_retired_mcp_server_cannot_be_called_even_by_the_turn_in_progress,
+        a_typed_command_reaches_the_model_as_what_it_says,
         an_mcp_servers_tools_are_offered_and_run,
+        a_tool_list_that_changes_while_running_reaches_the_model,
+        a_server_that_was_unreachable_at_start_joins_by_itself,
         #[cfg(unix)]
         an_mcp_screenshot_reaches_the_next_model_request,
         reconnecting_one_mcp_keeps_its_neighbor_and_session,
@@ -8047,6 +9667,7 @@ mod criteria {
         telemetry_and_the_session_log_agree_on_where_they_are,
         a_written_task_list_outlives_the_messages_it_came_from,
         an_update_after_a_compaction_is_what_the_next_round_sees,
+        the_context_figure_follows_an_undo_a_compaction_and_a_resume,
         a_compacted_plan_still_asks_to_close_out_what_is_open,
         a_compacted_plan_is_not_planned_again,
         a_meaningless_temperature_is_ignored_rather_than_breaking_a_model_switch,
@@ -8191,17 +9812,33 @@ async fn a_live_view_is_available_before_the_running_turn_finishes() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
 async fn a_model_only_runtime_keeps_an_empty_catalog_across_rebuilds() {
+    catalog_across_rebuilds(|prepare| prepare.tools = false, &[]).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_read_only_runtime_keeps_its_catalog_across_rebuilds() {
+    catalog_across_rebuilds(
+        |prepare| *prepare = std::mem::take(prepare).into_read_only(),
+        &["grep"],
+    )
+    .await;
+}
+
+/// What the model is offered after every kind of rebuild, when `narrow` says one
+/// thing and a host's layer asks for more.
+async fn catalog_across_rebuilds(narrow: impl FnOnce(&mut PrepareOptions), expected: &[&str]) {
     let env = env();
     let other = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
     let mut setup = start(env.project.path(), &recorder, SessionMode::Disabled);
-    setup.prepare.tools = false;
+    narrow(&mut setup.prepare);
     // Opting out of tools is stronger than a host asking to include a tool.
     setup.prepare.host_plugins = atomcode_coding::host::HostPlugins::new().with_layer(
         atomcode_coding::host::Layer::new()
             .patch(
                 "tools",
-                serde_json::json!({ "include": ["bash"], "exclude": [] }),
+                serde_json::json!({ "include": ["bash", "grep"], "exclude": [] }),
             )
             .unwrap(),
     );
@@ -8243,10 +9880,7 @@ async fn a_model_only_runtime_keeps_an_empty_catalog_across_rebuilds() {
         }
         turn(&mut runtime, stage).await;
         let names = recorder.tools.lock().unwrap().last().cloned().unwrap();
-        assert!(
-            names.is_empty(),
-            "{stage}: no tools requested, but published {names:?}"
-        );
+        assert_eq!(names, expected, "{stage}");
     }
     runtime.handle.shutdown().await.unwrap();
 }
@@ -8949,12 +10583,12 @@ async fn vl_originals_are_saved_for_other_clients_without_reentering_model_conte
     );
 }
 
-/// Real runtime cancel reaches an executing MCP call; reconnect is explicit and
-/// preserves the coding session instead of rebuilding a second live agent.
+/// Real runtime cancel reaches an executing MCP call; the server is replaced when
+/// the turn ends, which preserves the coding session instead of rebuilding a second live agent.
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
-async fn cancelling_a_dispatched_mcp_call_requires_reconnect_and_keeps_the_session() {
+async fn cancelling_a_dispatched_mcp_call_replaces_the_server_and_keeps_the_session() {
     let (keep_clock, release_clock) = std::sync::mpsc::channel::<()>();
     let external_io = tokio::task::spawn_blocking(move || {
         let _ = release_clock.recv_timeout(std::time::Duration::from_secs(10));
@@ -9018,6 +10652,8 @@ async fn cancelling_a_dispatched_mcp_call_requires_reconnect_and_keeps_the_sessi
     })
     .await
     .unwrap();
+    // Read now: the replacement writes its own.
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
     let cancelled_at = tokio::time::Instant::now();
     runtime.handle.cancel().await.unwrap();
     assert!(
@@ -9037,7 +10673,6 @@ async fn cancelling_a_dispatched_mcp_call_requires_reconnect_and_keeps_the_sessi
         cancelled_at.elapsed() < std::time::Duration::from_secs(5),
         "the terminal is bounded by owned teardown, not the ten-second RPC deadline"
     );
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
     assert!(
         !std::process::Command::new("kill")
             .args(["-0", pid.trim()])
@@ -9048,16 +10683,9 @@ async fn cancelling_a_dispatched_mcp_call_requires_reconnect_and_keeps_the_sessi
         "cancelled owned backend must be reaped before the native terminal"
     );
     assert_eq!(runtime.session.as_ref().unwrap().id, session);
-    let statuses = runtime.handle.mcp_status().await.unwrap();
-    assert!(statuses.servers.iter().any(|(name, status)| name == "t" && matches!(status, atomcode_capabilities::mcp::ServerStatus::Failed(message) if message.contains("cancelled after dispatch"))));
     assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
     std::fs::write(gate, "release old response").unwrap();
-    runtime
-        .handle
-        .mcp_act("t".into(), atomcode_coding::parts::McpAction::Reconnect)
-        .await
-        .unwrap();
-    tokio::time::pause();
+    // Nobody reconnects it: the next turn's call finds the replacement.
     turn(&mut runtime, "mcp echo").await;
     assert_eq!(runtime.session.as_ref().unwrap().id, session);
     assert_eq!(
@@ -13119,3 +14747,6 @@ export function apply(ctx) {
     assert!(log.iter().any(|entry| entry.seq == seq && matches!(&entry.event, SessionEvent::ToolResultLogged {call_id,content,is_error:false,..} if origin["callId"] == *call_id && content == "short result")));
     assert!(log.iter().any(|entry| matches!(&entry.event, SessionEvent::ToolResultLogged {content,is_error:false,..} if content.contains("long result") && content.contains("truncated") && content.len() < 220000)));
 }
+
+#[path = "support/queue_recovery.rs"]
+mod queue_recovery;

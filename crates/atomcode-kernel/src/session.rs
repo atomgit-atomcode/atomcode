@@ -137,6 +137,22 @@ pub enum NoticeKind {
     ResumedContextHeavy,
 }
 
+impl NoticeKind {
+    /// Whether the harness dealt with this by itself: it is on record, and
+    /// there is nothing in it for a person to know or do. A front end keeps it
+    /// out of the conversation; the events that drive a live indicator, and
+    /// machine-readable output, still carry it.
+    pub fn settled_by_itself(self) -> bool {
+        matches!(
+            self,
+            Self::OverflowCompacted
+                | Self::StreamRecovered
+                | Self::OutputTruncated
+                | Self::Compacting
+        )
+    }
+}
+
 /// Where a recovery notice stands, as numbers a screen can say in
 /// its own language — rather than a sentence it would have to parse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -929,6 +945,7 @@ pub fn renumber(events: Vec<LoggedEvent>, first: SeqNo) -> Vec<LoggedEvent> {
 /// and reused by a persistence layer replaying someone else's events.
 pub fn derive_messages(events: &[LoggedEvent]) -> Vec<Message> {
     project(events, false)
+        .messages
         .into_iter()
         .map(|traced| traced.message)
         .collect()
@@ -968,7 +985,38 @@ pub struct TracedMessage {
 /// For a compaction policy that measures and cuts the conversation as the model
 /// sees it, and has to say where it cut in terms of the log.
 pub fn derive_traced(events: &[LoggedEvent]) -> Vec<TracedMessage> {
-    project(events, false)
+    project(events, false).messages
+}
+
+/// [`derive_messages_with_meta`], each message traced to its event, and where
+/// the log can be cut: for asking what many cuts of one log would leave without
+/// projecting it again for each.
+pub fn derive_cuttable(events: &[LoggedEvent]) -> CuttableProjection {
+    project(events, true)
+}
+
+/// See [`derive_cuttable`].
+#[derive(Clone, Debug)]
+pub struct CuttableProjection {
+    pub messages: Vec<TracedMessage>,
+    /// `(after, through]`: where something was still to come of the events
+    /// before — a call's result, a message held for it, a picture to be carried.
+    /// In order and apart.
+    unsettled: Vec<(SeqNo, SeqNo)>,
+}
+
+impl CuttableProjection {
+    /// Whether everything the events before `seq` say was already said when
+    /// `seq` was reached. Then their messages are the same, in the same place,
+    /// whatever comes after; elsewhere a later event can still move them.
+    pub fn settled_before(&self, seq: SeqNo) -> bool {
+        let next = self
+            .unsettled
+            .partition_point(|(_, through)| *through < seq);
+        self.unsettled
+            .get(next)
+            .is_none_or(|(after, _)| seq <= *after)
+    }
 }
 
 /// [`derive_messages`], with each assistant message's logged `meta` attached.
@@ -978,6 +1026,7 @@ pub fn derive_traced(events: &[LoggedEvent]) -> Vec<TracedMessage> {
 /// persistence and display so model context never becomes a new user message.
 pub fn derive_messages_with_meta(events: &[LoggedEvent]) -> Vec<Message> {
     project(events, true)
+        .messages
         .into_iter()
         .map(|traced| traced.message)
         .collect()
@@ -1125,6 +1174,98 @@ pub fn retained_events(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEv
     })
 }
 
+/// What the provider counted a request's prompt at. A count of zero is no
+/// count: some gateways send the report and leave the figure out.
+fn prompt_reading(event: &SessionEvent) -> Option<u32> {
+    let prompt = match event {
+        SessionEvent::Usage { usage, .. } => usage.prompt,
+        // A session brought over from a stored conversation has its readings
+        // on its answers only.
+        SessionEvent::AssistantMessage {
+            meta: Some(meta), ..
+        } => meta.used_tokens,
+        _ => 0,
+    };
+    (prompt > 0).then_some(prompt)
+}
+
+/// A compaction's fact: the conversation goes on with less of what was said.
+fn shortens(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::Compacted { .. }
+            | SessionEvent::MessagesRewritten { .. }
+            | SessionEvent::ToolResultsStubbed { .. }
+    )
+}
+
+/// [`context_tokens`] right before and right after the last compaction in the
+/// log, whatever was added since: a turn goes on while whoever reports its
+/// compaction gets there. `None` without a compaction, or while nothing says.
+///
+/// One decision can be several facts in a row, and is reported as one.
+pub fn compaction_sizes(events: &[LoggedEvent]) -> Option<(u32, u32)> {
+    let last = events.iter().rposition(|logged| shortens(&logged.event))?;
+    let first = events[..last]
+        .iter()
+        .rposition(|logged| !shortens(&logged.event))
+        .map_or(0, |at| at + 1);
+    let before = context_tokens(&events[..first]);
+    (before > 0).then(|| (before, context_tokens(&events[..=last])))
+}
+
+/// How many tokens the conversation takes of the model's window as the log
+/// stands, for showing to a person; `0` while nothing says.
+///
+/// That is the provider's count of the last request still in the conversation:
+/// one an undo took back says nothing of what is left, and the one before it does.
+///
+/// A compaction leaves a view no request has measured. What it took out is then
+/// subtracted by the local estimate, never the whole reading scaled down: the
+/// system prompt and the tool definitions are in the reading too, often most of
+/// it, and no compaction touches them. Where two readings stand, how they grew
+/// against the estimate prices what goes — an adapter that does not send prior
+/// thinking back counts far less than the text suggests. Never more than the
+/// estimate, though: tools mounted between the two are not history.
+pub fn context_tokens(events: &[LoggedEvent]) -> u32 {
+    let (mut first, mut last, mut shortened) = (None, None, false);
+    for logged in retained_events(events) {
+        if let Some(prompt) = prompt_reading(&logged.event) {
+            first = first.or(Some((logged.seq, prompt)));
+            last = Some((logged.seq, prompt));
+            shortened = false;
+        }
+        shortened |= shortens(&logged.event);
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return 0;
+    };
+    if !shortened {
+        return last.1;
+    }
+    let estimate = |events: &[LoggedEvent]| -> f64 {
+        let messages = derive_messages(events);
+        messages
+            .iter()
+            .map(|m| f64::from(m.estimate_tokens()))
+            .sum()
+    };
+    // The request a reading is of: everything logged before it.
+    let sent = |seq| estimate(&events[..events.partition_point(|logged| logged.seq < seq)]);
+    let (read, sent_then) = (f64::from(last.1), sent(last.0));
+    let gone = sent_then - estimate(events);
+    if gone <= 0.0 {
+        return last.1;
+    }
+    let (base_read, base_sent) = (f64::from(first.1), sent(first.0));
+    let price = if read > base_read && sent_then > base_sent {
+        (read - base_read) / (sent_then - base_sent)
+    } else {
+        read / sent_then
+    };
+    (read - gone * price.min(1.0)).max(0.0).round() as u32
+}
+
 /// Chronological journal after conversation rewinds. An interrupted turn is
 /// still part of this history, including the fact that withdrew its inputs.
 pub fn events_after_rewinds(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEvent> {
@@ -1182,6 +1323,9 @@ struct Projection {
     awaiting: Vec<String>,
     /// 在 `awaiting` 非空时落下的非 tool 消息，等这批结果到齐再放。
     held: Vec<TracedMessage>,
+    /// 走到的上一条事实，和还有东西没落下的那些区间（见 [`CuttableProjection`]）。
+    reached: SeqNo,
+    unsettled: Vec<(SeqNo, SeqNo)>,
 }
 
 impl Projection {
@@ -1192,7 +1336,21 @@ impl Projection {
             pending_from: 0,
             awaiting: Vec::new(),
             held: Vec::new(),
+            reached: 0,
+            unsettled: Vec::new(),
         }
+    }
+
+    /// 即将处理 `seq`：此刻若还有东西没落下，从上一条事实到这一条都不能切。
+    fn reach(&mut self, seq: SeqNo) {
+        let settled = self.awaiting.is_empty() && self.held.is_empty() && self.pending.is_empty();
+        if !settled {
+            match self.unsettled.last_mut() {
+                Some((_, through)) if *through == self.reached => *through = seq,
+                _ => self.unsettled.push((self.reached, seq)),
+            }
+        }
+        self.reached = seq;
     }
 
     /// 落一条消息。落下之前，若这一条不是 tool 结果而手里还攒着图片，说明上一批结果
@@ -1246,9 +1404,13 @@ impl Projection {
     }
 
     /// 日志走完：攒着的图片也要落下。
-    fn finish(mut self) -> Vec<TracedMessage> {
+    fn finish(mut self) -> CuttableProjection {
+        self.reach(SeqNo::MAX);
         self.release();
-        self.messages
+        CuttableProjection {
+            messages: self.messages,
+            unsettled: self.unsettled,
+        }
     }
 
     fn flush_images(&mut self) {
@@ -1264,7 +1426,7 @@ impl Projection {
     }
 }
 
-fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
+fn project(events: &[LoggedEvent], with_meta: bool) -> CuttableProjection {
     let taken_back = taken_back(events);
 
     // Each compaction folds what lies between the head it keeps and its
@@ -1363,6 +1525,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
                 .any(|(from, through)| e.seq > *from && e.seq <= *through)
     }) {
         let seq = logged.seq;
+        projection.reach(seq);
         let text_of = |own: &str| rewritten.get(&seq).copied().unwrap_or(own).to_string();
         // What the lead is told about its team is not the work of whichever
         // of its turns it landed in either, so undoing that turn keeps it.

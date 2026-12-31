@@ -5,6 +5,7 @@ import {
   chatRecoveryPolicy,
   classifyChatDone,
   createLiveLifecycleState,
+  incompleteReason,
   isCurrentChatStream,
   liveDetachDisposition,
   liveSessionSwitchDisposition,
@@ -231,6 +232,8 @@ test('a session another atomcode holds is told apart from other failures', () =>
     sessionHeldElsewhere('session "3f5a" is already in use by another runtime'),
     true,
   );
+  assert.equal(sessionHeldElsewhere('会话 3f5a 已被另一个运行环境使用'), true);
+  assert.equal(sessionHeldElsewhere('会话 3f5a 已在另一个窗口或编辑器中打开，请先在那边关闭它'), true);
   assert.equal(sessionHeldElsewhere('HTTP 500'), false);
   assert.equal(sessionHeldElsewhere(undefined), false);
 });
@@ -252,4 +255,16 @@ test('only a continued live question survives normal idle', () => {
   assert.equal(retainContinuedUserInput({ ...pending, goal_question_pending: false }, true), null);
   assert.equal(retainContinuedUserInput({ ...pending, response_transport: 'chat' }, true), null);
   assert.equal(retainContinuedUserInput(null, true), null);
+});
+
+test('an unfinished turn is told in words, and once', () => {
+  // The service sent a sentence: it is the reason.
+  assert.deepEqual(incompleteReason('max_rounds', 'Budget reached', false), { text: 'Budget reached' });
+  assert.deepEqual(incompleteReason('max_rounds', 'max_rounds', false), { key: 'stop.maxRounds' });
+  assert.deepEqual(incompleteReason('future_reason', 'future_reason', false), { key: 'stop.unknown' });
+  // The error that ended the turn is already on the page.
+  assert.equal(incompleteReason('provider_error', 'provider_error', true), undefined);
+  assert.deepEqual(incompleteReason('provider_error', 'provider_error', false), { key: 'stop.model' });
+  // An earlier error does not explain a turn that ran out of steps.
+  assert.deepEqual(incompleteReason('max_rounds', 'max_rounds', true), { key: 'stop.maxRounds' });
 });

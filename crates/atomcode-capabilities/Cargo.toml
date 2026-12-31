@@ -20,6 +20,9 @@ tar = "0.4"
 fs-notify = { package = "notify", version = "8.2", optional = true }
 # L0 only. NEVER add atomcode-core or any L2/L3 crate here (layering is compile-enforced).
 atomcode-kernel = { path = "../atomcode-kernel" }
+# Pure std+tempfile `aa` URL launcher for HarmonyOS PC, shared by `tools` and `mcp`
+# without pulling `atomcode-auth` into features that do not otherwise need it.
+atomcode-ohos-browser = { path = "../atomcode-ohos-browser" }
 
 # Shared leaf translations for memory diagnostics; no driver/config dependency.
 atomcode-i18n = { path = "../atomcode-i18n", optional = true }
@@ -92,31 +95,20 @@ encoding_rs = { version = "0.8", optional = true }
 # `read_file` inflates .docx/.xlsx/.pptx parts itself (see tools/office.rs). Already in
 # the tree via telemetry/daemon; default rust backend (miniz_oxide), no new crates.
 flate2 = { version = "1", optional = true }
+# The PDF worker's parser (tools/pdf.rs, feature `pdf`). Only the executable that
+# answers as the worker links it: the parent side of `read_file` needs none of it.
+pdf-inspector = { version = "1.27.2", optional = true, default-features = false }
 # Best-effort encoding detection for non-UTF-8 subprocess output on Unix and for
 # Windows codepages that are not covered by the explicit OEM mapping above.
 chardetng = { version = "0.1", optional = true }
-# `codeintel` capability deps (tree-sitter symbol extraction). Heavy C compilation, so
-# opt-in (NOT in default) — an embedder that wants only provider/tools skips all grammars.
+# `codeintel` capability deps (tree-sitter symbol extraction). Opt-in (NOT in default) —
+# an embedder that wants only provider/tools skips all grammars but Bash.
 tree-sitter = { version = "0.26", optional = true }
-# `tools` capability: AST-based read-only bash classification (is_read_only_bash walks a
-# tree-sitter-bash parse instead of hand-rolled string matching). Shares the vendored
-# tree-sitter runtime with codeintel above. Optional so a provider-only embedder skips it.
-tree-sitter-bash = { version = "0.25.1", optional = true }
-tree-sitter-rust = { version = "0.24", optional = true }
-tree-sitter-python = { version = "0.25", optional = true }
-tree-sitter-javascript = { version = "0.25", optional = true }
-tree-sitter-typescript = { version = "0.23", optional = true }
-tree-sitter-go = { version = "0.25", optional = true }
-tree-sitter-java = { version = "0.23", optional = true }
-tree-sitter-c = { version = "0.24", optional = true }
-tree-sitter-cpp = { version = "0.23", optional = true }
-tree-sitter-c-sharp = { version = "0.23", optional = true }
 tree-sitter-html = { version = "0.23", optional = true }
-tree-sitter-php = { version = "0.24", optional = true }
-# Kotlin grammar: the ast-grep-maintained fork (`tree-sitter-kotlin-sg`), the same one
-# oh-my-pi ships, aliased to `tree_sitter_kotlin` for a clean import name. Covers the
-# main JVM language beside Java (SpringBoot / Android / KMP).
-tree-sitter-kotlin = { version = "0.4", package = "tree-sitter-kotlin-sg", optional = true }
+# Every other grammar, with its parse tables stored compressed: 23 MB of them take 4 MB.
+# `tools` needs only Bash (AST-based read-only classification: is_read_only_bash walks a
+# parse instead of hand-rolled string matching); `codeintel` adds the languages.
+atomcode-grammars = { path = "../atomcode-grammars", default-features = false, optional = true }
 # `lsp` capability deps: detect whether a language server is installed + file:// URIs.
 which = { version = "7", optional = true }
 url = { version = "2", optional = true }
@@ -134,6 +126,7 @@ base64 = { version = "0.22" }
 # paste) so a huge screenshot can't blow the per-request body. Optional — pulled in by
 # `tools` (read_file lives there); decoders kept to the common paste/screenshot formats.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"], optional = true }
+fast_image_resize = { version = "6.2", features = ["image", "only_u8x4"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 dirs = { version = "6", optional = true }
 toml = { version = "1", optional = true }
@@ -166,10 +159,16 @@ default = ["provider", "tools"]
 
 # Real LlmProvider adapters (OpenAI-compatible: GLM / DeepSeek / …). `dirs` resolves the
 # wire-dump output dir (config_dir()/wire-dump) for the byte-level ATOMCODE_WIRE_DUMP.
-provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:fs2", "dep:hyper"]
+provider = ["dep:tempfile", "dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:fs2", "dep:hyper"]
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
-tools = ["serde_json/raw_value", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
+tools = ["serde_json/raw_value", "dep:atomcode-i18n", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:atomcode-grammars", "atomcode-grammars/bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
+# SIMD resampling of already decoded clipboard pixels on the interactive paste path.
+clipboard-image = ["dep:image", "dep:fast_image_resize"]
+# The PDF parser, for the executable that serves as `read_file`'s PDF worker
+# (`tools::pdf::run_worker_if_requested`). Not in default: an embedder that registers
+# no worker reads PDFs as before, and should not carry the parser.
+pdf = ["tools", "dep:pdf-inspector"]
 # Network tools (web_fetch / web_search). Opt-in on top of `tools` — pulls the HTTP stack
 # (reqwest + url + tokio/net for SSRF DNS checks). NOT in default: a tools-only embedder
 # that wants no network egress skips it.
@@ -180,14 +179,12 @@ web = ["tools", "dep:reqwest", "dep:url", "dep:httpdate", "tokio/net"]
 atomgit = ["tools", "dep:reqwest", "dep:atomcode-auth"]
 grape = ["tools", "dep:reqwest", "dep:atomcode-auth"]
 # Code-intelligence tools (tree-sitter symbol extraction): list_symbols / read_symbol.
-# Opt-in (NOT default) — pulls 12 tree-sitter grammar crates (heavy C compilation).
+# Opt-in (NOT default) — pulls 13 tree-sitter grammars (C compilation).
 codeintel = [
+    # files are read and searched as read_file and grep do it
+    "tools",
     "dep:toml",
-    "dep:tree-sitter", "dep:tree-sitter-rust", "dep:tree-sitter-python",
-    "dep:tree-sitter-javascript", "dep:tree-sitter-typescript", "dep:tree-sitter-go",
-    "dep:tree-sitter-java", "dep:tree-sitter-c", "dep:tree-sitter-cpp",
-    "dep:tree-sitter-c-sharp", "dep:tree-sitter-html", "dep:tree-sitter-php",
-    "dep:tree-sitter-kotlin",
+    "dep:tree-sitter", "dep:tree-sitter-html", "dep:atomcode-grammars", "atomcode-grammars/code",
     # the cross-file graph layer (build_graph) walks the repo gitignore-aware
     "dep:ignore",
 ]
@@ -203,10 +200,10 @@ notify = ["dep:atomcode-config"]
 # One-time project setup/install (scan → seed config → atomic writes, file-locked).
 # Pulls the config leaf (i18n + Config) + the light serde/anyhow/sha2/chrono/thiserror/fs2
 # stack. Opt-in (NOT default) — only CLI/TUI hosts that run `atomcode setup` enable it.
-setup = ["dep:atomcode-config", "dep:anyhow", "dep:sha2", "dep:chrono", "chrono/serde", "dep:fs2", "dep:thiserror", "dep:tempfile", "dep:sysinfo", "dep:zstd", "dep:tar"]
+setup = ["dep:atomcode-i18n", "dep:atomcode-config", "dep:anyhow", "dep:sha2", "dep:chrono", "chrono/serde", "dep:fs2", "dep:thiserror", "dep:tempfile", "dep:sysinfo", "dep:zstd", "dep:tar"]
 # Skills: markdown/frontmatter skill loader + use_skill / list_skills tools.
 # sha2/tempfile: the project trust store that decides which project skills run commands.
-skills = ["dep:pulldown-cmark", "dep:sha2", "dep:tempfile"]
+skills = ["dep:atomcode-i18n", "dep:pulldown-cmark", "dep:sha2", "dep:tempfile", "dep:fs2"]
 # CC-compatible external hooks: run the user's hooks.json commands on the kernel
 # seams (LifecycleHooks + ToolMiddleware). Spawns subprocesses, so it pulls the
 # process/io tokio features; `dirs` resolves $ATOMCODE_HOME. Opt-in (NOT default).
@@ -227,6 +224,7 @@ bench = ["provider", "tools", "session"]
 # login/refresh flow; transport_http uses the async reqwest client. OAuth's callback
 # listener is std::net (no tokio/net needed).
 mcp = [
+    "dep:atomcode-i18n",
     # `atomcode-config` for `DocumentStore`: a host may keep the user-level
     # `mcp.json` and `mcp_auth.toml` itself (encrypted, say) and hand them in.
     "dep:atomcode-config",
@@ -242,11 +240,11 @@ mcp = [
 # The project-instructions loader alone (AGENTS.md / CLAUDE.md / .atomcode.md).
 # Uses the config leaf for bounded file reads; callers do not need the session
 # subsystem to read a repository's standing instructions.
-instructions = ["dep:atomcode-config"]
+instructions = ["dep:atomcode-i18n", "dep:atomcode-config"]
 # Keyword ranking only (tokenizer + scoring). Zero dependencies; `session` needs
 # it because `recall` ranks with it.
 search = []
-session = ["dep:same-file", "tokio/process", "tokio/io-util", "dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2", "dep:tempfile"]
+session = ["dep:atomcode-i18n", "dep:same-file", "tokio/process", "tokio/io-util", "dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2", "dep:tempfile"]
 # User-driven persistent memory: the production memory.md store (global
 # $ATOMCODE_HOME/memory.md + per-project <root>/.atomcode/memory.md + machine-local
 # <root>/.atomcode/local/memory.md) and derived selection diagnostics.

@@ -36,7 +36,7 @@ try {
       : path.endsWith('/text') ? {content:'draft original', revision:'fixture'}
       : path.endsWith('/diff') ? {diff:'@@ fixture\n+added\n-removed'} : null;
     if (path.endsWith('/preview')) {
-      await route.fulfill({contentType:'text/plain', body: 'file preview\n'.repeat(35)});
+      await route.fulfill({contentType:'text/plain', body: 'file preview\n'.repeat(100)});
     } else await route.fulfill({contentType:'application/json', body:JSON.stringify(body)});
   });
   const base = server.resolvedUrls.local[0];
@@ -48,19 +48,19 @@ try {
   await page.waitForFunction(() => document.querySelector('.workbench-preview pre')?.textContent.includes('file preview'));
   await preview.evaluate(el => el.scrollTop = 150);
   assert.equal(await preview.evaluate(el => el.scrollTop), 150);
-  await page.getByRole('button', {name:/^最大化文件$|^Maximize file$/}).click();
+  // The file has the panel to itself; the whole panel can still fill the window.
   assert.equal(await page.locator('.workbench-tree').isVisible(), false);
+  await page.getByRole('button', {name:/^工作区全屏$|^Fullscreen workspace$/}).click();
   assert.equal(await page.locator('.workbench').evaluate(el => Math.round(el.getBoundingClientRect().width)), 1200);
   await page.keyboard.press('Escape');
-  assert.equal(await page.locator('.workbench-tree').isVisible(), true);
   assert.equal(await preview.evaluate(el => el.scrollTop), 150);
   await page.getByRole('button', {name:/^编辑$|^Edit$/}).click();
   const editor = page.locator('.workbench-editor textarea');
   await editor.fill('unsaved draft');
-  await page.getByRole('button', {name:/^最大化文件$|^Maximize file$/}).click();
-  await page.keyboard.press('Escape');
+  await page.getByRole('button', {name:/^文件$|^Files$/}).click();
+  await page.locator('.workbench-tab button[title="test.txt"]').click();
   assert.equal(await editor.inputValue(), 'unsaved draft');
-  await page.getByRole('button', {name:/^Git$/}).click();
+  await page.getByRole('button', {name:/^变更$|^Git$/}).click();
   await page.locator('.git-row-main').first().click();
   await page.getByRole('button', {name:/^最大化差异$|^Maximize diff$/}).click();
   assert.equal(await page.locator('.workbench-git-list').isVisible(), false);
@@ -78,10 +78,6 @@ try {
   await page.locator('.workbench-tree').waitFor({state:'visible'});
   await page.locator('.workbench-tree button').filter({hasText:'image.png'}).click();
   assert.equal(await page.getByRole('button', {name:/^编辑$|^Edit$/}).isDisabled(), true);
-  await page.getByRole('button', {name:/^最大化文件$|^Maximize file$/}).click();
-  await page.getByRole('button', {name:/^恢复文件布局$|^Restore file layout$/}).click();
-  assert.equal(await page.locator('.workbench-tree').isVisible(), true);
-  await page.getByRole('button', {name:/^最大化文件$|^Maximize file$/}).click();
   await page.getByRole('button', {name:/^关闭 image.png$|^Close image.png$/}).click();
   await page.getByRole('button', {name:/^关闭 test.txt$|^Close test.txt$/}).click();
   await page.locator('.workbench-tree').waitFor({state:'visible'});

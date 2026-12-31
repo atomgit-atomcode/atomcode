@@ -92,6 +92,9 @@ static HELD_AT_PRE_STEP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 /// the window between a turn claiming a message and the message entering the
 /// log, which recognising a picture opens for real. A stop that lands in it
 /// finds the message neither in the inbox nor in the conversation.
+///
+/// `JUDGED-` is held until the stop, and withdrawn by it: a prompt hook that
+/// never got to answer.
 struct SlowPreStep;
 
 #[async_trait]
@@ -107,6 +110,15 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for SlowPreSt
                 .expect("held poisoned")
                 .push(message);
             tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if let Some(message) = decision.message.clone().filter(|m| m.contains("JUDGED-")) {
+            HELD_AT_PRE_STEP
+                .lock()
+                .expect("held poisoned")
+                .push(message);
+            decision.cancel.cancelled().await;
+            decision.withdrawn = true;
+            return decision.clone();
         }
         next.run(decision).await
     }
@@ -696,6 +708,7 @@ async fn a_native_mouse_launch_places_its_reminder_below_the_welcome() {
     let ctx = s.app.clone();
     let task = tokio::spawn(async move { ui.run(&ctx, None).await });
     until(&s, "鼠标已交还终端").await;
+    until(&s, "上手提示").await;
     let screen = s.screen();
     assert!(
         screen.find("上手提示").unwrap() < screen.find("鼠标已交还终端").unwrap(),
@@ -863,6 +876,80 @@ async fn two_ctrl_c_on_an_idle_line_exits() {
     assert!(quit.is_ok(), "two Ctrl+C must exit");
 }
 
+/// Nothing moves on a screen between turns, so it is looked at once a second
+/// and no more — a terminal left open must not cost the machine nine frames a
+/// second. While a turn runs its spinner gets every frame it needs.
+#[tokio::test]
+async fn a_screen_on_which_nothing_moves_is_drawn_once_a_second() {
+    let dir = scratch("idle-beat");
+    let script = replay(
+        r#"{ calls = [ { name = "bash", args = { command = "sleep 2" } } ] }, { text = "Done." }"#,
+    );
+    let s = start(tree(&dir, &script, &[])).await;
+    let task = s.open().await;
+    s.quiet().await;
+
+    // Past the opening's own waits, which are short and end.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let before = s.term.frame_count();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let idle = s.term.frame_count() - before;
+    assert!((1..=4).contains(&idle), "{idle} frames in 3s of nothing");
+
+    s.term.type_text("go");
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "sleep 2").await;
+    let before = s.term.frame_count();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let working = s.term.frame_count() - before;
+    assert!(working >= 5, "{working} frames in 1s of a running turn");
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// The exit hint is up for exactly as long as a second Ctrl+C quits, and the
+/// screen has nothing else to wake it when that window closes. Pressed when the
+/// last frame is old: the window counts from the press, not from that frame.
+#[tokio::test]
+async fn the_exit_hint_leaves_an_idle_screen_on_time() {
+    let dir = scratch("ctrlc-expires");
+    let s = start(tree(&dir, &replay(r#"{ text = "hi" }"#), &[])).await;
+    let task = s.open().await;
+    s.quiet().await;
+    until_the_frame_is_old(&s).await;
+
+    s.term.press(KeyPress::ctrl('c'));
+    let pressed = std::time::Instant::now();
+    until(&s, "再按 Ctrl+C 退出").await;
+    until_gone(&s, "再按 Ctrl+C 退出").await;
+    let up = pressed.elapsed();
+    assert!(up >= Duration::from_millis(1_900), "{up:?}");
+    assert!(up < Duration::from_millis(2_700), "{up:?}");
+
+    s.term.press(KeyPress::ctrl('c'));
+    until(&s, "再按 Ctrl+C 退出").await;
+    assert!(
+        !task.is_finished(),
+        "a press after the window only arms again"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// Wait until an idle screen has gone most of a second without a frame.
+async fn until_the_frame_is_old(s: &Session) {
+    let drawn = s.term.frame_count();
+    for _ in 0..400 {
+        if s.term.frame_count() > drawn {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+}
+
 /// A single Ctrl+C is disarmed by any other key, so it takes a fresh pair to
 /// quit — a stray press followed by real typing never leaves the terminal one
 /// keystroke from exit.
@@ -987,7 +1074,9 @@ async fn a_resumed_session_keeps_its_welcome_when_the_host_is_slow_to_say_where_
         .and_then(|name| name.to_str())
         .expect("a name");
     // Read with the whitespace taken out: a long path wraps in the welcome.
-    let welcome: String = top[..history]
+    let welcome: String = top
+        .get(..history)
+        .unwrap()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
@@ -1102,10 +1191,6 @@ async fn a_new_session_started_from_the_screen_opens_with_the_welcome_too() {
     s.quiet().await;
 
     let fresh = s.screen();
-    assert!(
-        fresh.contains("已切换到会话"),
-        "the switch happened:\n{fresh}"
-    );
     // The same two things the first session showed: the tips heading, and the
     // cat's art. The cat is not decoration here — it is the reason this
     // criterion looks at the glyph rather than only at the heading, since the
@@ -1746,6 +1831,102 @@ async fn ctrl_x_sends_again_a_queued_line_the_turn_was_still_taking_in() {
     let _ = task.await;
 }
 
+/// How many times the conversation on screen shows `needle`.
+fn shown(s: &Session, needle: &str) -> usize {
+    transcript(s).matches(needle).count()
+}
+
+/// What a person sends is in the conversation at once, with the working line
+/// under it, whatever the turn still has to do before the message is logged: Git
+/// is asked about the checkout, hooks read the prompt. The composer was emptied
+/// on the key, so until then the words were nowhere on the screen. And once: the
+/// logged line takes the place of the one put there on the key.
+#[tokio::test]
+async fn a_sent_message_is_on_screen_before_its_turn_has_logged_it() {
+    let dir = scratch("echo");
+    let script = replay(r#"{ text = "ANSWER-e1h" }, { text = "ANSWER-e2h" }"#);
+    let s = start(tree(&dir, &script, &[SLOW_PRE_STEP])).await;
+    let task = s.open().await;
+
+    s.term.type_line("SLOW-e1h");
+    held_at_pre_step("SLOW-e1h").await;
+    until(&s, "耗时 ").await;
+    assert_eq!(shown(&s, "SLOW-e1h"), 1, "{}", s.screen());
+    assert!(!composer_text(&s).contains("SLOW-e1h"), "{}", s.screen());
+    assert!(user_messages(&s).is_empty(), "and it is not logged yet");
+    let above = |s: &Session| -> Vec<String> {
+        let rows = transcript(s);
+        let at = rows.lines().position(|row| row.contains("SLOW-e1h"));
+        let at = at.unwrap_or_else(|| panic!("the message is on screen:\n{rows}"));
+        // Its neighbours, not the whole screen: an answer scrolls the top away.
+        let near = rows.lines().take(at + 1).skip(at.saturating_sub(4));
+        near.map(str::to_string).collect()
+    };
+    let as_sent = above(&s);
+
+    // One sent behind it waits, and is listed as waiting: not in the
+    // conversation ahead of the answer it will come after.
+    s.term.type_line("BEHIND-e2h");
+    until(&s, "BEHIND-e2h").await;
+    assert_eq!(shown(&s, "BEHIND-e2h"), 0, "{}", s.screen());
+    assert_eq!(shown(&s, "SLOW-e1h"), 1, "{}", s.screen());
+
+    until(&s, "ANSWER-e1h").await;
+    assert_eq!(above(&s), as_sent, "the logged line stands where it stood");
+    until(&s, "ANSWER-e2h").await;
+    s.quiet().await;
+    assert_eq!(user_messages(&s), ["SLOW-e1h", "BEHIND-e2h"]);
+    for said in ["SLOW-e1h", "BEHIND-e2h", "ANSWER-e1h", "ANSWER-e2h"] {
+        assert_eq!(shown(&s, said), 1, "{said} once:\n{}", s.screen());
+    }
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// Stopped while a hook was still reading it, a message is not let into the
+/// conversation. Its words are back in the composer — once, ahead of a draft
+/// begun meanwhile — off the screen above it, and nothing calls that a failure.
+#[tokio::test]
+async fn a_message_stopped_before_its_hook_answered_comes_back_to_the_composer() {
+    for (stop, sent, draft) in [
+        (KeyPress::plain(Key::Esc), "JUDGED-w1a", ""),
+        (KeyPress::plain(Key::Esc), "JUDGED-w2b", "draft-w2b"),
+        (KeyPress::ctrl('c'), "JUDGED-w3c", ""),
+    ] {
+        let dir = scratch("judged");
+        let s = start(tree(&dir, &replay(r#"{ text = "ok" }"#), &[SLOW_PRE_STEP])).await;
+        let task = s.open().await;
+
+        s.term.type_line(sent);
+        held_at_pre_step(sent).await;
+        until(&s, "耗时 ").await;
+        s.term.type_text(draft);
+        until(&s, draft).await;
+        s.term.press(stop);
+        for _ in 0..200 {
+            if composer_text(&s).contains(sent) && shown(&s, sent) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        s.quiet().await;
+        let field = composer_text(&s);
+        assert_eq!(field.matches(sent).count(), 1, "back, and once:\n{field}");
+        assert!(
+            field.find(sent) <= field.rfind(draft),
+            "ahead of what was begun meanwhile:\n{field}"
+        );
+        assert_eq!(shown(&s, sent), 0, "{}", s.screen());
+        assert!(user_messages(&s).is_empty(), "{:?}", user_messages(&s));
+        assert!(!s.screen().contains("没有送达"), "{}", s.screen());
+        assert!(!s.screen().contains("耗时 "), "{}", s.screen());
+
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 /// The same line, stopped with `esc`: back to the composer with the rest, ahead
 /// of them — not left in the conversation of a turn that never answered it.
 #[tokio::test]
@@ -2085,7 +2266,7 @@ async fn a_turn_the_model_never_answers_says_so_and_stops_spinning() {
     s.quiet().await;
 
     let screen = s.screen();
-    assert!(screen.contains("模型服务错误"), "the outcome:\n{screen}");
+    assert!(screen.contains("模型请求失败"), "the outcome:\n{screen}");
     assert!(
         screen.contains("无法连接模型服务"),
         "the cause, wrapped rather than dropped:\n{screen}"
@@ -2384,7 +2565,7 @@ async fn ctrl_r_finds_an_earlier_line_by_a_word_in_it() {
     s.quiet().await;
     let screen = s.screen();
     assert!(
-        screen.contains("搜索 'parser' 1/2"),
+        screen.contains("搜索「parser」1/2"),
         "counted over the matches, not the history:\n{screen}"
     );
     let list = part_text(&s, "history-search");
@@ -2401,7 +2582,7 @@ async fn ctrl_r_finds_an_earlier_line_by_a_word_in_it() {
     s.term.press(KeyPress::ctrl('r'));
     s.quiet().await;
     assert!(
-        s.screen().contains("搜索 'parser' 2/2"),
+        s.screen().contains("搜索「parser」2/2"),
         "a second Ctrl+R steps further back:\n{}",
         s.screen()
     );
@@ -2412,7 +2593,7 @@ async fn ctrl_r_finds_an_earlier_line_by_a_word_in_it() {
     s.quiet().await;
     let screen = s.screen();
     assert!(
-        !screen.contains("搜索 '"),
+        !screen.contains("搜索「"),
         "accepting closes the search:\n{screen}"
     );
     assert!(
@@ -2774,8 +2955,8 @@ async fn skill_commands_and_dollar_alias_deliver_the_attached_images() {
         assert!(!s.screen().contains("命令带不了图片"), "{}", s.screen());
     }
     assert!(
-        s.screen().contains("本次将再次注入"),
-        "repeat notices are projected from facts: {}",
+        !s.screen().contains("再次注入"),
+        "using a skill again needs no notice: {}",
         s.screen()
     );
     s.term.type_line("ordinary next message");
@@ -3506,6 +3687,78 @@ async fn the_window_can_be_named_without_the_light() {
         "turned off is the plain name, byte for byte"
     );
     task.abort();
+}
+
+/// The terminal is told the same story in its own protocol (OSC 7501), and with
+/// the title's light turned off too: that switch is about the title.
+#[tokio::test]
+async fn the_terminal_is_told_what_the_session_is_doing() {
+    use atomcode_tui::program_status::{Need, ProgramStatus as Status};
+    let dir = scratch("program-status");
+    let script = replay(
+        r#"{ text = "Writing.", calls = [ { name = "write_file", args = { file_path = "out.txt", content = "written" } } ] },
+           { text = "Written." },
+           { text = "Reading.", calls = [ { name = "bash", args = { command = "sleep 30" } } ] }"#,
+    );
+    let s = start_with_connection_and_settings(
+        asking(&dir, &script),
+        Some(Arc::new(OneSetting(
+            atomcode_tui::settings::STATUS_DOT,
+            "false",
+        ))),
+    )
+    .await;
+    let task = s.open().await;
+    s.quiet().await;
+    assert_eq!(
+        s.term.statuses(),
+        [Status::Idle],
+        "opened, nothing done yet"
+    );
+
+    s.term.type_line("go");
+    until(&s, "esc 拒绝").await;
+    allow_approval(&s).await;
+    until(&s, "Written.").await;
+    s.quiet().await;
+    let finished = s.term.statuses();
+    // This model answers at once: it may be asking within the frame that would have
+    // said the turn had started.
+    let started = usize::from(finished.get(1) == Some(&Status::Working));
+    assert_eq!(finished[0], Status::Idle);
+    assert_eq!(
+        finished[1 + started..],
+        [
+            Status::Blocked(Need::Permission),
+            Status::Working,
+            Status::Done,
+        ]
+    );
+
+    // Stopped by the person: at rest, not a result to come and look at.
+    s.term.type_line("again");
+    until(&s, "待完成 1 个工具").await;
+    s.term.press(KeyPress::plain(Key::Esc));
+    until(&s, "已中断").await;
+    s.quiet().await;
+    assert_eq!(
+        s.term.statuses()[finished.len()..],
+        [Status::Working, Status::Idle]
+    );
+
+    // Herdr hears the same, and from the first turn on what to resume.
+    let reports = s.term.agent_reports();
+    assert_eq!(
+        reports.iter().map(|r| r.status).collect::<Vec<_>>(),
+        s.term.statuses()
+    );
+    assert_eq!(reports[0].session, None);
+    let session = reports[1].session.clone();
+    assert!(session.is_some());
+    assert!(reports[1..].iter().all(|r| r.session == session));
+
+    task.abort();
+    let _ = task.await;
 }
 
 /// And the light follows what the session is doing, which is the only reason it
@@ -6816,7 +7069,7 @@ async fn a_working_agent_keeps_follow_up_messages_visible_in_the_queue() {
         "{}",
         s.screen()
     );
-    assert!(!s.screen().contains("coding runtime is busy"));
+    assert!(!s.screen().contains("会话正忙"));
     assert!(part_text(&s, "live").contains("正在等待模型"));
     task.abort();
 }
@@ -7882,6 +8135,11 @@ async fn a_resumed_session_redraws_the_conversation_it_left_behind() {
         screen.contains("It is 42."),
         "…and what was answered:\n{screen}"
     );
+    assert_eq!(
+        s.term.statuses(),
+        [atomcode_tui::program_status::ProgramStatus::Idle],
+        "yesterday's turn is not a result that has just come in"
+    );
     task.abort();
     let _ = task.await;
 }
@@ -8748,10 +9006,6 @@ async fn the_screen_moves_between_sessions_without_repeating_or_freezing() {
         !fresh.contains("first question"),
         "the session left behind is not drawn over the new one:\n{fresh}"
     );
-    assert!(
-        fresh.contains("已切换到会话"),
-        "the switch is said:\n{fresh}"
-    );
 
     s.term.type_line("second question");
     s.quiet().await;
@@ -8904,7 +9158,7 @@ async fn the_command_a_host_names_for_an_unready_session_is_the_one_that_runs() 
     // The end of the list rather than the start: `/help` is longer than 24
     // rows, so what is on screen is its tail.
     assert!(
-        screen.contains("/whoami"),
+        screen.contains("/toolbox"),
         "the command the host named ran — this is `/help`'s output:\n{screen}"
     );
     task.abort();
@@ -9051,9 +9305,9 @@ async fn a_failed_summary_is_not_reported_as_nothing_to_compact() {
             snapshot: None,
         })
         .unwrap();
-    until(&s, "AI 摘要失败").await;
+    until(&s, "没有得到可用的总结").await;
     let screen = s.screen();
-    assert!(screen.contains("历史保持不变"), "{screen}");
+    assert!(screen.contains("对话不变"), "{screen}");
     assert!(!screen.contains("暂时没有值得压缩的"), "{screen}");
     task.abort();
 }
@@ -9090,6 +9344,9 @@ async fn escape_stops_a_compaction_between_turns() {
         })
         .expect("the screen is listening");
     until(&s, "正在压缩").await;
+    // Work without a turn, which the terminal is told about too.
+    use atomcode_tui::program_status::ProgramStatus as Status;
+    assert_eq!(s.term.statuses().last(), Some(&Status::Working));
 
     s.term.press(KeyPress::plain(Key::Esc));
     for _ in 0..100 {
@@ -9098,6 +9355,8 @@ async fn escape_stops_a_compaction_between_turns() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    s.quiet().await;
+    assert_eq!(s.term.statuses().last(), Some(&Status::Idle));
     assert!(
         !part_text(&s, "live").contains("正在压缩"),
         "{}",
@@ -9975,7 +10234,7 @@ async fn tools_off_typed_out_says_what_moved() {
     s.quiet().await;
 
     s.term.type_line("/toolbox off write_file");
-    until(&s, "关掉了:write_file").await;
+    until(&s, "关掉了：write_file").await;
     assert_eq!(
         port.did.lock().expect("recording poisoned").as_slice(),
         ["off write_file"],
@@ -10011,6 +10270,8 @@ struct FakeRewind {
     did: std::sync::Mutex<Vec<String>>,
     /// What the host hands back, as the words of the turn that was taken back.
     restored: Option<String>,
+    /// Files changed between turns, refused until the person agrees to lose that.
+    other_edits: Vec<String>,
 }
 
 impl FakeRewind {
@@ -10019,6 +10280,7 @@ impl FakeRewind {
             view,
             did: std::sync::Mutex::new(Vec::new()),
             restored: restored.map(str::to_string),
+            other_edits: Vec::new(),
         })
     }
 }
@@ -10033,7 +10295,15 @@ impl atomcode_tui::rewind::Rewind for FakeRewind {
         &self,
         turn: u64,
         scope: atomcode_tui::rewind::Scope,
-    ) -> Result<atomcode_tui::rewind::Done, String> {
+        agreed: Option<String>,
+    ) -> Result<atomcode_tui::rewind::Done, atomcode_tui::rewind::Undelivered> {
+        let seen = self.other_edits.join(" ");
+        if !self.other_edits.is_empty() && agreed.as_ref() != Some(&seen) {
+            return Err(atomcode_tui::rewind::Undelivered::OtherEdits {
+                files: self.other_edits.clone(),
+                seen,
+            });
+        }
         self.did
             .lock()
             .expect("recording poisoned")
@@ -10101,6 +10371,188 @@ async fn rewind_offers_both_scopes_when_only_file_totals_fit() {
     until(&s, "把什么一起带回去").await;
     s.term.press(KeyPress::plain(Key::Enter));
     until(&s, "已还原 3 个文件").await;
+    assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);
+    task.abort();
+    let _ = task.await;
+}
+
+/// Files the person changed between turns are named before they go back too, and one more
+/// ⏎ on the way in does not take them.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn rewind_names_edits_made_between_turns_and_waits() {
+    let dir = scratch("rewind-between");
+    let port = Arc::new(FakeRewind {
+        view: two_turns(),
+        did: Default::default(),
+        restored: None,
+        other_edits: vec!["notes.md".into()],
+    });
+    let s = start_with_rewind(tree(&dir, &replay(r#"{ text = "ok" }"#), &[]), port.clone()).await;
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    until(&s, "上手提示").await;
+    s.term.type_line("/rewind");
+    until(&s, "写个解析器").await;
+    for key in [Key::Up, Key::Up, Key::Enter] {
+        s.term.press(KeyPress::plain(key));
+    }
+    until(&s, "把什么一起带回去").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "notes.md").await;
+    assert!(s.screen().contains("先不回退"), "{}", s.screen());
+
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "把什么一起带回去").await;
+    assert!(port.did.lock().unwrap().is_empty(), "nothing went back");
+
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "照样回退").await;
+    s.term.press(KeyPress::plain(Key::Down));
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "已还原 3 个文件").await;
+    assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);
+    task.abort();
+    let _ = task.await;
+}
+
+/// In a short window the list of files gives way, not the choice: both answers and the
+/// keys stay on screen, and the rest of the files can be paged to.
+#[tokio::test]
+async fn a_short_window_still_shows_what_a_rewind_asks() {
+    let dir = scratch("rewind-short");
+    let port = Arc::new(FakeRewind {
+        view: two_turns(),
+        did: Default::default(),
+        restored: None,
+        other_edits: (10..21).map(|n| format!("notes-{n}.md")).collect(),
+    });
+    let s = start_with_rewind(tree(&dir, &replay(r#"{ text = "ok" }"#), &[]), port.clone()).await;
+    s.term.resize(80, 16);
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    s.quiet().await;
+    s.term.type_line("/rewind");
+    until(&s, "（当前）").await;
+    for key in [Key::Up, Key::Up, Key::Enter] {
+        s.term.press(KeyPress::plain(key));
+    }
+    until(&s, "把什么一起带回去").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "notes-10.md").await;
+    let mut listed = String::new();
+    for _ in 0..11 {
+        let screen = s.screen();
+        for must in ["先不回退", "照样回退", "回上一步", "PgUp/PgDn"] {
+            assert!(screen.contains(must), "少了 {must}:\n{screen}");
+        }
+        listed.push_str(&screen);
+        s.term.press(KeyPress::plain(Key::PageDown));
+        s.quiet().await;
+    }
+    for n in 10..21 {
+        assert!(listed.contains(&format!("notes-{n}.md")), "翻不到 {n}");
+    }
+    assert!(port.did.lock().unwrap().is_empty(), "翻页不等于答应");
+    // With only seven panel rows, drop the header and keep a real page.
+    s.term.resize(80, 12);
+    until(&s, "notes-10.md").await;
+    let mut listed = String::new();
+    for _ in 0..11 {
+        let screen = s.screen();
+        assert!(
+            screen.contains("先不回退") && screen.contains("照样回退"),
+            "{screen}"
+        );
+        listed.push_str(&screen);
+        s.term.press(KeyPress::plain(Key::PageDown));
+        s.quiet().await;
+    }
+    for n in 10..21 {
+        assert!(
+            listed.contains(&format!("notes-{n}.md")),
+            "{n} missing at 80×12"
+        );
+    }
+
+    // A selection from the old frame must not survive a shrink and grow.
+    s.term.press(KeyPress::plain(Key::Down));
+    s.quiet().await;
+    s.term.resize(80, 6);
+    until(&s, "请放大窗口").await;
+    for key in [Key::Down, Key::Enter] {
+        s.term.press(KeyPress::plain(key));
+        s.quiet().await;
+    }
+    assert!(s.screen().contains("请放大窗口"));
+    assert!(port.did.lock().unwrap().is_empty());
+    s.term.resize(80, 16);
+    until(&s, "先不回退").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "把什么一起带回去").await;
+    assert!(port.did.lock().unwrap().is_empty());
+    s.term.resize(80, 6);
+    until(&s, "请放大窗口").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    s.quiet().await;
+    s.term.resize(80, 16);
+    until(&s, "把什么一起带回去").await;
+    assert!(port.did.lock().unwrap().is_empty());
+    task.abort();
+    let _ = task.await;
+}
+
+/// Reading back through the conversation does not take the panel with it, however short the
+/// window: rolled away, it could only say that the window is too small.
+#[tokio::test]
+async fn a_rewind_stays_put_in_a_short_window_that_is_scrolled_back() {
+    use atomcode_tui::surface::Click;
+    let dir = scratch("rewind-scrolled");
+    let port = Arc::new(FakeRewind {
+        view: two_turns(),
+        did: Default::default(),
+        restored: None,
+        other_edits: vec!["notes.md".into(), "todo.md".into()],
+    });
+    let long: String = (0..40).map(|n| format!("行{n}\\n\\n")).collect();
+    let reply = replay(&format!(r#"{{ text = "{long}" }}"#));
+    let s = start_with_rewind(tree(&dir, &reply, &[]), port.clone()).await;
+    s.term.resize(80, 14);
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    s.quiet().await;
+    s.term.type_line("你好");
+    until(&s, "行39").await;
+    s.quiet().await;
+    for _ in 0..4 {
+        s.term.pointer(Click::WheelUp, 10, 1);
+        s.quiet().await;
+    }
+    assert!(!s.screen().contains("行39"), "{}", s.screen());
+    s.term.press(KeyPress::plain(Key::Esc));
+    s.quiet().await;
+    s.term.press(KeyPress::plain(Key::Esc));
+    until(&s, "（当前）").await;
+    for key in [Key::Up, Key::Up, Key::Enter] {
+        s.term.press(KeyPress::plain(key));
+        s.quiet().await;
+    }
+    assert!(s.screen().contains("把什么一起带回去"), "{}", s.screen());
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "notes.md").await;
+    s.term.pointer(Click::WheelUp, 10, 0);
+    s.quiet().await;
+    let screen = s.screen();
+    for must in ["先不回退", "照样回退", "回上一步", "notes.md"] {
+        assert!(screen.contains(must), "少了 {must}:\n{screen}");
+    }
+    s.term.press(KeyPress::plain(Key::Down));
+    s.quiet().await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    // What it says about that is at the foot of the conversation, out of view here.
+    s.quiet().await;
     assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);
     task.abort();
     let _ = task.await;
@@ -10245,7 +10697,7 @@ async fn a_turn_with_no_file_refuses_the_code_scope_in_the_panel() {
 
     assert!(
         port.did.lock().expect("recording poisoned").is_empty(),
-        "没派出去:那一档按下去本来就什么都不会发生"
+        "没派出去：那一档按下去本来就什么都不会发生"
     );
     task.abort();
 }
@@ -10401,6 +10853,12 @@ impl atomcode_host_api::HostControl for ModeHost {
     ) -> Result<atomcode_host_api::HostReply, atomcode_host_api::HostError> {
         use atomcode_host_api::{HostCommand, HostReply};
         match command {
+            HostCommand::EnableAutoForProject { .. } => {
+                let mode = atomcode_host_api::Mode::Auto;
+                self.asked.lock().expect("asked poisoned").push(mode);
+                *self.current.lock().expect("current poisoned") = Some(mode);
+                Ok(HostReply::Done)
+            }
             HostCommand::SetMode { mode, .. } => {
                 self.asked.lock().expect("asked poisoned").push(mode);
                 *self.current.lock().expect("current poisoned") = Some(mode);
@@ -10409,6 +10867,7 @@ impl atomcode_host_api::HostControl for ModeHost {
             // The reading half, answered from what this host was told — the same
             // way `atomcode::host` reads its runtime's flags, minus the runtime.
             HostCommand::Mode { .. } => Ok(HostReply::Mode {
+                temporary_project_access: false,
                 mode: *self.current.lock().expect("current poisoned"),
             }),
             other => self.inner.call(other).await,
@@ -11032,6 +11491,7 @@ async fn the_status_row_shows_the_directory_the_host_says_the_session_is_in() {
     s.term.resize(160, 24);
     let task = s.open().await;
     until(&s, "dir-from-the-host").await;
+    until(&s, "上手提示").await;
     let status = s
         .term
         .last()
@@ -11314,24 +11774,24 @@ async fn the_wheel_as_arrows_scrolls_while_the_mouse_is_handed_back() {
     let _ = task.await;
 }
 
-/// tmux with `mouse off` keeps the mouse from the app, but the terminal around
-/// it still sends its wheel as arrows: a burst scrolls the conversation there
+/// tmux with `mouse off` keeps the mouse from the app beside other panes, but
+/// the terminal around it still sends its wheel as arrows: a burst scrolls the conversation there
 /// too, and a lone ↑ is still the key that recalls.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
-    // A child, because tmux's answer is asked for once per process.
+    // A child, for a tmux of its own.
     if std::env::var_os(IN_TMUX).is_none() {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = tempfile::tempdir().unwrap();
         let tmux = bin.path().join("tmux");
-        std::fs::write(&tmux, "#!/bin/sh\necho 0\n").unwrap();
+        std::fs::write(&tmux, "#!/bin/sh\necho 0 2\n").unwrap();
         std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
         // On macOS the first execution of a newly written script can exceed
         // the real tmux query's 150 ms deadline. Warm up this fixture only.
         let probe = std::process::Command::new(&tmux).output().unwrap();
         assert!(probe.status.success(), "{probe:?}");
-        assert_eq!(probe.stdout, b"0\n");
+        assert_eq!(probe.stdout, b"0 2\n");
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths(
             std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&path)),
@@ -11362,11 +11822,10 @@ async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
     let s = start(tree(&dir, &replay(&sixty_lines()), &[])).await;
     s.term.set_mouse(false);
     let task = s.open().await;
-    // The start says how to turn it on, whole on an 80-column screen: under the
-    // welcome, and on the one-line tip row.
-    let how = "运行 tmux set -g mouse on 后重启 AtomCode";
+    // The start says how to turn it on, whole on an 80-column screen, and once.
+    let how = "运行 tmux set -g mouse on 即可用滚轮";
     until(&s, how).await;
-    assert_eq!(s.screen().matches(how).count(), 2, "{}", s.screen());
+    assert_eq!(s.screen().matches(how).count(), 1, "{}", s.screen());
     s.term.type_line("REMEMBERED-PROMPT");
     until(&s, "LINE-60").await;
     s.quiet().await;
@@ -11392,6 +11851,117 @@ async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
     s.term.press(KeyPress::plain(Key::Up));
     s.quiet().await;
     assert!(recalled(&s), "{}", s.screen());
+    task.abort();
+    let _ = task.await;
+}
+
+/// With tmux's mouse off the app takes the mouse while it is alone in its
+/// window, gives it up when a pane is split off beside it, and takes it again
+/// once it may — unless the person gave it up themselves.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_mouse_follows_the_panes_of_a_tmux_with_its_mouse_off() {
+    let Some(bin) = std::env::var_os("ATOMCODE_TEST_TMUX_ANSWER") else {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = scratch("tmux-panes");
+        let tmux = bin.join("tmux");
+        std::fs::write(&tmux, "#!/bin/sh\ncat \"${0%/*}/answer\"\n").unwrap();
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(bin.join("answer"), "0 1\n").unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
+                .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_mouse_follows_the_panes_of_a_tmux_with_its_mouse_off",
+                "--nocapture",
+            ])
+            .env(IN_TMUX, "1")
+            .env("ATOMCODE_TEST_TMUX_ANSWER", &bin)
+            .env("PATH", path)
+            .env("TMUX", "/nowhere,1,0")
+            .env("TMUX_PANE", "%0")
+            .env_remove("ATOMCODE_MOUSE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let answer = |text: &str| {
+        // Replaced whole, so a question asked meanwhile never reads half.
+        let bin = std::path::Path::new(&bin);
+        std::fs::write(bin.join("next"), text).unwrap();
+        std::fs::rename(bin.join("next"), bin.join("answer")).unwrap();
+    };
+    async fn becomes(s: &Session, ours: bool) {
+        for _ in 0..200 {
+            if s.term.mouse() == ours {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("mouse ours should become {ours}:\n{}", s.screen());
+    }
+    let dir = scratch("tmux-panes-follow");
+    let s = start(tree(&dir, &replay(&sixty_lines()), &[])).await;
+    let task = s.open().await;
+    assert!(s.term.mouse(), "alone in the window");
+    assert!(!s.screen().contains("tmux 鼠标未开"), "{}", s.screen());
+
+    answer("0 2\n");
+    becomes(&s, false).await;
+    until(&s, "tmux 鼠标未开").await;
+    answer("0 1\n");
+    becomes(&s, true).await;
+    answer("0 2\n");
+    becomes(&s, false).await;
+    answer("1 2\n");
+    becomes(&s, true).await;
+
+    // Given up in the middle of a drag held at the edge, whose release will
+    // never be reported: the conversation stops scrolling.
+    s.term.type_line("count to sixty");
+    until(&s, "LINE-60").await;
+    s.quiet().await;
+    use atomcode_tui::surface::Click;
+    let stream = s.term.last().unwrap().part("stream").unwrap().rect;
+    s.term
+        .pointer(Click::Press, stream.x + 2, stream.bottom() - 4);
+    s.term.pointer(Click::Drag, stream.x, stream.y);
+    answer("0 2\n");
+    s.term.focus(true);
+    becomes(&s, false).await;
+    let shown = || -> Vec<String> {
+        let screen = s.screen();
+        screen
+            .lines()
+            .filter(|line| line.contains("LINE-"))
+            .map(String::from)
+            .collect()
+    };
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let stopped = shown();
+    assert!(!stopped.is_empty() && !stopped.iter().any(|line| line.contains("LINE-01")));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(shown(), stopped);
+    answer("0 1\n");
+    becomes(&s, true).await;
+
+    // Given up by hand, it stays given up whatever tmux does.
+    s.term.press(KeyPress::ctrl('g'));
+    becomes(&s, false).await;
+    answer("0 2\n");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    answer("0 1\n");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!s.term.mouse());
     task.abort();
     let _ = task.await;
 }
@@ -11975,10 +12545,140 @@ async fn a_long_answer_ends_with_a_recap_and_a_short_one_does_not() {
     }
     let screen = s.term.text();
     assert!(
-        screen.contains("※ 回顾:") && screen.contains("RECAP-在修端口绑定"),
+        screen.contains("※ 回顾：") && screen.contains("RECAP-在修端口绑定"),
         "the long turn got its recap:\n{screen}"
     );
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// A host that answers side questions itself: the e2e host has no runtime to.
+struct SideHost {
+    inner: Arc<dyn atomcode_host_api::HostControl>,
+    answer: atomcode_host_api::SideAnswer,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl atomcode_host_api::HostControl for SideHost {
+    async fn call(
+        &self,
+        command: atomcode_host_api::HostCommand,
+    ) -> Result<atomcode_host_api::HostReply, atomcode_host_api::HostError> {
+        if let atomcode_host_api::HostCommand::SideQuestion { question, .. } = command {
+            self.asked.lock().unwrap().push(question);
+            return Ok(atomcode_host_api::HostReply::SideAnswer {
+                answer: self.answer.clone(),
+            });
+        }
+        self.inner.call(command).await
+    }
+    fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<atomcode_host_api::HostEvent> {
+        self.inner.subscribe()
+    }
+}
+
+/// A side question is in no history. One that failed says what went wrong and
+/// is back on the line, so sending it again is two keys and not a retyping.
+#[tokio::test]
+async fn a_failed_side_question_says_why_and_comes_back_to_the_line() {
+    use atomcode_i18n::screen::{t, Msg};
+    let dir = scratch("btw-failed");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = start_with_host(tree(&dir, &replay(r#"{ text = "hi" }"#), &[]), {
+        let asked = asked.clone();
+        move |inner| {
+            Arc::new(SideHost {
+                inner,
+                answer: atomcode_host_api::SideAnswer::Failed {
+                    message: "HTTP 401: PRIVATE-BODY".into(),
+                },
+                asked,
+            })
+        }
+    })
+    .await;
+    let task = s.open().await;
+
+    s.term.type_line("/btw 写了很久的问题");
+    until(&s, &t(Msg::BtwPutBack)).await;
+    let screen = s.screen();
+    assert!(
+        screen.contains(&*t(Msg::ProviderAuthenticationFailed)),
+        "the reason is said:\n{screen}"
+    );
+    assert!(!screen.contains("PRIVATE-BODY"), "{screen}");
+
+    s.term.press(KeyPress::plain(Key::Esc));
+    until_gone(&s, &t(Msg::BtwPutBack)).await;
+    until(&s, "/btw 写了很久的问题").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, &t(Msg::BtwPutBack)).await;
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["写了很久的问题", "写了很久的问题"],
+        "sent again as it was"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// An approval can arrive under an open panel, and the panel has the keys. The
+/// question must not offer ⏎ and esc as if they were its own — in a short
+/// window its hints are the only ones left on the screen.
+#[tokio::test]
+async fn an_approval_under_an_open_panel_says_to_close_the_panel_first() {
+    use atomcode_i18n::screen::{t, Msg};
+    let dir = scratch("btw-approval");
+    let script = replay(
+        r#"{ text = "Looking.", calls = [ { name = "bash", args = { command = "sleep 1" } } ] },
+           { text = "Writing.", calls = [ { name = "write_file", args = { file_path = "out.txt", content = "written" } } ] },
+           { text = "Done." }"#,
+    );
+    let answer = (1..=30)
+        .map(|n| format!("- ANSWER-{n:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let s = start_with_host(asking(&dir, &script), move |inner| {
+        Arc::new(SideHost {
+            inner,
+            answer: atomcode_host_api::SideAnswer::Answered { text: answer },
+            asked: Default::default(),
+        })
+    })
+    .await;
+    let task = s.open().await;
+    s.term.resize(80, 14);
+
+    s.term.type_line("write it");
+    until(&s, "sleep 1").await;
+    s.term.type_line("/btw what is it doing?");
+    until(&s, "ANSWER-01").await;
+    let first = t(Msg::AskLegendPanelFirst).into_owned();
+    until(&s, &first).await;
+    let screen = s.screen();
+    assert!(screen.contains("write_file"), "{screen}");
+    assert!(
+        !screen.contains("⏎ 确认"),
+        "a key the question cannot hear is offered:\n{screen}"
+    );
+    s.term.press(KeyPress::plain(Key::Enter));
+
+    // Esc puts the panel away and answers nothing; then the keys are the
+    // question's, and it says so.
+    s.term.press(KeyPress::plain(Key::Esc));
+    until_gone(&s, &first).await;
+    until(&s, "⏎ 确认").await;
+    assert!(!dir.join("out.txt").exists(), "nothing was approved yet");
+    allow_approval(&s).await;
+    s.quiet().await;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+        "written"
+    );
 
     task.abort();
     let _ = task.await;
@@ -12081,4 +12781,67 @@ async fn custom_newline_chords_are_loaded_and_shown_in_keys() {
     assert!(help.contains("alt+j"), "{help}");
     assert!(!help.contains("Shift+Enter / Ctrl+J"), "{help}");
     task.abort();
+}
+
+/// Through the real loop: the ticks wait for the terminal's first mouse event,
+/// follow the pointer, take a press, and go when the mouse is handed back.
+#[tokio::test]
+async fn the_prompt_ticks_live_and_die_with_the_mouse() {
+    use atomcode_tui::surface::Click;
+    let dir = scratch("turn-rail");
+    let long = (0..40)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\\n\\n");
+    let steps = vec![format!("{{ text = \"{long}\" }}"); 3].join(", ");
+    let s = start(tree(
+        &dir,
+        &replay(&steps),
+        &["[[patch]]\nid = \"ui\"\nconfig = { turn_rail = true }\n"],
+    ))
+    .await;
+    let task = s.open().await;
+    for n in 0..3 {
+        s.term.type_line(&format!("prompt-{n}"));
+        s.quiet().await;
+    }
+    let rail = |s: &Session| {
+        s.term
+            .last()
+            .expect("a frame")
+            .parts
+            .iter()
+            .filter(|p| p.owner == "turn-rail")
+            .map(|p| p.rect)
+            .collect::<Vec<_>>()
+    };
+    let has = |s: &Session, part: &str| s.term.last().expect("a frame").part(part).is_some();
+    assert!(rail(&s).is_empty(), "no mouse event has arrived yet");
+    assert!(!s.term.motion());
+
+    s.term.pointer(Click::WheelUp, 5, 3);
+    s.quiet().await;
+    let ticks = rail(&s);
+    assert_eq!(ticks.len(), 3, "{}", s.screen());
+    assert!(s.term.motion(), "the ticks follow the pointer");
+
+    s.term.pointer(Click::Hover, ticks[0].x, ticks[0].y);
+    s.quiet().await;
+    assert!(has(&s, "turn-preview"), "{}", s.screen());
+    s.term.pointer(Click::Hover, 5, 3);
+    s.quiet().await;
+    assert!(!has(&s, "turn-preview"), "{}", s.screen());
+
+    s.term.pointer(Click::Press, ticks[0].x, ticks[0].y);
+    s.term.pointer(Click::Release, ticks[0].x, ticks[0].y);
+    s.quiet().await;
+    let top = s.term.last().unwrap().part("stream").unwrap().lines[0].plain();
+    assert!(top.contains("prompt-0"), "{}", s.screen());
+
+    s.term.press(KeyPress::ctrl('g'));
+    s.quiet().await;
+    assert!(rail(&s).is_empty(), "{}", s.screen());
+
+    task.abort();
+    let _ = task.await;
 }

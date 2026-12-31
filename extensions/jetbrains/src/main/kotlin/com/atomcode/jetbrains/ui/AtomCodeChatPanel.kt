@@ -1,5 +1,6 @@
 package com.atomcode.jetbrains.ui
 
+import com.atomcode.jetbrains.i18n.AtomCodeBundle
 import com.atomcode.jetbrains.daemon.ChatEvent
 import com.atomcode.jetbrains.daemon.ChatStreamListener
 import com.atomcode.jetbrains.daemon.ConnectionState
@@ -139,24 +140,24 @@ private fun sessionUpdatedInstant(updatedAt: Long): Instant? {
 }
 
 private fun formatSessionUpdatedAt(updatedAt: Long): String {
-    val instant = sessionUpdatedInstant(updatedAt) ?: return "未知"
+    val instant = sessionUpdatedInstant(updatedAt) ?: return AtomCodeBundle.message("time.unknown")
     val now = Instant.now()
     val minutes = Duration.between(instant, now).toMinutes()
-    if (minutes in 0..1) return "刚刚"
-    if (minutes in 2..59) return "${minutes} 分钟前"
+    if (minutes in 0..1) return AtomCodeBundle.message("time.now")
+    if (minutes in 2..59) return AtomCodeBundle.message("time.minutesAgo", minutes)
 
     val zone = ZoneId.systemDefault()
     val dateTime = instant.atZone(zone)
     val today = LocalDate.now(zone)
     return when {
-        dateTime.toLocalDate() == today -> "今天 ${SESSION_HISTORY_TODAY_TIME_FORMAT.format(dateTime)}"
+        dateTime.toLocalDate() == today -> AtomCodeBundle.message("time.today", SESSION_HISTORY_TODAY_TIME_FORMAT.format(dateTime))
         dateTime.year == today.year -> SESSION_HISTORY_YEAR_TIME_FORMAT.format(dateTime)
         else -> SESSION_HISTORY_FULL_TIME_FORMAT.format(dateTime)
     }
 }
 
 private fun formatSessionUpdatedAtFull(updatedAt: Long): String {
-    val instant = sessionUpdatedInstant(updatedAt) ?: return "未知"
+    val instant = sessionUpdatedInstant(updatedAt) ?: return AtomCodeBundle.message("time.unknown")
     return SESSION_HISTORY_FULL_TIME_FORMAT.format(instant.atZone(ZoneId.systemDefault()))
 }
 
@@ -194,7 +195,7 @@ private class SessionHistoryCellRenderer : JPanel(BorderLayout(12, 0)), ListCell
         } else {
             title.text = "${value.displayName} (${value.messageCount})"
             updated.text = formatSessionUpdatedAt(value.updatedAt)
-            toolTipText = "最后更新：${formatSessionUpdatedAtFull(value.updatedAt)}"
+            toolTipText = AtomCodeBundle.message("history.updated", formatSessionUpdatedAtFull(value.updatedAt))
         }
         return this
     }
@@ -232,7 +233,7 @@ class AtomCodeChatPanel(
                 isOpaque = false
                 border = BorderFactory.createEmptyBorder(0, 4, 0, 0)
                 isContentAreaFilled = false
-                toolTipText = "Dismiss"
+                toolTipText = AtomCodeBundle.message("common.dismiss")
                 addActionListener { dismissPersistenceWarning() }
             },
             BorderLayout.EAST,
@@ -457,7 +458,7 @@ class AtomCodeChatPanel(
         service.stopGeneration(currentSession?.id).whenComplete { _, error ->
             SwingUtilities.invokeLater {
                 if (error != null) {
-                    addErrorMessage("Stop failed: ${error.cause?.message ?: error.message ?: "failed"}")
+                    addErrorMessage(AtomCodeBundle.message("chat.stopFailed", error.cause?.message ?: error.message ?: "failed"))
                 }
             }
         }
@@ -556,7 +557,7 @@ class AtomCodeChatPanel(
         // Update input panel model name
         val currentModel = snapshot.models.firstOrNull { it.isDefault }?.model
             ?: snapshot.currentModel.ifBlank { null }
-            ?: "No model"
+            ?: AtomCodeBundle.message("model.none")
         inputPanel.setModelName(currentModel)
         // The effort menu belongs to the selected model: a model declaring
         // low/medium/high must not offer max (the wire would clamp it).
@@ -588,7 +589,7 @@ class AtomCodeChatPanel(
             SwingUtilities.invokeLater {
                 if (error != null) {
                     header.updateLoginStatus(
-                        "Login failed: ${error.cause?.message ?: error.message ?: "failed"}",
+                        AtomCodeBundle.message("auth.loginFailed", error.cause?.message ?: error.message ?: "failed"),
                         failed = true,
                     )
                     refreshSetupSnapshot()
@@ -611,7 +612,7 @@ class AtomCodeChatPanel(
                     return@invokeLater
                 }
                 renderSetupSnapshot(snapshot)
-                addSystemMessage("Default model set to ${model.model}.")
+                addSystemMessage(AtomCodeBundle.message("model.defaultSet", model.model))
             }
         }
     }
@@ -642,7 +643,7 @@ class AtomCodeChatPanel(
                 if (error != null) {
                     addErrorMessage(error.cause?.message ?: error.message ?: "failed to set reasoning effort")
                 } else if (ok != true) {
-                    addErrorMessage("The daemon rejected that reasoning effort.")
+                    addErrorMessage(AtomCodeBundle.message("model.effortRejected"))
                 }
                 // Re-read either way: the label must show what the daemon holds,
                 // not what was clicked.
@@ -656,7 +657,7 @@ class AtomCodeChatPanel(
         service.setupCodingPlan().whenComplete { report, error ->
             SwingUtilities.invokeLater {
                 if (error != null) {
-                    addErrorMessage("Setup failed: ${error.cause?.message ?: error.message ?: "failed"}")
+                    addErrorMessage(AtomCodeBundle.message("setup.failed", error.cause?.message ?: error.message ?: "failed"))
                     refreshSetupSnapshot()
                     return@invokeLater
                 }
@@ -674,7 +675,7 @@ class AtomCodeChatPanel(
         val model = JTextField("gpt-4o-mini")
         val apiKey = JPasswordField()
         val baseUrl = JTextField()
-        val setDefault = JCheckBox("Set as default", true)
+        val setDefault = JCheckBox(AtomCodeBundle.message("provider.setDefault"), true)
 
         val form = JPanel(GridBagLayout())
         fun addRow(row: Int, label: String, field: java.awt.Component) {
@@ -749,7 +750,7 @@ class AtomCodeChatPanel(
 
     private fun deleteSelectedProvider() {
         val selected = selectedProvider() ?: return
-        val choice = Messages.showYesNoDialog(this, "Delete provider \"${selected.name}\" from AtomCode config?", "AtomCode", Messages.getWarningIcon())
+        val choice = Messages.showYesNoDialog(this, AtomCodeBundle.message("provider.deleteConfirm", selected.name), "AtomCode", Messages.getWarningIcon())
         if (choice != Messages.YES) return
         service.deleteProvider(selected.name).whenComplete { snapshot, error ->
             SwingUtilities.invokeLater {
@@ -761,7 +762,7 @@ class AtomCodeChatPanel(
 
     private fun showThinkingDialog() {
         val selected = selectedProvider() ?: return
-        val enabled = JCheckBox("Enable thinking/reasoning", selected.thinkingEnabled)
+        val enabled = JCheckBox(AtomCodeBundle.message("provider.enableThinking"), selected.thinkingEnabled)
         val budget = JTextField(selected.thinkingBudget?.toString() ?: "10000")
         val type = JTextField(selected.thinkingType.orEmpty())
         val keep = JTextField(selected.thinkingKeep.orEmpty())
@@ -778,7 +779,7 @@ class AtomCodeChatPanel(
         if (choice != JOptionPane.OK_OPTION) return
 
         val budgetValue = budget.text.trim().takeIf { it.isNotBlank() }?.toIntOrNull()
-        if (budget.text.trim().isNotBlank() && budgetValue == null) { Messages.showWarningDialog(this, "Thinking budget must be a number.", "AtomCode"); return }
+        if (budget.text.trim().isNotBlank() && budgetValue == null) { Messages.showWarningDialog(this, AtomCodeBundle.message("provider.budgetNotNumber"), "AtomCode"); return }
         service.patchProviderThinking(selected.name, PatchThinkingRequest(enabled = enabled.isSelected, budget = budgetValue, type = type.text.trim().ifBlank { null }, keep = keep.text.trim().ifBlank { null })).whenComplete { snapshot, error ->
             SwingUtilities.invokeLater {
                 if (error != null) { addErrorMessage("Thinking update failed: ${error.cause?.message ?: error.message ?: "failed"}"); refreshSetupSnapshot(); return@invokeLater }
@@ -797,16 +798,27 @@ class AtomCodeChatPanel(
 
     // ── Session management ──
 
+    /// The running reply belongs to the conversation on screen: its text, Stop and
+    /// what is sent next would end up in the wrong one of the two.
+    private fun staysForRunningReply(): Boolean {
+        if (!generating) return false
+        addSystemMessage(AtomCodeBundle.message("chat.replyRunning"))
+        replaceSelectedSession(currentSession?.id)
+        return true
+    }
+
     fun startNewConversation() {
+        if (staysForRunningReply()) return
         service.createSession().whenComplete { session, error ->
             SwingUtilities.invokeLater {
                 if (error != null) { addErrorMessage(error.cause?.message ?: error.message ?: "failed to create session"); return@invokeLater }
+                if (staysForRunningReply()) return@invokeLater
                 currentSession = session
                 persistRuntimeSession()
                 messageView.clear()
                 invalidateWelcomePage()
                 dismissPersistenceWarning()
-                addSystemMessage("Started new session ${session.name.ifBlank { session.id.take(8) }}.")
+                addSystemMessage(AtomCodeBundle.message("session.started", session.name.ifBlank { session.id.take(8) }))
                 syncApprovalModeForNewConversation()
                 refreshSessionList()
                 inputPanel.focusInput()
@@ -833,8 +845,8 @@ class AtomCodeChatPanel(
             fixedCellHeight = 34
             cellRenderer = SessionHistoryCellRenderer()
         }
-        val load = JButton("Load"); val rename = JButton("Rename"); val delete = JButton("Delete Selected")
-        val refresh = JButton("Refresh"); val close = JButton("Close")
+        val load = JButton(AtomCodeBundle.message("history.load")); val rename = JButton(AtomCodeBundle.message("history.rename")); val delete = JButton(AtomCodeBundle.message("history.deleteSelected"))
+        val refresh = JButton(AtomCodeBundle.message("history.refresh")); val close = JButton(AtomCodeBundle.message("common.close"))
         var searchGeneration = 0
 
         fun updateHistoryButtons() {
@@ -878,7 +890,7 @@ class AtomCodeChatPanel(
             add(JPanel().apply { add(load); add(rename); add(delete); add(refresh); add(close) }, BorderLayout.SOUTH)
             preferredSize = Dimension(560, 360)
         }
-        val dialog = JDialog(SwingUtilities.getWindowAncestor(this), "AtomCode Session History", Dialog.ModalityType.APPLICATION_MODAL).apply {
+        val dialog = JDialog(SwingUtilities.getWindowAncestor(this), AtomCodeBundle.message("history.title"), Dialog.ModalityType.APPLICATION_MODAL).apply {
             contentPane = panel; pack(); setLocationRelativeTo(this@AtomCodeChatPanel)
         }
         // Enter and double-click are how a list in an IDE says "open this one".
@@ -902,8 +914,8 @@ class AtomCodeChatPanel(
         dialog.rootPane.defaultButton = load
         rename.addActionListener {
             val selected = list.selectedValue ?: return@addActionListener
-            val nextName = JOptionPane.showInputDialog(dialog, "Session name", selected.displayName)?.trim() ?: return@addActionListener
-            if (nextName.isBlank()) { Messages.showWarningDialog(dialog, "Session name cannot be empty.", "AtomCode"); return@addActionListener }
+            val nextName = JOptionPane.showInputDialog(dialog, AtomCodeBundle.message("session.name"), selected.displayName)?.trim() ?: return@addActionListener
+            if (nextName.isBlank()) { Messages.showWarningDialog(dialog, AtomCodeBundle.message("session.nameEmpty"), "AtomCode"); return@addActionListener }
             rename.isEnabled = false
             service.renameSession(selected, nextName).whenComplete { updated, error ->
                 SwingUtilities.invokeLater {
@@ -911,13 +923,13 @@ class AtomCodeChatPanel(
                     if (error != null) { addErrorMessage(error.cause?.message ?: error.message ?: "failed to rename session"); return@invokeLater }
                     sessions = updated.sortedByDescending { it.updatedAt }; replaceSessions(sessions, selected.id); refill(sessions)
                     updateCurrentSessionTitle(selected.id, nextName)
-                    addSystemMessage("Session renamed to $nextName.")
+                    addSystemMessage(AtomCodeBundle.message("session.renamed", nextName))
                 }
             }
         }
         delete.addActionListener {
             val selected = list.selectedValuesList; if (selected.isEmpty()) return@addActionListener
-            val label = if (selected.size == 1) "Delete AtomCode session \"${selected.first().displayName}\" from local history?" else "Delete ${selected.size} AtomCode sessions from local history?"
+            val label = if (selected.size == 1) AtomCodeBundle.message("session.deleteConfirm", selected.first().displayName) else AtomCodeBundle.message("session.deleteManyConfirm", selected.size)
             val choice = Messages.showYesNoDialog(dialog, label, "AtomCode", Messages.getWarningIcon())
             if (choice != Messages.YES) return@addActionListener
             delete.isEnabled = false
@@ -949,28 +961,28 @@ class AtomCodeChatPanel(
 
     private fun renameSelectedSession() {
         val selected = sessionPicker.selectedItem as? SessionMeta ?: return
-        val nextName = JOptionPane.showInputDialog(this, "Session name", selected.displayName)?.trim() ?: return
-        if (nextName.isBlank()) { Messages.showWarningDialog(this, "Session name cannot be empty.", "AtomCode"); return }
+        val nextName = JOptionPane.showInputDialog(this, AtomCodeBundle.message("session.name"), selected.displayName)?.trim() ?: return
+        if (nextName.isBlank()) { Messages.showWarningDialog(this, AtomCodeBundle.message("session.nameEmpty"), "AtomCode"); return }
         service.renameSession(selected, nextName).whenComplete { sessions, error ->
             SwingUtilities.invokeLater {
                 if (error != null) { addErrorMessage(error.cause?.message ?: error.message ?: "failed to rename session"); return@invokeLater }
                 replaceSessions(sessions, selected.id)
                 updateCurrentSessionTitle(selected.id, nextName)
-                addSystemMessage("Session renamed to $nextName.")
+                addSystemMessage(AtomCodeBundle.message("session.renamed", nextName))
             }
         }
     }
 
     private fun deleteSelectedSession() {
         val selected = sessionPicker.selectedItem as? SessionMeta ?: return
-        val choice = Messages.showYesNoDialog(this, "Delete AtomCode session \"${selected.displayName}\" from local history?", "AtomCode", Messages.getWarningIcon())
+        val choice = Messages.showYesNoDialog(this, AtomCodeBundle.message("session.deleteConfirm", selected.displayName), "AtomCode", Messages.getWarningIcon())
         if (choice != Messages.YES) return
         service.deleteSession(selected).whenComplete { sessions, error ->
             SwingUtilities.invokeLater {
                 if (error != null) { addErrorMessage(error.cause?.message ?: error.message ?: "failed to delete session"); return@invokeLater }
                 if (currentSession?.id == selected.id) { currentSession = null }
                 replaceSessions(sessions, currentSession?.id)
-                addSystemMessage("Session deleted.")
+                addSystemMessage(AtomCodeBundle.message("session.deleted"))
                 if (currentSession == null) showWelcomePage()
             }
         }
@@ -980,8 +992,8 @@ class AtomCodeChatPanel(
         service.fileChangeService.openChangedFiles().whenComplete { files, error ->
             SwingUtilities.invokeLater {
                 if (error != null) { addErrorMessage(error.cause?.message ?: error.message ?: "failed to open changes"); service.fileChangeService.openLocalChanges(); return@invokeLater }
-                if (files.isEmpty()) { addSystemMessage("No Git changes found. Opened Local Changes."); service.fileChangeService.openLocalChanges() }
-                else { addSystemMessage("Opened changed files: ${files.joinToString()}") }
+                if (files.isEmpty()) { addSystemMessage(AtomCodeBundle.message("changes.none")); service.fileChangeService.openLocalChanges() }
+                else { addSystemMessage(AtomCodeBundle.message("changes.opened", files.joinToString())) }
             }
         }
     }
@@ -1045,9 +1057,11 @@ class AtomCodeChatPanel(
     }
 
     private fun loadSession(meta: SessionMeta) {
+        if (staysForRunningReply()) return
         service.loadSessionDetail(meta).whenComplete { detail, error ->
             SwingUtilities.invokeLater {
                 if (error != null) { addErrorMessage(error.cause?.message ?: error.message ?: "failed to load session"); return@invokeLater }
+                if (staysForRunningReply()) return@invokeLater
                 currentSession = SessionRefView(detail.id, detail.name, detail.projectHash, detail.workingDir)
                 updateAtomCodeChatTabTitle(project, this@AtomCodeChatPanel, detail.name.ifBlank { detail.id.take(8) })
                 persistRuntimeSession()
@@ -1148,7 +1162,7 @@ class AtomCodeChatPanel(
     private fun renderHistoryToolMessage(content: String) {
         val detail = content.trim()
         if (detail.isBlank()) return
-        messageView.addToolCall("tool", "done", detail, "历史工具结果")
+        messageView.addToolCall("tool", "done", detail, AtomCodeBundle.message("history.toolResult"))
     }
 
     private fun renderHistoryAssistantToolCalls(message: MessageInfo) {
@@ -1158,7 +1172,7 @@ class AtomCodeChatPanel(
                 toolCall.name.ifBlank { "tool" },
                 "done",
                 detail.takeIf { it.isNotBlank() },
-                "历史工具调用",
+                AtomCodeBundle.message("history.toolCall"),
             )
         }
     }
@@ -1263,7 +1277,7 @@ class AtomCodeChatPanel(
             SwingUtilities.invokeLater {
                 if (error != null) {
                     finishPromptAndContinue(generationId)
-                } else if (session != null) {
+                } else if (session != null && (currentSession == null || currentSession?.id == session.id)) {
                     setCurrentSessionReference(session)
                     replaceSelectedSession(session.id)
                     persistRuntimeSession()
@@ -1307,7 +1321,8 @@ class AtomCodeChatPanel(
             }
             ChatEvent.Stopped -> streamHandler.onStopped()
             is ChatEvent.Error -> streamHandler.onError(event.message)
-            is ChatEvent.Unknown -> streamHandler.onUnknown(event.type)
+            // From a newer daemon: nothing the person can act on.
+            is ChatEvent.Unknown -> Unit
         }
     }
 
@@ -1369,29 +1384,29 @@ class AtomCodeChatPanel(
     private fun copyLastAssistantResponse() {
         if (streamHandler.assistantText.isBlank()) return
         CopyPasteManager.getInstance().setContents(StringSelection(streamHandler.assistantText))
-        addSystemMessage("Copied last response.")
+        addSystemMessage(AtomCodeBundle.message("code.copied"))
     }
 
     private fun applyLastCodeBlock() {
         val code = extractLastCodeBlock(streamHandler.assistantText)
-        if (code.isNullOrBlank()) { Messages.showWarningDialog(project, "No code block found in the last AtomCode response.", "AtomCode"); return }
+        if (code.isNullOrBlank()) { Messages.showWarningDialog(project, AtomCodeBundle.message("code.none"), "AtomCode"); return }
         val editor = FileEditorManager.getInstance(project).selectedTextEditor
-        if (editor == null) { Messages.showWarningDialog(project, "Open an editor file before applying code.", "AtomCode"); return }
+        if (editor == null) { Messages.showWarningDialog(project, AtomCodeBundle.message("code.noEditor"), "AtomCode"); return }
         val document = editor.document
         val selection = editor.selectionModel
         val start = if (selection.hasSelection()) selection.selectionStart else editor.caretModel.offset
         val end = if (selection.hasSelection()) selection.selectionEnd else editor.caretModel.offset
         val before = document.text; val after = before.replaceRange(start, end, code)
         val contentFactory = DiffContentFactory.getInstance()
-        val request = SimpleDiffRequest("AtomCode Apply Code Preview", contentFactory.create(before), contentFactory.create(after), "Current editor", "After AtomCode")
+        val request = SimpleDiffRequest(AtomCodeBundle.message("code.previewTitle"), contentFactory.create(before), contentFactory.create(after), AtomCodeBundle.message("code.before"), AtomCodeBundle.message("code.after"))
         DiffManager.getInstance().showDiff(project, request)
-        val choice = Messages.showYesNoDialog(project, "Apply the previewed AtomCode code block to the active editor?", "AtomCode", Messages.getQuestionIcon())
-        if (choice != Messages.YES) { addSystemMessage("Apply Code cancelled after preview."); return }
+        val choice = Messages.showYesNoDialog(project, AtomCodeBundle.message("code.confirm"), "AtomCode", Messages.getQuestionIcon())
+        if (choice != Messages.YES) { addSystemMessage(AtomCodeBundle.message("code.cancelled")); return }
         WriteCommandAction.runWriteCommandAction(project, "Apply AtomCode Code", null, Runnable {
             if (selection.hasSelection()) { document.replaceString(selection.selectionStart, selection.selectionEnd, code); selection.removeSelection() }
             else { document.insertString(editor.caretModel.offset, code) }
         })
-        addSystemMessage("Applied the last code block to the active editor.")
+        addSystemMessage(AtomCodeBundle.message("code.applied"))
     }
 
     private fun renderQueueState() {
@@ -1413,18 +1428,21 @@ class AtomCodeChatPanel(
     private fun requestPermissionDecision(event: ChatEvent.PermissionRequest) {
         // The daemon already decided this call needs approval. Do not override
         // its gate using a second, incomplete list of tool names in the IDE.
-        addSystemMessage("[Permission required] ${event.toolName}: ${event.reason}")
+        addSystemMessage(AtomCodeBundle.message("permission.required", event.toolName.toString(), event.reason.toString()))
         SwingUtilities.invokeLater {
-            val args = event.arguments.take(1200)
+            val args = permissionArgumentsPreview(event.arguments)
+            // Shortened for the dialog, whole in the conversation behind it.
+            if (args != event.arguments) addSystemMessage(event.arguments)
             val message = buildString {
-                appendLine("AtomCode wants to run a tool."); appendLine()
+                appendLine(AtomCodeBundle.message("permission.ask")); appendLine()
                 appendLine("Tool: ${event.toolName}")
                 if (event.reason.isNotBlank()) appendLine("Reason: ${event.reason}")
                 if (args.isNotBlank()) { appendLine(); appendLine(args) }
             }
+            val choices = if (event.once) arrayOf("Allow Once", "Deny")
+                else arrayOf("Allow Once", "Deny", "Always Allow")
             val choice = Messages.showDialog(
-                this, message, "AtomCode Tool Permission",
-                arrayOf("Allow Once", "Deny", "Always Allow"), 0, Messages.getWarningIcon()
+                this, message, "AtomCode Tool Permission", choices, 0, Messages.getWarningIcon()
             )
             val decision = when (choice) {
                 0 -> "allow"
@@ -1434,7 +1452,7 @@ class AtomCodeChatPanel(
             addSystemMessage("[Permission] $decision")
             service.respondToPermission(event.sessionId, decision, event.callId, event.approvalId, event.toolName).whenComplete { ok, error ->
                 SwingUtilities.invokeLater {
-                    if (error != null) addErrorMessage("Permission error: ${error.cause?.message ?: error.message ?: "failed"}")
+                    if (error != null) addErrorMessage(AtomCodeBundle.message("permission.error", error.cause?.message ?: error.message ?: "failed"))
                     else if (ok != true) addErrorMessage("no pending permission for this session")
                 }
             }
@@ -1524,6 +1542,13 @@ class AtomCodeChatPanel(
         }
     }
 
+    /** Files already said to be left out, so that it is not said with every message. */
+    private val saidLeftOut = mutableSetOf<String>()
+
+    private fun sayLeftOut(path: String, key: String, name: String) {
+        if (saidLeftOut.add(path)) addSystemMessage(AtomCodeBundle.message(key, name))
+    }
+
     private fun buildAutomaticContext(existingContext: List<ChatContextItem>): List<ChatContextItem> {
         val level = settings.state.contextLevel
         if (level == AtomCodeContextLevel.Minimal) return emptyList()
@@ -1539,7 +1564,7 @@ class AtomCodeChatPanel(
         if (existingContext.any { it.path == virtualFile.path } || result.any { it.path == virtualFile.path }) return result
         val path = virtualFile.path
         when (SensitivePathClassifier.classify(path)) {
-            PathSensitivity.Block, PathSensitivity.StrongConfirm -> { addSystemMessage("Skipped automatic context for sensitive file ${virtualFile.name}."); return result }
+            PathSensitivity.Block, PathSensitivity.StrongConfirm -> { sayLeftOut(path, "context.skippedSensitive", virtualFile.name); return result }
             PathSensitivity.Warn, PathSensitivity.Normal -> Unit
         }
         if (settings.state.autoSaveBeforeRead) {
@@ -1549,7 +1574,7 @@ class AtomCodeChatPanel(
         }
         val content = editor.document.text
         if (content.isBlank()) return result
-        if (content.length > MAX_ATTACHED_FILE_CHARS) { addSystemMessage("Skipped automatic context for ${virtualFile.name}; file is too large."); return result }
+        if (content.length > MAX_ATTACHED_FILE_CHARS) { sayLeftOut(path, "context.skippedLarge", virtualFile.name); return result }
         val relative = project.basePath?.let { base -> if (path.startsWith(base)) path.removePrefix(base).trimStart('/', '\\') else path } ?: path
         val displayName = if (settings.state.sendRelativePathWithSelection) relative else path
         result += ChatContextItem(path = path, displayName = displayName, language = virtualFile.extension ?: "text", content = content, selection = null, startLine = null, endLine = null)
@@ -1559,7 +1584,7 @@ class AtomCodeChatPanel(
     // ── File attachment ──
 
     private fun chooseFilesForContext() {
-        val descriptor = FileChooserDescriptor(true, false, false, false, false, true).withTitle("Attach Files to AtomCode")
+        val descriptor = FileChooserDescriptor(true, false, false, false, false, true).withTitle(AtomCodeBundle.message("context.chooserTitle"))
         val projectDir = project.basePath?.let { LocalFileSystem.getInstance().refreshAndFindFileByPath(it) }
         val files = FileChooser.chooseFiles(descriptor, project, projectDir)
         if (files.isEmpty()) return
@@ -1569,9 +1594,9 @@ class AtomCodeChatPanel(
     private fun attachVirtualFile(file: VirtualFile) {
         val path = file.path
         when (SensitivePathClassifier.classify(path)) {
-            PathSensitivity.Block -> { Messages.showWarningDialog(project, "AtomCode will not attach this sensitive file.", "AtomCode"); return }
+            PathSensitivity.Block -> { Messages.showWarningDialog(project, AtomCodeBundle.message("context.sensitiveBlocked"), "AtomCode"); return }
             PathSensitivity.StrongConfirm -> {
-                val choice = Messages.showYesNoDialog(project, "This file may contain sensitive information. Attach it to the next AtomCode message?", "AtomCode", Messages.getWarningIcon())
+                val choice = Messages.showYesNoDialog(project, AtomCodeBundle.message("context.sensitiveConfirm"), "AtomCode", Messages.getWarningIcon())
                 if (choice != Messages.YES) return
             }
             PathSensitivity.Warn, PathSensitivity.Normal -> Unit
@@ -1587,9 +1612,9 @@ class AtomCodeChatPanel(
             attachImageFile(file, mediaType)
             return
         }
-        val content = try { String(file.contentsToByteArray(), Charsets.UTF_8) } catch (error: Exception) { Messages.showWarningDialog(project, "Could not read ${file.name}: ${error.message}", "AtomCode"); return }
+        val content = try { String(file.contentsToByteArray(), Charsets.UTF_8) } catch (error: Exception) { Messages.showWarningDialog(project, AtomCodeBundle.message("context.unreadable", file.name, error.message.orEmpty()), "AtomCode"); return }
         if (content.isBlank()) return
-        if (content.length > MAX_ATTACHED_FILE_CHARS) { Messages.showWarningDialog(project, "This file is too large to attach. Select a smaller file or attach a selection.", "AtomCode"); return }
+        if (content.length > MAX_ATTACHED_FILE_CHARS) { Messages.showWarningDialog(project, AtomCodeBundle.message("context.fileTooLarge"), "AtomCode"); return }
         val relative = project.basePath?.let { base -> if (path.startsWith(base)) path.removePrefix(base).trimStart('/', '\\') else path } ?: path
         addContext(ChatContextItem(path = path, displayName = relative, language = file.extension ?: "text", content = content, selection = null, startLine = null, endLine = null))
     }
@@ -1598,7 +1623,7 @@ class AtomCodeChatPanel(
         val bytes = try {
             file.contentsToByteArray()
         } catch (error: Exception) {
-            Messages.showWarningDialog(project, "Could not read ${file.name}: ${error.message}", "AtomCode")
+            Messages.showWarningDialog(project, AtomCodeBundle.message("context.unreadable", file.name, error.message.orEmpty()), "AtomCode")
             return
         }
         if (bytes.isEmpty()) return
@@ -1606,7 +1631,7 @@ class AtomCodeChatPanel(
         if (attachedBytes + bytes.size > MAX_ATTACHED_IMAGE_BYTES) {
             Messages.showWarningDialog(
                 project,
-                "Attached images are too large. Select image(s) totaling under $MAX_ATTACHED_IMAGE_MB MB.",
+                AtomCodeBundle.message("context.imagesTooLargeSelect", MAX_ATTACHED_IMAGE_MB),
                 "AtomCode",
             )
             return
@@ -1714,7 +1739,7 @@ class AtomCodeChatPanel(
             .joinToString(separator = "\n") { "- $it" }
             .ifBlank { "- <none or unavailable>" }
             .take(2000)
-        return "检测到图片剪贴板，但未能解析为附件，已阻止 IDE 默认粘贴写入项目文件。Java clipboard flavors:\n$javaFlavors\nmacOS pasteboard types:\n$macTypeText"
+        return AtomCodeBundle.message("paste.imageUnreadable") + "\nJava clipboard flavors:\n$javaFlavors\nmacOS pasteboard types:\n$macTypeText"
     }
 
     private fun macPasteboardTypeNames(): List<String> {
@@ -1932,7 +1957,7 @@ class AtomCodeChatPanel(
         if (attachedBytes + bytes.size > MAX_ATTACHED_IMAGE_BYTES) {
             Messages.showWarningDialog(
                 project,
-                "Attached images are too large. Paste image(s) totaling under $MAX_ATTACHED_IMAGE_MB MB.",
+                AtomCodeBundle.message("context.imagesTooLargePaste", MAX_ATTACHED_IMAGE_MB),
                 "AtomCode",
             )
             return
@@ -2001,11 +2026,11 @@ class AtomCodeChatPanel(
         service.logout().whenComplete { auth, error ->
             SwingUtilities.invokeLater {
                 if (error != null) {
-                    addErrorMessage("退出登录失败：${error.cause?.message ?: error.message}")
+                    addErrorMessage(AtomCodeBundle.message("auth.logoutFailed", error.cause?.message ?: error.message ?: ""))
                     return@invokeLater
                 }
                 addSystemMessage(
-                    if (auth?.loggedIn == true) "退出登录未生效，请稍后再试。" else "已退出 AtomGit 登录。",
+                    if (auth?.loggedIn == true) AtomCodeBundle.message("auth.logoutNoEffect") else AtomCodeBundle.message("auth.loggedOut"),
                 )
                 refreshSetupSnapshot(silent = true)
             }
@@ -2016,16 +2041,16 @@ class AtomCodeChatPanel(
         service.authStatusNow().whenComplete { auth, error ->
             SwingUtilities.invokeLater {
                 if (error != null) {
-                    addErrorMessage("读取登录状态失败：${error.cause?.message ?: error.message}")
+                    addErrorMessage(AtomCodeBundle.message("auth.statusFailed", error.cause?.message ?: error.message ?: ""))
                     return@invokeLater
                 }
                 val text = when {
-                    auth == null -> "未登录。"
-                    auth.expired -> "AtomGit 登录已过期，请重新 /login。"
-                    !auth.loggedIn -> "未登录。"
+                    auth == null -> AtomCodeBundle.message("auth.notSignedInSentence")
+                    auth.expired -> AtomCodeBundle.message("auth.expiredSentence")
+                    !auth.loggedIn -> AtomCodeBundle.message("auth.notSignedInSentence")
                     else -> buildString {
-                        appendLine("用户：${auth.userName ?: "（未提供）"}")
-                        appendLine("认证方式：${auth.authPath}")
+                        appendLine(AtomCodeBundle.message("auth.user", auth.userName ?: AtomCodeBundle.message("auth.notProvided")))
+                        appendLine(AtomCodeBundle.message("auth.method", auth.authPath.toString()))
                         append("User ID：${auth.userName ?: "—"}")
                     }
                 }
@@ -2039,17 +2064,17 @@ class AtomCodeChatPanel(
             service.authStatusNow().whenComplete { auth, _ ->
                 SwingUtilities.invokeLater {
                     val authLabel = when {
-                        auth == null -> "未登录"
-                        auth.expired -> "已过期"
-                        auth.loggedIn -> "已登录（${auth.userName ?: "?"}）"
-                        else -> "未登录"
+                        auth == null -> AtomCodeBundle.message("auth.notSignedIn")
+                        auth.expired -> AtomCodeBundle.message("auth.expired")
+                        auth.loggedIn -> AtomCodeBundle.message("auth.signedInAs", auth.userName ?: "?")
+                        else -> AtomCodeBundle.message("auth.notSignedIn")
                     }
                     val model = modelPicker.selectedItem as? ModelInfo
                     addSystemMessage(
                         listOf(
-                            if (healthError != null || health == null) "Daemon：不可用" else "Daemon：${health.service} ${health.version}",
-                            "登录：$authLabel",
-                            "模型：" + (model?.let { "${it.provider} (${it.model})" } ?: "未配置"),
+                            if (healthError != null || health == null) AtomCodeBundle.message("status.daemonDown") else AtomCodeBundle.message("status.daemon", health.service, health.version),
+                            AtomCodeBundle.message("status.signIn", authLabel),
+                            AtomCodeBundle.message("status.model", model?.let { "${it.provider} (${it.model})" } ?: AtomCodeBundle.message("config.notSet")),
                         ).joinToString("\n"),
                     )
                 }
@@ -2061,14 +2086,14 @@ class AtomCodeChatPanel(
         service.configInfo().whenComplete { config, error ->
             SwingUtilities.invokeLater {
                 if (error != null || config == null) {
-                    addErrorMessage("读取配置失败：${error?.cause?.message ?: error?.message ?: "未知错误"}")
+                    addErrorMessage(AtomCodeBundle.message("config.readFailed", error?.cause?.message ?: error?.message ?: AtomCodeBundle.message("error.unknown")))
                     return@invokeLater
                 }
                 addSystemMessage(
                     listOf(
-                        "默认模型：${config.defaultProvider ?: "未配置"}",
-                        "配置文件：${config.path}",
-                        "改完文件后执行 /reload，无需重启。",
+                        AtomCodeBundle.message("config.defaultModel", config.defaultProvider ?: AtomCodeBundle.message("config.notSet")),
+                        AtomCodeBundle.message("config.file", config.path),
+                        AtomCodeBundle.message("config.reloadHint"),
                     ).joinToString("\n"),
                 )
             }
@@ -2079,10 +2104,10 @@ class AtomCodeChatPanel(
         service.reloadConfig().whenComplete { config, error ->
             SwingUtilities.invokeLater {
                 if (error != null || config == null) {
-                    addErrorMessage("重新读取配置失败：${error?.cause?.message ?: error?.message ?: "未知错误"}")
+                    addErrorMessage(AtomCodeBundle.message("config.reloadFailed", error?.cause?.message ?: error?.message ?: AtomCodeBundle.message("error.unknown")))
                     return@invokeLater
                 }
-                addSystemMessage("已重新读取配置。默认模型：${config.defaultProvider ?: "未配置"}。")
+                addSystemMessage(AtomCodeBundle.message("config.reloaded", config.defaultProvider ?: AtomCodeBundle.message("config.notSet")))
                 refreshSetupSnapshot(silent = true)
             }
         }
@@ -2257,12 +2282,21 @@ private val INTERNAL_HISTORY_USER_PREFIXES = listOf(
 private val HISTORY_CONTEXT_FILE_PATTERN =
     Regex("(?m)^File: (.+?)(?: \\(lines \\d+-\\d+\\))?\\r?\\n```")
 
+/// A tool call's arguments as far as an approval dialog has room for them: both ends,
+/// and how much is missing between them. Cut after the start alone, the end of a long
+/// command was approved unseen.
+internal fun permissionArgumentsPreview(arguments: String): String {
+    if (arguments.length <= 1200) return arguments
+    val hidden = arguments.length - 900 - 300
+    return arguments.take(900) + "\n\u2026 $hidden characters not shown \u2026\n" + arguments.takeLast(300)
+}
+
 internal fun slashPromptTemplate(prompt: String): String? {
     val parts = prompt.split(Regex("\\s+"), limit = 2)
     val command = parts.firstOrNull()?.lowercase() ?: return null
     val suffix = parts.getOrNull(1)?.trim().orEmpty()
     val template = when (command) {
-        "/review" -> "请审查这段代码，重点关注潜在问题、改进建议和最佳实践。"
+        "/review" -> AtomCodeBundle.message("prompt.review")
         else -> return null
     }
     return if (suffix.isBlank()) template else "$template\n\n$suffix"

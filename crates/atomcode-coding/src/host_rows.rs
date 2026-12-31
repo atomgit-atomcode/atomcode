@@ -420,22 +420,23 @@ impl Bridge {
         let system = atomcode_harness::agent::scoped(&self.ctx)
             .service::<SystemPromptSvc>()
             .map(|prompts| prompts.render());
-        crate::native_log::conversation_from_log(system, &agent.session().events())
+        agent
+            .session()
+            .read_events(|events| crate::native_log::conversation_from_log(system, events))
     }
 
     fn turn_ctx(&self, agent: &Agent, turn: u64, round: u32) -> TurnCtx {
         let session = agent.session();
-        let request_id = session
-            .events()
-            .iter()
-            .filter_map(|logged| match &logged.event {
+        // Asked for each hook of each request: the log is read and not copied.
+        let request_id = session.read_events(|events| {
+            let answered = events.iter().filter_map(|logged| match &logged.event {
                 SessionEvent::AssistantMessage {
                     meta: Some(meta), ..
                 } => Some(meta.request_id),
                 _ => None,
-            })
-            .max()
-            .unwrap_or(0);
+            });
+            answered.max().unwrap_or(0)
+        });
         TurnCtx {
             session_id: Some(Arc::from(session.id())),
             turn_id: turn,
@@ -950,6 +951,9 @@ impl atomcode_kernel::tool::Tool for McpInPlanMode {
     fn always_grant_scope(&self, _args: &str) -> String {
         // The whole tool, for the session: the chain grants by tool name.
         self.0.name().to_string()
+    }
+    fn grant_identity(&self) -> String {
+        self.0.grant_identity()
     }
     async fn execute(
         &self,
@@ -1479,7 +1483,7 @@ impl Plugin for CcHooksHostPlugin {
         "cc-hooks-host"
     }
     fn uses(&self) -> &'static [&'static str] {
-        &["approval", "tools"]
+        &["approval", "tools", "agent-notice-sink"]
     }
     fn description(&self) -> &'static str {
         "run the hooks.json engine the coding runtime loaded, plugin hooks included"
@@ -1568,12 +1572,14 @@ impl Waterfall<PreStep> for TaskWorktreeContext {
                 .and_then(|session| self.ctx.service::<AgentsSvc>()?.by_session(session.id()))
                 .is_some_and(|agent| agent.parent().is_none());
             if root {
-                if let Some(reminder) = self
-                    .hook
-                    .task_worktree_status()
-                    .await
-                    .and_then(|status| status.reminder(step.turn))
-                {
+                // Git can take its whole two seconds on a large or cold
+                // checkout, and the message is not in the log until it answers.
+                // A stop does not wait for it: the turn asks nothing any more.
+                let status = tokio::select! {
+                    status = self.hook.task_worktree_status() => status,
+                    _ = step.cancel.cancelled() => None,
+                };
+                if let Some(reminder) = status.and_then(|status| status.reminder(step.turn)) {
                     step.injections.push((reminder, InjectionOrigin::Reminder));
                 }
             }
@@ -1620,37 +1626,52 @@ impl McpPublication {
 
 pub(crate) async fn cancel_mcp_reconnect(publication: &McpPublication, server: &str) {
     let _guard = publication.publish_lock.lock().await;
+    unpublish_mcp_server(publication, server);
+    publication.registry.cancel_reconnect(server).await;
+}
+
+/// Take `server`'s tools off the catalog and close its connection, in that order:
+/// a call made in between finds no tool. `true` when there was anything to take.
+pub(crate) async fn retire_mcp_server(publication: &McpPublication, server: &str) -> bool {
+    let _guard = publication.publish_lock.lock().await;
+    let offered = unpublish_mcp_server(publication, server);
+    let known = publication.registry.retire_server(server).await;
+    offered || known
+}
+
+/// Take one server's tools, and its instructions with them, off the catalog. Under
+/// the publication lock. `true` when any were on it.
+fn unpublish_mcp_server(publication: &McpPublication, server: &str) -> bool {
     let toolbox = publication
         .toolbox_slot
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    {
-        let aliases = publication.registry.tool_aliases_for_server(server);
-        let mut names = publication
-            .tool_names
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        names.retain(|name| {
-            if aliases.contains(name) {
-                if let Some(toolbox) = &toolbox {
-                    toolbox.unregister(name);
-                }
-                false
-            } else {
-                true
+    let aliases = publication.registry.tool_aliases_for_server(server);
+    let mut names = publication
+        .tool_names
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = names.len();
+    names.retain(|name| {
+        if aliases.contains(name) {
+            if let Some(toolbox) = &toolbox {
+                toolbox.unregister(name);
             }
-        });
-        if let Some(prompts) = publication
-            .prompts_slot
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            crate::mcp_instructions::project(prompts, &publication.registry, &names);
+            false
+        } else {
+            true
         }
+    });
+    if let Some(prompts) = publication
+        .prompts_slot
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        crate::mcp_instructions::project(prompts, &publication.registry, &names);
     }
-    publication.registry.cancel_reconnect(server).await;
+    names.len() != before
 }
 
 /// What `mcp-telemetry` needs: the second stream of connection events, and the
@@ -1720,21 +1741,44 @@ impl McpHostPlugin {
     }
 }
 
-/// Replace the MCP tools this tree offers with `infos` (all of them) or add
-/// `infos` (one server's) to them, under the publication lock.
+/// What a publication does with the tools already offered.
+#[derive(Clone, Copy)]
+enum Publish<'a> {
+    /// The new ones are all there are.
+    All,
+    /// The new ones are added.
+    Add,
+    /// The new ones are all this server has.
+    Server(&'a str),
+}
+
+/// Whether two tools of one server and name are the same to the model and to the
+/// approval gate.
+fn same_tool(a: &dyn atomcode_kernel::tool::Tool, b: &dyn atomcode_kernel::tool::Tool) -> bool {
+    a.description() == b.description()
+        && a.read_only_hint() == b.read_only_hint()
+        && a.parameters_schema() == b.parameters_schema()
+}
+
+/// Offer `infos` in this tree, under the publication lock.
 async fn publish_mcp(
     toolbox: &Arc<atomcode_harness::seams::ToolBox>,
     registry: &Arc<atomcode_capabilities::mcp::McpRegistry>,
     infos: Vec<atomcode_capabilities::mcp::McpToolInfo>,
     publication: &McpShared,
-    replace: bool,
+    publish: Publish<'_>,
 ) {
     let _guard = publication.publish_lock.lock().await;
     if !publication.publication_enabled.load(Ordering::Acquire) {
         return;
     }
+    if matches!(publish, Publish::Server(server) if registry.tool_changes_held(server)) {
+        return;
+    }
     let adapters: Vec<Arc<dyn atomcode_kernel::tool::Tool>> = infos
         .into_iter()
+        // Listed before the server was changed or removed.
+        .filter(|info| !registry.is_retired(&info.server_name))
         .filter_map(|info| {
             let server = info.server_name.clone();
             match atomcode_capabilities::mcp::McpToolAdapter::new(Arc::clone(registry), info) {
@@ -1758,13 +1802,37 @@ async fn publish_mcp(
         .tool_names
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    if replace {
-        for name in names.drain(..) {
-            toolbox.unregister(&name);
+    match publish {
+        Publish::Add => {}
+        Publish::All => names.retain(|name| {
+            let offered = adapters.iter().any(|tool| tool.name() == name);
+            if !offered {
+                toolbox.unregister(name);
+            }
+            offered
+        }),
+        Publish::Server(server) => {
+            let own = registry.tool_aliases_for_server(server);
+            names.retain(|name| {
+                let gone = own.contains(name) && !adapters.iter().any(|tool| tool.name() == name);
+                if gone {
+                    toolbox.unregister(name);
+                }
+                !gone
+            });
         }
     }
     for adapter in adapters {
         let name = adapter.name().to_string();
+        // A call waiting for approval is refused once its tool object is replaced,
+        // so a tool the server did not change keeps the one it has.
+        if names.contains(&name)
+            && toolbox
+                .get(&name)
+                .is_some_and(|offered| same_tool(offered.as_ref(), adapter.as_ref()))
+        {
+            continue;
+        }
         toolbox.unregister(&name);
         // Under this row's name, so a host narrowing the catalog can write
         // either `mcp__github__*` or `mcp-host:mcp__github__*`
@@ -1782,6 +1850,145 @@ async fn publish_mcp(
     // The servers' instructions follow the tools now in front of the model.
     if let Some(prompts) = &publication.prompts {
         crate::mcp_instructions::project(prompts, registry, &names);
+    }
+}
+
+/// Take everything published off the catalog, and the servers' instructions with it.
+async fn withdraw_mcp(toolbox: &atomcode_harness::seams::ToolBox, shared: &McpShared) {
+    let _guard = shared.publish_lock.lock().await;
+    let mut names = shared.tool_names.write().unwrap_or_else(|e| e.into_inner());
+    for name in names.drain(..) {
+        toolbox.unregister(&name);
+    }
+    if let Some(prompts) = &shared.prompts {
+        prompts.remove(crate::mcp_instructions::FRAGMENT.0);
+        prompts.remove(crate::mcp_instructions::STARTUP_FRAGMENT.0);
+    }
+}
+
+/// How often to look for what a server said while no request was running.
+const MCP_NOTICES_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+/// Servers tend to announce several changes in a row; they are listed once.
+const MCP_CHANGES_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+/// The longest a server that keeps announcing changes it did not make is put off.
+const MCP_CHANGES_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often a changed list that could not be read is asked for again, 1s, 2s, 4s…
+/// apart. After that the server's next announcement starts over.
+const MCP_RELIST_RETRIES: u32 = 5;
+
+/// When a server is to be listed again, and what the last time found.
+#[derive(Default)]
+struct McpRelist {
+    due: Option<tokio::time::Instant>,
+    /// Not before this, for a server that announces changes without any.
+    not_before: Option<tokio::time::Instant>,
+    wait: std::time::Duration,
+    /// Listings failed since the last that succeeded or was given up.
+    failures: u32,
+    /// Only to tell whether there was a change: what is published can also come
+    /// from elsewhere (a reconnect by hand).
+    listed: Option<Vec<atomcode_capabilities::mcp::McpToolInfo>>,
+}
+
+/// After the first catalog is out, keep it true: list a server again when it says
+/// its tools changed, or when it connected after all (`recover_failed_connections`
+/// announces that the same way). Runs until the registry is withdrawn or the row unmounts.
+async fn follow_mcp_servers(
+    toolbox: &Arc<atomcode_harness::seams::ToolBox>,
+    toolbox_slot: &RwLock<Option<Arc<atomcode_harness::seams::ToolBox>>>,
+    registry: &Arc<atomcode_capabilities::mcp::McpRegistry>,
+    shared: &McpShared,
+    discovery_jobs: Arc<std::sync::atomic::AtomicUsize>,
+    mut changes: tokio::sync::broadcast::Receiver<String>,
+    mut cancelled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut servers: std::collections::BTreeMap<String, McpRelist> = Default::default();
+    let mut notices = tokio::time::interval(MCP_NOTICES_EVERY);
+    notices.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let next = servers.values().filter_map(|server| server.due).min();
+        let due = async {
+            match next {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = &mut cancelled => {
+                withdraw_mcp(toolbox, shared).await;
+                return;
+            }
+            _ = notices.tick() => registry.read_notices().await,
+            change = changes.recv() => {
+                let changed = match change {
+                    Ok(name) => vec![name],
+                    // Too many to have kept: any of them may have changed.
+                    Err(RecvError::Lagged(_)) => registry.connected_server_names().await,
+                    Err(RecvError::Closed) => return,
+                };
+                for name in changed {
+                    let server = servers.entry(name).or_default();
+                    let soon = tokio::time::Instant::now() + MCP_CHANGES_SETTLE;
+                    server.due.get_or_insert(server.not_before.map_or(soon, |at| at.max(soon)));
+                }
+            }
+            _ = due => {
+                // A newer tree over the same servers does this from here on.
+                let current = toolbox_slot
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|mounted| Arc::ptr_eq(mounted, toolbox));
+                if !current {
+                    return;
+                }
+                let now = tokio::time::Instant::now();
+                for (name, server) in &mut servers {
+                    if server.due.is_none_or(|at| at > now) {
+                        continue;
+                    }
+                    server.due = None;
+                    if registry.tool_changes_held(name) {
+                        continue; // Announced again when it is turned back on.
+                    }
+                    // A reconnect by hand must not cross this listing.
+                    let _job = McpDiscoveryJob::new(discovery_jobs.clone());
+                    let budget = registry.list_tools_timeout(name).await;
+                    let relisted = tokio::select! {
+                        _ = &mut cancelled => {
+                            withdraw_mcp(toolbox, shared).await;
+                            return;
+                        }
+                        relisted = tokio::time::timeout(budget, registry.relist_tools(name)) => relisted,
+                    };
+                    let mut retry = false;
+                    let news = match relisted {
+                        Ok(Some(tools)) => {
+                            server.failures = 0;
+                            let news = server.listed.as_ref() != Some(&tools);
+                            server.listed = Some(tools.clone());
+                            publish_mcp(toolbox, registry, tools, shared, Publish::Server(name)).await;
+                            news
+                        }
+                        _ => {
+                            retry = server.failures < MCP_RELIST_RETRIES;
+                            server.failures = if retry { server.failures + 1 } else { 0 };
+                            false
+                        }
+                    };
+                    server.wait = match news {
+                        true => std::time::Duration::ZERO,
+                        false => (server.wait * 2)
+                            .clamp(std::time::Duration::from_secs(1), MCP_CHANGES_MAX_WAIT),
+                    };
+                    server.not_before = Some(tokio::time::Instant::now() + server.wait);
+                    if retry {
+                        server.due = server.not_before;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1813,7 +2020,7 @@ pub(crate) async fn reconnect_mcp_server(
     {
         let _guard = shared.publish_lock.lock().await;
         if !shared.publication_enabled.load(Ordering::Acquire) {
-            return Err("MCP tools have been withdrawn; reload capabilities first".into());
+            return Err(t(Msg::McpToolsWithdrawn).into_owned());
         }
         let aliases = registry.tool_aliases_for_server(&server);
         let mut names = shared.tool_names.write().unwrap_or_else(|e| e.into_inner());
@@ -1831,15 +2038,18 @@ pub(crate) async fn reconnect_mcp_server(
     }
     // Initial publication is already complete and runtime admission is idle;
     // there is no active caller or startup publisher to race this replacement.
-    registry
-        .reconnect_server(config)
-        .await
-        .map_err(|e| format!("MCP server '{server}' reconnect failed: {e:#}"))?;
+    registry.reconnect_server(config).await.map_err(|e| {
+        t(Msg::McpReconnectFailed {
+            server: &server,
+            error: &format!("{e:#}"),
+        })
+        .into_owned()
+    })?;
     let budget = registry.list_tools_timeout(&server).await;
     let tools = match tokio::time::timeout(budget, registry.list_tools_for_server(&server)).await {
         Ok(tools) => tools,
         Err(_) => {
-            let error = format!("MCP server '{server}' tools/list timed out");
+            let error = t(Msg::McpToolsListTimedOut { server: &server }).into_owned();
             registry.fail_tools_listing(&server, error.clone());
             return Err(error);
         }
@@ -1850,9 +2060,13 @@ pub(crate) async fn reconnect_mcp_server(
         .into_iter()
         .find(|(name, _)| name == &server)
     {
-        return Err(format!("MCP server '{server}' reconnect failed: {error}"));
+        return Err(t(Msg::McpReconnectFailed {
+            server: &server,
+            error: &error,
+        })
+        .into_owned());
     }
-    publish_mcp(&toolbox, &registry, tools, &shared, false).await;
+    publish_mcp(&toolbox, &registry, tools, &shared, Publish::Add).await;
     Ok(())
 }
 
@@ -2011,19 +2225,29 @@ impl Plugin for McpHostPlugin {
         // before the row returns, from what the registry last listed. Left to the
         // task below, the first request after the remount could go out before it
         // ran, with no MCP tools at all. The task's live listing then reconciles.
-        publish_mcp(&toolbox, &registry, registry.listed_tools(), &shared, true).await;
+        publish_mcp(
+            &toolbox,
+            &registry,
+            registry.listed_tools(),
+            &shared,
+            Publish::All,
+        )
+        .await;
 
         let task = {
-            let discovery_job = McpDiscoveryJob::new(discovery_jobs);
+            let discovery_job = McpDiscoveryJob::new(discovery_jobs.clone());
+            // From before the first listing, so no change falls between the two.
+            let tool_changes = registry.subscribe_tool_changes();
+            let toolbox_slot = Arc::clone(&toolbox_slot);
             let toolbox = toolbox.clone();
             let registry = Arc::clone(&registry);
             let shared = shared.clone();
             tokio::spawn(async move {
-                let _discovery_job = discovery_job;
+                let first_discovery = discovery_job;
                 // A tree mounted after the servers came up (a rebuild) starts from
                 // what is already connected.
                 let now = registry.list_all_tools().await;
-                publish_mcp(&toolbox, &registry, now, &shared, true).await;
+                publish_mcp(&toolbox, &registry, now, &shared, Publish::All).await;
                 let mut connect_rx = connect_rx;
                 let initial = {
                     let registry = Arc::clone(&registry);
@@ -2046,31 +2270,39 @@ impl Plugin for McpHostPlugin {
                         _ = &mut cancelled => {
                             // Withdrawn: late connections must not republish, and
                             // what was published leaves the catalog.
-                            let _guard = shared.publish_lock.lock().await;
-                            let mut names =
-                                shared.tool_names.write().unwrap_or_else(|e| e.into_inner());
-                            for name in names.drain(..) {
-                                toolbox.unregister(&name);
-                            }
-                            if let Some(prompts) = &shared.prompts {
-                                prompts.remove(crate::mcp_instructions::FRAGMENT.0);
-                                prompts.remove(crate::mcp_instructions::STARTUP_FRAGMENT.0);
-                            }
+                            withdraw_mcp(&toolbox, &shared).await;
                             break;
                         }
                         _ = &mut initial => {
                             let all = registry.list_all_tools().await;
-                            publish_mcp(&toolbox, &registry, all, &shared, true).await;
+                            publish_mcp(&toolbox, &registry, all, &shared, Publish::All).await;
                             if let Some(prompts) = &shared.prompts {
                                 prompts.remove(crate::mcp_instructions::STARTUP_FRAGMENT.0);
                             }
                             catalog_ready.send_replace(true);
+                            drop(first_discovery);
+                            drop(connect_rx);
+                            let follow = follow_mcp_servers(
+                                &toolbox, &toolbox_slot, &registry, &shared, discovery_jobs,
+                                tool_changes, cancelled.as_mut(),
+                            );
+                            // Beside the following, not inside it: turning a server
+                            // off waits for a try in progress, which must keep moving
+                            // while another server is being listed.
+                            let recover = async {
+                                registry.recover_failed_connections().await;
+                                std::future::pending::<()>().await;
+                            };
+                            tokio::select! {
+                                _ = follow => {}
+                                _ = recover => {}
+                            }
                             break;
                         }
                         event = event => match event {
                             Some(atomcode_capabilities::mcp::McpConnectEvent::Connected { name, .. }) => {
                                 let tools = registry.list_tools_for_server(&name).await;
-                                publish_mcp(&toolbox, &registry, tools, &shared, false).await;
+                                publish_mcp(&toolbox, &registry, tools, &shared, Publish::Add).await;
                             }
                             Some(_) => {}
                             None => connect_rx = None,
@@ -2143,7 +2375,7 @@ struct RateLimitCoding {
 }
 
 impl RateLimitCoding {
-    fn notice(&self, detail: String) {
+    fn waiting(&self, attempt: u32, secs: u64) {
         let scoped = atomcode_harness::agent::scoped(&self.ctx);
         if let Some(log) = scoped.service::<SessionSvc>() {
             atomcode_harness::session::commit(
@@ -2152,8 +2384,12 @@ impl RateLimitCoding {
                 SessionEvent::Notice {
                     turn: log.current_turn(),
                     notice: atomcode_harness::session::NoticeKind::RateLimited,
-                    detail,
-                    retry: None,
+                    detail: format!("rate limited; retrying in {secs}s"),
+                    retry: Some(atomcode_harness::session::RetryAttempt {
+                        attempt,
+                        max_attempts: MAX_RATE_LIMIT_WAITS,
+                        backoff_secs: secs,
+                    }),
                 },
             );
         }
@@ -2235,7 +2471,7 @@ impl Waterfall<AgentRequest> for RateLimitCoding {
                         });
                     }
                     if !(quiet_first && waits == 1) {
-                        self.notice(format!("rate limited; retrying in {secs}s"));
+                        self.waiting(waits, secs);
                     }
                     // The loop races this request against the stop button, so a
                     // cancel drops the sleep with it.
@@ -2415,14 +2651,29 @@ impl Listener<TurnFinishing> for WorkspaceCaptureBarrier {
 /// The product's compaction is the kernel's strategy, decided against the log:
 /// under pressure, old tool output is folded in place and the conversation's
 /// words kept (`read_file` exempt, the active turn whole); past 0.78 of the
-/// window, older turns are summarized by the conversation's own model — the
+/// window, or once a request would not fit beside its reply and a summary sheds
+/// enough of it, older turns are summarized by the configured summary model
+/// when `[compaction].summary_model` names one, and by the conversation's own
+/// model otherwise — the
 /// last summary updated rather than rewritten, the first request and about a
 /// quarter of the window of recent turns kept; on an overflow, stub → truncate
 /// → summarize, splitting a turn too long to keep whole. A `/compact` the
 /// person asks for is that summary, steered by their focus. Every summary is
-/// billed to the session through the side provider, and every way it can fail
+/// billed to whoever wrote it — the configured model's account when one is
+/// named, the session's side provider otherwise — and every way it can fail
 /// falls back to something model-free.
-pub(crate) struct CompactionCodingPlugin(pub(crate) crate::on_harness::SharedCompactionProviders);
+pub(crate) struct CompactionCodingPlugin {
+    pub(crate) providers: crate::on_harness::SharedCompactionProviders,
+    /// `[compaction].summary_model` — a model selection id the drain summary is
+    /// written with, so the bill lands on a cheap account instead of the
+    /// conversation's paid one. `None` keeps the side-provider default.
+    pub(crate) summary_model: Option<String>,
+    /// The host-injected `SubagentModelProviders` the selection id builds
+    /// through — signing, product dirs, usage recording and telemetry handled
+    /// once, not re-resolved in the row. `None` when the host built no subagent
+    /// chain.
+    pub(crate) summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
+}
 
 #[derive(serde::Deserialize)]
 struct CompactionCodingRow {
@@ -2446,14 +2697,34 @@ fn default_compaction_threshold() -> f32 {
     0.75
 }
 
+/// Why no summary should be requested for `ask`: one failed earlier in this turn.
+/// A person asking by hand is always given another try.
+fn held_summary(
+    log: &atomcode_harness::session::SessionLog,
+    ask: &atomcode_harness::seams::CompactionAsk,
+) -> Option<atomcode_kernel::message::CompactionDiagnostic> {
+    match ask.trigger {
+        atomcode_kernel::message::CompactTrigger::Manual { .. } => None,
+        _ => log.failed_summary(),
+    }
+}
+
 struct CodingCompaction {
+    ctx: Context,
     token_limit: Option<u32>,
     stub_recent_budget: Option<u32>,
     provider: crate::on_harness::SharedCompactionProviders,
+    /// `[compaction].summary_model`, as a model selection id. Read at mount, as
+    /// every `[compaction]` setting is.
+    summary_model: Option<String>,
+    /// What builds it: the chain the subagent tiers use. `None` when the host
+    /// has none.
+    summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
 }
 
 impl CodingCompaction {
-    /// Resolved per call: `/model` and a logout swap the provider under it.
+    /// The policy, summarizing with the conversation's own model. Resolved per
+    /// call: `/model` and a logout swap the provider under it.
     fn strategy(
         &self,
     ) -> (
@@ -2477,6 +2748,45 @@ impl CodingCompaction {
             primary,
         )
     }
+
+    /// The model `[compaction].summary_model` names, built where the subagent
+    /// tiers are, so signing, product dirs, usage and telemetry are the host's.
+    /// `None` when none is named, or it is the conversation's own. No
+    /// `llm-utility` rung: that slot is fixed at mount, and `/model` would leave
+    /// the history going to an account the person has moved off (ADR 0015).
+    fn summary_model(
+        &self,
+    ) -> Option<(
+        &str,
+        Result<Arc<dyn atomcode_kernel::provider::LlmProvider>, String>,
+    )> {
+        let id = self.summary_model.as_deref()?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let built = self.summary_providers.as_ref()?.get(id).transpose()?;
+        Some((id, built))
+    }
+
+    /// Say that the named model did not write this summary and why.
+    fn summary_model_replaced(
+        &self,
+        log: &atomcode_harness::session::SessionLog,
+        model: &str,
+        reason: &str,
+    ) {
+        use atomcode_config::i18n::{t, Msg};
+        atomcode_harness::session::commit(
+            &atomcode_harness::agent::scoped(&self.ctx),
+            log,
+            SessionEvent::Notice {
+                turn: log.current_turn(),
+                notice: atomcode_harness::session::NoticeKind::CompactionDegraded,
+                detail: t(Msg::CompactSummaryModelReplaced { model, reason }).into_owned(),
+                retry: None,
+            },
+        );
+    }
 }
 
 #[async_trait]
@@ -2494,7 +2804,7 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
                 )
             })
             .unwrap_or_default();
-        format!("fold old tool output under pressure{stub}; past 0.78 of the window{budget}, or on request, have the conversation's model summarize older turns; on an overflow, stub, truncate, then summarize")
+        format!("fold old tool output under pressure{stub}; past 0.78 of the window{budget}, when the next request would not fit, or on request, have the configured summary model — or the conversation's model when none is configured or it does not answer — summarize older turns; on an overflow, stub, truncate, then summarize")
     }
 
     fn calls_model(
@@ -2503,6 +2813,12 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> bool {
         let (strategy, provider) = self.strategy();
+        let strategy = strategy
+            .with_overflow_budget(
+                ask.history_limit,
+                provider.as_ref().is_none_or(|p| p.replays_reasoning()),
+            )
+            .with_held_summary(held_summary(log, ask));
         provider.is_some()
             && atomcode_harness::plugins::compaction::strategy_would_summarize(&strategy, log, ask)
     }
@@ -2521,10 +2837,39 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> atomcode_harness::seams::CompactionAttempt {
         let (strategy, provider) = self.strategy();
-        let strategy = strategy.with_overflow_budget(
-            ask.history_limit,
-            provider.as_ref().is_none_or(|p| p.replays_reasoning()),
-        );
+        let strategy = strategy
+            .with_overflow_budget(
+                ask.history_limit,
+                provider.as_ref().is_none_or(|p| p.replays_reasoning()),
+            )
+            .with_held_summary(held_summary(log, ask));
+        // The named model first. It is shown the part to summarize and not the
+        // request the conversation last sent: that one's cache is another
+        // model's. When it cannot answer, the conversation's own does, as if
+        // none had been named.
+        if atomcode_harness::plugins::compaction::strategy_would_summarize(&strategy, log, ask) {
+            match self.summary_model() {
+                None => {}
+                Some((model, Err(reason))) => self.summary_model_replaced(log, model, &reason),
+                Some((model, Ok(named))) => {
+                    use atomcode_kernel::message::CompactionDiagnostic::NotSmaller;
+                    let attempt = atomcode_harness::plugins::compaction::attempt_with_strategy(
+                        &strategy.clone().with_summary_provider(named),
+                        log,
+                        ask,
+                    )
+                    .await;
+                    match attempt.diagnostic {
+                        None | Some(NotSmaller) => return attempt,
+                        Some(failed) => self.summary_model_replaced(
+                            log,
+                            model,
+                            &atomcode_config::i18n::compaction_failure(failed.code()),
+                        ),
+                    }
+                }
+            }
+        }
         atomcode_harness::plugins::compaction::attempt_with_sent_prompt(
             &strategy,
             log,
@@ -2544,7 +2889,7 @@ impl Plugin for CompactionCodingPlugin {
         &["compaction"]
     }
     fn description(&self) -> &'static str {
-        "history compaction: a model-free list under pressure, the conversation model's summary on request"
+        "history compaction: a model-free list under pressure, the configured summary model's (or the conversation model's) summary on request"
     }
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         let row: CompactionCodingRow = if config.is_null() {
@@ -2560,9 +2905,12 @@ impl Plugin for CompactionCodingPlugin {
         }
         let _ = ctx
             .provide::<atomcode_harness::seams::CompactionSvc>(Arc::new(CodingCompaction {
+                ctx: ctx.clone(),
                 token_limit: row.token_limit,
                 stub_recent_budget: row.stub_recent_budget,
-                provider: self.0.clone(),
+                provider: self.providers.clone(),
+                summary_model: self.summary_model.clone(),
+                summary_providers: self.summary_providers.clone(),
             }))
             .map_err(|e| e.to_string())?;
         atomcode_harness::plugins::loop_policy::mount_compaction_trigger_with_policy(
@@ -2591,7 +2939,24 @@ pub(crate) struct CapabilityCommandsPlugin(
     /// `Some` when the driver shows the turn a background completion starts
     /// (`CodingAgentConfig::background_wakeups`): the jobs it will wake for.
     pub(crate) Option<crate::background_jobs::BackgroundWaits>,
+    /// `[coding] bash_timeout_action = "background"`. Means nothing without the
+    /// one above: a command is only kept where its end will be reported.
+    pub(crate) bool,
 );
+
+/// Whether a command that outlives its timeout goes on as a background job.
+/// Asked per call: quality mode, which takes foreground work only, can be
+/// switched on in the middle of a session.
+struct KeepTimedOutCommands(Context);
+
+impl atomcode_capabilities::tools::bash::TimeoutPolicy for KeepTimedOutCommands {
+    fn keeps_running(&self) -> bool {
+        !self
+            .0
+            .service::<crate::quality::QualitySvc>()
+            .is_some_and(|quality| quality.enabled())
+    }
+}
 
 #[async_trait]
 impl Plugin for CapabilityCommandsPlugin {
@@ -2611,15 +2976,22 @@ impl Plugin for CapabilityCommandsPlugin {
         // keeps its turn open to poll only delays them; but only a driver that
         // stays attached shows the turn a completion starts (`-p` exits at its
         // first turn terminal), so only there may the model end its response.
+        let keeps_timed_out = self.2.is_some() && self.3;
+        if keeps_timed_out {
+            let _ = ctx.provide::<atomcode_harness::seams::ShellTimeoutSvc>(Arc::new(
+                KeepTimedOutCommands(ctx.clone()),
+            ));
+        }
         let (policy, knowledge) = if let Some(waits) = &self.2 {
             // The policy said once, at mount, reaches a model that has read
             // many rounds since; the job it is polling right now is better
             // evidence. Only on the request, so the tool result the front end
             // groups and the loop guard counts stays the tool's own.
             let _ = ctx.on_waterfall::<AgentRequest>(
-                Arc::new(crate::background_jobs::BackgroundWaitHint::new(
-                    waits.clone(),
-                )),
+                Arc::new(
+                    crate::background_jobs::BackgroundWaitHint::new(waits.clone())
+                        .announcing_finished(keeps_timed_out),
+                ),
                 false,
             );
             (
@@ -2650,21 +3022,34 @@ impl Plugin for CapabilityCommandsPlugin {
                  with your response. For bounded work that may take a long time, including \
                  downloads, SDK installation, builds and tests, use bash_start and keep the \
                  real operation in that tracked job so its exit status and output are \
-                 available. While it runs, do independent work if useful; when you are \
-                 blocked on it, wait with bash_poll using a long wait_ms, and repeat while it \
-                 reports running. Before your final answer, collect every job whose result \
-                 matters and bash_kill jobs that stopped mattering. Do not wait with shell \
+                 available. While it runs, do independent work if useful. If the task requires \
+                 completion, wait with bash_poll using a long wait_ms, and repeat while it \
+                 reports running. Before your final answer, collect required results and \
+                 bash_kill jobs that stopped mattering. Do not wait with shell \
                  sleep, ls or pgrep. A file existing or a process disappearing does not prove \
                  success. Do not claim an untracked external process is being observed by \
                  the host.",
-                "This host does not resume the session when a background job finishes; the run ends with the model's response, so a bash_start job is waited for with bash_poll before answering.",
+                "This host does not resume the session when a background job finishes; the run ends with the model's response. Use bash_poll to wait for required results before answering.",
             )
         };
         atomcode_harness::plugins::tools::contribute_prompt(
             ctx,
             "background-completion-policy",
             52,
-            policy,
+            &format!(
+                "When the user asks for the progress or output of a background shell job \
+                 with a known job ID, call bash_poll once with wait_ms=0 and report immediately. \
+                 It returns only output since the last poll: combine it with what earlier polls \
+                 returned, and do not report an empty result as a job without output. \
+                 Only wait for completion when the task requires it. {policy}{}",
+                if keeps_timed_out {
+                    " A foreground command still running at its timeout is not stopped: its \
+                     result names a background job, and that job is the same command. It has \
+                     not finished or passed yet. Never start the command again; follow the job."
+                } else {
+                    ""
+                }
+            ),
         );
         atomcode_harness::plugins::self_knowledge::describes(
             ctx,
@@ -2778,7 +3163,7 @@ async fn run_worktree(
         Some("cleanup") => {
             let name = parts
                 .get(1)
-                .ok_or_else(|| "要一个名字:`/worktree cleanup 试一下`".to_string())?;
+                .ok_or_else(|| t(Msg::WorktreeNeedsName { command: "cleanup" }).into_owned())?;
             let force = parts
                 .get(2)
                 .is_some_and(|flag| matches!(*flag, "--force" | "-f"));
@@ -2789,11 +3174,15 @@ async fn run_worktree(
         // 基准、再后面的静默丢掉 —— 一条看起来成功了的命令。
         Some(_) => {
             let Some((name, base)) = worktree_target(&parts) else {
-                return Err("要一个名字:`/worktree create 试一下`".into());
+                return Err(t(Msg::WorktreeNeedsName { command: "create" }).into_owned());
             };
             let at = worktree(root, name, base)?;
             runtime.change_directory(at.clone()).await?;
-            Ok(format!("在 worktree `{name}` 里干活:{}", at.display()))
+            Ok(t(Msg::WorktreeEntered {
+                name,
+                path: &at.display().to_string(),
+            })
+            .into_owned())
         }
     }
 }
@@ -2828,11 +3217,15 @@ fn list_worktrees(root: &std::path::Path) -> Result<String, String> {
             if same { "●" } else { "○" },
             checkout.branch.as_deref().unwrap_or("(detached)"),
             checkout.path.display(),
-            if same { " ← 当前" } else { "" },
+            if same {
+                t(Msg::WorktreeHere)
+            } else {
+                "".into()
+            },
         ));
     }
     if text.is_empty() {
-        return Ok("这个仓库没有 worktree".into());
+        return Ok(t(Msg::WorktreeNone).into_owned());
     }
     Ok(format!("worktree:\n{text}"))
 }
@@ -2840,11 +3233,11 @@ fn list_worktrees(root: &std::path::Path) -> Result<String, String> {
 /// Remove the checkout `name` git has, and say where the person ended up when it
 /// was the one they were standing in.
 ///
-/// Standing in the directory being removed is the case that needs care: git
-/// refuses to remove the worktree it is run from, so the person is moved to the
-/// main checkout through the runtime *first*, and only then is the checkout
-/// taken away. Doing it in the other order answers "cleaned up" about a
-/// checkout that is still there.
+/// Standing in the directory being removed, or anywhere below it, is the case that
+/// needs care: the person is moved to the main checkout through the runtime
+/// *first*, and only then is the checkout taken away, or the conversation would be
+/// left in a directory that is gone. When the checkout stays after all, they go
+/// back to it: what they do next belongs there.
 async fn cleanup(
     root: &std::path::Path,
     name: &str,
@@ -2852,10 +3245,10 @@ async fn cleanup(
     runtime: &Arc<dyn crate::runtime::RuntimeCommands>,
 ) -> Result<String, String> {
     let checkout = git_worktree_path(root, name)?
-        .ok_or_else(|| format!("git 没有 `{name}` 这个 worktree;`/worktree list` 看有哪些"))?;
+        .ok_or_else(|| t(Msg::WorktreeUnknown { name }).into_owned())?;
     let here = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let removing_this_one = std::fs::canonicalize(&checkout)
-        .map(|at| at == here)
+        .map(|at| here.starts_with(at))
         .unwrap_or(false);
     let mut moved = None;
     if removing_this_one {
@@ -2863,11 +3256,27 @@ async fn cleanup(
         runtime.change_directory(main.clone()).await?;
         moved = Some(main);
     }
-    remove_worktree(root, name, force)?;
+    if let Err(refused) = remove_worktree(root, name, force) {
+        if let Some(main) = &moved {
+            if let Err(error) = runtime.change_directory(root.to_path_buf()).await {
+                return Err(format!(
+                    "{refused}\n{}: {error}",
+                    t(Msg::WorktreeLeftFor {
+                        path: &atomcode_capabilities::pathnorm::to_display(main),
+                    })
+                ));
+            }
+        }
+        return Err(refused);
+    }
     Ok(match moved {
-        Some(main) => format!("清掉 worktree `{name}`,回到 {} 干活", main.display()),
-        None => format!("清掉 worktree `{name}`"),
-    })
+        Some(main) => t(Msg::WorktreeRemovedBackIn {
+            name,
+            path: &main.display().to_string(),
+        }),
+        None => t(Msg::WorktreeRemoved { name }),
+    }
+    .into_owned())
 }
 
 /// Take the checkout `name` away, or say why not.
@@ -2877,7 +3286,26 @@ async fn cleanup(
 /// the way and how to say otherwise, instead of losing work to a tidy-up.
 fn remove_worktree(root: &std::path::Path, name: &str, force: bool) -> Result<(), String> {
     let checkout = git_worktree_path(root, name)?
-        .ok_or_else(|| format!("git 没有 `{name}` 这个 worktree;`/worktree list` 看有哪些"))?;
+        .ok_or_else(|| t(Msg::WorktreeUnknown { name }).into_owned())?;
+    // To git a worktree inside this one is ignored content (`.worktrees/` is in the
+    // local exclude): it would go along, whatever is in it, even without `--force`.
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let taken = canonical(&checkout);
+    let inside: Vec<String> = git_worktrees(root)?
+        .into_iter()
+        .filter(|other| other.path.exists())
+        .map(|other| canonical(&other.path))
+        .filter(|other| *other != taken && other.starts_with(&taken))
+        .map(|other| atomcode_capabilities::pathnorm::to_display(&other))
+        .collect();
+    if !inside.is_empty() {
+        return Err(t(Msg::WorktreeHoldsOthers {
+            name,
+            others: &inside.join(", "),
+        })
+        .into_owned());
+    }
     let path_arg = checkout.display().to_string();
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -2896,7 +3324,11 @@ fn remove_worktree(root: &std::path::Path, name: &str, force: bool) -> Result<()
         return Err(if dirty {
             t(Msg::WorktreeDirty { name }).into_owned()
         } else {
-            format!("清不掉 `{name}`:{error}")
+            t(Msg::WorktreeNotRemoved {
+                name,
+                error: &error,
+            })
+            .into_owned()
         });
     }
     Ok(())
@@ -2949,7 +3381,7 @@ fn main_checkout(root: &std::path::Path) -> Result<std::path::PathBuf, String> {
         .into_iter()
         .next()
         .map(|checkout| checkout.path)
-        .ok_or_else(|| "git 没说主检出在哪".to_string())
+        .ok_or_else(|| t(Msg::WorktreeNoMainCheckout).into_owned())
 }
 
 /// Make (or find) the worktree `name` under `root`, and say where it is.
@@ -2989,9 +3421,7 @@ fn worktree(
         || name.starts_with('-')
         || name.starts_with('.')
     {
-        return Err(format!(
-            "`{name}` 不能当 worktree 的名字:要一个不带路径分隔符的名字"
-        ));
+        return Err(t(Msg::WorktreeBadName { name }).into_owned());
     }
     // The conversation's working directory can be a subdirectory: `git -C`
     // finds the repository from it, but
@@ -3003,17 +3433,54 @@ fn worktree(
         // report, in git's own words, rather than a guess made here.
         _ => root.to_path_buf(),
     };
-    let at = root.join(".worktrees").join(name);
+    // Asked from inside another worktree, it still belongs to the repository: made
+    // within that one, it would be deleted together with it. A repository without a
+    // main checkout (a bare one) has no such place.
+    let home = main_checkout(&root)
+        .ok()
+        .filter(|main| main.join(".git").exists())
+        .unwrap_or_else(|| root.clone());
+    let at = home.join(".worktrees").join(name);
 
     if let Some(existing) = git_worktree_path(&root, name)? {
         return Ok(existing);
     }
     // Left over from a checkout git no longer has: `add` would refuse the path
     // and the person would be told "already exists" about something they
-    // cannot see. Only a directory git has forgotten is cleared.
+    // cannot see. Git is asked about the *path* as well as the branch: a checkout
+    // is still one after `git switch` there, or in the middle of a rebase, with
+    // everything not committed in it. One git has forgotten makes way, but is only
+    // moved aside unless it is empty — what is in it is not ours to throw away.
     if at.is_dir() {
-        std::fs::remove_dir_all(&at)
-            .map_err(|e| format!("{} 是上次剩下的目录,但清不掉:{e}", at.display()))?;
+        let here = std::fs::canonicalize(&at).unwrap_or_else(|_| at.clone());
+        if let Some(checkout) = git_worktrees(&root)?.into_iter().find(|checkout| {
+            std::fs::canonicalize(&checkout.path).unwrap_or_else(|_| checkout.path.clone()) == here
+        }) {
+            return Err(match checkout.branch {
+                Some(branch) => t(Msg::WorktreeOtherBranch {
+                    path: &at.display().to_string(),
+                    branch: &branch,
+                    name,
+                }),
+                None => t(Msg::WorktreeDetached {
+                    path: &at.display().to_string(),
+                }),
+            }
+            .into_owned());
+        }
+        if std::fs::remove_dir(&at).is_err() {
+            let aside = (1..)
+                .map(|n| at.with_file_name(format!("{name}.old-{n}")))
+                .find(|path| std::fs::symlink_metadata(path).is_err())
+                .expect("some number is free");
+            std::fs::rename(&at, &aside).map_err(|e| {
+                t(Msg::WorktreeLeftoverStuck {
+                    path: &at.display().to_string(),
+                    error: &e.to_string(),
+                })
+                .into_owned()
+            })?;
+        }
     }
 
     // Two shapes, because `-b` takes the branch name as its own argument:
@@ -3045,14 +3512,15 @@ fn worktree(
             args.push(base);
         }
     }
-    git_out(&root, &args).map_err(|e| format!("git 拒绝了:{e}"))?;
+    git_out(&root, &args)
+        .map_err(|error| t(Msg::WorktreeGitRefused { error: &error }).into_owned())?;
 
     // `.worktrees` inside the repository is what shows up in the person's own
     // `git status` as `?? .worktrees/` the moment this command does its job.
     // The repository's own ignore rules come first; only when none of them
     // says anything does the local exclude get the line — local to this
     // checkout, so it travels with neither the history nor anybody else.
-    let _ = exclude_worktrees_dir(&root);
+    let _ = exclude_worktrees_dir(&home);
 
     match git_worktree_path(&root, name)? {
         Some(checked_out) => Ok(checked_out),
@@ -3060,10 +3528,11 @@ fn worktree(
         // say so rather than hand back a path on the strength of an exit
         // status. Nothing here is allowed to answer with a directory it has
         // not confirmed.
-        None => Err(format!(
-            "git 说建好了,但 `git worktree list` 里没有 `{name}`:{}",
-            at.display()
-        )),
+        None => Err(t(Msg::WorktreeNotListed {
+            name,
+            path: &at.display().to_string(),
+        })
+        .into_owned()),
     }
 }
 
@@ -3134,7 +3603,13 @@ fn exclude_worktrees_dir(root: &std::path::Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    let mut existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    // Anything but "there is none yet" is a file with something in it that could not
+    // be read, and what is written below would replace it.
+    let mut existing = match std::fs::read_to_string(&exclude) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("cannot read {}: {error}", exclude.display())),
+    };
     if existing
         .lines()
         .any(|line| matches!(line.trim(), ".worktrees/" | ".worktrees" | "/.worktrees/"))
@@ -3145,7 +3620,8 @@ fn exclude_worktrees_dir(root: &std::path::Path) -> Result<(), String> {
         existing.push('\n');
     }
     existing.push_str(".worktrees/\n");
-    std::fs::write(&exclude, existing).map_err(|e| format!("写不了 {}:{e}", exclude.display()))
+    std::fs::write(&exclude, existing)
+        .map_err(|e| format!("cannot write {}: {e}", exclude.display()))
 }
 
 /// Run one git command in `root` and hand back its stdout, or git's own words
@@ -3158,7 +3634,12 @@ fn git_out(root: &std::path::Path, args: &[&str]) -> Result<String, String> {
         .args(args)
         .stdin(std::process::Stdio::null());
     atomcode_capabilities::process_utils::suppress_console_window_sync(&mut git);
-    let out = git.output().map_err(|e| format!("起不了 git:{e}"))?;
+    let out = git.output().map_err(|e| {
+        t(Msg::WorktreeGitFailed {
+            error: &e.to_string(),
+        })
+        .into_owned()
+    })?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -3270,20 +3751,12 @@ impl atomcode_harness::commands::CatalogCommand for InitCommand {
         _args: &str,
     ) -> Result<String, String> {
         let prompt = init_prompt_from(self.language, self.config_file.as_deref())?;
-        let english = matches!(
-            self.language,
-            Some(atomcode_config::locale::Locale::En) | None
-        );
         // Keep the implementation prompt in the authoritative log without
         // presenting it as words the person typed. The compact invocation is
         // the user turn; the prompt is runtime context, like other reminders.
         agent.inject(prompt, atomcode_harness::session::InjectionOrigin::Reminder);
         agent.send("/init");
-        Ok(if english {
-            "Reading the repository to write its instruction file.".to_string()
-        } else {
-            "正在读这个仓库,准备写它的说明文件。".to_string()
-        })
+        Ok(t(Msg::InitReading).into_owned())
     }
 }
 
@@ -3350,11 +3823,7 @@ fn worklog_prompt_at(
     product: &str,
 ) -> WorklogPrompt {
     let Some(date) = atomcode_capabilities::session::resolve_worklog_date(arg, today) else {
-        return WorklogPrompt::Unusable(if english {
-            "Usage: /worklog [date]  (today / yesterday / 8/27 / 2026-08-27)".to_string()
-        } else {
-            "用法:/worklog [日期](默认今天;支持 today / yesterday / 8/27 / 2026-08-27)".to_string()
-        });
+        return WorklogPrompt::Unusable(t(Msg::WorklogUsage).into_owned());
     };
     let (after_ms, before_ms) = atomcode_capabilities::session::local_day_window_ms(date);
     let turns =
@@ -3407,11 +3876,7 @@ impl atomcode_harness::commands::CatalogCommand for WorklogCommand {
                 } else {
                     format!("/worklog {args}")
                 });
-                Ok(if english {
-                    "Put the recap of that day in the conversation.".to_string()
-                } else {
-                    "把那天的工作复盘放进对话了。".to_string()
-                })
+                Ok(t(Msg::WorklogAsked).into_owned())
             }
         }
     }
@@ -3486,50 +3951,55 @@ async fn run_goal(
 ) -> Result<String, String> {
     {
         match args.trim() {
-            "" => Err("要一个条件:达成什么才算完。".into()),
+            "" => Err(t(Msg::GoalNeedsCondition).into_owned()),
             // 问「怎么用」的绝不能把东西跑起来,见 `means_help`。
-            word if means_help(word) => Ok("/goal <要达成的条件> —— 自己干到它成立为止。\n\
-                 /goal stop(或 off/clear/cancel/reset/none)—— 收工。\n\
-                 /goal pause —— 先搁着,接着说话就继续。\n/goal recheck —— 只重新评估已完成的工作。\n/goal report —— 查看运行报告。\n/goal questions —— 查看待答问题。\n/goal answer <ID> <回答> —— 回复待答问题。\n\
-                 干到哪一轮了,状态行一直在说。"
-                .into()),
+            word if means_help(word) => Ok(t(Msg::GoalCommandHelp).into_owned()),
             // 收工的几种说法都认。一个人想停下自主循环的时候,不该还要先想起
             // 这里用的是哪个词 —— 而这几个词没有一个可能是真条件:谁也不会把
             // 「达成 cancel」当成目标。
-            word if means_status(word) => {
-                Ok("干到哪一轮了,状态行一直在说。要收工就 `/goal stop`。".into())
-            }
+            word if means_status(word) => Ok(t(Msg::GoalStatusHint).into_owned()),
             word if means_stop(word) => {
                 runtime.stop_goal().await?;
-                Ok("目标停了。".into())
+                Ok(t(Msg::GoalStopped).into_owned())
             }
-            "recheck" => { runtime.recheck_goal().await?; Ok("正在仅重新评估，不会重跑主任务。".into()) }
+            "recheck" => {
+                runtime.recheck_goal().await?;
+                Ok(t(Msg::GoalRechecking).into_owned())
+            }
             "report" => runtime.goal_report().await,
             "questions" => {
                 let questions = runtime.goal_questions().await?;
-                if questions.is_empty() { return Ok("没有待答问题。".into()); }
-                Ok(questions.iter().map(|q| {
-                    let body = atomcode_capabilities::tools::request_user_input::parse_batch(&q.payload.to_string())
-                        .map(|(questions, _)| questions.into_iter().map(|question| {
-                            let choices=question.options.iter().map(|option| option.label.as_str()).collect::<Vec<_>>().join(" / ");
-                            if choices.is_empty() { question.question } else { format!("{}\n  {}", question.question, choices) }
-                        }).collect::<Vec<_>>().join("\n"))
-                        .unwrap_or_else(|_| "问题内容不可用，请查看会话记录。".into());
-                    format!("{}: {}\n/goal answer {} <回答>", q.id, body, q.id)
-                }).collect::<Vec<_>>().join("\n\n"))
+                if questions.is_empty() {
+                    return Ok(t(Msg::GoalNoQuestions).into_owned());
+                }
+                Ok(questions
+                    .iter()
+                    .map(|question| {
+                        t(Msg::GoalQuestion {
+                            id: question.id,
+                            body: &question_text(&question.payload),
+                        })
+                        .into_owned()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"))
             }
             answer if answer.split_whitespace().next() == Some("answer") => {
                 let Some((id, text)) = answer[6..].trim().split_once(char::is_whitespace) else {
-                    return Err("用法：/goal answer <问题 ID> <回答>".into());
+                    return Err(t(Msg::GoalAnswerUsage).into_owned());
                 };
-                let id = id.parse().map_err(|_| "问题 ID 无效")?;
-                if text.trim().is_empty() { return Err("回答不能为空".into()); }
+                let id = id
+                    .parse()
+                    .map_err(|_| t(Msg::GoalQuestionIdInvalid).into_owned())?;
+                if text.trim().is_empty() {
+                    return Err(t(Msg::GoalAnswerEmpty).into_owned());
+                }
                 runtime.answer_goal_question(id, text.trim().into()).await?;
-                Ok("回答已交给原会话继续处理。".into())
+                Ok(t(Msg::GoalAnswerSent).into_owned())
             }
             "pause" => {
                 runtime.pause_goal().await?;
-                Ok("目标先搁着,还可以接着干。".into())
+                Ok(t(Msg::GoalSetAside).into_owned())
             }
             condition => {
                 runtime.start_goal(condition.to_string()).await?;
@@ -3537,6 +4007,32 @@ async fn run_goal(
             }
         }
     }
+}
+
+/// A waiting question as a person reads it: each one, with its choices under it.
+fn question_text(payload: &Value) -> String {
+    let Ok((questions, _)) =
+        atomcode_capabilities::tools::request_user_input::parse_batch(&payload.to_string())
+    else {
+        return t(Msg::GoalQuestionUnreadable).into_owned();
+    };
+    questions
+        .into_iter()
+        .map(|question| {
+            let choices = question
+                .options
+                .iter()
+                .map(|option| option.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            if choices.is_empty() {
+                question.question
+            } else {
+                format!("{}\n  {choices}", question.question)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 struct LoopCommand(Arc<dyn crate::runtime::RuntimeCommands>);
@@ -3601,21 +4097,14 @@ async fn run_loop(
 ) -> Result<String, String> {
     {
         match args.trim() {
-            "" => Err("要一句话:每轮做什么。".into()),
+            "" => Err(t(Msg::LoopNeedsPrompt).into_owned()),
             // 同 `/goal`:问「怎么用」的绝不能把东西跑起来。
-            word if means_help(word) => Ok("/loop <每轮要做的事> —— 一遍遍地做,直到收工;\n\
-                 \u{20}   下一轮什么时候开始,由模型自己安排(schedule_wakeup)。\n\
-                 /loop 5m <每轮要做的事> —— 改成固定间隔(30s / 5m / 1h,10 秒到一天)。\n\
-                 /loop stop(或 off/clear/cancel/reset/none)—— 收工。\n\
-                 跑到第几轮了,状态行一直在说。重启不恢复。"
-                .into()),
-            word if means_status(word) => {
-                Ok("跑到第几轮了,状态行一直在说。要收工就 `/loop stop`。".into())
-            }
+            word if means_help(word) => Ok(t(Msg::LoopCommandHelp).into_owned()),
+            word if means_status(word) => Ok(t(Msg::LoopStatusHint).into_owned()),
             // 同 `/goal`:收工的几种说法都认,理由也一样。
             word if means_stop(word) => {
                 runtime.stop_loop().await?;
-                Ok("循环停了。".into())
+                Ok(t(Msg::LoopEndedByPerson).into_owned())
             }
             rest => {
                 let (first, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -3624,18 +4113,22 @@ async fn run_loop(
                     None => (rest, None),
                 };
                 if prompt.is_empty() {
-                    return Err(format!("`{first}` 是多久,可是每轮做什么?"));
+                    return Err(t(Msg::LoopIntervalOnly { word: first }).into_owned());
                 }
                 // 循环一条 `/loop` 就是循环这个循环。它不会是谁想要的,
                 // 而它的代价是每一轮都再开一个。
                 if prompt.split_whitespace().next() == Some("/loop") {
-                    return Err("`/loop` 不能循环它自己。".into());
+                    return Err(t(Msg::LoopNotItself).into_owned());
                 }
                 runtime.start_loop(prompt.to_string(), every).await?;
                 Ok(match every {
-                    None => format!("每轮都做:{prompt}"),
-                    Some(secs) => format!("每 {} 做一次:{prompt}", spoken_every(secs)),
-                })
+                    None => t(Msg::LoopStartedEach { prompt }),
+                    Some(secs) => t(Msg::LoopStartedEvery {
+                        every: &spoken_every(secs),
+                        prompt,
+                    }),
+                }
+                .into_owned())
             }
         }
     }
@@ -3643,11 +4136,12 @@ async fn run_loop(
 
 /// 一个间隔,按人写它的方式说回去。
 fn spoken_every(secs: u32) -> String {
-    match secs {
-        s if s % 3600 == 0 => format!("{} 小时", s / 3600),
-        s if s % 60 == 0 => format!("{} 分钟", s / 60),
-        s => format!("{s} 秒"),
-    }
+    t(match secs {
+        s if s % 3600 == 0 => Msg::SpanHours { n: s / 3600 },
+        s if s % 60 == 0 => Msg::SpanMinutes { n: s / 60 },
+        n => Msg::SpanSeconds { n },
+    })
+    .into_owned()
 }
 
 struct QueueCommand(Arc<dyn crate::runtime::RuntimeCommands>);
@@ -3671,10 +4165,10 @@ impl atomcode_harness::commands::CatalogCommand for QueueCommand {
     ) -> Result<String, String> {
         let text = args.trim();
         if text.is_empty() {
-            return Err("要有话可排。".into());
+            return Err(t(Msg::QueueNeedsText).into_owned());
         }
         self.0.queue_local_context(text.to_string()).await?;
-        Ok("排好了,下一轮先说这个。".into())
+        Ok(t(Msg::QueueAdded).into_owned())
     }
 }
 
@@ -3713,13 +4207,13 @@ impl PolicyCommand {
             .0
             .pending_policy()
             .await
-            .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
+            .ok_or_else(|| t(Msg::PolicyNothingPending).into_owned())?;
         match policy_step(&pending, word)? {
             PolicyStep::Instructions => Ok(t(Msg::PolicyRecoverySafeInstructions).into_owned()),
             PolicyStep::Choices(text) => Ok(text),
             PolicyStep::Resolve(action) => {
                 self.0.resolve_policy(pending.id, action).await?;
-                Ok(format!("按 `{word}` 往下走。"))
+                Ok(t(Msg::PolicyGoingOn { word }).into_owned())
             }
         }
     }
@@ -3747,11 +4241,19 @@ fn policy_step(
         .collect::<Vec<_>>()
         .join(" | ");
     if word.is_empty() {
-        return Ok(PolicyStep::Choices(format!("可以怎么走:{choices}")));
+        return Ok(PolicyStep::Choices(
+            t(Msg::PolicyChoices { choices: &choices }).into_owned(),
+        ));
     }
     let action = PolicyCommand::action(word)
         .filter(|action| pending.actions.contains(action))
-        .ok_or_else(|| format!("`{word}` 不是这次的走法;可以选:{choices}"))?;
+        .ok_or_else(|| {
+            t(Msg::PolicyNotAChoice {
+                word,
+                choices: &choices,
+            })
+            .into_owned()
+        })?;
     if action == atomcode_kernel::event::PolicyRecoveryAction::ViewSafeInstructions {
         Ok(PolicyStep::Instructions)
     } else {
@@ -3815,9 +4317,12 @@ mod tests {
     #[test]
     fn the_stub_budget_is_described_as_clamped() {
         let row = super::CodingCompaction {
+            ctx: context(),
             token_limit: None,
             stub_recent_budget: Some(100_000),
             provider: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            summary_model: None,
+            summary_providers: None,
         };
         let described =
             <super::CodingCompaction as atomcode_harness::seams::Compaction>::describe(&row);
@@ -3876,9 +4381,12 @@ mod tests {
             std::sync::Arc::new(std::sync::RwLock::new(None));
 
         let small = super::CodingCompaction {
+            ctx: context(),
             token_limit: None,
             stub_recent_budget: Some(1),
             provider: provider.clone(),
+            summary_model: None,
+            summary_providers: None,
         }
         .strategy()
         .0;
@@ -3893,9 +4401,12 @@ mod tests {
         );
 
         let default = super::CodingCompaction {
+            ctx: context(),
             token_limit: None,
             stub_recent_budget: None,
             provider,
+            summary_model: None,
+            summary_providers: None,
         }
         .strategy()
         .0;
@@ -3939,6 +4450,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relisting_a_server_replaces_only_the_tools_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(atomcode_capabilities::mcp::McpRegistry::new(dir.path()));
+        let toolbox = Arc::new(atomcode_harness::seams::ToolBox::new());
+        let shared = super::McpShared {
+            tool_names: Default::default(),
+            publish_lock: Default::default(),
+            publication_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prompts: None,
+        };
+        let info = |tool: &str, read_only| atomcode_capabilities::mcp::McpToolInfo {
+            server_name: "t".into(),
+            tool_name: tool.into(),
+            description: tool.into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only,
+        };
+        let first = vec![info("kept", false), info("changed", true)];
+        super::publish_mcp(&toolbox, &registry, first, &shared, super::Publish::All).await;
+        let (kept, changed) = (
+            toolbox.get("mcp__t__kept").unwrap(),
+            toolbox.get("mcp__t__changed").unwrap(),
+        );
+        // `changed` is no longer read-only, and there is one more.
+        let next = vec![
+            info("kept", false),
+            info("changed", false),
+            info("new", false),
+        ];
+        let publish = super::Publish::Server("t");
+        super::publish_mcp(&toolbox, &registry, next, &shared, publish).await;
+        assert!(
+            Arc::ptr_eq(&kept, &toolbox.get("mcp__t__kept").unwrap()),
+            "a call waiting for approval on an unchanged tool still runs"
+        );
+        assert!(!Arc::ptr_eq(
+            &changed,
+            &toolbox.get("mcp__t__changed").unwrap()
+        ));
+        assert_eq!(
+            *shared.tool_names.read().unwrap(),
+            ["mcp__t__changed", "mcp__t__kept", "mcp__t__new"]
+        );
+        // Nor does the listing once every server is up.
+        let all = vec![info("kept", false), info("new", false)];
+        super::publish_mcp(&toolbox, &registry, all, &shared, super::Publish::All).await;
+        assert!(Arc::ptr_eq(&kept, &toolbox.get("mcp__t__kept").unwrap()));
+        assert!(toolbox.get("mcp__t__changed").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_cancelled_mcp_discovery_releases_the_reconnect_guard() {
         let jobs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let guard = super::McpDiscoveryJob::new(jobs.clone());
@@ -3950,6 +4512,185 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(jobs.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    // ---- `[compaction].summary_model`: which model writes the summary ----
+
+    fn context() -> atomcode_plexus::Context {
+        atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::empty(),
+        )
+        .context()
+    }
+
+    /// Answers with its own name, or refuses; counts how often it was asked.
+    struct Summarizer {
+        name: &'static str,
+        refuses: bool,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Summarizer {
+        fn new(name: &'static str, refuses: bool) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                refuses,
+                asked: Default::default(),
+            })
+        }
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl atomcode_kernel::provider::LlmProvider for Summarizer {
+        fn model_name(&self) -> &str {
+            self.name
+        }
+        async fn chat_stream(
+            &self,
+            _messages: &[atomcode_kernel::message::Message],
+            _tools: &[atomcode_kernel::tool::ToolDef],
+            _options: &atomcode_kernel::provider::ChatOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+            atomcode_kernel::stream::ProviderError,
+        > {
+            use atomcode_kernel::stream::StreamEvent;
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.refuses {
+                return Err(atomcode_kernel::stream::ProviderError {
+                    retryable: false,
+                    message: "no access".into(),
+                    http_status: Some(401),
+                    code: None,
+                    retry_after_secs: None,
+                });
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                StreamEvent::TextDelta(format!("## Goal\n- summary by {}", self.name)),
+                StreamEvent::Done { truncated: false },
+            ])))
+        }
+    }
+
+    /// Compact a long conversation on request with `configured` as the summary
+    /// model and `named` behind the id `cheap/summary`. Returns the note that
+    /// was written, what the person was told, and how often the conversation's
+    /// own model was asked.
+    async fn summarized_with(
+        configured: Option<&str>,
+        named: Arc<Summarizer>,
+    ) -> (String, Vec<String>, usize) {
+        use super::{SessionEvent, SessionLog};
+        use atomcode_harness::seams::Compaction as _;
+        let session = Summarizer::new("session", false);
+        let own: Arc<dyn atomcode_kernel::provider::LlmProvider> = session.clone();
+        let row = super::CodingCompaction {
+            ctx: context(),
+            token_limit: None,
+            stub_recent_budget: None,
+            provider: Arc::new(std::sync::RwLock::new(Some(
+                crate::on_harness::CompactionProviders {
+                    primary: own.clone(),
+                    summary: own,
+                },
+            ))),
+            summary_model: configured.map(str::to_owned),
+            summary_providers: Some(crate::config::SubagentModelProviders::new(Arc::new(
+                move |selection| match selection {
+                    "cheap/summary" => Ok(Some(named.clone() as _)),
+                    // What the conversation already runs on.
+                    "own/model" => Ok(None),
+                    other => Err(format!("unknown model `{other}`")),
+                },
+            ))),
+        };
+        let log = SessionLog::new("summaries");
+        for turn in 1..=6 {
+            log.append(SessionEvent::UserMessage {
+                turn,
+                text: format!("question {turn}"),
+                images: vec![],
+            });
+            log.append(SessionEvent::AssistantMessage {
+                turn,
+                round: 1,
+                text: "a long answer ".repeat(2_000),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                reasoning_blocks: vec![],
+                meta: None,
+            });
+        }
+        let ask = atomcode_harness::seams::CompactionAsk {
+            history_limit: None,
+            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            window: 32_000,
+            used_tokens: 30_000,
+        };
+        assert!(row.calls_model(&log, &ask), "there is something to fold");
+        let attempt = row.compact_attempt(&log, &ask).await;
+        assert_eq!(attempt.diagnostic, None);
+        let note = attempt.decision.map(|d| d.summary).unwrap_or_default();
+        let told = log
+            .events()
+            .into_iter()
+            .filter_map(|logged| match logged.event {
+                SessionEvent::Notice { detail, .. } => Some(detail),
+                _ => None,
+            })
+            .collect();
+        (note, told, session.asked())
+    }
+
+    #[tokio::test]
+    async fn the_configured_summary_model_writes_the_summary() {
+        let named = Summarizer::new("cheap", false);
+        let (note, told, own) = summarized_with(Some("cheap/summary"), named.clone()).await;
+        assert!(note.contains("summary by cheap"), "{note}");
+        assert_eq!((told, own, named.asked()), (vec![], 0, 1));
+    }
+
+    /// Nothing named, or the conversation's own model named: nothing to say.
+    #[tokio::test]
+    async fn without_another_model_named_the_conversation_writes_its_summary() {
+        for configured in [None, Some("  "), Some("own/model")] {
+            let named = Summarizer::new("cheap", false);
+            let (note, told, own) = summarized_with(configured, named.clone()).await;
+            assert!(
+                note.contains("summary by session"),
+                "{configured:?}: {note}"
+            );
+            assert_eq!((told, own, named.asked()), (vec![], 1, 0), "{configured:?}");
+        }
+    }
+
+    /// A mistyped id and a model that refuses both end in a summary, and the
+    /// person learns that their setting did not take effect and why.
+    #[tokio::test]
+    async fn a_summary_model_that_cannot_answer_is_replaced_and_said_so() {
+        for (configured, why) in [
+            ("nope/missing", "unknown model `nope/missing`".to_string()),
+            (
+                "cheap/summary",
+                atomcode_config::i18n::compaction_failure("summary_authentication_failed")
+                    .into_owned(),
+            ),
+        ] {
+            let (note, told, own) =
+                summarized_with(Some(configured), Summarizer::new("cheap", true)).await;
+            assert!(note.contains("summary by session"), "{configured}: {note}");
+            assert_eq!(own, 1, "{configured}");
+            assert_eq!(told.len(), 1, "{configured}: {told:?}");
+            assert!(
+                told[0].contains(configured) && told[0].contains(&why),
+                "{told:?}"
+            );
+        }
     }
 
     use async_trait::async_trait;
@@ -4096,6 +4837,45 @@ mod tests {
         );
     }
 
+    /// Asked from inside a worktree, the new one stands beside it and starts from
+    /// what is checked out there.
+    #[test]
+    fn a_worktree_made_from_another_one_stands_beside_it() {
+        let (_dir, root) = a_repository();
+        let first = worktree(&root, "first", None).expect("a worktree");
+        std::fs::write(first.join("b.txt"), "b").expect("write");
+        git(&first, &["add", "-A"]);
+        git(&first, &["commit", "-qm", "second"]);
+
+        let second = worktree(&first, "second", None).expect("a worktree");
+        assert_eq!(second, root.join(".worktrees").join("second"));
+        assert!(second.join("b.txt").is_file(), "it starts from `first`");
+        assert!(!first.join(".worktrees").exists());
+    }
+
+    /// An earlier version nested them. Git calls the inner one ignored content and
+    /// would delete it, with everything not committed in it.
+    #[test]
+    fn a_checkout_with_another_one_inside_is_not_removed() {
+        let (_dir, root) = a_repository();
+        let outer = worktree(&root, "outer", None).expect("a worktree");
+        let inner = outer.join(".worktrees").join("inner");
+        let inner_arg = inner.display().to_string();
+        git(
+            &outer,
+            &["worktree", "add", "-q", "-b", "inner", &inner_arg],
+        );
+        std::fs::write(inner.join("draft.txt"), "draft").expect("write");
+
+        for force in [false, true] {
+            let refused = super::remove_worktree(&root, "outer", force).expect_err("it holds one");
+            assert!(refused.contains("inner"), "{refused}");
+            assert!(inner.join("draft.txt").is_file());
+        }
+        super::remove_worktree(&root, "inner", true).expect("forced");
+        super::remove_worktree(&root, "outer", true).expect("nothing left inside");
+    }
+
     /// A name a person already used is their **work**, not a slot to reclaim.
     ///
     /// `git worktree add -B <name>` moves the branch to HEAD (git's own words:
@@ -4153,12 +4933,48 @@ mod tests {
         assert!(at.join("a.txt").is_file(), "git checked the tree out");
         assert!(
             !at.join("junk").exists(),
-            "the leftover was cleared rather than adopted"
+            "the leftover made way rather than being adopted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".worktrees/ghost.old-1/junk/x")).expect("kept"),
+            "x",
+            "what was in it was thrown away"
         );
         assert!(
             git(&root, &["worktree", "list", "--porcelain"]).contains("branch refs/heads/ghost"),
             "and git knows about it"
         );
+    }
+
+    /// `git switch -c other` inside a checkout, or a rebase under way there, leaves it
+    /// registered under another branch or none. Looked up by branch it seemed gone, and
+    /// was deleted with everything not committed in it.
+    #[test]
+    fn a_checkout_on_another_branch_is_not_taken_for_a_leftover() {
+        let (_dir, root) = a_repository();
+        let at = worktree(&root, "foo", None).expect("a worktree");
+        std::fs::write(at.join("work.txt"), "not committed").expect("write");
+        let switch = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&at)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "{args:?}");
+        };
+        for (args, says) in [
+            (["switch", "-q", "-c", "bar"], "bar"),
+            (["switch", "-q", "--detach", "HEAD"], "rebase"),
+        ] {
+            switch(&args);
+            let refused = worktree(&root, "foo", None).expect_err("it is in use");
+            assert!(refused.contains(says), "{refused}");
+            assert_eq!(
+                std::fs::read_to_string(at.join("work.txt")).expect("still there"),
+                "not committed"
+            );
+        }
     }
 
     /// `/worktree x` must not show up in the person's own `git status` — the
@@ -4213,14 +5029,14 @@ mod tests {
 
         let from_root = super::list_worktrees(&root).expect("the list");
         assert!(
-            from_root.contains("over-here") && from_root.contains("← 当前"),
+            from_root.contains("over-here") && from_root.contains("← current"),
             "the main checkout is marked: {from_root}"
         );
 
         let from_inside = super::list_worktrees(&at).expect("the list");
         let current = from_inside
             .lines()
-            .find(|line| line.contains("← 当前"))
+            .find(|line| line.contains("← current"))
             .unwrap_or_else(|| panic!("a current one: {from_inside}"));
         assert!(
             current.contains("over-here") && current.contains(&at.display().to_string()),
@@ -4748,6 +5564,39 @@ mod tests {
         assert!(!at.exists(), "and only then was the checkout gone: {said}");
     }
 
+    /// Below the checkout is in it as well.
+    #[tokio::test]
+    async fn cleaning_up_from_a_subdirectory_moves_out_first() {
+        let (_dir, root) = a_repository();
+        let at = worktree(&root, "from-below", None).expect("a worktree");
+        let below = at.join("src");
+        std::fs::create_dir(&below).expect("mkdir");
+        let runtime = pointed();
+        let runtime_dyn: Arc<dyn crate::runtime::RuntimeCommands> = runtime.clone();
+
+        super::run_worktree(&below, "cleanup from-below", &runtime_dyn)
+            .await
+            .expect("cleaning up");
+        assert_eq!(where_it_went(&runtime), [root]);
+        assert!(!at.exists());
+    }
+
+    /// A refused cleanup leaves the person where they were: their work is there.
+    #[tokio::test]
+    async fn a_refused_cleanup_leaves_the_person_in_the_checkout() {
+        let (_dir, root) = a_repository();
+        let at = worktree(&root, "unfinished", None).expect("a worktree");
+        std::fs::write(at.join("draft.txt"), "draft").expect("write");
+        let runtime = pointed();
+        let runtime_dyn: Arc<dyn crate::runtime::RuntimeCommands> = runtime.clone();
+
+        super::run_worktree(&at, "cleanup unfinished", &runtime_dyn)
+            .await
+            .expect_err("there is unfinished work in it");
+        assert_eq!(where_it_went(&runtime).last(), Some(&at));
+        assert!(at.join("draft.txt").is_file());
+    }
+
     /// A checkout nobody is standing in is removed where it is, and the person
     /// is not moved for it.
     #[tokio::test]
@@ -4928,18 +5777,12 @@ mod tests {
                 "`{unparseable}` is refused rather than recapped"
             );
         }
-        // And the words are the person's language, like the template is.
-        let WorklogPrompt::Unusable(zh) =
-            worklog_prompt_at("nope", day, root.path(), false, "AtomCode")
-        else {
-            panic!("usage");
-        };
-        let WorklogPrompt::Unusable(en) =
+        let WorklogPrompt::Unusable(said) =
             worklog_prompt_at("nope", day, root.path(), true, "AtomCode")
         else {
             panic!("usage");
         };
-        assert!(zh.contains("用法") && en.contains("Usage"), "{zh} / {en}");
+        assert!(said.contains("Usage"), "{said}");
     }
 }
 

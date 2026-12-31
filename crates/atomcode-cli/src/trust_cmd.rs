@@ -1,4 +1,5 @@
-//! `atomcode trust`: look at the commands a project brought, and decide.
+//! `atomcode trust`: look at the commands a project brought, and the approvals
+//! it waives, and decide.
 //!
 //! What is authorized is exactly what was shown: the hash recorded is of the
 //! bytes that were parsed for display, so a file that changes while the person
@@ -9,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use atomcode_capabilities::cc_hooks::{load_project_hooks, project_hooks_path};
-use atomcode_capabilities::project_trust;
+use atomcode_capabilities::project_trust::{self, directory};
 use atomcode_capabilities::skills::{SkillRegistry, SkillRoots, SkillTrust};
 use atomcode_capabilities::ProductDirs;
+use atomcode_i18n::product::{t, Msg};
 
 struct Item {
     file: PathBuf,
@@ -26,7 +28,12 @@ fn visible(text: &str) -> String {
     text.escape_debug().to_string()
 }
 
-fn collect(project: &Path, dirs: &ProductDirs, home: Option<&Path>, extra: &[String]) -> Vec<Item> {
+fn collect(
+    project: &Path,
+    dirs: &ProductDirs,
+    home: Option<&Path>,
+    extra: &[String],
+) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     let found = load_project_hooks(project, dirs.user());
     let trusted = found.withheld.is_empty();
@@ -64,11 +71,12 @@ fn collect(project: &Path, dirs: &ProductDirs, home: Option<&Path>, extra: &[Str
             let mut lines: Vec<String> = skill
                 .shell_snippets()
                 .into_iter()
-                .map(|command| format!("runs: {}", visible(command)))
+                .map(|command| format!("{} {}", t(Msg::TrustRuns), visible(command)))
                 .collect();
             if !skill.allowed_tools.is_empty() {
                 lines.push(format!(
-                    "preauthorizes tools: {}",
+                    "{} {}",
+                    t(Msg::TrustPreauthorizes),
                     visible(&skill.allowed_tools.join(", "))
                 ));
             }
@@ -80,7 +88,21 @@ fn collect(project: &Path, dirs: &ProductDirs, home: Option<&Path>, extra: &[Str
             });
         }
     }
-    items
+    let allows = atomcode_coding::permission_settings::project_allow_rules(dirs, project)
+        .map_err(anyhow::Error::msg)?;
+    for found in allows {
+        items.push(Item {
+            file: found.file,
+            hash: found.hash,
+            lines: found
+                .rules
+                .iter()
+                .map(|rule| format!("{} {}", t(Msg::TrustAllows), visible(rule)))
+                .collect(),
+            trusted: found.trusted,
+        });
+    }
+    Ok(items)
 }
 
 pub fn run(
@@ -91,53 +113,52 @@ pub fn run(
     yes: bool,
     revoke: bool,
 ) -> Result<()> {
+    let path = directory::shown(project);
     if revoke {
-        if project_trust::revoke(dirs.user(), project)? {
-            println!("Authorization removed for {}", project.display());
+        let state = if project_trust::revoke(dirs.user(), project)? {
+            Msg::TrustRemoved
         } else {
-            println!("Nothing was authorized for {}", project.display());
-        }
-        return Ok(());
-    }
-    let items = collect(project, dirs, home, extra);
-    if items.is_empty() {
-        println!("No project hooks or project skills here ask to run commands.");
-        return Ok(());
-    }
-    println!("Commands brought by {}:\n", project.display());
-    for item in &items {
-        let state = if item.trusted {
-            "authorized"
-        } else {
-            "NOT authorized"
+            Msg::TrustNothing
         };
-        println!("{}  [{state}]", visible(&item.file.display().to_string()));
+        println!("{} {path}", t(state));
+        return Ok(());
+    }
+    let items = collect(project, dirs, home, extra)?;
+    if items.is_empty() {
+        println!("{}", t(Msg::TrustNone));
+        return Ok(());
+    }
+    println!("{} {path}\n", t(Msg::TrustFiles));
+    for item in &items {
+        let state = t(if item.trusted {
+            Msg::TrustAuthorized
+        } else {
+            Msg::TrustNotAuthorized
+        });
+        println!("{}  [{state}]", directory::shown(&item.file));
         for line in &item.lines {
             println!("    {line}");
         }
     }
     if items.iter().all(|item| item.trusted) {
-        println!("\nEverything here is already authorized.");
+        println!("\n{}", t(Msg::TrustAll));
         return Ok(());
     }
-    println!(
-        "\nAuthorizing lets these run as you, without asking. It covers the exact content \
-         of the files above, not the scripts they call."
-    );
+    println!("\n{}", t(Msg::TrustExplain));
     if !yes {
         if !std::io::stdin().is_terminal() {
-            bail!("not authorized: run this in a terminal, or pass --yes");
+            bail!("{}", t(Msg::TrustNeedsTerminal));
         }
-        print!("Authorize? [y/N] ");
+        print!("{} ", t(Msg::TrustConfirm));
         std::io::stdout().flush()?;
         let mut answer = String::new();
         std::io::stdin().lock().read_line(&mut answer)?;
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            bail!("not authorized");
+            bail!("{}", t(Msg::TrustCancelled));
         }
     }
     let files: Vec<_> = items.into_iter().map(|i| (i.file, i.hash)).collect();
     project_trust::grant(dirs.user(), project, &files)?;
-    println!("Authorized. Start a new session for it to take effect.");
+    println!("{}", t(Msg::TrustGranted));
     Ok(())
 }

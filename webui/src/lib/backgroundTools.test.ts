@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { backgroundPresentation, groupEmptyPolls } from './backgroundTools.ts';
+import { stepFailed } from './toolRuns.ts';
 import type { MsgPart, ToolRow } from './toolRows.ts';
 
 const poll = (id: string, overrides: Partial<ToolRow> = {}): ToolRow => ({
@@ -20,8 +21,10 @@ test('poll presentation distinguishes process exit, cancellation, and live desce
     ['test passed\nstatus: exited (code 0)', 'success', 'tool.jobExited'],
     ['compiler failed\nstatus: exited (code 2)', 'error', 'tool.jobExited'],
     ['status: exited (code -1)', 'error', 'tool.jobExited'],
+    ['ok\nstatus: exited (code 0)\n[execution note: wrapped command status]\nThe exit code is that of the last command.', 'success', 'tool.jobExited'],
     ['status: killed', 'warning', 'tool.jobStopped'],
     ['status: exited (code 0); what it started is still running and writing here — keep polling, or stop it with bash_kill', 'background', 'tool.jobChildrenRunning'],
+    ['status: exited (code 2); what it started is still running and writing here — keep polling, or stop it with bash_kill', 'error', 'tool.jobFailedWithChildren'],
   ]) {
     const view = backgroundPresentation(poll('a', { output }));
     assert.equal(view?.cls, cls);
@@ -41,6 +44,25 @@ test('unknown or ambiguous poll output is neutral; arbitrary tools are never par
   for (const status of ['error', 'incomplete', 'waiting_approval'] as const) {
     assert.equal(backgroundPresentation(poll('a', { status })), undefined, 'retain the actual failure or approval state');
   }
+});
+
+test('a command that ran and failed says so, though the call itself is done', () => {
+  const ran = (output: string, name = 'bash') => backgroundPresentation(poll('a', { name, args: '{"command":"make"}', output }));
+  for (const output of ['FAILED_OUTPUT\n[exit code 7]', '[exit code 7]', '[exit code 7]\n\n(note: `timeout` clamped to 300s)',
+    'fatal: no\n[exit code 7]\n[hint] Git reported', `${'x'.repeat(100_000)}\n[exit code 7]`]) {
+    for (const name of ['bash', 'pwsh']) {
+      assert.deepEqual(ran(output, name), { cls: 'error', label: 'tool.exitCode', params: { code: 7 } });
+    }
+  }
+  assert.deepEqual(ran('[process terminated by signal]'), { cls: 'error', label: 'tool.failed' });
+  // Worked, was an answer, or only printed such a line.
+  for (const output of ['ok', 'ok\n[exit code 0]', '[exit code 1: no match or false, not a failure]', '[exit code 3]\n',
+    '[exit code 3]\nmore', 'see [exit code 3]', '[exit code 7]\n[exit code 0]', '[exit code 3]\n\nmore\n[exit code 0]',
+    '[exit code 0]\n\n(note: `timeout` clamped to 300s)', '[process terminated by signal]\n[exit code 0]',
+    '[exit code 7]\n\n[exit code 1: no match or false, not a failure]']) assert.equal(ran(output), undefined, output);
+  assert.equal(ran('[exit code 7]', 'read_file'), undefined);
+  assert.equal(stepFailed(poll('a', { name: 'bash', output: '[exit code 7]' })), true);
+  assert.equal(stepFailed(poll('a', { name: 'read_file', output: '[exit code 7]' })), false);
 });
 
 test('Bash and PowerShell start acknowledgements do not imply task completion', () => {
@@ -69,12 +91,12 @@ test('adjacent empty polls across assistant rounds share a stable first-call anc
   const original = [assistant(first), assistant(second), assistant(pending)];
   const before = JSON.stringify(original);
   const grouped = groupEmptyPolls(original);
-  assert.deepEqual([...grouped.byFirstId.keys()], ['a']);
-  assert.deepEqual(grouped.byFirstId.get('a'), [first, second, pending]);
-  assert.deepEqual([...grouped.hidden], ['b', 'c']);
+  assert.deepEqual([...grouped.byFirst.keys()], [first]);
+  assert.deepEqual(grouped.byFirst.get(first), [first, second, pending]);
+  assert.deepEqual([...grouped.hidden], [second, pending]);
   assert.equal(JSON.stringify(original), before);
   const updated = groupEmptyPolls([assistant(first), assistant(second), assistant(poll('c'))]);
-  assert.deepEqual([...updated.byFirstId.keys()], ['a']);
+  assert.deepEqual([...updated.byFirst.keys()], [first]);
 });
 
 test('text, notices, user turns, system records, and other tools break a poll streak', () => {
@@ -107,7 +129,7 @@ test('new output, progress, failures, job changes, and completion remain separat
 
 test('an empty placeholder is transparent but missing or malformed identities never group', () => {
   const grouped = groupEmptyPolls([assistant(poll('a')), { role: 'assistant', parts: [{ kind: 'text' as const, text: '' }] }, assistant(poll('b'))]);
-  assert.deepEqual([...grouped.hidden], ['b']);
+  assert.deepEqual([...grouped.hidden].map(row => row.id), ['b']);
   for (const args of ['{broken', 'null', '[]', '{}', '{"job_id":9}', '{"job_id":""}']) {
     assert.equal(groupEmptyPolls([assistant(poll('a', { args }), poll('b', { args }))]).hidden.size, 0);
   }
@@ -116,7 +138,25 @@ test('an empty placeholder is transparent but missing or malformed identities ne
 test('a completed poll with output leaves the previous empty-wait group intact', () => {
   const tools = [poll('a'), poll('b'), poll('c', { output: 'All done\nstatus: exited (code 0)' })];
   const grouped = groupEmptyPolls([assistant(...tools)]);
-  assert.deepEqual([...grouped.hidden], ['b']);
-  assert.equal(grouped.hidden.has('c'), false);
-  assert.deepEqual(grouped.byFirstId.get('a'), tools.slice(0, 2));
+  assert.deepEqual([...grouped.hidden].map(row => row.id), ['b']);
+  assert.equal(grouped.hidden.has(tools[2]), false);
+  assert.deepEqual(grouped.byFirst.get(tools[0]), tools.slice(0, 2));
+});
+
+test('a command that outlived its timeout is shown as a background job, an ordinary one is not', () => {
+  const bash = (output: string) => poll('a', { name: 'bash', args: '{"command":"cargo test"}', output });
+  assert.deepEqual(backgroundPresentation(bash('Started background job bg-3. Collect output with bash_poll {"job_id":"bg-3"} once')),
+    { title: 'tool.backgroundBash', detail: 'bg-3 · cargo test', cls: 'neutral', label: 'tool.jobStarted' });
+  assert.equal(backgroundPresentation(bash('ok\nStarted background job bg-3. Collect output with bash_poll x')), undefined);
+});
+
+test('reused poll ids do not hide or overwrite waits in other turns', () => {
+  const first = [poll('a'), poll('b')];
+  const second = [poll('b'), poll('a')];
+  const groups = groupEmptyPolls([assistant(...first), { role: 'user', parts: [] }, assistant(...second)]);
+  for (const pair of [first, second]) {
+    assert.equal(groups.byFirst.get(pair[0])?.[1], pair[1]);
+    assert.equal(groups.hidden.has(pair[0]), false);
+    assert.equal(groups.hidden.has(pair[1]), true);
+  }
 });

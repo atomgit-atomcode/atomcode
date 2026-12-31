@@ -10,7 +10,7 @@ use atomcode_capabilities::session::manager::{SessionGcCandidate, SessionOrigin}
 use atomcode_capabilities::session::{CatalogPresence, SessionManager};
 use atomcode_i18n::screen::{t, Msg};
 use atomcode_plexus::{Context, Plugin};
-use atomcode_tui::command::{Command, CommandSet, Outcome};
+use atomcode_tui::command::{Category, Command, CommandSet, Outcome};
 use atomcode_tui::plugin::CommandsSvc;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -76,11 +76,10 @@ impl CommandSet for GcCommands {
     }
 
     fn commands(&self) -> Vec<Command> {
-        vec![Command::said_taking(
-            "gc",
-            "[--apply]".into(),
-            t(Msg::GcAbout),
-        )]
+        vec![
+            Command::said_taking("gc", "[--apply]".into(), t(Msg::GcAbout))
+                .with_category(Category::Session),
+        ]
     }
 
     async fn run(&self, _: &str, args: &str, _: &Context) -> Outcome {
@@ -147,27 +146,42 @@ fn preview(root: &Path, now: SystemTime) -> Preview {
     });
     let mut per_project = HashMap::new();
     let mut eligible = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for (index, entry) in entries.into_iter().enumerate() {
-        let kept = per_project.entry(entry.project_bucket.clone()).or_insert(0);
-        *kept += 1;
-        if index < KEEP_GLOBAL
-            || *kept <= KEEP_PER_PROJECT
-            || entry.updated_at_ms >= cutoff_ms
+    let mut empty = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut conversations = 0;
+    for entry in entries {
+        let has_conversation = entry.has_conversation();
+        if has_conversation {
+            conversations += 1;
+            let kept = per_project.entry(entry.project_bucket.clone()).or_insert(0);
+            *kept += 1;
+            if conversations <= KEEP_GLOBAL || *kept <= KEEP_PER_PROJECT {
+                continue;
+            }
+        }
+        if entry.updated_at_ms >= cutoff_ms
             || entry.presence != CatalogPresence::NativeOnly
             || entry.needs_newer_version
             || entry.origin != SessionOrigin::Manual
+            || entry.unindexed_conversation
+            || (!has_conversation && entry.turn_count != 0)
         {
             continue;
         }
-        eligible
+        let group = if has_conversation {
+            &mut eligible
+        } else {
+            &mut empty
+        };
+        group
             .entry(root.join(entry.project_bucket))
             .or_default()
             .push((entry.id, entry.updated_at_ms));
     }
     for bucket in SessionManager::gc_buckets(root) {
         let sessions = eligible.remove(&bucket).unwrap_or_default();
+        let silent = empty.remove(&bucket).unwrap_or_default();
         for candidate in
-            SessionManager::with_root(&bucket).preview_gc_with_delegated(&sessions, cutoff)
+            SessionManager::with_root(&bucket).preview_history_gc(&sessions, &silent, cutoff)
         {
             match candidate {
                 Ok(Some(candidate)) => {
@@ -191,6 +205,11 @@ impl Preview {
         let summary = t(Msg::GcPreview {
             used: &size(self.used),
             count: self.candidates.len(),
+            empty: self
+                .candidates
+                .iter()
+                .filter(|(_, c)| c.is_empty_session())
+                .count(),
             estimated: &size(self.estimated),
             skipped: self.skipped,
         });
@@ -248,7 +267,7 @@ fn size(bytes: u64) -> String {
 mod tests {
     use super::*;
     use atomcode_capabilities::session::{SessionMeta, StorageOwner};
-    use atomcode_kernel::session::SessionHeader;
+    use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
     use std::fs::{File, FileTimes};
 
     #[test]
@@ -273,6 +292,119 @@ mod tests {
         assert!(!store.is_event_session("sub-old"));
     }
 
+    fn fresh(store: &SessionManager, id: &str, parent: Option<&str>, messages: u32) {
+        let lease = store.acquire_lease(id).unwrap();
+        let mut meta = SessionMeta::new(id, "/workspace", 1);
+        meta.owner = StorageOwner::Native;
+        meta.parent = parent.map(String::from);
+        meta.message_count = messages;
+        let mut header = SessionHeader::new(id);
+        header.parent = meta.parent.clone();
+        header.cwd = Some(meta.working_dir.clone());
+        header.context = Some("project instructions".into());
+        store.create_event_session(&lease, &header, &meta).unwrap();
+    }
+
+    fn prompt(store: &SessionManager, id: &str) {
+        let lease = store.acquire_lease(id).unwrap();
+        store
+            .append_events(
+                &lease,
+                &[LoggedEvent {
+                    seq: 1,
+                    at: 1,
+                    event: SessionEvent::UserMessage {
+                        turn: 1,
+                        text: "keep this".into(),
+                        images: Vec::new(),
+                    },
+                }],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn gc_only_collects_untouched_old_headers_and_rechecks_at_apply() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionManager::with_root(dir.path().join("0123456789abcdef"));
+        for id in [
+            "silent",
+            "busy",
+            "changed",
+            "sidecar",
+            "old-images",
+            "old-todos",
+            "partial",
+            "lead",
+            "interrupted",
+        ] {
+            fresh(&store, id, None, 0);
+        }
+        fresh(&store, "child", Some("lead"), 0);
+        prompt(&store, "interrupted");
+        File::options()
+            .append(true)
+            .open(store.events_path("partial").unwrap())
+            .unwrap()
+            .write_all(b"{")
+            .unwrap();
+        let bucket = dir.path().join("0123456789abcdef");
+        let images = bucket.join("old-images.images.json");
+        let todos = bucket.join("old-todos.todos.json");
+        std::fs::write(&images, b"[]").unwrap();
+        let now = SystemTime::now();
+        assert!(preview(dir.path(), now).candidates.is_empty());
+        let plan = preview(dir.path(), now + MIN_AGE + Duration::from_secs(1));
+        assert_eq!(plan.candidates.len(), 5);
+        assert!(plan.candidates.iter().all(|(_, c)| c.is_empty_session()));
+        let _busy = store.acquire_lease("busy").unwrap();
+        prompt(&store, "changed");
+        std::fs::write(store.todo_sidecar_path("sidecar").unwrap(), b"[]").unwrap();
+        std::fs::write(&todos, b"[]").unwrap();
+        let report = plan.apply();
+        assert!(images.exists() && todos.exists());
+        assert_eq!((report.deleted, report.skipped, report.failed), (1, 4, 0));
+        assert!(!store.is_event_session("silent"));
+        for id in [
+            "busy",
+            "changed",
+            "sidecar",
+            "old-images",
+            "old-todos",
+            "partial",
+            "lead",
+            "child",
+            "interrupted",
+        ] {
+            assert!(store.is_event_session(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn gc_empty_records_do_not_displace_global_or_project_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = SessionManager::with_root(dir.path().join("0123456789abcdef"));
+        let b = SessionManager::with_root(dir.path().join("abcdef0123456789"));
+        for (store, count) in [(&a, KEEP_GLOBAL), (&b, KEEP_PER_PROJECT)] {
+            for i in 0..count {
+                let id = format!("z-history-{i}");
+                fresh(store, &id, None, 1);
+            }
+            fresh(store, "a-empty", None, 0);
+        }
+        let plan = preview(
+            dir.path(),
+            SystemTime::now() + MIN_AGE + Duration::from_secs(1),
+        );
+        assert_eq!(plan.candidates.len(), 2);
+        assert_eq!(plan.apply().deleted, 2);
+        for store in [&a, &b] {
+            assert!(!store.is_event_session("a-empty"));
+            assert!(store.is_event_session("z-history-9"));
+        }
+    }
+
     #[test]
     fn gc_preview_keeps_recent_per_project_and_busy_sessions() {
         let dir = tempfile::tempdir().unwrap();
@@ -284,6 +416,7 @@ mod tests {
         let create = |store: &SessionManager, id: &str, updated_at: i64| {
             let lease = store.acquire_lease(id).unwrap();
             let mut meta = SessionMeta::new(id, "/workspace", updated_at);
+            meta.message_count = 1;
             meta.owner = StorageOwner::Native;
             store
                 .create_event_session(&lease, &SessionHeader::new(id), &meta)

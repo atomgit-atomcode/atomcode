@@ -5,6 +5,7 @@
 //! applies one delta, and atomically replaces the config. Consumers use the content
 //! revision to reconcile cached UI/runtime state without treating mtimes as reliable.
 
+use crate::i18n::{t, Msg};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -111,13 +112,19 @@ impl ConfigStore {
                 return Ok(false);
             };
             let source = std::fs::read_to_string(&self.path).with_context(|| {
-                format!("Failed to read config document: {}", self.path.display())
+                t(Msg::ConfigFailedReadConfigDocument {
+                    path: &self.path.display().to_string(),
+                })
+                .into_owned()
             })?;
             if !source.contains("pricing") {
                 return Ok(false);
             }
             let mut document = source.parse::<DocumentMut>().with_context(|| {
-                format!("Failed to parse config document: {}", self.path.display())
+                t(Msg::ConfigFailedParseConfigDocument {
+                    path: &self.path.display().to_string(),
+                })
+                .into_owned()
             })?;
             let mut changed = false;
             for section in ["providers", "models"] {
@@ -200,12 +207,18 @@ impl ConfigStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
                 Err(error) => {
                     return Err(error).with_context(|| {
-                        format!("Failed to read config document: {}", self.path.display())
+                        t(Msg::ConfigFailedReadConfigDocument {
+                            path: &self.path.display().to_string(),
+                        })
+                        .into_owned()
                     })
                 }
             };
             let mut document = source.parse::<DocumentMut>().with_context(|| {
-                format!("Failed to parse config document: {}", self.path.display())
+                t(Msg::ConfigFailedParseConfigDocument {
+                    path: &self.path.display().to_string(),
+                })
+                .into_owned()
             })?;
             mutate(&mut document, disk.as_ref())?;
             let content = document.to_string();
@@ -286,9 +299,18 @@ impl ConfigStore {
             .read(true)
             .write(true)
             .open(&self.lock_path)
-            .with_context(|| format!("Failed to open config lock: {}", self.lock_path.display()))?;
-        lock.lock_exclusive()
-            .with_context(|| format!("Failed to lock config: {}", self.lock_path.display()))?;
+            .with_context(|| {
+                t(Msg::ConfigFailedOpenConfigLock {
+                    lock_path: &self.lock_path.display().to_string(),
+                })
+                .into_owned()
+            })?;
+        lock.lock_exclusive().with_context(|| {
+            t(Msg::ConfigFailedLockConfig {
+                lock_path: &self.lock_path.display().to_string(),
+            })
+            .into_owned()
+        })?;
 
         let disk = if tolerate_invalid_disk {
             read_snapshot_for_replace(&self.path)?
@@ -305,8 +327,12 @@ impl ConfigStore {
             }
         };
         let result = operation(disk);
-        let unlock_result = FileExt::unlock(&lock)
-            .with_context(|| format!("Failed to unlock config: {}", self.lock_path.display()));
+        let unlock_result = FileExt::unlock(&lock).with_context(|| {
+            t(Msg::ConfigFailedUnlockConfig {
+                lock_path: &self.lock_path.display().to_string(),
+            })
+            .into_owned()
+        });
         match (result, unlock_result) {
             (Err(error), _) => Err(error),
             (Ok(_), Err(error)) => Err(error),
@@ -353,8 +379,8 @@ impl ConfigStore {
 /// not model had the same fate.
 ///
 /// Only *whole tables* are carried over, and only when the new document does not
-/// mention them: a section the current build does write stays exactly as written,
-/// so this cannot resurrect a value the config layer deliberately removed.
+/// mention them and [`Config`] would not have written them: an emptied `[models]`
+/// is left out of the new document too, and copying it back undid the deletion.
 fn preserve_unmodelled_sections(path: &Path, rendered: String) -> String {
     let Ok(existing) = std::fs::read_to_string(path) else {
         return rendered;
@@ -367,9 +393,13 @@ fn preserve_unmodelled_sections(path: &Path, rendered: String) -> String {
         // the caller already validated what it is about to write.
         return rendered;
     };
+    let modelled = Config::parse_disk_content(&existing, path)
+        .ok()
+        .and_then(|config| toml::Table::try_from(config).ok())
+        .unwrap_or_default();
     let mut carried = false;
     for (key, item) in old.iter() {
-        if item.is_table() && !new.contains_key(key) {
+        if item.is_table_like() && !new.contains_key(key) && !modelled.contains_key(key) {
             new.insert(key, item.clone());
             carried = true;
         }
@@ -386,7 +416,12 @@ fn read_snapshot_for_replace(path: &Path) -> Result<Option<ConfigSnapshot>> {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("Failed to read config: {}", path.display()))
+            return Err(error).with_context(|| {
+                t(Msg::ConfigFailedReadConfig {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })
         }
     };
     let Ok(content) = std::str::from_utf8(&bytes) else {
@@ -415,17 +450,29 @@ fn ensure_parent(path: &Path) -> Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
     if let Some(parent) = parent {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            t(Msg::ConfigFailedCreateConfigDirectory {
+                parent: &parent.display().to_string(),
+            })
+            .into_owned()
+        })?;
     }
     Ok(())
 }
 
 fn read_snapshot_tolerant(path: &Path) -> Result<ConfigSnapshot> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("Failed to read config: {}", path.display()))?;
-    let content = std::str::from_utf8(&bytes)
-        .with_context(|| format!("Config is not UTF-8: {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| {
+        t(Msg::ConfigFailedReadConfig {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
+    let content = std::str::from_utf8(&bytes).with_context(|| {
+        t(Msg::ConfigConfigNotUtf {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
     let (config, _warnings) = Config::parse_disk_content_tolerant(content, path)?;
     Ok(ConfigSnapshot {
         config,
@@ -434,6 +481,9 @@ fn read_snapshot_tolerant(path: &Path) -> Result<ConfigSnapshot> {
 }
 
 fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Through a link to where the person keeps the file, rather than over the link.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = resolved.as_path();
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -442,23 +492,62 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = crate::windows_private_file::tempfile_in(parent);
     #[cfg(not(windows))]
     let temp = tempfile::NamedTempFile::new_in(parent);
-    let mut temp =
-        temp.with_context(|| format!("Failed to create temporary config in {}", parent.display()))?;
-    temp.write_all(bytes)
-        .with_context(|| format!("Failed to write temporary config for {}", path.display()))?;
-    temp.as_file()
-        .sync_all()
-        .with_context(|| format!("Failed to sync temporary config for {}", path.display()))?;
+    let mut temp = temp.with_context(|| {
+        t(Msg::ConfigFailedCreateTemporaryConfig {
+            parent: &parent.display().to_string(),
+        })
+        .into_owned()
+    })?;
+    temp.write_all(bytes).with_context(|| {
+        t(Msg::ConfigFailedWriteTemporaryConfig {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
+    #[cfg(unix)]
+    keep_owner(temp.as_file(), path, parent);
+    temp.as_file().sync_all().with_context(|| {
+        t(Msg::ConfigFailedSyncTemporaryConfig {
+            path: &path.display().to_string(),
+        })
+        .into_owned()
+    })?;
     temp.persist(path)
         .map_err(|error| error.error)
-        .with_context(|| format!("Failed to atomically replace config: {}", path.display()))?;
+        .with_context(|| {
+            t(Msg::ConfigFailedAtomicallyReplaceConfig {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?;
 
     // Persist the directory entry as well on platforms that support syncing directories.
     #[cfg(unix)]
     std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
-        .with_context(|| format!("Failed to sync config directory: {}", parent.display()))?;
+        .with_context(|| {
+            t(Msg::ConfigFailedSyncConfigDirectory {
+                parent: &parent.display().to_string(),
+            })
+            .into_owned()
+        })?;
     Ok(())
+}
+
+/// `sudo atomcode` works on the person's own config. A file it writes would be root's, and
+/// the next start without sudo could not read it.
+///
+/// Where a file cannot be given away (a network share, a container) it is saved all the same.
+#[cfg(unix)]
+fn keep_owner(new: &std::fs::File, path: &Path, parent: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    // Only root can; for anyone else the file is theirs, as it always was.
+    if new.metadata().map_or(true, |new| new.uid() != 0) {
+        return;
+    }
+    if let Ok(like) = std::fs::metadata(path).or_else(|_| std::fs::metadata(parent)) {
+        let _ = std::os::unix::fs::fchown(new, Some(like.uid()), Some(like.gid()));
+    }
 }
 
 fn is_not_found(error: &anyhow::Error) -> bool {
@@ -618,6 +707,57 @@ model = "demo"
         );
         assert!(written.contains("media_base"), "{written}");
         assert!(written.contains("[providers.new]"), "{written}");
+    }
+
+    /// A section this build does write is left out because it is empty now, not
+    /// because it is unknown: bringing it back would undo the deletion.
+    #[test]
+    fn deleting_the_last_model_or_account_deletes_it() {
+        for old in [
+            "[models.\"x/a\"]\naccount = \"x\"\nmodel = \"a\"\n\n[provider_accounts.x]\nprovider = \"openai\"\n",
+            "models = { \"x/a\" = { account = \"x\", model = \"a\" } }\nprovider_accounts = { x = { provider = \"openai\" } }\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, format!("market = {{ base = \"kept\" }}\n{old}")).unwrap();
+            ConfigStore::new(&path)
+                .update(|config| {
+                    assert_eq!((config.models.len(), config.provider_accounts.len()), (1, 1));
+                    config.models.clear();
+                    config.provider_accounts.clear();
+                    Ok(())
+                })
+                .unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(!written.contains("x/a") && !written.contains("[provider_accounts"), "{written}");
+            assert!(written.contains("kept"), "{written}");
+        }
+    }
+
+    /// The same section written inline is the same section.
+    #[test]
+    fn saving_keeps_an_unmodelled_section_written_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "market = { base = \"https://example.invalid/market\" }\n\n[providers.old]\ntype = \"openai\"\nmodel = \"demo\"\n",
+        )
+        .unwrap();
+        ConfigStore::new(&path)
+            .update(|config| {
+                config.default_provider = "old".into();
+                Ok(())
+            })
+            .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let document = written.parse::<DocumentMut>().unwrap();
+        assert_eq!(
+            document["market"]["base"].as_str(),
+            Some("https://example.invalid/market"),
+            "{written}"
+        );
+        assert_eq!(document["default_provider"].as_str(), Some("old"));
     }
 
     #[test]

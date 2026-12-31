@@ -16,6 +16,7 @@ fn web_location(url: &str) -> Option<&str> {
 pub(super) struct Sources {
     links: Vec<(String, String)>,
     missing: HashSet<String>,
+    mentions: HashSet<String>,
 }
 
 impl Sources {
@@ -113,21 +114,41 @@ impl Sources {
         }
     }
 
-    pub(super) fn without_mentioned_links(mut self, reply: &str) -> Option<Self> {
-        self.links.retain(|(url, _)| {
-            !reply.match_indices(url).any(|(start, matched)| {
-                reply[start + matched.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|ch| {
-                        ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '`')
-                    })
-            })
-        });
+    // A citation may come before the fetch, or in an earlier round of this turn.
+    pub(super) fn note_reply(&mut self, reply: &str) {
+        if reply.contains("http") {
+            self.mentions.extend(
+                reply
+                    .split(|c: char| c.is_whitespace() || crate::markdown::ends_a_url(c))
+                    .filter(|word| word.contains("https://") || word.contains("http://"))
+                    .map(str::to_owned),
+            );
+        }
+    }
+
+    pub(super) fn without_mentioned_links(mut self) -> Option<Self> {
+        let mentions = std::mem::take(&mut self.mentions);
+        self.links
+            .retain(|(url, _)| !mentions.iter().any(|word| mentions_url(word, url)));
         self.links.truncate(MAX_SOURCES);
         self.missing.clear();
         (!self.links.is_empty()).then_some(self)
     }
+}
+
+fn mentions_url(word: &str, url: &str) -> bool {
+    word.match_indices(url).any(|(start, matched)| {
+        let (before, rest) = word.split_at(start);
+        let (_, after) = rest.split_at(matched.len());
+        // Only strip paired emphasis. An underscore or a dot can be part of a longer URL.
+        let after = ["**", "__", "~~", "*", "_"]
+            .into_iter()
+            .filter(|&marker| before.ends_with(marker))
+            .find_map(|marker| after.strip_prefix(marker))
+            .unwrap_or(after);
+        let tail = after.trim_start_matches(['.', ',', ';', ':', '!', '?']);
+        tail.is_empty() || tail.starts_with([')', ']', '}', '>', '"', '\'', '`', '|'])
+    })
 }
 
 #[cfg(test)]
@@ -189,13 +210,50 @@ mod tests {
                 (api.into(), String::new())
             ]
         );
+        sources.note_reply("[next](https://example.com/one-more)");
+        assert_eq!(sources.without_mentioned_links().unwrap().links.len(), 3);
+    }
+
+    #[test]
+    fn citations_end_at_cjk_punctuation_and_inline_markup_but_not_inside_urls() {
+        let url = "https://example.org/guide";
+        for citation in [
+            format!("请看{url}，然后继续。"),
+            format!("（{url}）。"),
+            format!("“{url}”"),
+            format!("See **{url}**."),
+            format!("__{url}__"),
+            format!("详见 `{url}`。"),
+            format!("参见[说明]({url})中的例子"),
+            format!("<{url}>"),
+        ] {
+            let mut sources = Sources::default();
+            sources.add(url, "");
+            sources.note_reply(&citation);
+            assert!(sources.without_mentioned_links().is_none(), "{citation}");
+        }
+        for suffix in [".html", "/next", "-more", "_more", "?v=1", "#more", "另"] {
+            let mut sources = Sources::default();
+            sources.add(url, "");
+            sources.note_reply(&format!("{url}{suffix}。"));
+            assert!(sources.without_mentioned_links().is_some(), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn citations_across_rounds_are_removed_before_capping_the_list() {
+        let mut sources = Sources::default();
+        sources.note_reply("https://example.org/0。");
+        for n in 0..MAX_SOURCES + 3 {
+            sources.add(&format!("https://example.org/{n}"), "");
+        }
+        sources.note_reply("[cited](https://example.org/1)");
+        let additional = sources.without_mentioned_links().unwrap();
+        assert_eq!(additional.links.len(), MAX_SOURCES);
+        assert_eq!(additional.links[0].0, "https://example.org/2");
         assert_eq!(
-            sources
-                .without_mentioned_links("[next](https://example.com/one-more)")
-                .unwrap()
-                .links
-                .len(),
-            3
+            additional.links.last().unwrap().0,
+            format!("https://example.org/{}", MAX_SOURCES + 1)
         );
     }
 

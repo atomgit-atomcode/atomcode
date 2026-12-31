@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.3.1-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-5.3.2-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows%20%7C%20Android%20%28Termux%29-lightgrey" alt="platform">
@@ -108,10 +108,11 @@ Connect to any LLM that supports OpenAI's function-calling API:
 ### Sessions & Login
 
 - **Persistent sessions** — every conversation is saved; continue the last session with `atomcode --continue` / `-c`, or resume/switch inside the TUI with `/resume`
-- **Session storage cleanup** — AtomCode stores sessions under `~/.atomcode/sessions/<project>/`. Completed `task` children are removed when their agents exit. Run `/gc` to preview sessions idle for over 30 days, including hidden tasks from older versions. Review the estimate before running `/gc --apply`. Active leases protect open sessions, and team logs stay with their lead for resume.
+- **Session storage cleanup** — AtomCode stores sessions under `~/.atomcode/sessions/<project>/`. Completed `task` children are removed when their agents exit. Run `/gc` to preview sessions idle for over 30 days, including hidden tasks from older versions. Empty sessions with only a log header and no attachments are counted separately in the preview. They do not use the 20 recent conversation slots across projects or the 10 per project. Review the estimate before running `/gc --apply`. Active leases protect open sessions, and team logs stay with their lead for resume.
 - **AtomGit OAuth login** — `/login` (or `atomcode login`) pairs your CLI with your AtomGit account
 - **SSO login** — `/login-with-sso` for GitCode internal users
 - **Headless mode** — `atomcode -p "..."` runs a single prompt non-interactively and streams the reply on stdout (Claude Code `-p` style); approval-required `bash` calls are auto-approved, while other approval-required tools are denied
+- **ACP mode** (experimental) — `atomcode acp` connects editors and other [Agent Client Protocol](https://agentclientprotocol.com) clients such as Zed; see the [setup guide](#acp)
 - **Daemon mode** — `atomcode-daemon` exposes an HTTP API for session history and SSE streaming chat
 
 ### Terminal UI
@@ -127,6 +128,8 @@ Connect to any LLM that supports OpenAI's function-calling API:
 - **Skills** — user-defined commands loaded from your skill directory, invoked like any slash command
 
 The conversation scrollbar is hidden by default; mouse-wheel and keyboard scrolling remain available. Set `ui.scrollbar` in `/config` to `hidden` (default), `auto`, or `always`.
+
+Each prompt has a tick at the right edge of the conversation: hover to preview the turn, click to jump to it. It appears only when the terminal reports the mouse to AtomCode, the window is at least 60 columns wide and `ui.scrollbar` is `hidden`; turn it off with `ui.turn_rail` in `/config`. Without a mouse, `Alt+Up` / `Alt+Down` step between prompts.
 
 ### Web UI
 
@@ -226,10 +229,10 @@ cd ..
 ```
 
 Skip this step if you don't use the webui. The release scripts build the
-frontend automatically before `cargo build`. After rebuilding the frontend,
-force a daemon recompile so the new bundle is re-embedded (`cargo clean -p
-atomcode-daemon`) — cargo does not track changes under `webui/dist/`. Then
-build and install:
+frontend automatically before `cargo build`. After rebuilding the frontend, the
+next Rust build embeds the new bundle by itself; to work on the frontend without
+rebuilding Rust each time, see [webui/README.md](webui/README.md). Then build and
+install:
 
 ```bash
 cargo install --path crates/atomcode-cli --locked
@@ -351,7 +354,7 @@ curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/un
 irm https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/uninstall.ps1 | iex
 ```
 
-By default credentials (`auth.toml`, `mcp.json`, `config.toml`, `ATOMCODE.md`) are kept; pass `--purge` to remove them too.
+By default your conversations and credentials (`auth.toml`, `mcp.json`, `config.toml`, `ATOMCODE.md`) are kept; pass `--purge` to remove them too.
 
 ## Quick Start
 
@@ -434,6 +437,8 @@ included. See [custom system prompts](docs/custom-system-prompts.md) for configu
 and lifecycle behavior.
 
 In headless mode, approval-required `bash` calls are auto-approved and logged to stderr; other approval-required tools are denied.
+Add `--read-only` to let the model read the project without tools that change files, run commands, or
+access the web. MCP, skill, and child-agent tools are left out too. Your own hooks still run.
 
 Then just type what you want:
 
@@ -445,6 +450,18 @@ Then just type what you want:
 > Refactor the database module to use connection pooling
 
 > Write tests for the payment processing module
+```
+
+### ACP
+
+Run `atomcode` in a terminal and verify that you can start a conversation. Set your ACP client’s command to `atomcode` and arguments to `["acp"]`. In Zed, add the following to `settings.json` and select AtomCode in the Agent panel.
+
+```json
+{
+  "agent_servers": {
+    "AtomCode": { "type": "custom", "command": "atomcode", "args": ["acp"] }
+  }
+}
 ```
 
 ## Keybindings
@@ -534,6 +551,7 @@ Type `/` in the TUI to browse the full list with live completion; `/help` shows 
 | Command              | Action                                                                                     |
 | -------------------- | ------------------------------------------------------------------------------------------ |
 | `/fork`              | Copy the current conversation and switch to it; use `/compact` in the copy or `/resume <original-id>` to return (working files remain shared) |
+| `/btw <question>`    | Ask a side question in a temporary panel while a task runs (also `/side`); no tools, not saved to the conversation |
 | `/resume`            | Resume or switch session                                                                   |
 | `/session`           | Start a new session                                                                        |
 | `/rename <name>`     | Rename the current session                                                                 |
@@ -618,7 +636,7 @@ Type `/` in the TUI to browse the full list with live completion; `/help` shows 
 
 With the default `keep_interrupted_context = true`, interruption keeps recorded task progress. Setting it to `false` still undoes the interrupted turn, including that turn's Todo changes.
 
-WebUI shows progress during execution, then collapses completed process details while keeping the final answer visible. Click “Process” to expand them. Search reveals the process; interrupted or failed turns stay expanded. Folding does not delete history or change Todo state.
+WebUI folds the steps of each turn into one row, while it runs and after. What the model says stays in view during the run, and what is going on right now is shown above the message box; a finished turn keeps its final answer. Click the row to expand the steps, or set “Steps” to “Open” in settings. Search reveals the process; interrupted or failed turns keep what was said. Folding does not delete history or change Todo state.
 
 WebUI automatically pages history near the top or bottom and stops at the history boundary, without paging buttons. Completed history keeps each user prompt, collapsed process and final answer together; expanded long processes remain paged internally. Click an image thumbnail to enlarge it; Escape, the backdrop or the close button dismisses the preview. Redundant trailing image markers are hidden when thumbnails are available; missing-image markers remain visible.
 
@@ -790,6 +808,8 @@ cargo run -p atomcode-daemon
 ```
 
 ### Testing
+
+See the [product regression baseline](docs/product-metrics-baseline.md) (in Chinese) for the 37 metrics, sample sizes, retest thresholds, and independent task acceptance criteria.
 
 ```bash
 # Test affected crates (requires cargo-nextest)

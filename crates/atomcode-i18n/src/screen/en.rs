@@ -131,7 +131,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         .into(),
         Msg::DiffListTitle { workspace: false } => "files this session changed".into(),
         Msg::DiffListTitle { workspace: true } => "uncommitted changes in the working tree (git)".into(),
-        Msg::DiffFilesChanged { count } => format!("{count} files changed  ").into(),
+        Msg::DiffFilesChanged { count } => match count {
+            1 => "1 file changed  ".into(),
+            n => format!("{n} files changed  ").into(),
+        },
         Msg::ViewPickerTitle => "pick a file to read · type to search".into(),
         Msg::ViewPickerEmpty => "no files here to read yet".into(),
 
@@ -144,6 +147,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MentionSessionsWorkspace => "Sessions · this workspace".into(),
         Msg::MentionSelected => "Selected".into(),
         Msg::MentionFilter => "Filter · Enter / Tab".into(),
+        Msg::MentionSessionTurns { count: 1 } => "1 turn".into(),
+        Msg::MentionSessionTurns { count } => format!("{count} turns").into(),
         Msg::MenuFolder => "folder".into(),
 
         // ── the providers panel ──
@@ -212,6 +217,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         // ── the ask panel ──
         Msg::AskLegendChoose => "select".into(),
         Msg::AskLegendConfirm => "confirm".into(),
+        Msg::AskLegendPanelFirst => "close the open panel with esc first, then choose here".into(),
         Msg::AskFromMember { who } => format!("from member {who}").into(),
         Msg::AskTypeSomething => "Type something.".into(),
         Msg::AskChatInstead => "Chat about this".into(),
@@ -248,10 +254,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         // ── the status bar ──
         Msg::StatusMember { name } => format!("member {name}").into(),
         Msg::StatusStopping => "stopping".into(),
-        Msg::GoalStageEvaluating => "This reply has ended. Checking whether the goal is met; completion is not confirmed yet.".into(),
-        Msg::GoalStageContinuing { detail } => format!("Goal completion is not confirmed; continuing work. Continuation explanation: {detail}").into(),
-        Msg::GoalStageRecovering => "A goal model request failed. Automatic recovery is in progress; earlier replies remain available.".into(),
-        Msg::GoalStagePaused { detail } => format!("Goal paused: {detail}. Use /goal report for details.").into(),
+        Msg::GoalStageContinuing { detail } => format!("The goal is not reached yet, so work goes on: {detail}").into(),
+        Msg::GoalStagePaused { detail } => format!("Goal paused · {detail}").into(),
         Msg::GoalEvaluatorRecovery { attempt: 0, .. } => "evaluating goal".into(),
         Msg::GoalProviderRecovery { secs: 0, .. } => "retrying model request".into(),
         Msg::GoalEvaluatorRecovery { secs: 0, .. } => "retrying goal evaluation".into(),
@@ -273,7 +277,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TeamHeader { count, background } => {
             format!("{} · ↓ to pick one to view", team_en(count, background)).into()
         }
-        Msg::TeamHeaderAllIdle { count } => format!("team · {count} members idle · ↓ to pick one to view").into(),
+        Msg::TeamHeaderAllIdle { count } => match count {
+            1 => "team · 1 member idle · ↓ to pick one to view".into(),
+            n => format!("team · {n} members idle · ↓ to pick one to view").into(),
+        },
         Msg::MemberReportedBack { name } => format!("{name} reported back").into(),
         Msg::MemberTurnCancelled { name } => format!("{name} was cancelled").into(),
         Msg::MemberTurnEndedEarly { name, why } => format!("{name}'s turn ended early ({why})").into(),
@@ -285,7 +292,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the todo fold ──
         Msg::TodoListed => "the plan:".into(),
-        Msg::TodoNoPlan => "no plan in this conversation yet".into(),
         Msg::TodoUsage { other } =>
             format!("`/todo {other}`? it takes nothing (print the plan), `add <task>`, `clear`, `show`, `hide`, or `toggle`").into(),
         Msg::TodoCounts {
@@ -315,11 +321,18 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoCodeChanges => "no code changes".into(),
         Msg::RewindPanelFiles { files } => format!("{files} files").into(),
         Msg::RewindPanelTurnNoCheckpoint => "No code checkpoint was kept for this turn.".into(),
+        Msg::RewindPanelOtherEdits => "These files may hold changes you made by hand, and going back undoes those too:".into(),
+        Msg::RewindAskedAgain => "The conversation or the files changed; look again. ".into(),
+        Msg::RewindPanelKeepOtherEdits => "don't go back".into(),
+        Msg::RewindPanelTakeOtherEdits => "go back all the same, and undo those changes".into(),
+        Msg::RewindPanelEnlarge => "Enlarge the window to confirm · Esc to go back".into(),
+        Msg::RewindConfirmationExpired => "Rewind confirmation expired. Nothing changed. Start the rewind again.".into(),
+        Msg::RewindOtherEditsHidden { above, below } => format!("PgUp/PgDn · {above} rows above, {below} below").into(),
         Msg::RewindPanelScopeAsk => "  going back there takes what with it?".into(),
         Msg::RewindCodeNotEnabled => "workspace rewind is turned off by ATOMCODE_CODE_REWIND; unset it to turn it back on".into(),
         Msg::RewindCodeNoSession => "this session is not written down, so the workspace cannot go back".into(),
         Msg::RewindCodeFailed => "Code rewind is unavailable. You can rewind conversation only. See the logs for details.".into(),
-        Msg::RewindPanelTurnNoFiles => "this turn changed no file — only the conversation can go back".into(),
+        Msg::RewindPanelTurnNoFiles => "no file has changed since this turn — only the conversation can go back".into(),
         Msg::RewindLegendChoose => "choose".into(),
         Msg::RewindLegendContinue => "continue".into(),
         Msg::RewindLegendGo => "go back".into(),
@@ -356,18 +369,16 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("earlier model context was compacted (through #{through}); retained opening messages are historical, not new instructions. The original history is still available above.")
                 .into()
         }
-        Msg::TranscriptShortened { count } => {
-            format!("{count} tool outputs were shortened for the model; what is shown here is still the original").into()
-        }
+        Msg::TranscriptShortened { count } => match count {
+            1 => "1 tool output was shortened for the model; what is shown here is still the original".into(),
+            n => format!("{n} tool outputs were shortened for the model; what is shown here is still the original").into(),
+        },
         Msg::TranscriptWebSources => "Web sources".into(),
         Msg::TranscriptProviderRetry { reason, seconds, attempt, max } => {
             format!("request failed: {reason} — retrying in {seconds}s ({attempt}/{max})").into()
         }
         Msg::InjectedFromBackground => "from the background".into(),
         Msg::InjectedFromLead => "from main".into(),
-        Msg::TranscriptDropped { through } => {
-            format!("tool results through #{through} are no longer sent to the model").into()
-        }
         Msg::TranscriptRateLimitWaiting { secs } => {
             format!("rate limited; continuing on its own in {secs}s…").into()
         }
@@ -394,7 +405,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutTools => "tool output: all of it, one summary each, summarised in groups; cycles with no argument".into(),
         Msg::CmdAboutShowInject => "injected context: folded, label only, in full — cycles; all of them with no name".into(),
         Msg::CmdAboutMouse => "hand the mouse back to the terminal, or take it back".into(),
-        Msg::RecapLabel => "※ recap:".into(),
+        Msg::RecapLabel => "※ recap: ".into(),
         Msg::ProviderDiscoverUnsupported => {
             "This protocol has no model listing; type the model id by hand.".into()
         }
@@ -419,11 +430,17 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         } else {
             format!("Could not connect to Ollama at {endpoint}. Check `ollama serve` on the target machine, its address, port and network access, then press Ctrl+F to retry.")
         }.into(),
-        Msg::OllamaModelsFound { count } => format!("Ollama is running · {count} models · Enter to continue · Ctrl+F to refresh").into(),
+        Msg::OllamaModelsFound { count } => match count {
+            1 => "Ollama is running · 1 model · Enter to continue · Ctrl+F to refresh".into(),
+            n => format!("Ollama is running · {n} models · Enter to continue · Ctrl+F to refresh").into(),
+        },
         Msg::DiscoverUnreachable => "could not reach the endpoint".into(),
         Msg::ProviderDiscoverFailed { why } => {
             format!("Could not fetch the model list: {why}. Type the model id by hand.").into()
         }
+        Msg::StatusNeedsApproval => "Waiting for your approval".into(),
+        Msg::StatusNeedsAnswer => "Waiting for your answer".into(),
+        Msg::StatusNeedsPassword => "Waiting for a password".into(),
         Msg::SuspendUnsupported => {
             "Suspending (Ctrl+Z) is not available here — not on Windows, or whatever started this switched it off. Run one command with !cmd, or open another terminal.".into()
         }
@@ -463,6 +480,16 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutClear => "start a new session: this conversation is put down and a clean one begins".into(),
         Msg::CmdAboutSession => "start a new session (same as /clear)".into(),
         Msg::ForkLeadOnly => "Return to the main conversation before using /fork.".into(),
+        Msg::CmdAboutBtw => "ask about this conversation without interrupting the task".into(),
+        Msg::CmdTakesBtw => "<question>".into(),
+        Msg::BtwUsage => "Usage: /btw <question>".into(),
+        Msg::BtwLeadOnly => "Return to the main conversation to use /btw.".into(),
+        Msg::BtwTitle => "Side question · Not saved to the conversation".into(),
+        Msg::BtwWaiting => "Waiting for an answer. The main task can continue. Esc cancels this question.".into(),
+        Msg::BtwUnavailable => "Could not get a complete answer. Please try again.".into(),
+        Msg::BtwTimedOut => "Timed out waiting for an answer. Please try again.".into(),
+        Msg::BtwReloading => "The session or model is reloading, so this was not answered. Please try again.".into(),
+        Msg::BtwPutBack => "Your question is back in the input box. Close this panel to send it again.".into(),
         Msg::CmdAboutFork => "copy this conversation and switch to an independent session".into(),
         Msg::SessionForked { source, id } => format!("Forked to {id}. Original: {source}. Use /compact here, or /resume {source} to return. Files in the working directory are shared.").into(),
         Msg::CmdAboutResume => "go back to a stored session; pick one from a list with no id".into(),
@@ -478,7 +505,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutCd => "work in another directory (starts a new session); pin / unpin marks the ones you come back to".into(),
         Msg::CmdAboutPlan => "look without touching (same as /mode plan)".into(),
         Msg::CmdAboutBuild => "ask before sensitive files, changes outside the workspace and temp dir, and risky commands (same as /mode ask)".into(),
-        Msg::CmdAboutAuto => "ask nothing except scheduled-task changes (same as /mode auto)".into(),
+        Msg::CmdAboutAuto => "auto-approve tools in this project for this session, except scheduled-task changes by default (same as /mode auto)".into(),
         Msg::CmdAboutStatus => "where this session stands: model, mode, directory, which turn it is on".into(),
         Msg::CmdAboutCost => "how many tokens this session has used (same as /context)".into(),
         Msg::CmdAboutUsage => "what is left on the account: which window is spent and when it comes back".into(),
@@ -519,15 +546,15 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::HostBusy { reason } => format!("not now: {reason}").into(),
         Msg::HostNotFound => "not found: the session has been changed, or there is no such session".into(),
         Msg::HostSessionInUse { id } => format!("session {id} is in use elsewhere").into(),
-        Msg::HostUnavailable => "the host is unavailable right now".into(),
+        Msg::HostUnavailable => "The session is not responding. Try again in a moment, or open it again.".into(),
         Msg::HostStale => "the conversation has a newer turn than this screen has drawn; try again once it shows".into(),
-        Msg::HostNoProvider { reason } => format!("no model available: {reason}").into(),
-        Msg::HostSaidSomethingElse { reply } => format!("the host answered something else: {reply}").into(),
+        Msg::HostNoTurnToGoBackTo => "there is no turn to go back to".into(),
+        Msg::HostSaidSomethingElse { reply } => format!("AtomCode gave an answer that does not fit here: {reply}").into(),
 
         // ── the screen's own commands (`commands.rs`) ──
         Msg::NoClipboard => "this screen has no clipboard".into(),
         Msg::NoAgent => "this screen is not connected to an agent".into(),
-        Msg::NoHost => "this screen is not connected to a host".into(),
+        Msg::NoHost => "No session is connected to this screen".into(),
         Msg::CommandCarriesNoPictures { count } =>
             format!("a command carries no pictures, so the {count} attached went nowhere; send them in a message instead").into(),
         Msg::FoldUsage { name, other } =>
@@ -639,7 +666,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CopyUsage => "usage: /copy copies the whole reply · /copy code [N|all] copies a code block".into(),
         Msg::CopiedReply { lines, chars } => format!("copied the whole reply ({lines} lines, {chars} chars)").into(),
         Msg::CopiedBlock { n, lines, chars } => format!("copied code block {n} ({lines} lines, {chars} chars)").into(),
-        Msg::CopiedBlocks { count, lines, chars } => format!("copied all {count} code blocks ({lines} lines, {chars} chars)").into(),
+        Msg::CopiedBlocks { count, lines, chars } => match count {
+            1 => format!("copied all 1 code block ({lines} lines, {chars} chars)").into(),
+            n => format!("copied all {n} code blocks ({lines} lines, {chars} chars)").into(),
+        },
         Msg::SaveNothingYet => "there is nothing in this conversation to save yet".into(),
         Msg::SavedTo { path } => format!("saved to {path}").into(),
         Msg::SaveWouldOverwrite { path } => format!("{path} already exists and is not a .md — pick another name, or remove it first").into(),
@@ -673,7 +703,16 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CancelledTurn => "the turn was stopped".into(),
         Msg::CancelledTurnAndMembers { members } => format!("the turn was stopped, and so were {members} members' ").into(),
         Msg::NoCompaction => "this agent has no compaction policy".into(),
-        Msg::ContextCounts { turn, messages, facts } => format!("{turn} turns · {messages} messages the model can see · {facts} facts").into(),
+        Msg::ContextCounts { turn, messages, facts } => match (turn, messages, facts) {
+            (1, 1, 1) => "1 turn · 1 message the model can see · 1 fact".into(),
+            (1, 1, n) => format!("1 turn · 1 message the model can see · {n} facts").into(),
+            (1, n, 1) => format!("1 turn · {n} messages the model can see · 1 fact").into(),
+            (1, n, m) => format!("1 turn · {n} messages the model can see · {m} facts").into(),
+            (t, 1, 1) => format!("{t} turns · 1 message the model can see · 1 fact").into(),
+            (t, 1, n) => format!("{t} turns · 1 message the model can see · {n} facts").into(),
+            (t, n, 1) => format!("{t} turns · {n} messages the model can see · 1 fact").into(),
+            (t, n, m) => format!("{t} turns · {n} messages the model can see · {m} facts").into(),
+        },
         Msg::NothingSaidYet => "nothing has been said yet".into(),
         Msg::NoRoster => "this screen has no agent roster: the launcher provided no `tui-team-roster`".into(),
         Msg::AgentsLead => "main · this session itself".into(),
@@ -682,8 +721,14 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AgentsNoneYet => "there is no other agent under this session yet".into(),
         Msg::AgentsPickerHint => "read which one · enter switches to it".into(),
         Msg::SessionNeedsNewerVersion { id } => format!("a newer version is needed to open it · {id}").into(),
-        Msg::SessionTurnsWhenWhere { turns, when, dir } => format!("{turns} turns · {when} · {dir}").into(),
-        Msg::SessionTurnsWhen { turns, when } => format!("{turns} turns · {when}").into(),
+        Msg::SessionTurnsWhenWhere { turns, when, dir } => match turns {
+            1 => format!("1 turn · {when} · {dir}").into(),
+            n => format!("{n} turns · {when} · {dir}").into(),
+        },
+        Msg::SessionTurnsWhen { turns, when } => match turns {
+            1 => format!("1 turn · {when}").into(),
+            n => format!("{n} turns · {when}").into(),
+        },
         Msg::ResumeNoOthers => "No other session was listed for this project.".into(),
         Msg::ResumeAllProjects => "All projects".into(),
         Msg::ResumeThisProject => "This project".into(),
@@ -793,6 +838,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::UndoLeadOnly => "undo is the lead's: switch back to the lead first".into(),
         Msg::NotATurnNumber { what } => format!("`{what}` is not a turn number").into(),
         Msg::RewindScopeUnknown { what } => format!("`{what}` is not a scope; it takes conversation, code or both").into(),
+        Msg::RewindOtherEditsTyped { files, again } => format!("these files may hold changes you made by hand, and going back undoes those too:\n{files}\nNothing was touched yet. To go back all the same, type: {again}").into(),
+        Msg::RewindTypedConfirm { typed } => format!("/rewind {typed} confirm").into(),
+        Msg::RewindNothingToConfirm { typed } => format!("there is no list to confirm, and nothing changed. Type /rewind {typed} without `confirm` first: it lists the changes made by hand that would go too, or goes back at once if there are none").into(),
+        Msg::RewindTypedAstray { what } => format!("`{what}` means nothing here, and nothing went back. Type: /rewind <turn> conversation|code|both, with `confirm` as the last word to confirm").into(),
         Msg::RewindRestored { files } => format!("{files} files restored").into(),
 
         // ── model, mode and working directory (`commands.rs`) ──
@@ -802,6 +851,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ModelSet { wanted } => format!("model → {wanted}").into(),
         Msg::ModeWhatEachDoes => "plan looks without touching · ask edits ordinary files in the workspace and temp dir directly, asks before sensitive files, changes elsewhere and risky commands · edits edits any ordinary file directly, asks before sensitive files and risky commands · auto asks nothing, sensitive files included; only scheduled-task changes still need confirmation by default\nMode model bindings: /config, search modes.".into(),
         Msg::ModeUnknown { what } => format!("`{what}` is not a mode; it takes plan, ask, edits or auto").into(),
+        Msg::AutoEnabled => "Auto is on for this session. Routine tool calls in this project are approved automatically until you leave Auto.".into(),
         Msg::ModeSet { mode } => format!("now on {mode}").into(),
         Msg::CdUpOneLevel => "up one level".into(),
         Msg::CdStepInto => "step into it".into(),
@@ -814,10 +864,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::DiffNoChangeIn { what } => format!("{what} has no changes").into(),
         Msg::DiffNothingChanged => "this session has not changed a file in the workspace yet".into(),
         Msg::DiffBinary => "binary".into(),
-        Msg::NoLanguageSetting => "this host has no language setting".into(),
+        Msg::NoLanguageSetting => "The language cannot be changed here".into(),
         Msg::LanguageNow { value, accepts } => format!("language: {value} · it takes {accepts} · `/language <value>` changes it").into(),
         Msg::LanguageSet { wanted, applies } => format!("language: {wanted} (applies {applies})").into(),
-        Msg::UsageNotCounted => "this host does not count an allowance".into(),
+        Msg::UsageNotCounted => "No usage allowance is available here".into(),
         Msg::UsageCallLimit { n } => format!(" · {n} calls at most").into(),
 
         // ── running on its own, where the session stands, and who is signed in (`commands.rs`) ──
@@ -837,9 +887,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::VisionFailedBecause { reason } => {
             format!("the picture was not recognised: {reason}").into()
         }
-        Msg::RuntimeStopped { how } => {
-            format!("the runtime stopped: {how}. nothing more will arrive in this session.").into()
-        }
+        Msg::RuntimeStopped => crate::product::t_with(crate::Locale::En, crate::product::Msg::WebCodingRuntimeStopped),
         Msg::ReasoningNotKept { error } => format!("Applied for this session, but could not save the preference; it will revert after restart: {error}").into(),
         Msg::ModelNotKept { error } => {
             format!("but it was not written down; the next start will use the old one: {error}").into()
@@ -847,9 +895,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RefusedStaleQuestion => "that question is no longer waiting for an answer".into(),
         Msg::RefusedNotRunning => "there is no turn running to act on".into(),
         Msg::RefusedUnavailable => {
-            "this session cannot accept the message; check the error details before retrying".into()
+            "this session cannot accept the message; fix the problem above and send it again, or start a new one with /session".into()
         }
-        Msg::RefusedUnsupported => "this host has no answer for that command".into(),
+        Msg::RefusedUnsupported => "That command cannot be used here".into(),
         Msg::CostNothingYet => "this conversation has not spent any tokens yet".into(),
         Msg::CostTokens { prompt, completion, cached, rate, total } => format!(
             "  sent {prompt} · back {completion} · {total} in all\n  of the sent, {cached} hit the cache ({rate}%)"
@@ -871,11 +919,11 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("the goal stopped without being able to tell whether it was met: {condition}")
                 .into()
         }
-        Msg::WhoAmIUnnamed => "signed in, but the host did not say as whom".into(),
+        Msg::WhoAmIUnnamed => "Signed in; the account name is not available".into(),
         Msg::WhoAmIStoredAt { path } => format!("kept in {path}").into(),
         Msg::WhoAmINobody => "nobody is signed in; this configuration uses its own credentials".into(),
         Msg::ThinkingNow { value } => format!("thinking: {value}; /think on or /think off changes it").into(),
-        Msg::NoThinkingSwitch => "this host has no thinking switch".into(),
+        Msg::NoThinkingSwitch => "Thinking cannot be switched here".into(),
         Msg::NotOnOrOff { what } => format!("`{what}` is not on or off").into(),
         Msg::ThinkingSet { value } => format!("thinking: {value}").into(),
         Msg::RenameNeedsName => "it needs a name: /rename <name>".into(),
@@ -991,7 +1039,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PluginAmbiguous { name, lines } => format!("there are several called {name}; say which one:\n{lines}").into(),
         Msg::NoPluginPort => "this screen has no plugins: the launcher provided no `tui-plugins`".into(),
         Msg::NoMcpPort => "this screen has no MCP port: the launcher provided no `tui-mcp`".into(),
-        Msg::CmdTakesSetup => "[check|install <id>|cancel|skip|automations|--force]".into(),
+        Msg::CmdTakesSetup => "[check|install <id>|cancel|automations|--force]".into(),
         Msg::CmdAboutSetup => "check project capabilities and review optional tool setup".into(),
         Msg::NoSetupPort => "this screen installs no seeds: the launcher provided no `tui-setup`, so there is nothing to unseal".into(),
         Msg::SetupJobDidNotStart { error } => format!("the seed installation did not start: {error}").into(),
@@ -999,10 +1047,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SetupInstalling => "installing the seed files…".into(),
         Msg::SetupCapabilities => "Project capabilities".into(),
         Msg::SetupAutomations => "Automation recommendations".into(),
-        Msg::SetupDismiss => "Skip these recommendations".into(),
         Msg::SetupConfirm => "Confirm".into(),
         Msg::SetupWorking => "Applying the confirmed setup plan… /setup cancel stops it.".into(),
-        Msg::SetupUsage => "Use /setup [check|--force|cancel|skip|automations], or /setup install <ast-grep|context7>".into(),
+        Msg::SetupUsage => "Use /setup [check|--force|cancel|automations], or /setup install <ast-grep|context7>".into(),
         Msg::SetupRunningSkill => "the seeds are in place — having the model look over this project…".into(),
         Msg::PluginNothingInstalled => "nothing is installed yet".into(),
         Msg::PluginInstalledList { lines } => format!("installed:\n{lines}").into(),
@@ -1037,7 +1084,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SettingsAbove { above } => format!("{above} more above").into(),
         Msg::SettingsBelow { below, arrow } => format!("{below} more below {arrow}").into(),
         Msg::SettingsTitle => "Settings".into(),
-        Msg::AskingHost => "asking the host…".into(),
+        Msg::AskingHost => "Loading…".into(),
         Msg::UsageThisSession => "this session".into(),
         Msg::UsageContextBar { percent, used, window } => format!("context {percent}% used · {used} / {window}").into(),
         Msg::UsageModelNote { model } => format!("model {model}").into(),
@@ -1073,7 +1120,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::McpTallyConnected { n } => format!("{n} connected").into(),
         Msg::McpTallyOff { n } => format!("{n} not connected").into(),
         Msg::McpTallyDisabled { n } => format!("{n} disabled").into(),
-        Msg::StatsNotKept => "this host keeps no account".into(),
+        Msg::StatsNotKept => "No usage statistics are kept here".into(),
         Msg::StatsUnknown { why } => format!("Could not fetch the figures: {why}").into(),
 
         // ── the account's figures (`modules/settings.rs`) ──
@@ -1106,7 +1153,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LegendClearSearch => "clear the search".into(),
 
         // ── the host loop: what it says while it works (`plugin.rs`) ──
-        Msg::SwitchedToSession { session } => format!("switched to session {session}").into(),
         Msg::TurnNotStored { message } => format!("this turn could not be stored: {message}").into(),
         Msg::McpServerNotConfigured { server } => format!("no MCP server named {server} is configured").into(),
         Msg::McpSignInLost => "the sign-in ended without an answer".into(),
@@ -1165,13 +1211,12 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RawTop => "── atomcode · the whole conversation ──".into(),
         Msg::RawBottom => "── the whole conversation, above: select, scroll and search it with the terminal · any key returns to atomcode ──".into(),
         Msg::MouseHandedBack => "mouse handed back · ctrl+g take it · /raw select across screens · wheel scroll · ↑↓/ctrl+p/n history · ctrl+t open · ctrl+o thinking".into(),
-        Msg::MouseDisabledByTmux => "tmux mouse is off · run tmux set -g mouse on, then restart AtomCode · otherwise scrolling may recall old input".into(),
+        Msg::MouseDisabledByTmux => "tmux mouse is off · run tmux set -g mouse on to scroll here · not taken beside other panes, where scrolling may recall old input".into(),
         Msg::MouseHandedBackArrowScrollAtStart => "↑/↓ scroll · Ctrl+P / Ctrl+N history · Ctrl+R search\nTerminal keeps mouse for selection · Ctrl+G take mouse".into(),
         Msg::MouseUnreportedAtStart => "Input history: Ctrl+P previous · Ctrl+N next · Ctrl+R search\n/keys for all shortcuts · terminal keeps mouse; drag to select".into(),
         Msg::MouseUnreported => "this terminal reports no mouse, so it keeps it · drag to select · wheel scroll · Ctrl+P/N input history".into(),
         Msg::MouseHandedBackAtStart => "Mouse handed to terminal · drag to copy, right-click to paste · Ctrl+T expands/collapses tool output".into(),
         Msg::ReasoningNotReceived => "No reasoning received yet; incoming content will appear live.".into(),
-        Msg::ReasoningHiddenHint => "reasoning is hidden · ctrl-o shows/hides it · tool output: ctrl-t".into(),
         Msg::NoProviderPanel => "this screen has no provider panel: the launcher provided no `tui-panel-providers`".into(),
         Msg::NoPluginPanel => "this screen has no plugin panel: the launcher provided no `tui-panel-plugins`".into(),
         Msg::NoToolPanel => "this screen has no tool panel: the launcher provided no `tui-panel-tools`".into(),
@@ -1242,6 +1287,27 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MarketActionRemoveAbout => "take it away, and the plugins installed from it".into(),
 
         // ── how the conversation reads (`content.rs`) ──
+        Msg::TrustTitle => "Do you trust this project?".into(),
+        Msg::TrustWarning => "Only trust projects you know. Commands can run code from this directory.".into(),
+        Msg::TrustAllow => "Trust and continue".into(),
+        Msg::TrustRestrict => "Open in restricted mode".into(),
+        Msg::TrustDetails => "View permissions".into(),
+        Msg::TrustQuit => "Quit".into(),
+        Msg::TrustStandard => "Trusted · Regular edits and builds use your usual permissions. Sensitive actions still follow approval rules.".into(),
+        Msg::TrustLimited => "Restricted · Shell commands, debugging and file changes require confirmation each time.".into(),
+        Msg::TrustSeparate => "Project hooks, skill commands and allow rules use `atomcode trust`. MCP uses `/mcp trust`. Existing authorizations stay in effect.".into(),
+        Msg::TrustRemember => "Your choice is saved for this project. Change it with /trust.".into(),
+        Msg::TrustKeys => "↑↓ select   Enter confirm   Esc quit".into(),
+        Msg::TrustBack => "↑↓ scroll   Esc back".into(),
+        Msg::TrustStatusTrusted => "Trusted".into(),
+        Msg::TrustStatusRestricted => "Restricted".into(),
+        Msg::TrustAbout => "View or change project trust".into(),
+        Msg::TrustUsage => "/trust allow · /trust revoke · /trust list".into(),
+        Msg::TrustEmpty => "No project choices saved.".into(),
+        Msg::TrustNoProject => "No project detected in this directory.".into(),
+        Msg::TrustError { error } => format!("Cannot read or save project trust. No new permissions granted. {error}").into(),
+        Msg::TrustSmall => "Enlarge the terminal to review this project. Esc quits.".into(),
+        Msg::ProcessNote => "Thinking".into(),
         Msg::ThoughtLines { gutter, n } => format!("{gutter} thought, {n} lines").into(),
         Msg::ToolsRun { count } => format!("{count} tools were run").into(),
         Msg::BrowserActions { count } => format!("{count} browser actions").into(),
@@ -1257,7 +1323,20 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WebPageUnreadable => "no readable text on the page".into(),
         Msg::EditTextMismatch => "Original text did not match; file unchanged. Retry with current text · click for details".into(),
         Msg::OutcomeInterrupted => "stopped".into(),
+        Msg::StepExitCode { code } => format!("exit code {code}").into(),
         Msg::OutcomeFailedWith { first } => format!("failed · {first}").into(),
+        Msg::RunsInBackground => "in the background".into(),
+        Msg::JobNamed { state, job } => format!("{state}: {job}").into(),
+        Msg::JobWait => "Waiting for background task".into(),
+        Msg::JobRunning => "Background task still running".into(),
+        Msg::JobDone => "Background task finished".into(),
+        Msg::JobFailed => "Background task failed".into(),
+        Msg::JobStopped => "Background task stopped".into(),
+        Msg::JobKill => "Stop background task".into(),
+        Msg::TodoProgress { done, total } => format!("Todo {done}/{total}").into(),
+        Msg::TodoDoing { done, total, doing } => format!("Todo {done}/{total}: {doing}").into(),
+        Msg::TodoDid { done, total, did } => format!("Todo {done}/{total}, done: {did}").into(),
+        Msg::TodoAllDone { total } => format!("Todo {total}/{total} done").into(),
         Msg::OutcomeLines { lines } => format!("{lines} lines").into(),
         Msg::RewindScopeConversation => "the conversation".into(),
         Msg::RewindScopeCode => "the workspace".into(),
@@ -1273,13 +1352,25 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TurnCached { pct } => format!("{pct}% cached").into(),
         Msg::SessionCached { pct } => format!("cache {pct}%").into(),
         Msg::StatusTokens { input, output } => format!("{input} in / {output} out").into(),
-        Msg::StatusTurns { turns } => format!("{turns} turns").into(),
-        Msg::StopProviderError => "Model service error · this model request failed".into(),
+        Msg::StatusTurns { turns } => match turns {
+            1 => "1 turn".into(),
+            n => format!("{n} turns").into(),
+        },
+        Msg::StopProviderError => "The model request failed".into(),
+        Msg::StopContextFull => "Not enough context space · this request was not completed".into(),
+        Msg::ContextFull => "The conversation no longer fits the model's context window.".into(),
+        Msg::ContextFullAdvice => "Run /compact, start a new session, or switch to a model with a larger context window.".into(),
         Msg::ProviderBusy => "Model service is busy".into(),
         Msg::ProviderUnavailable => "Model service is unavailable".into(),
-        Msg::ProviderAccessDenied => "Model service denied the request".into(),
-        Msg::ProviderAuthenticationFailed => "Model service authentication failed".into(),
-        Msg::ProviderRateLimitError => "Model service rate limit reached".into(),
+        Msg::ProviderAccessDenied => "The model service refused this account or this model".into(),
+        Msg::ProviderAuthenticationFailed => "The model service's API key is unauthorized or no longer valid".into(),
+        Msg::ProviderOutOfCredit => "The account is out of balance or quota".into(),
+        Msg::ProviderNotFound => "The model or the service address does not exist".into(),
+        Msg::ProviderRequestTooLarge => "This request is too large for the model service".into(),
+        Msg::ProviderRequestRefused => "The model service did not accept this request".into(),
+        Msg::ProviderCertificateFailed => "The model service's certificate did not pass the check".into(),
+        Msg::ProviderAddressInvalid => "The model service address is not a complete URL".into(),
+        Msg::ProviderRateLimitError => "The model service is limiting requests".into(),
         Msg::ProviderConnectionError => "Cannot connect to the model service".into(),
         Msg::ProviderModelProxyFailed => "Could not reach the model service through the model proxy.".into(),
         Msg::ProviderCheckModelProxy => "Check Model proxy and Model proxy address in /config.".into(),
@@ -1287,19 +1378,27 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderCheckSystemProxy => "Check the system proxy address and port. If your network allows direct connections, run /proxy no_proxy and try again.".into(),
         Msg::ProviderResponseTimeout => "The model service did not respond in time".into(),
         Msg::ProviderConnectionTimeout => "Connection to the model service timed out".into(),
-        Msg::ProviderTlsInterrupted => "The TLS connection was interrupted".into(),
+        Msg::ProviderTlsInterrupted => "The secure connection to the model service was cut off".into(),
         Msg::ProviderPartialReply => "Response interrupted; partial reply preserved".into(),
         Msg::ProviderContinueReply => "Reply “continue” in this conversation. Check completed file changes or tool actions before repeating them.".into(),
         Msg::ProviderUnknownError => "Model request failed".into(),
-        Msg::ProviderTryAgain => "Try again later with “continue”, or switch models before continuing.".into(),
-        Msg::ProviderCheckAccess => "Check access to this model or contact the service provider.".into(),
-        Msg::ProviderCheckCredentials => "Check the model service API key and authentication settings.".into(),
-        Msg::ProviderCheckRequest => "Check the error details and model configuration, or contact the service provider.".into(),
-        Msg::ProviderCheckConnection => "Check the network connection and model service URL, then try again.".into(),
-        Msg::ProviderNoFallback => "No available fallback route was found for this model; automatic switching failed.".into(),
-        Msg::ProviderRetryProlonged => "The model service is temporarily unstable; retrying automatically. Keep waiting or cancel. Details: /errors".into(),
+        Msg::ProviderTryAgain => "Send “continue” in a while, or switch with /model.".into(),
+        Msg::ProviderCheckAccess => "Check that the account may use this model, or switch with /model.".into(),
+        Msg::ProviderCheckCredentials => "Check the key of this service in /provider.".into(),
+        Msg::ProviderTopUp => "Top up with the provider, or switch with /model.".into(),
+        Msg::ProviderCheckModelAndAddress => "Check the model name and base_url in /provider, or switch with /model.".into(),
+        Msg::ProviderShrinkRequest => "Shorten the conversation with /compact, or attach less.".into(),
+        Msg::ProviderCheckCertificate => "Check the system clock and whether a proxy or company network replaces certificates.".into(),
+        Msg::ProviderFixAddress => "base_url has to start with http:// or https://; correct it in /provider.".into(),
+        Msg::ProviderOriginalError { error } => format!("Original error: {error}").into(),
+        Msg::ProviderReasonQuoted { reason, words } => format!("{reason}: {words}").into(),
+        Msg::ProviderCheckRequest => "Try again, or switch with /model.".into(),
+        Msg::ProviderCheckConnection => "Check the network, the proxy (/proxy) and the service address (/provider), then try again.".into(),
+        Msg::ProviderNoFallback => "The service has no backup route for this model.".into(),
+        Msg::ProviderRetryProlonged => "model service unstable, retrying automatically · Esc to stop".into(),
+        Msg::ProviderRetryAfter { secs } => format!("The service asked to wait {secs}s before trying again.").into(),
         Msg::ProviderRetryDetailsHint => "details: /errors".into(),
-        Msg::ProviderErrorDetails => "Original error details · click to expand/collapse, or /errors show".into(),
+        Msg::ProviderErrorDetails => "Original error · click to show or hide, or /errors show".into(),
         Msg::ProviderErrorStatus { reason, status } => format!("{reason} ({status})").into(),
         Msg::TeamPanelEmpty => "No team members or background tasks; there is no team panel to show.".into(),
         Msg::TeamPanelExpanded => "Team panel expanded.".into(),
@@ -1317,7 +1416,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::StopPolicyDenied => "stopped · a security policy blocked this step".into(),
         Msg::StopRateLimited => "paused · rate limited".into(),
         Msg::StopTimeout => "stopped · the model did not answer for a long time".into(),
-        Msg::StopInternalError => "Internal error".into(),
+        Msg::StopInternalError => "Stopped by a problem inside AtomCode".into(),
+        Msg::StopUnfinished => "Interrupted · AtomCode closed before this turn finished".into(),
         Msg::StopInvariantViolated => "stopped · an internal invariant was broken; this session should not be carried on".into(),
         Msg::StopMaxContinuations => "stopped · the automatic continuations ran out".into(),
         Msg::StopAt { at } => format!("stopped {at}").into(),
@@ -1444,7 +1544,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderSwitchFailedOnRow { why } => format!("added; switching failed: {why}").into(),
 
         // ── the host side of the screen (`atomcode-cli`) ──
-        Msg::HostConfigNotEditable => "this host's configuration cannot be changed from the screen".into(),
+        Msg::HostConfigNotEditable => "Settings cannot be changed from here".into(),
         Msg::HostHeld => "held".into(),
         Msg::SourceConfigFile => "config file".into(),
         Msg::SourceSettings => "settings".into(),
@@ -1465,16 +1565,16 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         },
         Msg::SourceInstructionFiles => "instruction files".into(),
         Msg::SourceMemoryFiles => "memory files".into(),
-        Msg::HostNoEditableConfig => "this host has no configuration that can be changed".into(),
-        Msg::HostNoModelCatalog => "this host has no model catalogue".into(),
+        Msg::HostNoEditableConfig => "There are no settings to change here".into(),
+        Msg::HostNoModelCatalog => "No model list is available here".into(),
         Msg::NameCannotBeEmpty => "a name cannot be empty".into(),
         Msg::SettingThinking => "thinking".into(),
-        Msg::RuntimeAlreadyStopped => "this session's runtime has already stopped".into(),
-        Msg::NoProviderConfigured => "no provider is available — in the atomcode terminal, sign in with /login or add one with /provider".into(),
-        Msg::LoginExpired => "Sign-in expired. /login to sign in again · /provider to select a provider".into(),
-        Msg::ProviderUnsupportedByBuild => "this build cannot use the official AtomGit gateway — install an official build, or switch with /model or /provider".into(),
+        Msg::RuntimeAlreadyStopped => "This session has already stopped. Open it again to go on.".into(),
+        Msg::NoProviderConfigured => "No model is set up yet. Sign in with /login, or add one with /provider.".into(),
+        Msg::LoginExpired => "Your sign-in has expired. Sign in again with /login, or choose another model service with /provider.".into(),
+        Msg::ProviderUnsupportedByBuild => "This build cannot use AtomGit models. Install an official release, or switch with /model.".into(),
         Msg::ScreenNotConnectedAgent => "the screen is not connected to an agent".into(),
-        Msg::HostHasNoControl => "this host has no control surface".into(),
+        Msg::HostHasNoControl => "The session cannot be controlled from here".into(),
         Msg::HostNotFoundShort => "not found: the session has been changed".into(),
         Msg::NoModelSelected => "no model is selected, so there is nowhere to write this".into(),
         Msg::RetryCountFor { selection } => format!("retries for {selection}").into(),
@@ -1495,7 +1595,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ManagedCannotDelete { id } => format!("{id} is managed by signing in and cannot be removed here").into(),
 
         // ── installing plugins, from the launcher's side (`atomcode-cli`) ──
-        Msg::SeedMarketFetched { name, plugins } => format!("fetched the marketplace this build ships with, {name} ({plugins} plugins)").into(),
         Msg::SeedPluginInstalled { plugin, marketplace } => format!("installed {plugin}@{marketplace}").into(),
         Msg::UpdatedToday => "updated today".into(),
         Msg::UpdatedYesterday => "updated yesterday".into(),
@@ -1535,12 +1634,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GoalQuotaShort => "Goal quota wait".into(),
         Msg::QuotaAvailableContinueManually => "Quota is currently available. If the task is still paused, send “continue” to continue this conversation; restart an ended loop manually.".into(),
         Msg::ConfigWrittenReloadFailedCli { error } => format!("the config was written, but reloading failed: {error}").into(),
-        Msg::CpRefreshUpdated { detail } => format!("CodingPlan models updated: {detail}").into(),
-        Msg::CpRefreshAdded { models } => format!("added {models}").into(),
-        Msg::CpRefreshRemoved { models } => format!("withdrawn {models}").into(),
-        Msg::CpRefreshSwitched { to } => format!("now using {to}").into(),
-        Msg::CpRefreshReloadAfterTask => "/reload after the task to apply".into(),
-        Msg::CpRefreshReloadFailed { error } => format!("not applied ({error})").into(),
+        Msg::CpRefreshSwitched { to } => format!("CodingPlan no longer offers the model you were using; switched to {to}").into(),
+        Msg::CpRefreshReloadAfterTask => "run /reload when this task is done to start using it".into(),
+        Msg::CpRefreshReloadFailed { error } => format!("but the switch did not work ({error}); choose a model with /model").into(),
+        Msg::CpRefreshNoAnswer => "no answer from this session".into(),
         Msg::CpRefreshDetailJoiner => ", ".into(),
         Msg::SignedInSettingUpProvider => "signed in — setting up a provider…".into(),
         Msg::AlreadySignedInRefreshing => "already signed in — refreshing the CodingPlan configuration…".into(),
@@ -1584,10 +1681,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         )
         .into(),
         Msg::ShareNoModel => "no model is configured yet — run /login or /model first".into(),
-        Msg::CmdAboutWebui => "open locally, use setup for browser configuration, remote for relay access, lan for LAN access, or stop to end".into(),
-        Msg::WebuiTakes => "[remote | lan | --host <addr>] [--port <port>] [--no-open] | setup | stop".into(),
+        Msg::CmdAboutWebui => "open locally, open to reopen the browser, setup for browser configuration, remote for relay access, lan for LAN access, or stop to end".into(),
+        Msg::WebuiTakes => "[remote | lan | --host <addr>] [--port <port>] [--no-open] | open | setup | stop".into(),
         Msg::WebuiSetupStarted => "WebUI opened in standalone mode. Configure a model provider in Settings.".into(),
-        Msg::WebuiInvalidArguments { argument } => format!("Invalid /webui argument near `{argument}`. Use /webui [remote | lan | --host <addr>] [--port <0-65535>] [--no-open], /webui setup, or /webui stop.").into(),
+        Msg::WebuiInvalidArguments { argument } => format!("Invalid /webui argument near `{argument}`. Use /webui [remote | lan | --host <addr>] [--port <0-65535>] [--no-open], /webui open, /webui setup, or /webui stop.").into(),
         Msg::CmdAboutSync => "share this session without opening anything (off to stop)".into(),
         Msg::SyncTakes => "[off]".into(),
         Msg::CmdAboutDesktop => "open the desktop app".into(),
@@ -1641,6 +1738,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::DesktopLaunchFailed { path, error } => {
             format!("{path} would not start: {error}").into()
         }
+        Msg::DesktopLaunchUnconfirmed { path, error, url } => format!(
+            "{path} would not start: {error}. If the desktop app is not installed, download it here: {url}"
+        )
+        .into(),
         Msg::DesktopNotInstalled { url } => {
             format!("The desktop app is not installed here — {url}").into()
         }
@@ -1722,7 +1823,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GcApplyHint => "Run /gc --apply to permanently delete these sessions and their attachments.".into(),
         Msg::GcLowSpace { free } => format!("The session disk has {free} free. Run /gc to preview cleanup.").into(),
         Msg::GcFailed { error } => format!("Session cleanup failed ({error}).").into(),
-        Msg::GcPreview { used, count, estimated, skipped } => format!("Session history size {used}. Eligible old sessions: {count}. Estimated reclaimable file size: {estimated}. Skipped during inspection: {skipped}. Migration backups and separate Code Rewind stores are kept.").into(),
+        Msg::GcPreview { used, count, empty, estimated, skipped } => format!("Session history size {used}. Eligible old sessions: {count}, including {empty} empty sessions. Estimated reclaimable file size: {estimated}. Skipped during inspection: {skipped}. Migration backups and separate Code Rewind stores are kept.").into(),
         Msg::GcApplied { deleted, skipped, failed, removed } => format!("Deleted {deleted} old sessions, skipped {skipped}, and could not finish {failed}. Removed {removed} of session files.").into(),
         Msg::ProxyTakes => "[follow_system | default_proxy | no_proxy]".into(),
         Msg::ProxyPickerTitle { current } => format!("Outbound proxy (now: {current})").into(),
@@ -1753,6 +1854,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "Steering — folded in after the next tool call (press Ctrl+X to interrupt and send now)"
                 .into()
         }
+        Msg::QueueDraftUsage => "Recovered drafts · /queue --send N or /queue --discard N".into(),
         Msg::QueueWaiting => "Queued — each runs as its own turn after this one ends".into(),
         Msg::CmdAboutQueue => {
             "Queue a message to run after the current turn, instead of steering it in".into()
@@ -1764,19 +1866,18 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "That one has to be typed on this machine. From there you can use:".into()
         }
         Msg::UsageUnknown { why } => format!("Could not find out what is left: {why}").into(),
-        Msg::BackgroundPolls { job, count } => format!("Waiting for background task {job} · checked {count} times · click to expand").into(),
+        Msg::BackgroundPolls { job, count } => format!("Waiting for background task: {job} · checked {count} times · click to expand").into(),
         Msg::CopySendFailed => "Copy request could not be sent. Press Ctrl+G, select again, and copy through the terminal.".into(),
         Msg::CopyTooLarge => "Selection exceeds the terminal copy limit (100,000 bytes); nothing sent. Select less text or use Ctrl+G to copy through the terminal.".into(),
         Msg::CopyRemoteHandedOver => "Remote copy is unconfirmed. If paste fails, press Ctrl+G, select again, and copy in the terminal (Mac: Cmd+C).".into(),
-        Msg::ClipboardRemoteText => "Cannot directly read your computer's clipboard. Use the paste action provided by your terminal or browser terminal.".into(),
-        Msg::ClipboardRemoteImage => "The remote app cannot read your computer's image clipboard. Upload the image and use /paste <path>.".into(),
+        Msg::ClipboardRemote => "Can't read your computer's clipboard from here: paste text with your terminal; upload a picture, then /paste <path>".into(),
         Msg::CopyHandedOver => "Copy request sent. Paste to confirm.".into(),
         Msg::CopyCouldNotStart => "Copy could not start. Please retry after the current copy finishes.".into(),
         Msg::CopyLocalUnavailable => "Could not confirm copying. On Ubuntu Wayland, install wl-clipboard (sudo apt install wl-clipboard), then retry; or use Ctrl+G to release the mouse and copy through the terminal.".into(),
         Msg::PersonaBuiltin => "Persona: built-in".into(),
         Msg::PersonaConfig => "Persona: model/provider configuration".into(),
-        Msg::PersonaExplicit => "Persona: launch/host override".into(),
-        Msg::PersonaHost => "Persona: custom host".into(),
+        Msg::PersonaExplicit => "Persona: set at launch".into(),
+        Msg::PersonaHost => "Persona: custom".into(),
         Msg::PersonaAppended => "Appended instructions: yes".into(),
         Msg::PersonaNotAppended => "Appended instructions: no".into(),
         Msg::HooksExit => "Exit code:".into(),
@@ -1794,9 +1895,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::FollowUpLeadOnly => "Return to the lead conversation to manage follow-ups.".into(),
         Msg::FollowUpCleared => "Pending follow-up cleared.".into(),
         Msg::PromptRetracted => "Message taken back; edit and resend".into(),
-        Msg::PersonaUnavailable => "This host does not provide mounted persona inspection.".into(),
+        Msg::PersonaUnavailable => "The persona in use cannot be shown here.".into(),
         Msg::PersonaAppendUnknown => "Appended instructions: unknown".into(),
-        Msg::ContextNoPrompt => "This host assembles no system prompt.".into(),
+        Msg::ContextNoPrompt => "There is no system prompt to show here.".into(),
         Msg::ComposerSuggested { text } => text.to_string().into(),
         Msg::ComposerContinueTodo { title } => format!("Continue with {title}").into(),
         Msg::ComposerPlaceholder => "Ask AtomCode to do Anything".into(),
@@ -1866,6 +1967,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MigrationSummaryLine { source, count } => {
             format!("{source}: {count} assets").into()
         }
+
+        // ── reasoning thrown away ──
+        Msg::ReasoningDiscarded => "[the reasoning was repeating itself and was discarded]".into(),
 }
 }
 

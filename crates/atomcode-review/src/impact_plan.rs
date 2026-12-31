@@ -141,12 +141,7 @@ fn extract_targets(diff: &str) -> Vec<Target> {
 
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("+++ ") {
-            let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
-            current_file = if path == "/dev/null" {
-                String::new()
-            } else {
-                path.to_string()
-            };
+            current_file = crate::rules::post_image(rest).unwrap_or_default();
             continue;
         }
         if current_file.is_empty() || crate::rules::is_low_signal_file(&current_file) {
@@ -207,12 +202,7 @@ fn lifecycle_contract_checks(diff: &str) -> Vec<String> {
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("+++ ") {
             flush_lifecycle_hunk(&current_file, &hunk_lines, &mut checks);
-            let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
-            current_file = if path == "/dev/null" {
-                String::new()
-            } else {
-                path.to_string()
-            };
+            current_file = crate::rules::post_image(rest).unwrap_or_default();
             hunk_lines.clear();
             continue;
         }

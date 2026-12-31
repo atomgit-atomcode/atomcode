@@ -35,6 +35,7 @@ include_hidden = false
 follow_symlinks = false
 timeout_secs = 30
 max_entries = 100000
+threads = 8
 ```
 
 Project overrides go in `.atomcode/search.toml`, using the same keys **without** a
@@ -51,7 +52,10 @@ use `/reload` or reopen the session. A directory switch reads the new project's
 search settings rather than carrying overrides from the old project.
 
 Timeouts are bounded to 1–300 seconds; entry limits to 1–1,000,000. The default entry
-limit counts visited files/directories, not just matches. Searches lasting longer than
+limit counts visited files/directories, not just matches. Grep reads up to `threads`
+(1–8) files at once, never more than the machine has cores, and searches running together
+share them; results, their order and their limits do not depend on the number. Set it to 1
+to read one file after another, for example on a slow hard disk. Searches lasting longer than
 one second update their own tool card with the requested scope and elapsed time;
 quick lookups remain quiet. Activity replaces the previous update, never adds global
 notices or session-log entries, and ends with the request. Empty filtered results

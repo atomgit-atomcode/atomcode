@@ -10,7 +10,7 @@ interface ConfirmDialogProps {
   body: string;
   confirmLabel: string;
   cancelLabel: string;
-  /** Header glyph. Defaults to the trash icon. */
+  /** Header glyph. None by default: the title says what this is. */
   icon?: string;
   /** Style the confirm button as destructive (red). Defaults to true. */
   danger?: boolean;
@@ -25,7 +25,7 @@ export function ConfirmDialog({
   body,
   confirmLabel,
   cancelLabel,
-  icon = '🗑',
+  icon,
   danger = true,
   onConfirm,
   onClose,
@@ -72,7 +72,7 @@ export function ConfirmDialog({
     <ModalOverlay>
       <div class="modal-card modal-card-sm" ref={card} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <div class="modal-header">
-          <span>{icon}</span>
+          {icon && <span>{icon}</span>}
           <h3 id={titleId}>{title}</h3>
           <button class="ghost-btn modal-close" disabled={busy} onClick={onClose} aria-label={cancelLabel}>
             ×

@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use atomcode_config::i18n::{t, Msg};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::{
     io::{Read, Write},
@@ -19,7 +20,7 @@ pub(super) fn ssh_add() -> Result<PathBuf> {
     candidates
         .into_iter()
         .find(|p| p.is_file())
-        .ok_or_else(|| anyhow::anyhow!("System OpenSSH ssh-add is unavailable"))
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSystemOpensshSshAddUnavailable)))
 }
 
 // No public API accepts an executable: only the fixed system OpenSSH binary
@@ -121,7 +122,7 @@ fn load_at(
             pixel_width: 0,
             pixel_height: 0,
         })
-        .map_err(|_| anyhow::anyhow!("Cannot create a private SSH key-loading terminal"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthCreatePrivateSshKeyLoadingTerminal)))?;
     let mut cmd = CommandBuilder::new(program);
     // No preload hooks, provider selectors, or inherited askpass helpers may
     // execute inside a process that receives a saved passphrase.
@@ -153,12 +154,12 @@ fn load_at(
             "SystemRoot",
             system
                 .parent()
-                .ok_or_else(|| anyhow::anyhow!("Invalid system directory"))?,
+                .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthInvalidSystemDirectory)))?,
         );
         cmd.env(
             "PATH",
             std::env::join_paths([system.join("OpenSSH"), system])
-                .map_err(|_| anyhow::anyhow!("Invalid system path"))?,
+                .map_err(|_| anyhow::anyhow!(t(Msg::AuthInvalidSystemPath)))?,
         );
     }
     if let Some(lifetime) = lifetime {
@@ -175,15 +176,15 @@ fn load_at(
     let mut reader = pty
         .master
         .try_clone_reader()
-        .map_err(|_| anyhow::anyhow!("Cannot read key-loading terminal"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthReadKeyLoadingTerminal)))?;
     let mut writer = pty
         .master
         .take_writer()
-        .map_err(|_| anyhow::anyhow!("Cannot write key-loading terminal"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthWriteKeyLoadingTerminal)))?;
     let mut child = pty
         .slave
         .spawn_command(cmd)
-        .map_err(|_| anyhow::anyhow!("Cannot start system ssh-add"))?;
+        .map_err(|_| anyhow::anyhow!(t(Msg::AuthStartSystemSshAdd)))?;
     let (tx, rx) = mpsc::channel::<HandshakeSignal>();
     std::thread::spawn(move || {
         let mut bytes = Zeroizing::new([0u8; 1024]);
@@ -221,12 +222,10 @@ fn load_at(
                 break if status.success() {
                     Ok(())
                 } else {
-                    Err(anyhow::anyhow!(
-                        "ssh-add rejected the key or could not reach the agent"
-                    ))
+                    Err(anyhow::anyhow!(t(Msg::AuthSshAddRejectedKeyReachAgent)))
                 }
             }
-            Err(_) => break Err(anyhow::anyhow!("Cannot inspect ssh-add completion")),
+            Err(_) => break Err(anyhow::anyhow!(t(Msg::AuthInspectSshAddCompletion))),
             _ => {}
         }
         match rx.try_recv() {
@@ -238,22 +237,22 @@ fn load_at(
                     .and_then(|_| writer.flush())
                     .is_err()
                 {
-                    break Err(anyhow::anyhow!("Cannot supply SSH passphrase"));
+                    break Err(anyhow::anyhow!(t(Msg::AuthSupplySshPassphrase)));
                 }
             }
             // ssh-add asked for the passphrase again after our supply: it
             // rejected it. ssh-add would retry (and eventually hang), so end the
             // load now with the true reason.
             Ok(HandshakeSignal::Rejected) => {
-                break Err(anyhow::anyhow!(
-                    "SSH passphrase was rejected; no automatic retry"
-                ))
+                break Err(anyhow::anyhow!(t(
+                    Msg::AuthSshPassphraseRejectedNoAutomaticRetry
+                )))
             }
             // The prompt is emitted once per load; a repeat is noise.
             Ok(HandshakeSignal::Prompt) | Err(_) => {}
         }
         if Instant::now() >= deadline {
-            break Err(anyhow::anyhow!("SSH key loading timed out"));
+            break Err(anyhow::anyhow!(t(Msg::AuthSshKeyLoadingTimedOut)));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -268,7 +267,7 @@ fn load_at(
 
 pub(super) fn validate_passphrase(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 4096 || value.contains(['\r', '\n', '\0']) {
-        bail!("Passphrase must be a nonempty single line of at most 4096 bytes");
+        bail!(t(Msg::AuthPassphraseNonemptySingleLineMostBytes));
     }
     Ok(())
 }

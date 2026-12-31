@@ -5,6 +5,9 @@ use std::io::{self, BufRead, Write};
 pub struct Request {
     pub token: String,
     pub prompt: String,
+    /// The process that wants the answer.
+    #[serde(default)]
+    pub asker: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,6 +44,7 @@ mod tests {
             &Request {
                 token: "t".into(),
                 prompt: "[sudo] password:".into(),
+                asker: Some(7),
             },
         )
         .unwrap();
@@ -48,6 +52,7 @@ mod tests {
         let got: Request = read_frame(&mut rdr).unwrap();
         assert_eq!(got.token, "t");
         assert_eq!(got.prompt, "[sudo] password:");
+        assert_eq!(got.asker, Some(7));
 
         let mut b2: Vec<u8> = Vec::new();
         write_frame(

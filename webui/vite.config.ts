@@ -19,8 +19,7 @@ export default defineConfig({
       enforce: 'pre',
       transform(source, id) {
         const path = id.replaceAll('\\', '/');
-        if (!/\/katex\/dist\/katex(?:\.min)?\.css(?:\?|$)/.test(path)
-          && !/\/@fontsource\/source-serif-4\/[^/]+\.css(?:\?|$)/.test(path)) return;
+        if (!/\/katex\/dist\/katex(?:\.min)?\.css(?:\?|$)/.test(path)) return;
         return { code: woff2FontSources(source), map: null };
       },
     },

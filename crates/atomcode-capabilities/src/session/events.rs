@@ -18,8 +18,10 @@
 //! Streamed chunks are never written — the complete message follows them
 //! (`docs/adr/0024` §7) — so the numbering on disk has gaps.
 
+use atomcode_i18n::product::{t as pt, Msg as PMsg};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use atomcode_kernel::message::{Message, Role, SessionSnapshot};
@@ -115,7 +117,7 @@ fn first_prompt_in_prefix(
 ) -> SessionResult<Option<String>> {
     regular_file_len(path)?;
     let file = open_read_file(path)?;
-    fs2::FileExt::try_lock_shared(&file).map_err(|error| io_at(path, error))?;
+    super::manager::lock_for_reading(&file).map_err(|error| io_at(path, error))?;
     let mut reader = BufReader::new(file.take(total_limit));
     let mut line = Vec::new();
     for index in 0.. {
@@ -207,7 +209,10 @@ impl SessionManager {
             {
                 return Err(SessionStoreError::Corrupt {
                     kind: "session events",
-                    message: format!("legacy member occupies {session:?}"),
+                    message: pt(PMsg::CapLegacyMemberOccupies {
+                        session: &format!("{:?}", session),
+                    })
+                    .into_owned(),
                 });
             }
             return Ok(key);
@@ -231,7 +236,10 @@ impl SessionManager {
         {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!("stored identity does not match {session:?}"),
+                message: pt(PMsg::CapStoredIdentityNotMatch {
+                    session: &format!("{:?}", session),
+                })
+                .into_owned(),
             });
         }
         Ok(id.clone())
@@ -357,10 +365,12 @@ impl SessionManager {
         {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!(
-                    "creating {id:?} with header {:?} and meta {:?}",
-                    header.id, meta.id
-                ),
+                message: pt(PMsg::CapCreatingHeaderMeta {
+                    id: &format!("{:?}", id),
+                    other: &format!("{:?}", header.id),
+                    id3: &format!("{:?}", meta.id),
+                })
+                .into_owned(),
             });
         }
         if meta.owner != StorageOwner::Native {
@@ -381,7 +391,10 @@ impl SessionManager {
                 if fs::symlink_metadata(&existing).is_ok() {
                     return Err(SessionStoreError::Corrupt {
                         kind: "session events",
-                        message: format!("{} already exists", existing.display()),
+                        message: pt(PMsg::CapAlreadyExists {
+                            existing: &existing.display().to_string(),
+                        })
+                        .into_owned(),
                     });
                 }
             }
@@ -417,6 +430,31 @@ impl SessionManager {
                 path: self.index_path(id)?,
             });
         }
+        let buffer = self.encode_facts(lease, events)?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        // Reserve the reader version after preflight and before exposing any
+        // extension bytes. Keep the index -> journal lock order used by mutations.
+        if holds_extension(events) {
+            self.with_meta_lock(id, || self.append_encoded(id, &buffer, true))?;
+        } else {
+            self.append_encoded(id, &buffer, false)?;
+        }
+        if project_events {
+            self.project_appended(id, events);
+        }
+        Ok(())
+    }
+
+    /// The lines `events` are stored as; pictures kept beside the log are
+    /// written on the way.
+    pub(super) fn encode_facts(
+        &self,
+        lease: &SessionLease,
+        events: &[LoggedEvent],
+    ) -> SessionResult<Vec<u8>> {
+        let id = lease.id();
         let mut buffer = Vec::new();
         for logged in events {
             if logged.event.is_transient() {
@@ -430,76 +468,62 @@ impl SessionManager {
                 Ok(true)
             })?);
         }
-        if buffer.is_empty() {
-            return Ok(());
+        Ok(buffer)
+    }
+
+    /// Append lines already encoded. With `extension` the caller holds the
+    /// metadata lock, for the index is raised to the version that reads them.
+    pub(super) fn append_encoded(
+        &self,
+        id: &str,
+        buffer: &[u8],
+        extension: bool,
+    ) -> SessionResult<()> {
+        let path = self.events_path(id)?;
+        let mut file = retry_transient_file_access(|| open_append_file(&path))?;
+        // Advisory locks where the filesystem has them, an atomic directory
+        // where it does not: Android's shared storage is FUSE and answers
+        // ENOSYS to `flock`, which used to fail every append.
+        let _held =
+            super::manager::lock_session_file(&file, &path, super::manager::META_LOCK_WAIT_TIMEOUT)
+                .map_err(|e| io_at(&path, e))?;
+        Self::drop_unterminated_tail(&mut file, &path)?;
+        let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
+            .unwrap_or(usize::MAX);
+        let next = current.saturating_add(buffer.len());
+        if next > MAX_JSONL_BYTES {
+            return Err(SessionStoreError::TooLarge {
+                kind: "session events",
+                limit: MAX_JSONL_BYTES,
+                actual: next,
+            });
         }
-        let extension = events.iter().any(|item| {
-            matches!(
-                item.event,
-                SessionEvent::ExtensionFact { .. }
-                    | SessionEvent::Injected {
-                        origin: InjectionOrigin::Extension { .. },
-                        ..
-                    }
-            )
-        });
-        let append = || {
-            let path = self.events_path(id)?;
-            let mut file = retry_transient_file_access(|| open_append_file(&path))?;
-            // Advisory locks where the filesystem has them, an atomic directory
-            // where it does not: Android's shared storage is FUSE and answers
-            // ENOSYS to `flock`, which used to fail every append.
-            let _held = super::manager::lock_session_file(
-                &file,
-                &path,
-                super::manager::META_LOCK_WAIT_TIMEOUT,
-            )
-            .map_err(|e| io_at(&path, e))?;
-            Self::drop_unterminated_tail(&mut file, &path)?;
-            let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
-                .unwrap_or(usize::MAX);
-            let next = current.saturating_add(buffer.len());
-            if next > MAX_JSONL_BYTES {
-                return Err(SessionStoreError::TooLarge {
-                    kind: "session events",
-                    limit: MAX_JSONL_BYTES,
-                    actual: next,
-                });
-            }
-            // The handle also carries plain write access so a torn tail can be cut
-            // off; anchor the record at the end instead of trusting the cursor.
-            file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
-            if extension {
-                let mut meta = self.read_meta(id)?;
-                if meta.format_version < atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION {
-                    meta.format_version = atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION;
-                    self.write_index_unlocked(&meta, meta.format_version)?;
-                }
-            }
-            file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
-            drop(file);
-            Ok(())
-        };
-        // Reserve the reader version after preflight and before exposing any
-        // extension bytes. Keep the index -> journal lock order used by mutations.
+        // The handle also carries plain write access so a torn tail can be cut
+        // off; anchor the record at the end instead of trusting the cursor.
+        file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
         if extension {
-            self.with_meta_lock(id, append)?;
-        } else {
-            append()?;
+            let mut meta = self.read_meta(id)?;
+            if meta.format_version < atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION {
+                meta.format_version = atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION;
+                self.write_index_unlocked(&meta, meta.format_version)?;
+            }
         }
-        if project_events {
-            self.index_session_title(id, events);
-        }
+        file.write_all(buffer).map_err(|e| io_at(&path, e))?;
+        Ok(())
+    }
+
+    /// Bring what is derived from the log along with facts just appended. Reads
+    /// the log again for an undo, so not under the metadata lock.
+    pub(super) fn project_appended(&self, id: &str, events: &[LoggedEvent]) {
+        self.index_session_title(id, events);
         #[cfg(feature = "tools")]
-        if project_events
-            && events.iter().any(|logged| match &logged.event {
-                SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
-                // Reconcile settled calls on interruption; undone cancellation
-                // also removes the interrupted turn from the projection.
-                SessionEvent::Interrupted { .. } => true,
-                _ => false,
-            })
-        {
+        if events.iter().any(|logged| match &logged.event {
+            SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
+            // Reconcile settled calls on interruption; undone cancellation
+            // also removes the interrupted turn from the projection.
+            SessionEvent::Interrupted { .. } => true,
+            _ => false,
+        }) {
             // Rebuild from standing turns so undo removes reverted changes,
             // while an ordinary interruption preserves the committed plan.
             if let Err(error) = self.rebuild_todo_sidecar_after_undo(id) {
@@ -512,7 +536,6 @@ impl SessionManager {
                 );
             }
         }
-        Ok(())
     }
 
     /// Append one fact whose sequence number is allocated under the log's write
@@ -624,7 +647,10 @@ impl SessionManager {
         let Some(position) = buffer.iter().rposition(|byte| *byte == b'\n') else {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!("{}: unreadable last record", path.display()),
+                message: pt(PMsg::CapUnreadableLastRecord {
+                    path: &path.display().to_string(),
+                })
+                .into_owned(),
             });
         };
         let keep = start + position as u64 + 1;
@@ -670,7 +696,10 @@ impl SessionManager {
         }
         let corrupt = || SessionStoreError::Corrupt {
             kind: "session events",
-            message: format!("{}: unreadable last record", path.display()),
+            message: pt(PMsg::CapUnreadableLastRecord {
+                path: &path.display().to_string(),
+            })
+            .into_owned(),
         };
         let parse = |line: &[u8]| {
             serde_json::from_slice::<SeqRecord>(line)
@@ -838,6 +867,20 @@ impl SessionManager {
                 .is_none_or(|through| !undone.contains(&through.turn))
         });
 
+        // The list before the reflected calls, unless it came from a plan that was
+        // taken back too: a turn writes the sidecar at each of its calls and again
+        // when it ends, so its own plan becomes the baseline of its last write.
+        // Without that plan in the log the baseline is the only copy, and stays.
+        let baseline = existing
+            .as_ref()
+            .and_then(|sidecar| sidecar.baseline.as_ref())
+            .filter(|baseline| {
+                !had_plan_in_log
+                    || baseline
+                        .through
+                        .is_none_or(|through| !undone.contains(&through.turn))
+            });
+
         let to_items = |items: &[super::manager::TodoSidecarItem]| -> Vec<TodoItem> {
             items
                 .iter()
@@ -879,10 +922,7 @@ impl SessionManager {
                     legacy_baseline = sidecar.through.is_none();
                     sources = sidecar.source_seqs.clone();
                 }
-            } else if let Some(recover) = existing
-                .as_ref()
-                .and_then(|sidecar| sidecar.baseline.as_ref())
-            {
+            } else if let Some(recover) = baseline {
                 // The plan is gone from the log, but the increment the undo
                 // took back is not the plan: start where the list stood before
                 // it and lay the standing calls over that.
@@ -1223,7 +1263,11 @@ impl SessionManager {
             }
             Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!("{}:{}: invalid preview record", path.display(), index + 1),
+                message: pt(PMsg::CapInvalidPreviewRecord {
+                    path: &path.display().to_string(),
+                    index: &(index + 1).to_string(),
+                })
+                .into_owned(),
             })
         })
     }
@@ -1447,11 +1491,13 @@ impl SessionManager {
                     if let Some(count) = line.image_count {
                         let invalid = |message: &str| SessionStoreError::Corrupt {
                             kind: "tool images",
-                            message: format!(
-                                "{}:{} (seq {seq}): {message}",
-                                path.display(),
-                                index + 1
-                            ),
+                            message: pt(PMsg::CapSeq {
+                                path: &path.display().to_string(),
+                                index: &(index + 1).to_string(),
+                                seq: &seq.to_string(),
+                                message: &message.to_string(),
+                            })
+                            .into_owned(),
                         };
                         let (images, words) = match &mut event {
                             // The first v16 writer also moved inline user pictures
@@ -1614,32 +1660,33 @@ impl SessionManager {
         &self,
         id: &str,
     ) -> SessionResult<std::collections::BTreeMap<u64, super::transcript::TurnTimestamp>> {
-        let mut out: std::collections::BTreeMap<u64, super::transcript::TurnTimestamp> =
-            std::collections::BTreeMap::new();
-        for logged in self.load_events(id)? {
-            let at = i64::try_from(logged.at).unwrap_or(i64::MAX);
-            match logged.event {
-                SessionEvent::TurnStart { turn } => {
-                    out.entry(turn)
-                        .or_insert(super::transcript::TurnTimestamp {
-                            started_at: None,
-                            completed_at: None,
-                        })
-                        .started_at = Some(at);
-                }
-                SessionEvent::TurnEnd { turn, .. } => {
-                    out.entry(turn)
-                        .or_insert(super::transcript::TurnTimestamp {
-                            started_at: None,
-                            completed_at: None,
-                        })
-                        .completed_at = Some(at);
-                }
-                _ => {}
-            }
-        }
-        Ok(out)
+        Ok(turn_timestamps(&self.load_events(id)?))
     }
+}
+
+/// When each turn of a log started and ended.
+pub fn turn_timestamps(
+    events: &[LoggedEvent],
+) -> std::collections::BTreeMap<u64, super::transcript::TurnTimestamp> {
+    let mut out = std::collections::BTreeMap::new();
+    for logged in events {
+        let at = Some(i64::try_from(logged.at).unwrap_or(i64::MAX));
+        let (turn, ended) = match logged.event {
+            SessionEvent::TurnStart { turn } => (turn, false),
+            SessionEvent::TurnEnd { turn, .. } => (turn, true),
+            _ => continue,
+        };
+        let times = out.entry(turn).or_insert(super::transcript::TurnTimestamp {
+            started_at: None,
+            completed_at: None,
+        });
+        if ended {
+            times.completed_at = at;
+        } else {
+            times.started_at = at;
+        }
+    }
+    out
 }
 
 impl SessionManager {
@@ -1773,10 +1820,12 @@ impl SessionManager {
         if mark > len {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
-                message: format!(
-                    "{}: cannot cut a {len}-byte log back to {mark} bytes",
-                    path.display()
-                ),
+                message: pt(PMsg::CapCannotCutByteLogBackBytes {
+                    path: &path.display().to_string(),
+                    size: &len.to_string(),
+                    mark: &mark.to_string(),
+                })
+                .into_owned(),
             });
         }
         file.set_len(mark).map_err(|error| io_at(&path, error))?;
@@ -1820,23 +1869,29 @@ impl SessionManager {
         taken_back: &[SeqNo],
         at: u64,
     ) -> SessionResult<ConversationChange> {
+        Ok(self
+            .read_stored_log(id)?
+            .plan_conversation_change(target, taken_back, at))
+    }
+
+    /// An event session's log as it stands now.
+    pub(super) fn read_stored_log(&self, id: &str) -> SessionResult<StoredLog> {
+        // Measured before the read: a log that grows during it is then not the
+        // one measured, and whoever commits against it reads it again.
         let mark = self.events_mark(id)?;
-        let mut after = self.load_events(id)?;
-        let next = after.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
-        let change: Vec<LoggedEvent> = events_to_undo(&after, target, taken_back)
-            .into_iter()
-            .enumerate()
-            .map(|(offset, event)| LoggedEvent {
-                seq: next + offset as SeqNo,
-                at,
-                event,
+        let (header, events) = self.read_event_log_bounded(id, MAX_JSONL_BYTES)?;
+        let header = header.ok_or_else(|| SessionStoreError::Corrupt {
+            kind: "session events",
+            message: pt(PMsg::CapMissingHeader {
+                id: &id.to_string(),
             })
-            .collect();
-        after.extend(change.iter().cloned());
-        Ok(ConversationChange {
+            .into_owned(),
+        })?;
+        Ok(StoredLog {
+            snapshot: snapshot_of(&events),
+            events,
             mark,
-            change,
-            after,
+            version: header.version,
         })
     }
 
@@ -1893,13 +1948,29 @@ impl SessionManager {
         lease: &SessionLease,
         notes: &mut Vec<String>,
     ) -> SessionResult<(super::manager::LoadedSession, Option<Message>)> {
+        let (loaded, pending, _) = self.open_for_resume_with_log(lease, notes)?;
+        Ok((loaded, pending))
+    }
+
+    /// [`Self::open_for_resume_noting`], and the facts it read, for the caller
+    /// that is about to replay them. `None` for a session converted just now.
+    pub fn open_for_resume_with_log(
+        &self,
+        lease: &SessionLease,
+        notes: &mut Vec<String>,
+    ) -> SessionResult<(
+        super::manager::LoadedSession,
+        Option<Message>,
+        Option<OpenedLog>,
+    )> {
         self.validate_active_lease(lease)?;
         let id = lease.id();
         self.refuse_newer(id)?;
         if self.is_event_session(id) {
             self.move_snapshot_files_aside(id)?;
             self.record_chosen_name(lease);
-            return self.load_native_session_for_resume_noting(lease, notes);
+            let (loaded, pending, log) = self.resume_event_session(lease, notes)?;
+            return Ok((loaded, pending, Some(log)));
         }
         let (loaded, pending) = self.load_native_session_for_resume_noting(lease, notes)?;
         self.convert(lease, loaded, pending.as_ref())?;
@@ -1907,9 +1978,23 @@ impl SessionManager {
             // The accepted turn is now a fact of the log; the log's own resume
             // hands it back, with the marker and pending view every replay of a
             // log fact has.
-            return self.load_native_session_for_resume_noting(lease, notes);
+            let (loaded, pending) = self.load_native_session_for_resume_noting(lease, notes)?;
+            return Ok((loaded, pending, None));
         }
-        Ok((self.load_native_session(id)?, None))
+        Ok((self.load_native_session(id)?, None, None))
+    }
+
+    /// The facts opening read, if the log is still the one they were read from.
+    /// It only grows under the lease its opener holds, so its length says so.
+    pub fn still_current(&self, id: &str, opened: OpenedLog) -> Option<Vec<LoggedEvent>> {
+        (self.event_log_len(id).ok()? == opened.bytes).then_some(opened.events)
+    }
+
+    pub(super) fn event_log_len(&self, id: &str) -> SessionResult<u64> {
+        let path = self.events_path(id)?;
+        Ok(fs::metadata(&path)
+            .map_err(|error| io_at(&path, error))?
+            .len())
     }
 
     fn convert(
@@ -1981,8 +2066,16 @@ impl SessionManager {
         header.context = stored_prompt(&loaded.snapshot);
 
         let mut log = header_line(&header)?;
-        for logged in &events {
-            log.extend_from_slice(&record_line(logged)?);
+        for logged in &mut events {
+            let line = match record_line(logged) {
+                // A snapshot had room for pictures that a line of a log has not, and a
+                // session without them is better than one that cannot be opened.
+                Err(SessionStoreError::TooLarge { .. }) if leave_out_pictures(logged) => {
+                    record_line(logged)?
+                }
+                line => line?,
+            };
+            log.extend_from_slice(&line);
         }
         if log.len() > MAX_JSONL_BYTES {
             return Err(SessionStoreError::TooLarge {
@@ -2131,13 +2224,76 @@ fn read_log_window(
     let len =
         usize::try_from(end.saturating_sub(start)).map_err(|_| SessionStoreError::Corrupt {
             kind: "session events",
-            message: format!("{}: unreadable last record", path.display()),
+            message: pt(PMsg::CapUnreadableLastRecord {
+                path: &path.display().to_string(),
+            })
+            .into_owned(),
         })?;
     file.seek(SeekFrom::Start(start))
         .map_err(|error| io_at(path, error))?;
     buffer.clear();
     buffer.resize(len, 0);
     file.read_exact(buffer).map_err(|error| io_at(path, error))
+}
+
+/// Whether storing any of `events` needs a reader that knows extension facts.
+pub(super) fn holds_extension(events: &[LoggedEvent]) -> bool {
+    events.iter().any(|item| {
+        matches!(
+            item.event,
+            SessionEvent::ExtensionFact { .. }
+                | SessionEvent::Injected {
+                    origin: InjectionOrigin::Extension { .. },
+                    ..
+                }
+        )
+    })
+}
+
+/// An event session's log, read whole: what a change to the session is planned
+/// from (see [`SessionManager::commit_event_change`]).
+#[derive(Clone, Debug)]
+pub struct StoredLog {
+    pub events: Vec<LoggedEvent>,
+    /// What `events` project to.
+    pub snapshot: SessionSnapshot,
+    /// How long the log was, which says whether it is still this one.
+    pub(super) mark: u64,
+    /// The format its header names.
+    pub(super) version: u32,
+}
+
+impl StoredLog {
+    /// See [`SessionManager::plan_conversation_change`].
+    pub fn plan_conversation_change(
+        &self,
+        target: &[Message],
+        taken_back: &[SeqNo],
+        at: u64,
+    ) -> ConversationChange {
+        self.plan_facts(events_to_undo(&self.events, target, taken_back), at)
+    }
+
+    /// What appending `facts` would change, stamped `at`.
+    pub fn plan_facts(&self, facts: Vec<SessionEvent>, at: u64) -> ConversationChange {
+        let next = self.events.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+        let change: Vec<LoggedEvent> = facts
+            .into_iter()
+            .enumerate()
+            .map(|(offset, event)| LoggedEvent {
+                seq: next + offset as SeqNo,
+                at,
+                event,
+            })
+            .collect();
+        let mut after = self.events.clone();
+        after.extend(change.iter().cloned());
+        ConversationChange {
+            mark: self.mark,
+            change,
+            after,
+        }
+    }
 }
 
 /// A change to a session's conversation, planned against its log.
@@ -2202,7 +2358,10 @@ fn read_event_header_from(file: impl Read, path: &Path) -> SessionResult<Session
     }
     let missing = || SessionStoreError::Corrupt {
         kind: "session events",
-        message: format!("{}: no header", path.display()),
+        message: pt(PMsg::CapNoHeader {
+            path: &path.display().to_string(),
+        })
+        .into_owned(),
     };
     if bytes.last() != Some(&b'\n') {
         return Err(missing());
@@ -2226,7 +2385,7 @@ fn validate_header_version(header: &SessionHeader) -> SessionResult<()> {
 
 /// Every file a snapshot-format session keeps that a build from before the
 /// event format reads.
-const SNAPSHOT_FILES: [&str; 8] = [
+pub(super) const SNAPSHOT_FILES: [&str; 8] = [
     "snapshot",
     "snapshot.inflight",
     "meta",
@@ -2323,7 +2482,17 @@ pub fn events_to_undo(
     target: &[Message],
     taken_back: &[SeqNo],
 ) -> Vec<SessionEvent> {
-    if same_conversation(&derive_messages_with_meta(events), target) {
+    events_to_undo_trying(&mut Cuts::new(events), events, target, taken_back)
+}
+
+fn events_to_undo_trying(
+    cuts: &mut Cuts,
+    events: &[LoggedEvent],
+    target: &[Message],
+    taken_back: &[SeqNo],
+) -> Vec<SessionEvent> {
+    let wanted = as_compared(target);
+    if as_compared(&derive_messages_with_meta(events)) == wanted {
         return Vec::new();
     }
     let turn = events.iter().map(|e| e.event.turn()).max().unwrap_or(0);
@@ -2353,30 +2522,23 @@ pub fn events_to_undo(
             places.push(logged.seq);
         }
     }
-    let wanted = as_compared(target);
     let mut agrees: Option<(SeqNo, usize)> = None;
     let mut trailing_memory = None;
-    let mut probe = events.to_vec();
     for to in places {
         if taken_back.iter().any(|seq| *seq < to) {
             continue;
         }
-        probe.push(LoggedEvent {
-            seq: next,
-            at: 0,
-            event: rewound(to),
-        });
-        let left = as_compared(&derive_messages_with_meta(&probe));
-        probe.pop();
-        if left == wanted {
+        let left = cuts.taken_back_to(to, rewound(to), &wanted);
+        if left.is(&wanted) {
             return vec![rewound(to)];
         }
         if agrees.is_some() {
             continue;
         }
-        if wanted.starts_with(&left) {
+        if left.begins(&wanted, left.len()) {
             agrees = Some((to, left.len()));
-        } else if let Some((last, before)) = left.split_last() {
+        } else if let Some(last) = left.last() {
+            let before = left.len() - 1;
             // Rewinding across a memory refresh leaves it at the end of the
             // projection, even when notes that preceded it must be put back.
             // The latest memory replaces its predecessor, so the suffix can
@@ -2384,7 +2546,7 @@ pub fn events_to_undo(
             if last.role == Role::System
                 && last.synthetic
                 && last.text.starts_with(MEMORY_INJECTION_HEADER)
-                && wanted.starts_with(before)
+                && left.begins(&wanted, before)
                 && events.iter().any(|e| {
                     e.seq >= to
                         && matches!(
@@ -2396,10 +2558,10 @@ pub fn events_to_undo(
                         )
                 })
             {
-                agrees = Some((to, before.len()));
+                agrees = Some((to, before));
                 // A prompt undo can cut off the refresh itself. Keep it after
                 // the retained notes, unless the target already supplies it.
-                let rest = &wanted[before.len()..];
+                let rest = &wanted[before..];
                 if !rest.is_empty() && rest.iter().all(|m| m.synthetic && m.role == Role::User) {
                     trailing_memory = Some(last.clone());
                 }
@@ -2414,22 +2576,20 @@ pub fn events_to_undo(
         // own, so the log keeps its provenance instead of hiding it in a summary.
         .filter(|m| !m.text.starts_with(MEMORY_INJECTION_HEADER))
     {
-        for to in starts.iter().rev() {
-            let compacted = SessionEvent::Compacted {
-                turn,
-                through: to.saturating_sub(1),
-                summary: summary.text.clone(),
-                from: 0,
-            };
-            probe.push(LoggedEvent {
-                seq: next,
-                at: 0,
-                event: compacted.clone(),
-            });
-            if same_conversation(&derive_messages_with_meta(&probe), target) {
-                return vec![compacted];
+        let compacted = |to: SeqNo| SessionEvent::Compacted {
+            turn,
+            through: to.saturating_sub(1),
+            summary: summary.text.clone(),
+            from: 0,
+        };
+        cuts.forget();
+        for to in starts.iter().rev().copied() {
+            if cuts
+                .folded_before(to, starts[0], &compacted, &wanted)
+                .is(&wanted)
+            {
+                return vec![compacted(to)];
             }
-            probe.pop();
         }
     }
     // Agreeing nowhere, from the first thing said, which in a log converted from
@@ -2459,6 +2619,7 @@ pub fn events_to_undo(
     let mut reseeded = events_from_snapshot(&SessionSnapshot::new(suffix), 1);
     keep_origins(&mut reseeded, events, taken_back, from, prompts);
     let mut change = vec![rewound(from)];
+    let mut probe = std::mem::take(&mut cuts.log);
     probe.push(LoggedEvent {
         seq: next,
         at: 0,
@@ -2515,6 +2676,219 @@ pub fn events_to_undo(
         event
     }));
     change
+}
+
+/// What a log would project to with one fact more, for many such facts, without
+/// projecting it again for each.
+///
+/// Where the log is settled ([`CuttableProjection::settled_before`]) a rewind
+/// leaves what was said before it as it was and takes the rest, but for what
+/// stands for the session; a fold is the same from the other side. Only a fact
+/// in between that says how others are shown makes a difference, and there, as
+/// where the log is not settled, it is projected anew.
+struct Cuts {
+    /// The log, and room for the fact being tried.
+    log: Vec<LoggedEvent>,
+    next: SeqNo,
+    /// Facts that change how the ones before them are shown.
+    showing: Vec<SeqNo>,
+    memory: Option<SeqNo>,
+    pinned: std::collections::BTreeSet<SeqNo>,
+    base: Option<CutBase>,
+    /// Something other than a person's words is pinned. It may be waiting for
+    /// what a fold took, so no place is settled after one.
+    pins_more_than_words: bool,
+    /// Project for every cut.
+    always_project: bool,
+    /// How often the log was projected.
+    projected: usize,
+}
+
+struct CutBase {
+    /// Where the log was cut for it.
+    at: SeqNo,
+    projection: atomcode_kernel::session::CuttableProjection,
+    /// How many of its messages, from the first, are the wanted ones.
+    agrees: usize,
+}
+
+/// The messages a cut leaves, as places in the projection it is read from.
+struct Left<'a> {
+    base: &'a CutBase,
+    kept: Vec<usize>,
+}
+
+impl Cuts {
+    fn new(events: &[LoggedEvent]) -> Self {
+        let mut log = Vec::with_capacity(events.len() + 1);
+        log.extend_from_slice(events);
+        let pinned: std::collections::BTreeSet<SeqNo> =
+            atomcode_kernel::session::retention::active_sources(events)
+                .into_keys()
+                .collect();
+        Self {
+            next: events.iter().map(|e| e.seq).max().unwrap_or(0) + 1,
+            showing: events
+                .iter()
+                .filter(|logged| {
+                    matches!(
+                        logged.event,
+                        SessionEvent::Compacted { .. }
+                            | SessionEvent::ToolResultsStubbed { .. }
+                            | SessionEvent::MessagesRewritten { .. }
+                            | SessionEvent::ContextRetention { .. }
+                    )
+                })
+                .map(|logged| logged.seq)
+                .collect(),
+            memory: events
+                .iter()
+                .filter(|logged| {
+                    matches!(
+                        logged.event,
+                        SessionEvent::Injected {
+                            origin: InjectionOrigin::Memory,
+                            ..
+                        }
+                    )
+                })
+                .map(|logged| logged.seq)
+                .max(),
+            pins_more_than_words: events.iter().any(|logged| {
+                pinned.contains(&logged.seq)
+                    && !matches!(logged.event, SessionEvent::UserMessage { .. })
+            }),
+            pinned,
+            base: None,
+            // Cuts are told apart by sequence number; one out of order says
+            // nothing about what came before it.
+            always_project: !events.windows(2).all(|two| two[0].seq < two[1].seq),
+            projected: 0,
+            log,
+        }
+    }
+
+    fn forget(&mut self) {
+        self.base = None;
+    }
+
+    fn project(&mut self, at: SeqNo, event: SessionEvent, wanted: &[Message]) {
+        self.log.push(LoggedEvent {
+            seq: self.next,
+            at: 0,
+            event,
+        });
+        let mut projection = atomcode_kernel::session::derive_cuttable(&self.log);
+        self.log.pop();
+        self.projected += 1;
+        // As `as_compared` has them.
+        projection
+            .messages
+            .retain(|m| m.message.role != Role::System || m.message.synthetic);
+        for traced in &mut projection.messages {
+            traced.message.meta = None;
+        }
+        let agrees = projection
+            .messages
+            .iter()
+            .zip(wanted)
+            .take_while(|(traced, wanted)| traced.message == **wanted)
+            .count();
+        self.base = Some(CutBase {
+            at,
+            projection,
+            agrees,
+        });
+    }
+
+    /// What `rewound`, a rewind to `to`, leaves. Asked from the end of the log
+    /// towards its start.
+    fn taken_back_to(&mut self, to: SeqNo, rewound: SessionEvent, wanted: &[Message]) -> Left<'_> {
+        use atomcode_kernel::session::Provenance;
+        let known = !self.always_project
+            && self.base.as_ref().is_some_and(|base| {
+                to <= base.at
+                    && base.projection.settled_before(to)
+                    && !self.showing.iter().any(|seq| (to..base.at).contains(seq))
+            });
+        if !known {
+            self.project(to, rewound, wanted);
+        }
+        let memory = self.memory;
+        self.left(|source| {
+            source.seq() < to
+                || matches!(source, Provenance::Summary(_))
+                || Some(source.seq()) == memory
+        })
+    }
+
+    /// What `compacted(to)`, folding everything before `to`, leaves; `first` is
+    /// the earliest `to` that will be asked about.
+    fn folded_before(
+        &mut self,
+        to: SeqNo,
+        first: SeqNo,
+        compacted: &impl Fn(SeqNo) -> SessionEvent,
+        wanted: &[Message],
+    ) -> Left<'_> {
+        use atomcode_kernel::session::Provenance;
+        let from = |base: &CutBase| base.at <= to && base.projection.settled_before(to);
+        if self.always_project || self.pins_more_than_words {
+            self.project(to, compacted(to), wanted);
+        } else if !self.base.as_ref().is_some_and(from) {
+            if self.base.as_ref().is_none_or(|base| base.at != first) {
+                self.project(first, compacted(first), wanted);
+            }
+            if !self.base.as_ref().is_some_and(from) {
+                self.project(to, compacted(to), wanted);
+            }
+        }
+        let (memory, pinned) = (self.memory, self.pinned.clone());
+        self.left(|source| {
+            source.seq() >= to
+                || matches!(source, Provenance::Summary(_))
+                || Some(source.seq()) == memory
+                || pinned.contains(&source.seq())
+        })
+    }
+
+    fn left(&self, keep: impl Fn(atomcode_kernel::session::Provenance) -> bool) -> Left<'_> {
+        let base = self.base.as_ref().expect("projected before it is read");
+        let kept = base
+            .projection
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(place, traced)| keep(traced.source).then_some(place))
+            .collect();
+        Left { base, kept }
+    }
+}
+
+impl Left<'_> {
+    fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    fn last(&self) -> Option<&Message> {
+        let place = *self.kept.last()?;
+        Some(&self.base.projection.messages[place].message)
+    }
+
+    fn is(&self, wanted: &[Message]) -> bool {
+        self.len() == wanted.len() && self.begins(wanted, self.len())
+    }
+
+    /// Whether `wanted` starts with the first `count` of these.
+    fn begins(&self, wanted: &[Message], count: usize) -> bool {
+        count <= wanted.len()
+            && self.kept[..count].iter().enumerate().all(|(at, &place)| {
+                if place == at && at <= self.base.agrees {
+                    return at < self.base.agrees;
+                }
+                self.base.projection.messages[place].message == wanted[at]
+            })
+    }
 }
 
 /// Give the injections of `reseeded`, rebuilt from messages that cannot say who
@@ -3040,6 +3414,22 @@ fn event_of(
     })
 }
 
+/// Take a fact's pictures out of it, and say so in its text. Whether it had any.
+fn leave_out_pictures(logged: &mut LoggedEvent) -> bool {
+    let (text, images) = match &mut logged.event {
+        SessionEvent::UserMessage { text, images, .. } => (text, images),
+        SessionEvent::ToolResultLogged {
+            content, images, ..
+        } => (content, images),
+        _ => return false,
+    };
+    let count = std::mem::take(images).len();
+    if count > 0 {
+        text.push_str(&format!("\n\n[{count} image(s) too large to keep]"));
+    }
+    count > 0
+}
+
 /// One inline record, including its terminating newline.
 fn record_line(logged: &LoggedEvent) -> SessionResult<Vec<u8>> {
     serialize_record_line(logged, &logged.event, None)
@@ -3243,10 +3633,14 @@ pub struct HistoryText {
 }
 
 impl SessionManager {
-    /// Validate all committed facts, without keeping tool payloads, images, or
-    /// reasoning from the full log. Use the same turn and rewind rules as the
-    /// transcript projection.
-    pub fn read_history_text(&self, id: &str) -> SessionResult<HistoryText> {
+    /// Visit each committed fact in order, holding one line at a time: a log
+    /// may be hundreds of megabytes, most of it payload its reader drops.
+    /// Pictures kept beside the log are not read. `Break` stops early.
+    fn for_each_fact(
+        &self,
+        id: &str,
+        mut visit: impl FnMut(LoggedEvent) -> ControlFlow<()>,
+    ) -> SessionResult<()> {
         let path = self.events_path(id)?;
         let size = regular_file_len(&path)?;
         let too_large = |actual| SessionStoreError::TooLarge {
@@ -3262,8 +3656,6 @@ impl SessionManager {
         let mut line = Vec::new();
         let mut total = 0;
         let mut header = None;
-        let mut model = None;
-        let mut events = Vec::new();
         for index in 0.. {
             line.clear();
             total += reader
@@ -3302,8 +3694,82 @@ impl SessionManager {
                     message: format!("{}:{}: not a record", path.display(), index + 1),
                 });
             };
-            let mut event = event_of(value, &path, index, header.as_ref())?;
-            match &mut event {
+            let fact = LoggedEvent {
+                seq,
+                at: record.at,
+                event: event_of(value, &path, index, header.as_ref())?,
+            };
+            if visit(fact).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// When a session's first fact was written.
+    pub(super) fn first_fact_at(&self, id: &str) -> SessionResult<Option<u64>> {
+        let mut at = None;
+        self.for_each_fact(id, |fact| {
+            at = Some(fact.at);
+            ControlFlow::Break(())
+        })?;
+        Ok(at)
+    }
+
+    /// [`turn_records`] of a session's log, one at a time as each turn ends, so
+    /// that only the turn being read is held. Which turns were taken back is
+    /// known only at the end: the records come unmarked, and those turns are
+    /// what is returned.
+    pub(super) fn for_each_turn_record(
+        &self,
+        id: &str,
+        mut visit: impl FnMut(TurnRecord),
+    ) -> SessionResult<std::collections::BTreeSet<u64>> {
+        // What says a turn was taken back, and the facts of the turn being read.
+        let mut marks: Vec<LoggedEvent> = Vec::new();
+        let mut turn: Vec<LoggedEvent> = Vec::new();
+        self.for_each_fact(id, |mut fact| {
+            match &mut fact.event {
+                SessionEvent::TurnStart { .. } => {
+                    marks.push(fact.clone());
+                    turn.clear();
+                    turn.push(fact);
+                    return ControlFlow::Continue(());
+                }
+                SessionEvent::Rewound { .. } | SessionEvent::Interrupted { .. } => {
+                    marks.push(fact);
+                    return ControlFlow::Continue(());
+                }
+                SessionEvent::UserMessage { images, .. }
+                | SessionEvent::ToolResultLogged { images, .. } => *images = Vec::new(),
+                SessionEvent::AssistantMessage {
+                    reasoning_blocks, ..
+                } => *reasoning_blocks = Vec::new(),
+                SessionEvent::PartialReply { .. } | SessionEvent::TurnEnd { .. } => {}
+                _ => return ControlFlow::Continue(()),
+            }
+            if turn.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            let ended = matches!(fact.event, SessionEvent::TurnEnd { .. });
+            turn.push(fact);
+            if ended {
+                turn_records(id, &turn).into_iter().for_each(&mut visit);
+                turn.clear();
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(atomcode_kernel::session::undone_turns(&marks))
+    }
+
+    /// Validate all committed facts, without keeping tool payloads, images, or
+    /// reasoning from the full log. Use the same turn and rewind rules as the
+    /// transcript projection.
+    pub fn read_history_text(&self, id: &str) -> SessionResult<HistoryText> {
+        let mut model = None;
+        let mut events = Vec::new();
+        self.for_each_fact(id, |mut fact| {
+            match &mut fact.event {
                 SessionEvent::TurnStart { .. }
                 | SessionEvent::TurnEnd { .. }
                 | SessionEvent::Rewound { .. }
@@ -3328,16 +3794,13 @@ impl SessionManager {
                 SessionEvent::PartialReply { reasoning, .. } => *reasoning = String::new(),
                 SessionEvent::RequestHeader { model: name, .. } => {
                     model = Some(std::mem::take(name));
-                    continue;
+                    return ControlFlow::Continue(());
                 }
-                _ => continue,
+                _ => return ControlFlow::Continue(()),
             }
-            events.push(LoggedEvent {
-                seq,
-                at: record.at,
-                event,
-            });
-        }
+            events.push(fact);
+            ControlFlow::Continue(())
+        })?;
         let turns = turn_records(id, &events)
             .into_iter()
             .filter(|record| !record.undone)
@@ -3350,6 +3813,25 @@ impl SessionManager {
     }
 }
 
+/// The facts one read of a session's log found, handed from opening the session
+/// to the agent that replays them, so that a long log is not read again for it.
+/// The file stays the authority: see [`SessionManager::still_current`].
+pub struct OpenedLog {
+    events: Vec<LoggedEvent>,
+    /// How long the file was when it was read.
+    bytes: u64,
+}
+
+impl OpenedLog {
+    pub(super) fn new(events: Vec<LoggedEvent>, bytes: u64) -> Self {
+        Self { events, bytes }
+    }
+
+    pub(super) fn events(&self) -> &[LoggedEvent] {
+        &self.events
+    }
+}
+
 /// A snapshot of what `events` project to.
 pub fn snapshot_of(events: &[LoggedEvent]) -> SessionSnapshot {
     let mut snapshot = SessionSnapshot::new(derive_messages_with_meta(events));
@@ -3358,7 +3840,7 @@ pub fn snapshot_of(events: &[LoggedEvent]) -> SessionSnapshot {
     snapshot
 }
 
-fn header_line(header: &SessionHeader) -> SessionResult<Vec<u8>> {
+pub(super) fn header_line(header: &SessionHeader) -> SessionResult<Vec<u8>> {
     let mut line =
         serde_json::to_vec(&serde_json::json!({ "header": header })).map_err(|error| {
             SessionStoreError::Corrupt {
@@ -3452,7 +3934,10 @@ fn scan_activity_backwards(
                 if reversed_line.len() >= MAX_JSONL_LINE_BYTES {
                     return Err(SessionStoreError::Corrupt {
                         kind: "session activity",
-                        message: format!("{}: event line exceeds size limit", path.display()),
+                        message: pt(PMsg::CapEventLineExceedsSizeLimit {
+                            path: &path.display().to_string(),
+                        })
+                        .into_owned(),
                     });
                 }
                 reversed_line.push(*byte);
@@ -5449,6 +5934,15 @@ mod tests {
         assert!(!manager.open_as_events(&lease).unwrap(), "only once");
         fs::remove_file(manager.path_for("s1", "snapshot.migrated").unwrap()).unwrap();
         assert_eq!(manager.load_events("s1").unwrap(), events);
+
+        // Deleting the session deletes those too: they hold the conversation.
+        fs::write(manager.path_for("s1", "images.json").unwrap(), "{}").unwrap();
+        manager.delete(&lease).unwrap();
+        let left: Vec<_> = names(&manager)
+            .into_iter()
+            .filter(|name| name.starts_with("s1."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     fn titles(manager: &SessionManager, id: &str) -> Vec<(String, bool)> {
@@ -5899,6 +6393,101 @@ mod tests {
         assert_ne!(manager.load_events("s1").unwrap(), before);
         manager.truncate_events(&lease, mark).unwrap();
         assert_eq!(manager.load_events("s1").unwrap(), before);
+    }
+
+    /// Copies nobody said anything in go when the next one is made; the log each has
+    /// holds its parent's turns, and that is no use of it.
+    #[test]
+    fn an_unused_copy_goes_when_the_next_one_is_made() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        for (id, at) in [("unused", 2_000), ("used", 2_100)] {
+            let (_, copy) = manager.fork_native_session("s1", id, at).unwrap();
+            if id == "used" {
+                let next = next_seq(&manager.load_events(id).unwrap());
+                let turn = SessionEvent::TurnStart { turn: 9 };
+                manager
+                    .append_events(&copy, &[logged(next, 3_000, turn)])
+                    .unwrap();
+            }
+        }
+        let _next = manager.fork_native_session("s1", "next", 4_000).unwrap();
+        let kept = ["s1", "unused", "used", "next"].map(|id| manager.is_event_session(id));
+        assert_eq!(kept, [true, false, true, true]);
+    }
+
+    /// A fork has its parent's turns, which ran once: the day's worklog tells them once.
+    #[test]
+    fn a_turn_a_fork_copied_is_in_the_worklog_once() {
+        use super::super::worklog::collect_day_turns;
+        let (dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        manager
+            .update_meta("s1", |meta| meta.message_count = 2)
+            .unwrap();
+        let before = collect_day_turns(dir.path(), 0, i64::MAX);
+        assert_eq!(before.len(), 1, "{before:?}");
+        let _fork = manager.fork_native_session("s1", "s2", 2_000).unwrap();
+        assert_eq!(collect_day_turns(dir.path(), 0, i64::MAX), before);
+    }
+
+    /// The copy a refused switch was to open is taken back, unless it is open after all.
+    #[test]
+    fn a_copy_is_taken_back_only_when_nobody_has_it() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        let (_, copy) = manager.fork_native_session("s1", "s2", 2_000).unwrap();
+        let open = copy.clone();
+        assert!(!SessionManager::discard_copy(&copy).unwrap());
+        assert!(manager.is_event_session("s2"));
+        drop(open);
+        assert!(SessionManager::discard_copy(&copy).unwrap());
+        assert!(!manager.is_event_session("s2") && manager.is_event_session("s1"));
+    }
+
+    /// The log has the prompt from the start: there is no second copy of the
+    /// conversation to write for each turn and each answer.
+    #[test]
+    fn an_event_session_keeps_no_inflight_snapshot() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager.append_events(&lease, &a_turn()).unwrap();
+        let snapshot = manager.load_native_session("s1").unwrap().snapshot;
+        manager
+            .save_inflight_snapshot_with_lease(&lease, &snapshot, true)
+            .unwrap();
+        manager.mark_inflight_not_replayable("s1").unwrap();
+        assert!(!manager.has_inflight_snapshot("s1"));
+    }
+
+    /// A snapshot took a picture of any size; the log it becomes has one line for it.
+    #[test]
+    fn a_picture_too_large_for_a_line_does_not_keep_a_session_from_opening() {
+        let (_dir, manager) = store();
+        let lease = manager.acquire_lease("s1").unwrap();
+        let mut meta = SessionMeta::new("s1", "/project", 10);
+        meta.owner = StorageOwner::Native;
+        meta.message_count = 2;
+        let picture = atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "A".repeat(MAX_JSONL_LINE_BYTES + 4),
+        };
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user_with_images("look at this", vec![picture]),
+            Message::assistant("a cat", Vec::new()),
+        ]);
+        manager
+            .commit_native_import(&lease, Some(&snapshot), Some(&Default::default()), &meta)
+            .unwrap();
+        let (loaded, _) = manager.open_for_resume(&lease).unwrap();
+        let messages = &loaded.snapshot.messages;
+        assert!(messages[0].text.starts_with("look at this"));
+        assert!(messages[0].text.contains("1 image(s) too large to keep"));
+        assert!(messages[0].images.is_empty());
+        assert_eq!(messages[1].text, "a cat");
     }
 
     /// A fork starts from every fact of the source, under its own identity, with
@@ -6460,6 +7049,15 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| matches!(event.event, SessionEvent::Rewound { .. })));
+        // The retraction is the view's alone: the facts handed on are the log's.
+        let (_, pending, log) = manager
+            .open_for_resume_with_log(&lease, &mut Vec::new())
+            .unwrap();
+        assert!(pending.is_some());
+        assert_eq!(
+            manager.still_current(id, log.unwrap()).unwrap(),
+            manager.load_events(id).unwrap()
+        );
 
         manager
             .prepare_resume_replay(&lease, &Message::user("hello"))
@@ -7199,6 +7797,125 @@ mod tests {
             sidecar.baseline.is_some(),
             "the recoverable state stays reachable for a later undo"
         );
+    }
+
+    /// A turn writes the sidecar at its todo call and again when it ends, so the
+    /// second write keeps the first as its baseline: the plan being undone. It
+    /// used to come back from there, and the model was told it was current.
+    #[cfg(feature = "tools")]
+    #[test]
+    fn an_undone_plan_does_not_come_back_from_its_own_baseline() {
+        use crate::session::manager::{TodoCallPosition, TodoSidecarItem};
+        use atomcode_kernel::tool::ToolCall;
+
+        let todo = |content: &str| TodoSidecarItem {
+            content: content.into(),
+            status: "pending".into(),
+        };
+        let turn = |n: u64, arguments: &str| {
+            let first = (n - 1) * 5;
+            [
+                SessionEvent::TurnStart { turn: n },
+                SessionEvent::UserMessage {
+                    turn: n,
+                    text: format!("question {n}"),
+                    images: vec![],
+                },
+                SessionEvent::AssistantMessage {
+                    turn: n,
+                    round: 1,
+                    text: String::new(),
+                    reasoning: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: format!("c{n}"),
+                        name: "todowrite".into(),
+                        arguments: arguments.into(),
+                    }],
+                    reasoning_blocks: vec![],
+                    meta: None,
+                },
+                SessionEvent::ToolResultLogged {
+                    turn: n,
+                    round: 1,
+                    call_id: format!("c{n}"),
+                    content: "ok".into(),
+                    is_error: false,
+                    images: vec![],
+                },
+                SessionEvent::TurnEnd {
+                    turn: n,
+                    stop: StopReason::Stopped,
+                    error: None,
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(at, event)| logged(first + at as u64 + 1, 10, event))
+            .collect::<Vec<_>>()
+        };
+        let back_to = |seq: u64, turn: u64, to: u64| {
+            logged(
+                seq,
+                20,
+                SessionEvent::Rewound {
+                    turn,
+                    to,
+                    scope: RewindScope::Conversation,
+                },
+            )
+        };
+
+        // Undone one turn at a time, and both at once.
+        for undos in [
+            vec![back_to(11, 2, 6), back_to(12, 1, 1)],
+            vec![back_to(11, 1, 1)],
+        ] {
+            let (_dir, manager) = store();
+            let id = "undone-plan";
+            let lease = created(&manager, id);
+            for (n, call, held) in [
+                (
+                    1,
+                    r#"{"todos":[{"content":"first","status":"pending"}]}"#,
+                    vec![todo("first")],
+                ),
+                (
+                    2,
+                    r#"{"action":"add","content":"second"}"#,
+                    vec![todo("first"), todo("second")],
+                ),
+            ] {
+                manager.append_events(&lease, &turn(n, call)).unwrap();
+                let through = Some(TodoCallPosition {
+                    turn: n,
+                    round: 1,
+                    index: 0,
+                });
+                for _ in ["at the call", "at the end of the turn"] {
+                    manager
+                        .write_todo_sidecar_with_sources(id, &held, 3, through, &[])
+                        .unwrap();
+                }
+            }
+
+            let last = undos.len() - 1;
+            for (at, undo) in undos.into_iter().enumerate() {
+                manager.append_events(&lease, &[undo]).unwrap();
+                let held: Vec<String> = manager
+                    .read_todo_sidecar(id)
+                    .unwrap()
+                    .unwrap()
+                    .todos
+                    .into_iter()
+                    .map(|item| item.content)
+                    .collect();
+                if at == last {
+                    assert!(held.is_empty(), "the undone plan came back: {held:?}");
+                } else {
+                    assert_eq!(held, ["first"], "the plan still stands");
+                }
+            }
+        }
     }
 
     #[cfg(feature = "tools")]
@@ -11654,5 +12371,403 @@ mod tests {
         let again = manager.acquire_lease("s").unwrap();
         assert!(manager.lease_is_held("s").unwrap());
         drop(again);
+    }
+
+    /// A log of `turns` turns, of every fact that says something to the model or
+    /// about how the rest is shown, in orders a run can leave them in.
+    fn any_log(roll: &mut impl FnMut(u64) -> u64, turns: u64) -> Vec<LoggedEvent> {
+        let mut log: Vec<LoggedEvent> = Vec::new();
+        let picture = || atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+        };
+        for turn in 1..=turns {
+            let mut say = |event| log.push(logged(log.len() as u64 + 1, 0, event));
+            let note = |roll: &mut dyn FnMut(u64) -> u64| {
+                let origin = match roll(7) {
+                    0 | 1 => InjectionOrigin::Memory,
+                    2 => InjectionOrigin::CompactionSummary,
+                    3 => InjectionOrigin::Skill { name: "k".into() },
+                    4 => InjectionOrigin::TeamNote { member: "m".into() },
+                    5 => InjectionOrigin::Peer {
+                        from: "m".into(),
+                        source_turn: None,
+                        outside: false,
+                    },
+                    _ => InjectionOrigin::Reminder,
+                };
+                let text = match origin {
+                    InjectionOrigin::Memory => format!("{MEMORY_INJECTION_HEADER}\n{}", roll(3)),
+                    _ => format!("note {}", roll(3)),
+                };
+                SessionEvent::Injected { turn, text, origin }
+            };
+            if roll(4) == 0 {
+                say(note(roll));
+            }
+            say(SessionEvent::TurnStart { turn });
+            if roll(8) > 0 {
+                say(SessionEvent::UserMessage {
+                    turn,
+                    text: format!("ask {}", roll(4)),
+                    images: (0..roll(5) / 4).map(|_| picture()).collect(),
+                });
+            }
+            for round in 1..=roll(3) as u32 {
+                let calls: Vec<String> = (0..roll(3)).map(|n| format!("c{n}")).collect();
+                say(SessionEvent::AssistantMessage {
+                    turn,
+                    round,
+                    text: format!("say {}", roll(4)),
+                    reasoning: String::new(),
+                    tool_calls: calls
+                        .iter()
+                        .map(|id| atomcode_kernel::tool::ToolCall {
+                            id: id.clone(),
+                            name: "bash".into(),
+                            arguments: "{}".into(),
+                        })
+                        .collect(),
+                    reasoning_blocks: vec![],
+                    meta: None,
+                });
+                for call_id in calls {
+                    if roll(5) == 0 {
+                        say(note(roll));
+                    }
+                    // Now and then one never came back.
+                    if roll(8) > 0 {
+                        say(SessionEvent::ToolResultLogged {
+                            turn,
+                            round,
+                            call_id,
+                            content: format!("out {}", roll(4)).repeat(200),
+                            is_error: false,
+                            images: (0..roll(4) / 3).map(|_| picture()).collect(),
+                        });
+                    }
+                }
+            }
+            let said: Vec<SeqNo> = log
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.event,
+                        SessionEvent::UserMessage { .. } | SessionEvent::AssistantMessage { .. }
+                    )
+                })
+                .map(|e| e.seq)
+                .collect();
+            let so_far = log.len() as u64;
+            let mut say = |event| log.push(logged(log.len() as u64 + 1, 0, event));
+            match roll(14) {
+                0 => say(SessionEvent::Compacted {
+                    turn,
+                    through: roll(so_far) + 1,
+                    summary: format!("summary {}", roll(3)),
+                    from: roll(2) * roll(4),
+                }),
+                1 => say(SessionEvent::ToolResultsStubbed {
+                    turn,
+                    through: roll(so_far) + 1,
+                }),
+                2 if !said.is_empty() => say(SessionEvent::MessagesRewritten {
+                    turn,
+                    texts: vec![atomcode_kernel::session::RewrittenText {
+                        seq: said[roll(said.len() as u64) as usize],
+                        text: "rewritten".into(),
+                    }],
+                }),
+                3 if !said.is_empty() => say(SessionEvent::ContextRetention {
+                    turn,
+                    source: said[roll(said.len() as u64) as usize],
+                    active: roll(4) > 0,
+                    bytes: 0,
+                    sha256: String::new(),
+                }),
+                4 => say(SessionEvent::Rewound {
+                    turn,
+                    to: roll(so_far) + 1,
+                    scope: RewindScope::Conversation,
+                }),
+                5 | 6 => say(SessionEvent::Interrupted {
+                    turn,
+                    undone: roll(2) == 0,
+                }),
+                7 => say(SessionEvent::PartialReply {
+                    turn,
+                    round: 9,
+                    text: "half".into(),
+                    reasoning: String::new(),
+                }),
+                _ => {}
+            }
+            if roll(6) > 0 {
+                say(SessionEvent::TurnEnd {
+                    turn,
+                    stop: atomcode_kernel::event::StopReason::Stopped,
+                    error: None,
+                });
+            }
+        }
+        log
+    }
+
+    fn dice(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        move |sides| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % sides
+        }
+    }
+
+    /// What a cut leaves, read off one projection, is what projecting the log
+    /// with that cut in it says.
+    #[test]
+    fn a_cut_leaves_what_projecting_it_would() {
+        let (mut asked, mut projected) = (0, 0);
+        for seed in 1..=600 {
+            let mut roll = dice(seed);
+            let turns = roll(9) + 1;
+            let log = any_log(&mut roll, turns);
+            let next = log.len() as u64 + 1;
+            let wanted = as_compared(&derive_messages_with_meta(&log[..roll(next) as usize]));
+            let anew = |event: SessionEvent| {
+                let mut log = log.clone();
+                log.push(logged(next, 0, event));
+                as_compared(&derive_messages_with_meta(&log))
+            };
+            let check = |left: Left<'_>, event: SessionEvent| {
+                let anew = anew(event.clone());
+                let read: Vec<Message> = left
+                    .kept
+                    .iter()
+                    .map(|&place| left.base.projection.messages[place].message.clone())
+                    .collect();
+                assert_eq!(read, anew, "seed {seed}, {event:?}, {log:#?}");
+                assert_eq!(left.is(&wanted), anew == wanted, "seed {seed}, {event:?}");
+                assert_eq!(
+                    left.begins(&wanted, left.len()),
+                    wanted.starts_with(&anew),
+                    "seed {seed}, {event:?}"
+                );
+            };
+            let rewound = |to| SessionEvent::Rewound {
+                turn: turns,
+                to,
+                scope: RewindScope::Conversation,
+            };
+            let compacted = |to: SeqNo| SessionEvent::Compacted {
+                turn: turns,
+                through: to - 1,
+                summary: "S".into(),
+                from: 0,
+            };
+            let mut cuts = Cuts::new(&log);
+            for to in (1..next).rev() {
+                check(cuts.taken_back_to(to, rewound(to), &wanted), rewound(to));
+            }
+            cuts.forget();
+            for to in (1..next).rev() {
+                check(
+                    cuts.folded_before(to, 1, &compacted, &wanted),
+                    compacted(to),
+                );
+            }
+            asked += 2 * (next - 1);
+            projected += cuts.projected as u64;
+        }
+        assert!(projected < asked, "every cut was projected");
+    }
+
+    /// Looking for where a long conversation is taken back to, or folded, does
+    /// not project all of it for every turn it has.
+    #[test]
+    fn a_long_log_is_not_projected_for_every_turn() {
+        let log: Vec<LoggedEvent> = (1..=200)
+            .flat_map(|turn| {
+                [
+                    SessionEvent::TurnStart { turn },
+                    SessionEvent::UserMessage {
+                        turn,
+                        text: format!("ask {turn}"),
+                        images: vec![],
+                    },
+                    SessionEvent::AssistantMessage {
+                        turn,
+                        round: 1,
+                        text: format!("say {turn}"),
+                        reasoning: String::new(),
+                        tool_calls: vec![],
+                        reasoning_blocks: vec![],
+                        meta: None,
+                    },
+                ]
+            })
+            .zip(1..)
+            .map(|(event, seq)| logged(seq, 0, event))
+            .collect();
+        let all = derive_messages_with_meta(&log);
+        let mut summary = Message::system("S");
+        summary.synthetic = true;
+        let folded: Vec<Message> = [summary].into_iter().chain(all[6..].to_vec()).collect();
+        for (target, is_it) in [(all[..6].to_vec(), "rewound"), (folded, "compacted")] {
+            let mut cuts = Cuts::new(&log);
+            let change = events_to_undo_trying(&mut cuts, &log, &target, &[]);
+            match (&change[..], is_it) {
+                ([SessionEvent::Rewound { to: 10, .. }], "rewound") => {}
+                ([SessionEvent::Compacted { through: 9, .. }], "compacted") => {}
+                _ => panic!("{is_it}: {change:?}"),
+            }
+            assert!(cuts.projected <= 2, "{is_it}: {} times", cuts.projected);
+        }
+    }
+
+    fn one_turn(turn: u64, first: SeqNo, text: &str) -> [LoggedEvent; 2] {
+        [
+            logged(first, 0, SessionEvent::TurnStart { turn }),
+            logged(
+                first + 1,
+                0,
+                SessionEvent::UserMessage {
+                    turn,
+                    text: text.into(),
+                    images: vec![],
+                },
+            ),
+        ]
+    }
+
+    /// Reading a log takes as long as it is large. A rename does not wait for
+    /// it, and the session read is the renamed one, not half of each.
+    #[test]
+    fn a_rename_does_not_wait_for_a_log_being_read() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager
+            .append_events(&lease, &one_turn(1, 1, "hello"))
+            .unwrap();
+        let pause = manager.pause_next_log_read();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| manager.load_native_session("s1"));
+            pause.wait_until_read();
+            let renamed = manager.update_meta("s1", |meta| meta.name = "renamed".into());
+            pause.resume();
+            renamed.unwrap();
+            let read = reader.join().unwrap().unwrap();
+            assert_eq!(read.meta.name, "renamed");
+            assert_eq!(read.snapshot.messages.len(), 1);
+        });
+    }
+
+    /// Nor for a change to the conversation being worked out. One worked out
+    /// against a log that has grown since is worked out again, and what was
+    /// written beside the log meanwhile stays.
+    #[test]
+    fn a_change_is_planned_again_when_the_log_grew() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        manager
+            .append_events(&lease, &one_turn(1, 1, "first"))
+            .unwrap();
+        let pause = manager.pause_next_log_read();
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| {
+                let mut planned = 0;
+                let done = manager.commit_event_change(
+                    &lease,
+                    |log| {
+                        planned += 1;
+                        let plan = log.plan_conversation_change(&[], &[], 7);
+                        Ok((plan.message_count(), plan.change))
+                    },
+                    |count, meta, _| {
+                        meta.message_count = count;
+                        Ok(())
+                    },
+                );
+                (planned, done)
+            });
+            pause.wait_until_read();
+            let renamed = manager.update_meta("s1", |meta| {
+                meta.name = "renamed".into();
+                meta.message_count = 9;
+            });
+            let grew = manager.append_events(&lease, &one_turn(2, 3, "second"));
+            pause.resume();
+            renamed.unwrap();
+            grew.unwrap();
+            let (planned, done) = change.join().unwrap();
+            done.unwrap();
+            assert_eq!(planned, 2);
+        });
+        let read = manager.load_native_session("s1").unwrap();
+        assert!(read.snapshot.messages.is_empty());
+        assert_eq!(read.meta.message_count, 0);
+        assert_eq!(read.meta.name, "renamed");
+        let seqs: Vec<SeqNo> = manager
+            .load_events("s1")
+            .unwrap()
+            .iter()
+            .map(|logged| logged.seq)
+            .collect();
+        assert_eq!(seqs, [1, 2, 3, 4, 5]);
+    }
+
+    /// A log that keeps growing is in the end read where nothing else commits.
+    #[test]
+    fn a_change_to_a_log_that_never_rests_still_lands() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        let mut planned = 0;
+        manager
+            .commit_event_change(
+                &lease,
+                |log| {
+                    planned += 1;
+                    let next = log.events.len() as SeqNo + 1;
+                    manager.append_events(&lease, &one_turn(planned, next, "more"))?;
+                    Ok(((), Vec::new()))
+                },
+                |(), meta, _| {
+                    meta.turn_count = 5;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(planned, 4);
+        assert_eq!(manager.read_meta("s1").unwrap().turn_count, 5);
+    }
+
+    /// What an extension put in is written under the metadata lock, for the
+    /// index names the version that reads it. A change that holds the lock
+    /// already does not wait for itself.
+    #[test]
+    fn a_change_can_put_back_what_an_extension_injected() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "s1");
+        let note = SessionEvent::Injected {
+            turn: 1,
+            text: "note".into(),
+            origin: InjectionOrigin::Extension {
+                namespace: "ext".into(),
+                id: "one".into(),
+                source: serde_json::json!({}),
+            },
+        };
+        manager
+            .commit_event_change(
+                &lease,
+                |_| Ok(((), vec![logged(1, 0, note.clone())])),
+                |(), _, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(manager.load_events("s1").unwrap()[0].event, note);
+        assert_eq!(
+            manager.read_meta("s1").unwrap().format_version,
+            atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION
+        );
     }
 }

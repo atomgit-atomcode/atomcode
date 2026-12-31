@@ -35,6 +35,127 @@ pub(super) fn may_mask_status(source: &str) -> bool {
     !root.has_error() && scan(root, source.as_bytes(), false, 0)
 }
 
+/// Whether this script exiting 1 is an answer rather than a failure: `grep` found
+/// nothing, `diff` found a difference, `test` was false. Asked only of a script
+/// that wrote nothing to stderr.
+pub(super) fn answers_no(source: &str) -> bool {
+    // With either option set the status may be that of an earlier command, and
+    // after such an `exec` nothing says so on stderr.
+    let unclear = ["set -", "pipefail", "exec 2>", "exec &>", "exec >"];
+    if source.len() > 64 * 1024 || unclear.iter().any(|said| source.contains(said)) {
+        return false;
+    }
+    let Some(tree) = super::parse_bash(source) else {
+        return false;
+    };
+    let root = tree.root_node();
+    !root.has_error() && asks(root, source.as_bytes(), Heard::ALL, 0) == Some(true)
+}
+
+/// Whether what a statement writes to stderr is left there for us to see.
+#[derive(Clone, Copy)]
+struct Heard {
+    /// Of its last command. The grammar hangs the redirect of `b` in `a && b 2>x`
+    /// on the whole list, where the shell applies it to `b` alone.
+    last: bool,
+    /// Of the commands before that one.
+    rest: bool,
+}
+
+impl Heard {
+    const ALL: Self = Self::both(true);
+
+    const fn both(heard: bool) -> Self {
+        Self {
+            last: heard,
+            rest: heard,
+        }
+    }
+
+    /// After the redirects of `node`, taken in order as the shell does. `None` when
+    /// one of them opens a file and nobody would hear that it could not.
+    fn past_redirects(mut self, node: Node<'_>, source: &[u8]) -> Option<Self> {
+        let mut cursor = node.walk();
+        for redirect in node.children_by_field_name("redirect", &mut cursor) {
+            if redirect.kind() != "file_redirect" {
+                continue;
+            }
+            let said = redirect.utf8_text(source).ok()?;
+            let target = said.trim_start_matches(|c: char| c.is_ascii_digit());
+            let target = target.trim_start_matches(['<', '>', '|', ' ']);
+            // `>&2` and `>&-` name no file; `>&log` does.
+            let opens = target.strip_prefix('&').is_none_or(|to| {
+                let to = to.trim_start();
+                !to.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+            });
+            if said.starts_with("2>") || said.starts_with("&>") || (said.starts_with(">&") && opens)
+            {
+                self.last = false;
+            } else if !self.last && opens && target != "/dev/null" {
+                return None;
+            }
+        }
+        Some(self)
+    }
+}
+
+/// Whether the command that gave the status asks a question. `Some(false)` for
+/// one that does not, but is heard to say why when it fails; `None` for any other,
+/// and for a script where that cannot be told.
+fn asks(node: Node<'_>, source: &[u8], heard: Heard, depth: usize) -> Option<bool> {
+    if depth >= 64 {
+        return None;
+    }
+    let nodes = children(node);
+    let last = |heard| asks(*nodes.last()?, source, heard, depth + 1);
+    match node.kind() {
+        "program" | "pipeline" => last(heard),
+        "subshell" | "compound_statement" => last(Heard::both(heard.last)),
+        "redirected_statement" => {
+            let heard = heard.past_redirects(node, source)?;
+            asks(node.child_by_field_name("body")?, source, heard, depth + 1)
+        }
+        "test_command" => Some(true),
+        "list" => {
+            let mut cursor = node.walk();
+            let both = node.children(&mut cursor).any(|n| n.kind() == "&&");
+            let right = last(heard)?;
+            let left = || asks(*nodes.first()?, source, Heard::both(heard.rest), depth + 1);
+            // Either side of `&&` can be the one that ended it.
+            Some(right | (both && left()?))
+        }
+        "command" => {
+            let heard = heard.past_redirects(node, source)?.last;
+            let (name, args) = invocation(node, source)?;
+            match name {
+                "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "diff" | "cmp" | "test" | "pgrep"
+                | "which" => Some(true),
+                // These give a 1 for a file they could not read, too.
+                "ag" | "findstr" => heard.then_some(true),
+                "command" => (args.first() == Some(&"-v")).then_some(true),
+                "git" => {
+                    let mut args = args.into_iter();
+                    let verb = loop {
+                        match args.next()? {
+                            "-C" | "-c" => {
+                                args.next();
+                            }
+                            flag if flag.starts_with('-') => {}
+                            verb => break verb,
+                        }
+                    };
+                    matches!(verb, "grep" | "diff").then_some(true)
+                }
+                // These have no way to fail worth the name.
+                "echo" | "pwd" | "true" => Some(false),
+                "cd" | "printf" | "ls" | "cat" => heard.then_some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
@@ -228,6 +349,69 @@ mod tests {
         )));
         let nested = format!("{}cargo test | tail{}", "(".repeat(256), ")".repeat(256));
         assert!(!may_mask_status(&nested));
+    }
+
+    #[test]
+    fn a_one_is_an_answer_only_from_a_command_that_asks() {
+        for command in [
+            "grep -rn needle src",
+            "cat build.log | grep ERROR",
+            "cd app && rg needle",
+            "cargo test 2>&1 | grep FAILED",
+            "echo looking; grep needle a.txt > out.txt",
+            "git -C app diff --quiet",
+            "git grep needle",
+            "diff a b",
+            "[ -f missing ]",
+            "test -f missing && echo there",
+            "command -v node",
+            // What is hidden is not what could have ended it.
+            "grep -r needle . 2>/dev/null",
+            "cd app && grep -r needle . 2>/dev/null",
+            "cd app && cat a.txt | grep needle 2>/dev/null",
+            "cd app && grep needle a.txt > out.txt 2>&1",
+            "cat missing 2>/dev/null | grep needle",
+            "cd missing 2>/dev/null; grep needle a.txt",
+            "cd missing 2>/dev/null || grep needle a.txt",
+            "(echo looking && grep -r needle .) 2>/dev/null",
+            "echo looking >&2 && grep needle a.txt",
+            "cd app > /dev/null && grep needle a.txt",
+            "find . -exec cat {} + | grep needle",
+        ] {
+            assert!(answers_no(command), "missed: {command}");
+        }
+        for command in [
+            "cargo test",
+            "false",
+            "exit 1",
+            "grep needle a.txt; pytest",
+            "pytest && grep needle a.txt",
+            "grep needle a.txt || pytest",
+            "set -o pipefail; pytest | grep FAILED",
+            "set -e; pytest; grep needle a.txt",
+            "git commit -m 'grep diff'",
+            "cd app && echo done",
+            "if grep needle a.txt; then exit 1; fi",
+            "sh -c 'grep needle a.txt'",
+            "grep needle 'unterminated",
+            // It may never have come to the question, and nobody would have heard.
+            "cd missing 2>/dev/null && grep -r needle .",
+            "cd missing 2>&1 && grep -r needle .",
+            "cd missing &>/dev/null && grep -r needle .",
+            "cd missing >& log && grep -r needle .",
+            "cd missing >/dev/null 2>&1 && grep -r needle .",
+            "2>/dev/null cd missing && grep -r needle .",
+            "cat missing 2>/dev/null && grep needle a.txt",
+            "cd app && cat missing 2>/dev/null && grep needle a.txt",
+            "(cd missing && grep -r needle .) 2>/dev/null",
+            "{ cd missing && grep -r needle .; } 2>/dev/null",
+            "(cd missing && grep -r needle . 2>&1) 2>/dev/null",
+            "exec 2>/dev/null; cd missing && grep -r needle .",
+            "grep needle 2>/dev/null < missing",
+            "(grep needle < missing) 2>/dev/null",
+        ] {
+            assert!(!answers_no(command), "taken for an answer: {command}");
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //!
 //! Communicates with MCP servers via subprocess stdin/stdout using JSON-RPC.
 
+use atomcode_i18n::product::{t, Msg};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,13 +11,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::FutureExt;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
-use super::client::{McpClient, ToolRequestGuard, CANCELLED_TOOL_REQUEST};
+use super::client::{
+    is_tools_changed, list_all_pages, with_server_output, McpClient, RequestDeadline,
+    ToolRequestGuard, ToolsChanged, CANCELLED_TOOL_REQUEST,
+};
 use super::types::{CallToolResult, InitializeResult, ListToolsResult, ServerStatus};
 
 /// Default timeout for MCP operations (30 seconds).
@@ -31,6 +36,72 @@ const MAX_MCP_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 /// Total header block budget, including the terminating blank line.
 const MAX_MCP_HEADER_BYTES: usize = 16 * 1024;
 
+/// How much of the server's error output is kept, and shown when it fails to start.
+const MAX_STDERR_BYTES: usize = 4 * 1024;
+const MAX_STDERR_LINES: usize = 5;
+const MAX_STDERR_CHARS: usize = 600;
+
+/// The last of what a server wrote to stderr.
+#[derive(Clone, Default)]
+struct ServerStderr(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl ServerStderr {
+    /// Read `source` until it closes, keeping its end. Reading never stops while
+    /// the server runs: a full pipe would block it.
+    async fn collect(self, mut source: impl tokio::io::AsyncRead + Unpin) {
+        let mut chunk = [0u8; 1024];
+        while let Ok(count @ 1..) = source.read(&mut chunk).await {
+            let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            kept.extend_from_slice(&chunk[..count]);
+            if kept.len() > MAX_STDERR_BYTES {
+                let excess = kept.len() - MAX_STDERR_BYTES;
+                // From a line's start: half of a configured value could not be
+                // recognised and taken out.
+                let cut = kept[excess..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(kept.len(), |newline| excess + newline + 1);
+                kept.drain(..cut);
+            }
+        }
+    }
+
+    /// Its last lines as plain text, with the values configured for the server's
+    /// environment — where its secrets are — taken out.
+    fn tail(&self, env: &BTreeMap<String, String>) -> Option<String> {
+        let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut text = plain_text(&String::from_utf8_lossy(&kept));
+        for value in env.values().filter(|value| value.len() >= 6) {
+            text = text.replace(value.as_str(), "[redacted]");
+        }
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let shown = lines[lines.len().saturating_sub(MAX_STDERR_LINES)..].join(" | ");
+        let excess = shown.chars().count().saturating_sub(MAX_STDERR_CHARS);
+        let shown: String = shown.chars().skip(excess).collect();
+        (!shown.is_empty()).then_some(shown)
+    }
+}
+
+/// `text` without terminal escape sequences and other control characters.
+fn plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.next_if_eq(&'[').is_some() {
+                while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {}
+            }
+        } else if c == '\n' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// stdio-based MCP client.
 pub struct StdioClient {
     server_name: String,
@@ -38,14 +109,19 @@ pub struct StdioClient {
     command: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
+    /// The project it serves; `None` is wherever this process runs.
+    working_dir: Option<std::path::PathBuf>,
     timeout_ms: u64,
     status: Arc<Mutex<ServerStatus>>,
     next_id: Arc<AtomicU64>,
     process: Arc<Mutex<Option<Child>>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     reader: Arc<Mutex<Option<BufReader<ChildStdout>>>>,
+    /// What the current process has written to stderr, and the task reading it.
+    stderr: Arc<Mutex<Option<(ServerStderr, tokio::task::JoinHandle<()>)>>>,
     /// First response line peeked during startup drain (NDJSON or `Content-Length:`), not yet consumed.
     preread_line: Arc<Mutex<Option<String>>>,
+    tools_changed: Option<ToolsChanged>,
     /// Serialize request/response round-trips.
     ///
     /// MCP over stdio is a single ordered byte stream. Allowing concurrent
@@ -76,7 +152,7 @@ pub struct StdioClient {
     /// caller already repaired the connection.
     connection_generation: Arc<AtomicU64>,
     /// A dispatched tool future was dropped before its result was reconciled.
-    /// The stream is no longer usable until an explicit replacement client.
+    /// The stream is no longer usable; the end of the turn replaces it.
     abandoned_generation: Arc<AtomicU64>,
 }
 
@@ -126,6 +202,13 @@ impl StdioClient {
         client
     }
 
+    /// Run the server in `dir`, when there is such a directory. One daemon serves many
+    /// projects from a directory that is none of them.
+    pub fn in_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.working_dir = dir.filter(|dir| dir.is_dir());
+        self
+    }
+
     /// Create a new stdio client.
     pub fn new(
         server_name: String,
@@ -140,13 +223,16 @@ impl StdioClient {
             command,
             args,
             env,
+            working_dir: None,
             timeout_ms: timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
             status: Arc::new(Mutex::new(ServerStatus::Disconnected)),
             next_id: Arc::new(AtomicU64::new(1)),
             process: Arc::new(Mutex::new(None)),
             stdin: Arc::new(Mutex::new(None)),
             reader: Arc::new(Mutex::new(None)),
+            stderr: Arc::new(Mutex::new(None)),
             preread_line: Arc::new(Mutex::new(None)),
+            tools_changed: None,
             request_lock: Arc::new(Mutex::new(())),
             operation_lock: Arc::new(Mutex::new(())),
             reconnect_lock: Arc::new(Mutex::new(())),
@@ -161,24 +247,25 @@ impl StdioClient {
 
     /// Start the subprocess and set up communication.
     async fn start(&self) -> Result<()> {
-        // On Windows, commands like `npx`, `npm` are .cmd/.bat scripts
-        // that cannot be spawned directly via Command::new(). Wrap them
-        // through `cmd.exe /C` so the OS can locate and execute them.
-        #[cfg(target_os = "windows")]
-        let (command, args) = windows_wrap_command(&self.command, &self.args);
-
-        #[cfg(not(target_os = "windows"))]
-        let (command, args) = (self.command.clone(), self.args.clone());
-
-        let mut cmd = Command::new(&command);
-        cmd.args(&args)
+        // The `PATH` written for the server is the one it is looked up in.
+        let path = self
+            .env
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| std::ffi::OsStr::new(value));
+        let mut cmd = Command::new(crate::process_utils::program_to_start(&self.command, path));
+        cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         for (key, value) in &self.env {
             cmd.env(key, value);
+        }
+        if let Some(dir) = &self.working_dir {
+            // `cmd.exe`, which starts a `.cmd`, cannot stand in a `\\?\` path.
+            cmd.current_dir(crate::pathnorm::strip_verbatim_path(dir));
         }
 
         // Runtime packages that need a fixed path (`ZIG_LIB_DIR` for zig) are
@@ -189,27 +276,22 @@ impl StdioClient {
         crate::mcp::util::suppress_console_window(&mut cmd);
 
         let mut child = cmd.spawn().with_context(|| {
-            #[cfg(target_os = "windows")]
-            {
-                let msg = format!(
-                    "Failed to spawn MCP server: {}. \
-                     On Windows, commands like 'npx' are .cmd scripts and must \
-                     be executed through 'cmd /C'. AtomCode wraps known commands \
-                     automatically; if this is a custom .cmd/.bat, set command to \
-                     'cmd' and add '/C' before the script name in args.",
-                    self.command
-                );
-                msg
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                format!("Failed to spawn MCP server: {}", self.command)
-            }
+            t(Msg::CapFailedSpawnMcpServer {
+                command: &self.command.to_string(),
+            })
+            .into_owned()
         })?;
 
         let stdin = child.stdin.take().context("Failed to get stdin")?;
         let stdout = child.stdout.take().context("Failed to get stdout")?;
         let reader = BufReader::new(stdout);
+        // Its own task ends when the pipe closes, which a process the server left
+        // running can put off. Nothing waits for it.
+        *self.stderr.lock().await = child.stderr.take().map(|pipe| {
+            let stderr = ServerStderr::default();
+            let task = tokio::spawn(stderr.clone().collect(pipe));
+            (stderr, task)
+        });
 
         *self.process.lock().await = Some(child);
         *self.stdin.lock().await = Some(stdin);
@@ -258,7 +340,11 @@ impl StdioClient {
             "method".to_string(),
             serde_json::Value::String(method.to_string()),
         );
-        if let Some(p) = params {
+        let response_deadline =
+            RequestDeadline::new(method, id, Duration::from_millis(self.timeout_ms))
+                .reporting(self.tools_changed.clone());
+        if let Some(mut p) = params {
+            response_deadline.request_progress(&mut p);
             request.insert("params".to_string(), p);
         }
         let request = serde_json::Value::Object(request);
@@ -336,8 +422,10 @@ impl StdioClient {
                 })?;
         }
 
-        // The write, flush, and read phases use one operation deadline.
-        let result = tokio::time::timeout_at(deadline, self.recv_jsonrpc_response(id))
+        // The write, flush, and read phases use one operation deadline, which the
+        // server moves only by reporting progress on a tool call.
+        let result = response_deadline
+            .within(self.recv_jsonrpc_response(id, &response_deadline))
             .await
             .with_context(|| {
                 format!(
@@ -375,14 +463,19 @@ impl StdioClient {
         super::requirements::validate(&self.required_experimental_capabilities)?;
         *self.status.lock().await = ServerStatus::Connecting;
         self.start().await?;
-        self.drain_startup_messages().await?;
-
-        let result: InitializeResult = serde_json::from_value(
+        let answered = async {
+            self.drain_startup_messages().await?;
             self.send_request("initialize", Some(super::types::initialize_params()), None)
                 .await
-                .map_err(|attempt| attempt.error)?,
-        )
-        .context("Failed to parse initialize result")?;
+                .map_err(|attempt| attempt.error)
+        }
+        .await;
+        let answer = match answered {
+            Ok(answer) => answer,
+            Err(error) => return Err(self.explain_failed_start(error).await),
+        };
+        let result: InitializeResult =
+            serde_json::from_value(answer).context("Failed to parse initialize result")?;
 
         super::requirements::check(
             &self.required_experimental_capabilities,
@@ -409,6 +502,42 @@ impl StdioClient {
         *self.status.lock().await = ServerStatus::Connected;
         self.connection_generation.fetch_add(1, Ordering::SeqCst);
         Ok(result)
+    }
+
+    /// `error` alone is often "Broken pipe": say how the process ended and what it
+    /// printed, which is where a missing module or key is named.
+    async fn explain_failed_start(&self, error: anyhow::Error) -> anyhow::Error {
+        let exited = async {
+            match self.process.lock().await.as_mut() {
+                Some(child) => child.wait().await.ok(),
+                None => None,
+            }
+        };
+        // A process that closed its pipes is about to exit; one that is only slow
+        // or talks something else is not waited for any longer than this.
+        let exit = tokio::time::timeout(Duration::from_millis(300), exited)
+            .await
+            .ok()
+            .flatten();
+        let mut output = None;
+        if let Some((stderr, task)) = self.stderr.lock().await.as_mut() {
+            if exit.is_some() {
+                let _ = tokio::time::timeout(Duration::from_millis(300), task).await;
+            }
+            output = stderr.tail(&self.env);
+        }
+        let summary = match exit {
+            Some(status) => t(Msg::CapMcpServerExitedWhileStarting {
+                status: &status.to_string(),
+            })
+            .into_owned(),
+            None => format!("{error:#}"),
+        };
+        match (exit, output) {
+            (_, Some(output)) => error.context(with_server_output(&summary, &output)),
+            (Some(_), None) => error.context(summary),
+            (None, None) => error,
+        }
     }
 
     async fn clear_transport(&self) {
@@ -467,11 +596,7 @@ impl StdioClient {
         }
     }
 
-    async fn reconnect_unknown_tool_in_background(
-        &self,
-        failed_generation: u64,
-        first_error: String,
-    ) {
+    async fn reconnect_in_background(&self, failed_generation: u64, first_error: String) {
         // Publish the barrier before spawning: a queued operation must never
         // race ahead and write another request into the uncertain generation.
         self.recovery_in_progress.store(true, Ordering::Release);
@@ -504,13 +629,16 @@ impl StdioClient {
             command: self.command.clone(),
             args: self.args.clone(),
             env: self.env.clone(),
+            working_dir: self.working_dir.clone(),
             timeout_ms: self.timeout_ms,
             status: self.status.clone(),
             next_id: self.next_id.clone(),
             process: self.process.clone(),
             stdin: self.stdin.clone(),
             reader: self.reader.clone(),
+            stderr: self.stderr.clone(),
             preread_line: self.preread_line.clone(),
+            tools_changed: self.tools_changed.clone(),
             request_lock: self.request_lock.clone(),
             operation_lock: self.operation_lock.clone(),
             reconnect_lock: self.reconnect_lock.clone(),
@@ -569,7 +697,7 @@ impl StdioClient {
                 Err(attempt) if is_reconnectable_stdio_error(&attempt.error) => {
                     if attempt.request_may_have_been_sent && !retry_after_send {
                         let first_error = format!("{:#}", attempt.error);
-                        self.reconnect_unknown_tool_in_background(attempt.generation, first_error)
+                        self.reconnect_in_background(attempt.generation, first_error)
                             .await;
                         return Err(attempt.error).context(
                         "MCP tool execution result is unknown; request was not replayed to avoid \
@@ -640,10 +768,7 @@ impl McpClient for StdioClient {
     }
 
     async fn list_tools(&self) -> Result<ListToolsResult> {
-        let result = self
-            .send_request_with_reconnect("tools/list", None, true)
-            .await?;
-        serde_json::from_value(result).context("Failed to parse tools/list result")
+        list_all_pages(|params| self.send_request_with_reconnect("tools/list", params, true)).await
     }
 
     async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<CallToolResult> {
@@ -653,11 +778,76 @@ impl McpClient for StdioClient {
             result = self.call_tool_open(tool_name, arguments) => result,
         }
     }
-    async fn finish_turn(&self) -> Result<()> {
-        if self.abandoned_generation.load(Ordering::SeqCst) != 0 {
-            let _reconnect = self.reconnect_lock.lock().await;
-            self.clear_transport().await;
+
+    fn on_tools_changed(&mut self, changed: ToolsChanged) {
+        self.tools_changed = Some(changed);
+    }
+
+    /// Between requests nobody reads stdout. Take the notifications already
+    /// waiting there; anything else is left for the next request.
+    async fn read_notices(&self) {
+        // A request in progress reads them itself.
+        let Ok(_operation) = self.operation_lock.try_lock() else {
+            return;
+        };
+        let (Ok(mut reader), Ok(mut preread)) =
+            (self.reader.try_lock(), self.preread_line.try_lock())
+        else {
+            return;
+        };
+        let Some(reader) = reader.as_mut() else {
+            return;
+        };
+        for _ in 0..MAX_SKIP_LINES {
+            if preread.is_some() {
+                return;
+            }
+            // Only a line that is complete already: one cut short here would be
+            // lost to the request that needs it.
+            match reader.fill_buf().now_or_never() {
+                Some(Ok(waiting)) if waiting.contains(&b'\n') => {}
+                _ => return,
+            }
+            let mut line = String::new();
+            if read_bounded_line(reader, &mut line, MAX_MCP_MESSAGE_BYTES + 2)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            match serde_json::from_str::<Value>(&line) {
+                Ok(frame) if frame.get("method").is_some() && frame.get("id").is_none() => {
+                    if let Some(changed) = &self.tools_changed {
+                        if is_tools_changed(&frame) {
+                            changed();
+                        }
+                    }
+                }
+                _ if line.trim().is_empty() => {}
+                _ => *preread = Some(line),
+            }
         }
+    }
+
+    async fn finish_turn(&self) -> Result<()> {
+        if self.abandoned_generation.load(Ordering::SeqCst) == 0 {
+            return Ok(());
+        }
+        // Agents that share this server can end their turns together. The lock is
+        // held to the end, so the second finds the work done instead of retiring
+        // the replacement, which itself starts only once the lock is free.
+        let _reconnect = self.reconnect_lock.lock().await;
+        let abandoned = self.abandoned_generation.load(Ordering::SeqCst);
+        if abandoned == 0 {
+            return Ok(());
+        }
+        self.clear_transport().await;
+        // The old process and any late reply are gone. Its replacement starts in
+        // the background, so the turn does not wait for it; the next request does.
+        self.reconnect_in_background(abandoned, CANCELLED_TOOL_REQUEST.to_string())
+            .await;
+        // Lifted last: a request sees either this or the recovery it must wait for.
+        self.abandoned_generation.store(0, Ordering::SeqCst);
         Ok(())
     }
 
@@ -723,6 +913,7 @@ impl StdioClient {
     async fn recv_jsonrpc_response(
         &self,
         expected_id: u64,
+        deadline: &RequestDeadline,
     ) -> Result<super::types::JsonRpcResponse> {
         let mut reader = self.reader.lock().await;
         let reader = reader
@@ -756,7 +947,11 @@ impl StdioClient {
                 return Err(protocol_error("MCP stdio message exceeds 10 MiB"));
             }
             let body = wire_body.trim_start();
-            let frame: Value = if body.starts_with('{') || body.starts_with('[') {
+            // `[info] ready` is a server's log line; only an array is a frame.
+            let array = body.starts_with('[').then(|| serde_json::from_str(body));
+            let frame: Value = if let Some(Ok(array)) = array {
+                array
+            } else if body.starts_with('{') {
                 serde_json::from_str(body).map_err(protocol_error)?
             } else if strip_prefix_ci(body, "content-length:").is_some() {
                 read_content_length_message(reader, line).await?
@@ -773,6 +968,7 @@ impl StdioClient {
             if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
                 return Err(protocol_error("MCP frame has invalid JSON-RPC version"));
             }
+            deadline.observe(&frame);
             if let Some(method) = object.get("method") {
                 if !method.is_string()
                     || object.contains_key("result")
@@ -967,46 +1163,6 @@ async fn read_content_length_message<R: AsyncBufRead + Unpin>(
     serde_json::from_slice(&body).map_err(protocol_error)
 }
 
-/// On Windows, commands like `npx`, `npm`, `yarn`, `pnpm` are actually
-/// `.cmd`/`.bat` scripts that cannot be spawned directly via
-/// `Command::new()`. The OS `CreateProcess` API only launches `.exe`
-/// files directly. This function detects such commands and wraps them
-/// through `cmd.exe /C` so the OS can locate and execute the script.
-///
-/// If the user has already wrapped the command themselves (e.g.
-/// `command: "cmd"`, `args: ["/C", "npx", ...]`), this function is a
-/// no-op — `cmd` / `cmd.exe` are not in the wrap list.
-///
-/// The core logic is platform-independent (and testable on all platforms);
-/// the `shell` parameter is `"cmd.exe"` on Windows.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn wrap_cmd_script(command: &str, args: &[String], shell: &str) -> (String, Vec<String>) {
-    /// Commands that are known to be `.cmd`/`.bat` scripts on Windows.
-    /// Checked case-insensitively.
-    const CMD_SCRIPTS: &[&str] = &[
-        "npx", "npm", "npx.cmd", "npm.cmd", "yarn", "yarn.cmd", "pnpm", "pnpm.cmd",
-    ];
-
-    let lower = command.to_ascii_lowercase();
-    let needs_wrap = CMD_SCRIPTS.iter().any(|&s| lower == s)
-        || lower.ends_with(".cmd")
-        || lower.ends_with(".bat");
-
-    if needs_wrap {
-        let mut wrapped_args = vec!["/C".to_string(), command.to_string()];
-        wrapped_args.extend(args.iter().cloned());
-        (shell.to_string(), wrapped_args)
-    } else {
-        (command.to_string(), args.to_vec())
-    }
-}
-
-/// Windows-specific entry point that passes `"cmd.exe"` as the shell.
-#[cfg(target_os = "windows")]
-fn windows_wrap_command(command: &str, args: &[String]) -> (String, Vec<String>) {
-    wrap_cmd_script(command, args, "cmd.exe")
-}
-
 /// EOF lets a cooperative MCP server dispose its owned resources. Drain stdout
 /// so disposal cannot block on a full pipe; never call a business cleanup tool.
 async fn stop_owned_process(
@@ -1162,7 +1318,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn turn_end_retires_abandoned_unscoped_work_but_preserves_healthy_transport() {
+    async fn turn_end_replaces_an_abandoned_transport_but_preserves_a_healthy_one() {
         tokio::time::resume(); // Real subprocess EOF, not a virtual timeout assertion.
         let scratch = tempfile::tempdir().unwrap();
         let marker = scratch.path().join("retired");
@@ -1188,17 +1344,33 @@ mod tests {
         // This is the same synchronous fence armed by a dispatched future drop.
         client.abandoned_generation.store(1, Ordering::SeqCst);
         client.finish_turn().await.unwrap();
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "eof");
-        assert!(client.process.lock().await.is_none());
-        assert!(
-            matches!(client.status(), ServerStatus::Failed(message) if message.contains("cancelled after dispatch"))
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "eof",
+            "the old process is gone before the turn ends"
         );
-        assert!(client
-            .call_tool("echo", serde_json::json!({}))
-            .await
-            .is_err());
-        client.finish_turn().await.unwrap(); // Idempotent; no implicit respawn.
-        assert!(client.process.lock().await.is_none());
+        assert!(
+            client.recovery_in_progress.load(Ordering::SeqCst),
+            "its replacement is started without the turn waiting for it"
+        );
+        assert_eq!(client.abandoned_generation.load(Ordering::SeqCst), 0);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_kept_error_output_is_its_plain_end_without_configured_secrets() {
+        let mut printed = b"early noise\n".repeat(1000);
+        printed.extend_from_slice(b"\x1b[31mError: bad key s3cret-value\x1b[0m\r\nset API_KEY\n");
+        let stderr = ServerStderr::default();
+        stderr.clone().collect(&printed[..]).await;
+        assert!(stderr.0.lock().unwrap().len() <= MAX_STDERR_BYTES);
+        let env = BTreeMap::from([("API_KEY".to_string(), "s3cret-value".to_string())]);
+        let tail = stderr.tail(&env).unwrap();
+        assert!(
+            tail.ends_with("early noise | Error: bad key [redacted] | set API_KEY"),
+            "{tail:?}"
+        );
+        assert_eq!(ServerStderr::default().tail(&env), None);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1302,98 +1474,6 @@ mod tests {
         assert!(read_content_length_message(&mut reader, first.into())
             .await
             .is_err());
-    }
-
-    // --- Platform-independent tests for wrap_cmd_script logic ---
-    // These run on ALL platforms (macOS, Linux, Windows) so we can
-    // verify the wrapping logic locally without a Windows machine.
-
-    #[test]
-    fn wrap_npx() {
-        let (cmd, args) = wrap_cmd_script("npx", &["-y".into(), "@pkg/server".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args, vec!["/C", "npx", "-y", "@pkg/server"]);
-    }
-
-    #[test]
-    fn wrap_npx_cmd_suffix() {
-        let (cmd, args) =
-            wrap_cmd_script("npx.cmd", &["-y".into(), "@pkg/server".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args, vec!["/C", "npx.cmd", "-y", "@pkg/server"]);
-    }
-
-    #[test]
-    fn wrap_npm() {
-        let (cmd, args) = wrap_cmd_script("npm", &["install".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args, vec!["/C", "npm", "install"]);
-    }
-
-    #[test]
-    fn wrap_yarn() {
-        let (cmd, args) = wrap_cmd_script("yarn", &["add".into(), "lodash".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args, vec!["/C", "yarn", "add", "lodash"]);
-    }
-
-    #[test]
-    fn wrap_pnpm() {
-        let (cmd, args) = wrap_cmd_script("pnpm", &["install".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args, vec!["/C", "pnpm", "install"]);
-    }
-
-    #[test]
-    fn wrap_custom_bat() {
-        let (cmd, args) = wrap_cmd_script("my-script.bat", &["--flag".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args, vec!["/C", "my-script.bat", "--flag"]);
-    }
-
-    #[test]
-    fn wrap_custom_cmd_suffix() {
-        let (cmd, args) = wrap_cmd_script("build.cmd", &[], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args, vec!["/C", "build.cmd"]);
-    }
-
-    #[test]
-    fn no_wrap_exe() {
-        let (cmd, args) = wrap_cmd_script("node", &["server.js".into()], "cmd.exe");
-        assert_eq!(cmd, "node");
-        assert_eq!(args, vec!["server.js"]);
-    }
-
-    #[test]
-    fn no_wrap_already_wrapped() {
-        // If user already set command to "cmd", don't double-wrap
-        let (cmd, args) =
-            wrap_cmd_script("cmd", &["/C".into(), "npx".into(), "-y".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd");
-        assert_eq!(args, vec!["/C", "npx", "-y"]);
-    }
-
-    #[test]
-    fn wrap_case_insensitive() {
-        let (cmd, args) = wrap_cmd_script("NPX", &["-y".into(), "@pkg/server".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args, vec!["/C", "NPX", "-y", "@pkg/server"]);
-    }
-
-    #[test]
-    fn wrap_preserves_original_command_in_args() {
-        // The original command (with original casing) should appear in args
-        let (cmd, args) = wrap_cmd_script("Npx", &["-y".into()], "cmd.exe");
-        assert_eq!(cmd, "cmd.exe");
-        assert_eq!(args[1], "Npx"); // original casing preserved
-    }
-
-    #[test]
-    fn no_wrap_python() {
-        let (cmd, args) = wrap_cmd_script("python", &["-m".into(), "server".into()], "cmd.exe");
-        assert_eq!(cmd, "python");
-        assert_eq!(args, vec!["-m", "server"]);
     }
 
     #[tokio::test]

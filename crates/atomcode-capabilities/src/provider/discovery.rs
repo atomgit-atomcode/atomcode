@@ -126,6 +126,8 @@ struct OpenAiModelEntry {
     max_tokens: Option<usize>,
     max_output_tokens: Option<usize>,
     #[serde(default, deserialize_with = "optional_metadata")]
+    max_completion_tokens: Option<usize>,
+    #[serde(default, deserialize_with = "optional_metadata")]
     input_modalities: Option<Vec<String>>,
     #[serde(default, deserialize_with = "optional_metadata")]
     effort: Option<ModelEffort>,
@@ -313,10 +315,16 @@ pub fn parse_discovered_models(
                     .context_window
                     .or(entry.context_length)
                     .filter(|n| *n > 0),
-                max_tokens: entry
-                    .max_output_tokens
-                    .or(entry.max_tokens)
-                    .filter(|n| *n > 0),
+                // Present one output budget to both model editors. Explicit
+                // output limits take precedence over a generic token count.
+                max_tokens: [
+                    entry.max_output_tokens,
+                    entry.max_completion_tokens,
+                    entry.max_tokens,
+                ]
+                .into_iter()
+                .flatten()
+                .find(|&n| n > 0),
                 supports_vision: entry
                     .input_modalities
                     .as_ref()
@@ -960,6 +968,27 @@ mod metadata_tests {
             .ollama_guidance()
             .unwrap()
             .contains("ollama serve"));
+    }
+
+    #[test]
+    fn chat_output_limit_metadata_is_normalized_for_model_forms() {
+        let models = parse_discovered_models(
+            "openai",
+            br#"{"data":[
+            {"id":"completion", "max_completion_tokens":128000},
+            {"id":"both", "max_tokens":256000, "max_completion_tokens":32000},
+            {"id":"output", "max_output_tokens":64000, "max_completion_tokens":32000},
+            {"id":"zero", "max_completion_tokens":0, "max_tokens":512},
+            {"id":"invalid", "max_completion_tokens":"unknown"}
+        ]}"#,
+        )
+        .unwrap();
+        let limit = |id: &str| models.iter().find(|m| m.id == id).unwrap().max_tokens;
+        assert_eq!(limit("completion"), Some(128000));
+        assert_eq!(limit("both"), Some(32000));
+        assert_eq!(limit("output"), Some(64000));
+        assert_eq!(limit("zero"), Some(512));
+        assert_eq!(limit("invalid"), None);
     }
 
     #[test]

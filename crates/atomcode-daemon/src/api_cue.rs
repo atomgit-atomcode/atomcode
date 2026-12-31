@@ -18,6 +18,7 @@ use crate::{json_error, AppState};
 use atomcode_capabilities::cue::{
     build_completion_messages, extract_completion, CompletionContext,
 };
+use atomcode_config::i18n::{t, Msg};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -110,8 +111,18 @@ impl CueProviders {
         let factory = crate::coding_provider_factory();
         let provider = tokio::task::spawn_blocking(move || factory.build(&coding_config, None))
             .await
-            .map_err(|error| format!("provider build task panicked: {error}"))?
-            .map_err(|error| format!("provider construction failed: {error}"))?;
+            .map_err(|error| {
+                t(Msg::WebProviderBuildTaskPanicked {
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })?
+            .map_err(|error| {
+                t(Msg::WebProviderConstructionFailed {
+                    error: &error.to_string(),
+                })
+                .into_owned()
+            })?;
         self.entries
             .lock()
             .expect("cue provider cache poisoned")
@@ -172,7 +183,7 @@ async fn complete(
     if input_bytes > MAX_PROMPT_INPUT_BYTES {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "Completion request is too large",
+            t(Msg::WebCompletionRequestTooLarge),
         )
         .into_response();
     }
@@ -202,7 +213,7 @@ async fn complete(
     if selection.is_empty() {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "No model is configured for completion",
+            t(Msg::WebModelConfiguredCompletion),
         )
         .into_response();
     }

@@ -6,7 +6,7 @@
 //! rebind to an internal address after the start URL passed). Neutral port of the
 //! production tool. Gated behind the `web` feature.
 
-use super::{err, ok};
+use super::{err, looks_binary, ok};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use futures::StreamExt;
@@ -22,6 +22,9 @@ const MAX_REDIRECTS: u8 = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 20;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAX_CHARS_CAP: usize = 50_000;
+/// How much of an error page is read, and how much of its text is passed on.
+const MAX_ERROR_BYTES: usize = 256 * 1024;
+const MAX_ERROR_CHARS: usize = 2_000;
 
 /// A real browser UA — many sites 403 a generic/bot UA. Shared by the reqwest client and the
 /// curl fallback so both present the same identity.
@@ -92,130 +95,156 @@ impl Tool for WebFetchTool {
             "required": ["url"]
         })
     }
+    /// Several pages are fetched at once. Not `read_only_hint`: that would also put the
+    /// network within reach where only reads are allowed.
+    fn parallel_safe(&self, _args: &str) -> bool {
+        true
+    }
     // read-only fetch; SSRF guards block the dangerous targets → Safe.
-    async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
-        let a: Args = match serde_json::from_str(args) {
-            Ok(a) => a,
-            Err(e) => {
-                return err(format!(
-                    "web_fetch: invalid arguments: {e}. Expected {{\"url\":\"https://...\"}}."
-                ))
-            }
-        };
-
-        let max = a.max_chars.map(|m| m.min(MAX_CHARS_CAP));
-        let fmt = OutputFormat::from_arg(a.format.as_deref());
-
-        let mut url = match Url::parse(&a.url) {
-            Ok(u) => u,
-            Err(e) => return err(format!("web_fetch: invalid URL: {e}")),
-        };
-
-        let mut hops = 0u8;
-        let response = loop {
-            if let Err(e) = validate_scheme(&url) {
-                return err(format!("web_fetch blocked: {e}"));
-            }
-            // Validate the host AND capture its safe IPs, then dial a client PINNED to
-            // exactly those IPs so reqwest does no second (rebindable) DNS lookup.
-            let pinned = match validate_host(&url).await {
-                Ok(p) => p,
-                Err(e) => return err(format!("web_fetch blocked: {e}")),
-            };
-            let host = url.host_str().unwrap_or_default().to_string();
-            let client = match build_client(&host, &pinned) {
-                Ok(c) => c,
-                Err(e) => return err(e),
-            };
-            let resp = match client.get(url.clone()).send().await {
-                Ok(r) => r,
+    async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
+        // Dropped with the turn: connecting, redirects and the curl fallback can take a
+        // minute between them, and Esc waited for all of it.
+        let fetched = async {
+            let a: Args = match serde_json::from_str(args) {
+                Ok(a) => a,
                 Err(e) => {
-                    // reqwest's TLS stack (rustls) is fingerprinted and reset by some hosts at
-                    // the connection layer — the same block `web_search` dodges by using curl.
-                    // Retry the SAME url with a curl subprocess, PINNED to the already-validated
-                    // IP(s) (single hop, no redirect follow) so SSRF protection still holds;
-                    // curl's mainstream TLS fingerprint often passes where rustls is reset.
-                    if let Some((code, ct, body, hit_cap)) = curl_fallback(&url, &pinned).await {
-                        return render_body(&url.to_string(), code, ct, body, hit_cap, fmt, max);
-                    }
-                    // Surface the REAL cause (TLS handshake / connection reset / DNS) — reqwest's
-                    // top-level Display is opaque ("error sending request for url (…)").
                     return err(format!(
+                        "web_fetch: invalid arguments: {e}. Expected {{\"url\":\"https://...\"}}."
+                    ))
+                }
+            };
+
+            let max = a.max_chars.map(|m| m.min(MAX_CHARS_CAP));
+            let fmt = OutputFormat::from_arg(a.format.as_deref());
+
+            let mut url = match Url::parse(&a.url) {
+                Ok(u) => u,
+                Err(e) => return err(format!("web_fetch: invalid URL: {e}")),
+            };
+
+            let mut hops = 0u8;
+            let response = loop {
+                if let Err(e) = validate_scheme(&url) {
+                    return err(format!("web_fetch blocked: {e}"));
+                }
+                // Validate the host AND capture its safe IPs, then dial a client PINNED to
+                // exactly those IPs so reqwest does no second (rebindable) DNS lookup.
+                let pinned = match validate_host(&url).await {
+                    Ok(p) => p,
+                    Err(e) => return err(format!("web_fetch blocked: {e}")),
+                };
+                let host = url.host_str().unwrap_or_default().to_string();
+                let client = match build_client(&host, &pinned) {
+                    Ok(c) => c,
+                    Err(e) => return err(e),
+                };
+                let resp = match client.get(url.clone()).send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // reqwest's TLS stack (rustls) is fingerprinted and reset by some hosts at
+                        // the connection layer — the same block `web_search` dodges by using curl.
+                        // Retry the SAME url with a curl subprocess, PINNED to the already-validated
+                        // IP(s) (single hop, no redirect follow) so SSRF protection still holds;
+                        // curl's mainstream TLS fingerprint often passes where rustls is reset.
+                        if let Some((code, ct, body, hit_cap)) = curl_fallback(&url, &pinned).await
+                        {
+                            return render_body(
+                                &url.to_string(),
+                                code,
+                                ct,
+                                body,
+                                hit_cap,
+                                fmt,
+                                max,
+                            );
+                        }
+                        // Surface the REAL cause (TLS handshake / connection reset / DNS) — reqwest's
+                        // top-level Display is opaque ("error sending request for url (…)").
+                        return err(format!(
                         "web_fetch: failed to fetch {url}: {} (curl fallback also failed or curl is unavailable)",
                         error_chain(&e)
                     ));
+                    }
+                };
+                if !resp.status().is_redirection() {
+                    break resp;
                 }
-            };
-            if !resp.status().is_redirection() {
-                break resp;
-            }
-            if hops >= MAX_REDIRECTS {
-                return err(format!(
-                    "web_fetch: too many redirects (>{MAX_REDIRECTS}) from {}",
-                    a.url
-                ));
-            }
-            let Some(loc) = resp.headers().get(reqwest::header::LOCATION) else {
-                break resp; // redirect without Location → treat as terminal
-            };
-            let loc_str = match loc.to_str() {
-                Ok(s) => s,
-                Err(_) => {
+                if hops >= MAX_REDIRECTS {
                     return err(format!(
-                        "web_fetch: redirect from {url} has a non-ASCII Location header"
-                    ))
+                        "web_fetch: too many redirects (>{MAX_REDIRECTS}) from {}",
+                        a.url
+                    ));
                 }
+                let Some(loc) = resp.headers().get(reqwest::header::LOCATION) else {
+                    break resp; // redirect without Location → treat as terminal
+                };
+                let loc_str = match loc.to_str() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return err(format!(
+                            "web_fetch: redirect from {url} has a non-ASCII Location header"
+                        ))
+                    }
+                };
+                url = match url.join(loc_str) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return err(format!(
+                            "web_fetch: bad redirect target `{loc_str}` from {url}: {e}"
+                        ))
+                    }
+                };
+                hops += 1;
             };
-            url = match url.join(loc_str) {
-                Ok(u) => u,
-                Err(e) => {
-                    return err(format!(
-                        "web_fetch: bad redirect target `{loc_str}` from {url}: {e}"
-                    ))
+
+            let final_url = url.to_string();
+            let status = response.status();
+            let limit = if status.is_success() {
+                MAX_RESPONSE_BYTES
+            } else {
+                MAX_ERROR_BYTES
+            };
+            let ct_header = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            // Stream with a byte cap (defends against an endless slow-serve under the timeout).
+            let mut stream = response.bytes_stream();
+            let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+            let mut hit_cap = false;
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    // The status is known, and says more than this.
+                    Err(_) if !status.is_success() => break,
+                    Err(e) => {
+                        return err(format!("web_fetch: failed mid-stream for {final_url}: {e}"))
+                    }
+                };
+                if buf.len() + chunk.len() > limit {
+                    buf.extend_from_slice(&chunk[..limit - buf.len()]);
+                    hit_cap = true;
+                    break;
                 }
-            };
-            hops += 1;
+                buf.extend_from_slice(&chunk);
+            }
+            render_body(
+                &final_url,
+                status.as_u16(),
+                ct_header,
+                buf,
+                hit_cap,
+                fmt,
+                max,
+            )
         };
-
-        let final_url = url.to_string();
-        let status = response.status();
-        if !status.is_success() {
-            return err(format!(
-                "web_fetch: HTTP {} from {final_url}",
-                status.as_u16()
-            ));
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => err("web_fetch: cancelled before completion."),
+            result = fetched => result,
         }
-        let ct_header = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        // Stream with a byte cap (defends against an endless slow-serve under the timeout).
-        let mut stream = response.bytes_stream();
-        let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
-        let mut hit_cap = false;
-        while let Some(chunk) = stream.next().await {
-            let chunk = match chunk {
-                Ok(c) => c,
-                Err(e) => return err(format!("web_fetch: failed mid-stream for {final_url}: {e}")),
-            };
-            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                buf.extend_from_slice(&chunk[..MAX_RESPONSE_BYTES - buf.len()]);
-                hit_cap = true;
-                break;
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        render_body(
-            &final_url,
-            status.as_u16(),
-            ct_header,
-            buf,
-            hit_cap,
-            fmt,
-            max,
-        )
     }
 }
 
@@ -232,13 +261,24 @@ fn render_body(
     fmt: OutputFormat,
     max: Option<usize>,
 ) -> ToolResult {
-    if !(200..300).contains(&status) {
-        return err(format!("web_fetch: HTTP {status} from {final_url}"));
-    }
-    if body_bytes.is_empty() {
+    let failed = !(200..300).contains(&status);
+    if body_bytes.is_empty() && !failed {
         return err(format!("web_fetch: empty response from {final_url}"));
     }
     let ct_header = content_type.map(|s| s.to_ascii_lowercase());
+    let not_text = is_not_text(&body_bytes, ct_header.as_deref());
+    if not_text && !failed {
+        let size = if hit_cap {
+            format!("more than {MAX_RESPONSE_BYTES}")
+        } else {
+            body_bytes.len().to_string()
+        };
+        return err(format!(
+            "web_fetch: {final_url} is not text ({}, {size} bytes). Download it to a file \
+             (e.g. `curl -L -o <file> <url>`); read_file opens PDFs and images.",
+            ct_header.as_deref().unwrap_or("no content type")
+        ));
+    }
     let ct_is_html = ct_header
         .as_deref()
         .map(|s| s.contains("text/html") || s.contains("application/xhtml"))
@@ -247,6 +287,21 @@ fn render_body(
 
     // Shape-sniff only when no Content-Type was sent (don't misread JSON starting with '<').
     let is_html = ct_is_html || (ct_header.is_none() && body.trim_start().starts_with('<'));
+    if failed {
+        // An API says here what is wrong with the request, a site whether it wants a login.
+        let said = match (not_text, is_html) {
+            (true, _) => String::new(),
+            (_, true) => html_to_text(&body),
+            _ => body,
+        };
+        let said: String = said.trim().chars().take(MAX_ERROR_CHARS).collect();
+        let said = if said.is_empty() {
+            said
+        } else {
+            format!("\n\nThe server said:\n{said}")
+        };
+        return err(format!("web_fetch: HTTP {status} from {final_url}{said}"));
+    }
     let text = if is_html {
         let text = match fmt {
             OutputFormat::Markdown => html_to_markdown(&body),
@@ -274,6 +329,17 @@ fn render_body(
         String::new()
     };
     ok(format!("Content from {final_url}:\n\n{output}{cap_note}"))
+}
+
+/// Whether the response is a document of another kind: decoded as text it is pages of noise.
+fn is_not_text(body: &[u8], content_type: Option<&str>) -> bool {
+    // Half the bytes of UTF-16 text are zero.
+    let utf16 = body.starts_with(b"\xff\xfe")
+        || body.starts_with(b"\xfe\xff")
+        || content_type
+            .and_then(charset_from_content_type)
+            .is_some_and(|charset| charset.starts_with("utf-16"));
+    body.starts_with(b"%PDF-") || (looks_binary(body) && !utf16)
 }
 
 /// Explain an HTML page whose body rendered to nothing, handing over what its `<head>` does say.
@@ -1850,5 +1916,71 @@ mod tests {
         let md = html_to_markdown("<p>a &amp; b</p>\n\n\n<p>c</p>");
         assert!(md.contains("a & b"), "entity decoded: {md}");
         assert!(!md.contains("\n\n\n"), "no triple blank lines: {md:?}");
+    }
+
+    #[test]
+    fn an_error_status_keeps_what_the_server_said() {
+        let fetched = |status, ct: &str, body: &[u8]| {
+            let ct = Some(ct.to_string());
+            render_body(
+                "https://x/a",
+                status,
+                ct,
+                body.to_vec(),
+                false,
+                OutputFormat::Text,
+                None,
+            )
+        };
+        let api = fetched(
+            422,
+            "application/json",
+            br#"{"message":"page is required"}"#,
+        );
+        assert!(api.is_error);
+        assert!(
+            api.content
+                .starts_with("web_fetch: HTTP 422 from https://x/a\n"),
+            "{api:?}"
+        );
+        assert!(api.content.contains("page is required"), "{api:?}");
+        let page = fetched(
+            403,
+            "text/html",
+            b"<h1>Sign in first</h1><script>x()</script>",
+        );
+        assert!(page.content.ends_with("Sign in first"), "{page:?}");
+        let bare = fetched(500, "text/plain", b"");
+        assert_eq!(bare.content, "web_fetch: HTTP 500 from https://x/a");
+    }
+
+    #[test]
+    fn a_document_that_is_not_text_is_not_printed_as_text() {
+        let fetched = |ct: &str, body: &[u8]| {
+            let ct = Some(ct.to_string());
+            render_body(
+                "https://x/a",
+                200,
+                ct,
+                body.to_vec(),
+                false,
+                OutputFormat::Text,
+                None,
+            )
+        };
+        for (ct, body) in [
+            ("application/pdf", &b"%PDF-1.7\n1 0 obj"[..]),
+            ("image/png", &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..]),
+        ] {
+            let r = fetched(ct, body);
+            assert!(r.is_error && r.content.contains("is not text"), "{r:?}");
+            assert!(r.content.contains(ct), "{r:?}");
+        }
+        let utf16: Vec<u8> = "\u{feff}hello"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let r = fetched("text/plain; charset=utf-16", &utf16);
+        assert!(!r.is_error && r.content.contains("hello"), "{r:?}");
     }
 }

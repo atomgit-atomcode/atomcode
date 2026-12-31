@@ -14,6 +14,7 @@
 //! (`Subscribe { from: 0 }`)。唯一记着的是「挂着没答的那个 `Request`」——它不是
 //! 日志里的事实,重订阅不会再发一次。
 
+use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -160,7 +161,7 @@ impl atomcode_review::ReviewDelegate for ReviewElsewhere {
                 Some(Ok(atomcode_review::DelegatedReview { slot, files }))
             }
             Ok(Some(other)) => Some(Err(format!("{other:?}"))),
-            Err(error) => Some(Err(format!("{error:?}"))),
+            Err(error) => Some(Err(crate::tui_tools::said(error))),
         }
     }
 }
@@ -329,7 +330,8 @@ async fn changed_files(dir: &std::path::Path, scope: &str) -> Option<usize> {
         // 会把整条命令拒掉,连正常的 ref 也量不出来。
         base if base.starts_with('-') => return None,
         base => {
-            let range = format!("{base}..HEAD");
+            // 三个点:从分叉处算起,和 `code_review` 审的是同一段。
+            let range = format!("{base}...HEAD");
             git.args(["diff", "--name-only", &range]);
         }
     }
@@ -413,8 +415,12 @@ fn completion_report(log: &[LoggedEvent], reason: &StopReason) -> String {
     };
     let reason = match error {
         Some(e) if from_tool(e) => e.to_owned(),
-        Some(e) => format!("{reason:?}: {e}"),
-        None => format!("{reason:?}"),
+        // The model's service failed: say why and what helps.
+        Some(e) if *reason == StopReason::ProviderError => {
+            atomcode_i18n::provider_error::advice_with_original(e)
+        }
+        Some(e) => format!("{}: {e}", atomcode_coding::ended_because(*reason)),
+        None => atomcode_coding::ended_because(*reason),
     };
     let partial = last_turn_answer(log).unwrap_or_default();
     t(Msg::BackgroundIncomplete {
@@ -430,6 +436,12 @@ struct State {
     /// 屏幕订阅了前台那个会话没有。换前台之后、屏幕重订阅之前,前台的事件不转:
     /// 那些是上一个视图不认识的东西,而它们都在日志里,订阅时会重放。
     gate: bool,
+    /// 重新打开停掉的会话时手里的消息:等屏幕订阅了新的那条流再按序送,
+    /// 不然回执落在没人听的时候。
+    held: Vec<AgentCommand>,
+    /// 停掉的前台在哪个目录、什么模式下干活。第一次没打开成时它已经停下、答不了了,
+    /// 下一次再打开仍要按这个来 —— 计划模式不能因为重试就松成能改文件的模式。
+    left: Option<(PathBuf, Option<atomcode_host_api::Mode>)>,
 }
 
 /// 一个屏幕背后的所有 runtime。
@@ -501,6 +513,8 @@ pub fn connect(
             front: Arc::new(front),
             slots: Vec::new(),
             gate: true,
+            held: Vec::new(),
+            left: None,
         }),
         spawn,
         host_config,
@@ -810,6 +824,12 @@ fn review_title(scope: Option<&str>) -> String {
         Some(base) => t(Msg::ReviewWhatRange { base }),
     };
     format!("code-review · {scope}")
+}
+
+/// Why a stored session does not open here: a newer build wrote it.
+fn needs_newer_version(id: &str) -> String {
+    use atomcode_i18n::screen::{t as tr, Msg as SMsg};
+    tr(SMsg::SessionNeedsNewerVersion { id }).into_owned()
 }
 
 /// 一行里放得下的一句:第一行非空的,压掉首尾空白。
@@ -1223,7 +1243,13 @@ async fn stop(live: &Live) {
     let handle = live.control.runtime().clone();
     if in_turn(live) {
         // 取消失败不挡停:停本身也会把回合带走,取消只是让它以「被打断」落盘。
-        match tokio::time::timeout(std::time::Duration::from_secs(5), handle.cancel()).await {
+        // 先说一声是要走,不是人按了停:否则取消会把排队的话交还输入框,而这条会话
+        // 已经没有输入框了,话就没了(issue #1935)。
+        let cancel = async {
+            let _ = handle.keep_queue().await;
+            handle.cancel().await
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(5), cancel).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "background cancel failed; proceeding to runtime shutdown")
@@ -1507,10 +1533,15 @@ impl Background {
     }
 
     fn announce(&self, event: HostEvent) {
-        self.watchers
-            .lock()
-            .expect("watchers poisoned")
-            .retain(|watcher| watcher.send(event.clone()).is_ok());
+        // A background slot may already have published its queue before the
+        // screen switched to it. Send the current list after the screen reset.
+        let front =
+            matches!(&event, HostEvent::SessionChanged { .. }).then(|| self.front_control());
+        let mut watchers = self.watchers.lock().expect("watchers poisoned");
+        watchers.retain(|watcher| watcher.send(event.clone()).is_ok());
+        if let Some(queue) = front.and_then(|control| control.queue_snapshot()) {
+            watchers.retain(|watcher| watcher.send(queue.clone()).is_ok());
+        }
     }
 
     fn list(&self) -> Vec<BackgroundSession> {
@@ -1613,6 +1644,12 @@ impl Background {
                 };
                 let Some((control, pending)) = pending else {
                     let _ = commands.send(command);
+                    let mut state = self.state.lock().expect("background poisoned");
+                    if state.front.control.session_id() == session {
+                        for held in std::mem::take(&mut state.held) {
+                            let _ = commands.send(held);
+                        }
+                    }
                     return;
                 };
                 // 挂着一个问题:自己订阅,再把问题接在重放后面发——同一条流、同一个
@@ -1653,7 +1690,14 @@ impl Background {
                 let _ = state.front.commands.send(command);
             }
             Kind::Send => {
-                let state = self.state.lock().expect("background poisoned");
+                if self.front_gave_up() {
+                    return self.reopen_and_send(command).await;
+                }
+                let mut state = self.state.lock().expect("background poisoned");
+                if !state.held.is_empty() {
+                    state.held.push(command);
+                    return;
+                }
                 state
                     .front
                     .projection
@@ -1793,7 +1837,7 @@ impl Background {
         if live.control.session_id().is_empty() {
             stop(&live).await;
             return Err(HostError::Failed {
-                message: "the new runtime has no session".into(),
+                message: pt(PMsg::CliNewRuntimeNoSession).into(),
             });
         }
         Ok((live, pumps))
@@ -1821,6 +1865,7 @@ impl Background {
     /// 把 `incoming` 放到前台。返回被换下来的那个。调用方持着 `op`。
     fn put_in_front(&self, state: &mut State, incoming: Arc<Live>) -> Arc<Live> {
         let outgoing = std::mem::replace(&mut state.front, incoming);
+        state.left = None;
         if in_turn(&outgoing) {
             // 正在跑的那个回合还没有结局,上一个回合的结局不算数了。
             outgoing
@@ -1947,6 +1992,202 @@ impl Background {
         Ok(HostReply::SessionChanged { session: target })
     }
 
+    /// 前台那个 runtime 停在了「没法再往下走」上:日志写不进去(磁盘满、文件只读)
+    /// 之后它一条命令都不再收,停在那儿是对的,但那不该是这个窗口的终点。
+    fn gave_up(front: &Live) -> bool {
+        matches!(
+            front.control.runtime().status().phase,
+            RuntimePhase::Failed | RuntimePhase::Stopped
+        )
+    }
+
+    fn front_gave_up(&self) -> bool {
+        Self::gave_up(&self.state.lock().expect("background poisoned").front)
+            && self.exit_front.lock().expect("exit poisoned").is_none()
+    }
+
+    /// 停掉的前台又来了一条消息:从日志重新打开这个会话,消息跟过去。
+    async fn reopen_and_send(&self, command: AgentCommand) {
+        let _op = self.op.lock().await;
+        if !self.front_gave_up() {
+            // 等锁的工夫,`/resume` 或 `/session` 已经换上了能用的。
+            let _ = self.front_commands().send(command);
+            return;
+        }
+        let session = self.front_control().session_id();
+        self.state
+            .lock()
+            .expect("background poisoned")
+            .held
+            .push(command);
+        let Err(error) = self
+            .replace_front(session.clone(), Some(session), false, false)
+            .await
+        else {
+            return;
+        };
+        // 没打开成:消息退回去,原因说出来,下一条再试。
+        let held = std::mem::take(&mut self.state.lock().expect("background poisoned").held);
+        for command in held {
+            if let AgentCommand::Tagged { id, .. } = command {
+                let _ = self.screen.send(AgentEvent::Rejected {
+                    command: id,
+                    error: atomcode_kernel::event::CommandError::Unavailable,
+                });
+            }
+        }
+        let _ = self.screen.send(AgentEvent::Error {
+            message: crate::tui_tools::said(error),
+            http_status: None,
+            code: None,
+            retryable: None,
+            retry_after_secs: None,
+            ends_turn: false,
+        });
+    }
+
+    /// 用一个新 runtime 换下停掉的前台,在里面打开 `target`(没有就是新会话)。
+    /// 调用方持着 `op`。
+    async fn replace_front(
+        &self,
+        session: String,
+        target: Option<String>,
+        across_projects: bool,
+        new_too: bool,
+    ) -> Result<HostReply, HostError> {
+        let front = self
+            .state
+            .lock()
+            .expect("background poisoned")
+            .front
+            .clone();
+        if front.control.session_id() != session {
+            return Err(HostError::NotFound);
+        }
+        let left = self.state.lock().expect("background poisoned").left.clone();
+        let (here, mode) = match left {
+            Some(left) => left,
+            None => {
+                let here = front.control.working_dir_now().await;
+                let mode = front.control.mode_for_new_session().await.ok();
+                self.state.lock().expect("background poisoned").left = Some((here.clone(), mode));
+                (here, mode)
+            }
+        };
+        let same = target.as_deref() == Some(session.as_str());
+        let entry = match target {
+            None => None,
+            Some(target) => {
+                let scan = crate::host::scan_session_catalog().await?;
+                let found = if same || new_too {
+                    crate::host::unique_stored_entry(&scan.entries, &target)
+                } else {
+                    find_switchable_entry(&scan.entries, &target)
+                };
+                match found {
+                    Ok(entry) => Some(entry.clone()),
+                    // 第一条就没写进去的会话没有什么可打开的:从头开始。
+                    Err(HostError::NotFound) if same => None,
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        let working_dir = match &entry {
+            Some(entry) if entry.needs_newer_version => {
+                return Err(HostError::Failed {
+                    message: needs_newer_version(&entry.id),
+                });
+            }
+            Some(entry) => crate::host::resume_working_dir(entry, here, across_projects || same)?,
+            None => here,
+        };
+        // 新的起得来才动旧的。
+        let (mut incoming, mut pumps) = self.prepare_at(working_dir.clone()).await?;
+        // 旧的还握着会话的租约;它已经不收命令了,停下它只是放手。它临走说的话
+        // 不进屏幕:接下来的那条流会从日志重讲一遍。
+        self.state.lock().expect("background poisoned").gate = false;
+        stop(&front).await;
+        let opened = async {
+            let candidate = incoming.control.session_id();
+            let reply = match &entry {
+                Some(entry) => {
+                    incoming
+                        .control
+                        .resume_catalog_entry(&candidate, entry, working_dir)
+                        .await?
+                }
+                None => HostReply::SessionChanged { session: candidate },
+            };
+            if let Some(mode) = mode {
+                incoming
+                    .control
+                    .call(HostCommand::SetMode {
+                        session: incoming.control.session_id(),
+                        mode,
+                    })
+                    .await?;
+            }
+            Ok(reply)
+        }
+        .await;
+        let reply = match opened {
+            Ok(reply) => reply,
+            Err(error) => {
+                stop(&incoming).await;
+                self.state.lock().expect("background poisoned").gate = true;
+                return Err(error);
+            }
+        };
+        let resumed = incoming.control.session_id();
+        incoming.origin = resumed.clone();
+        while pumps.said.try_recv().is_ok() {}
+        if let Some(log) = session_log(&incoming.control) {
+            pumps
+                .projection
+                .lock()
+                .expect("background projection poisoned")
+                .seed(&log);
+        }
+        while let Ok(event) = pumps.events.try_recv() {
+            pumps
+                .projection
+                .lock()
+                .expect("background projection poisoned")
+                .absorb(Observed::Live(&event));
+        }
+        let mut incoming = Some(incoming);
+        let switched = {
+            let exiting = self.exit_front.lock().expect("exit poisoned");
+            let mut state = self.state.lock().expect("background poisoned");
+            if exiting.is_some() {
+                Err(HostError::NotFound)
+            } else {
+                crate::tui_share::follow_with(
+                    incoming.as_ref().expect("candidate").control.clone(),
+                    || {
+                        self.put_in_front(
+                            &mut state,
+                            Arc::new(incoming.take().expect("candidate")),
+                        );
+                    },
+                )
+                .map_err(|message| HostError::Failed { message })
+            }
+        };
+        if let Err(error) = switched {
+            stop(incoming.as_ref().expect("uncommitted candidate")).await;
+            self.state.lock().expect("background poisoned").gate = true;
+            return Err(error);
+        }
+        pumps.pump(self.me.clone());
+        self.announce(HostEvent::SessionChanged {
+            session: resumed,
+            previous: Some(session),
+        });
+        self.announce_list();
+        Ok(reply)
+    }
+
     /// A running foreground keeps its runtime and lease while another session
     /// is prepared privately. Failed preparation never changes the slot table.
     async fn resume(
@@ -1977,6 +2218,11 @@ impl Background {
             Self::may_move(&state.front)?;
             state.front.control.clone()
         };
+        if self.front_gave_up() && !self.in_background(&target) {
+            return self
+                .replace_front(session, Some(target), project_navigation, new_too)
+                .await;
+        }
         if self.in_background(&target) {
             if project_navigation {
                 let control = self
@@ -1997,7 +2243,7 @@ impl Background {
                     || SessionManager::project_hash(&cwd, &dirs) != entry.project_bucket
                 {
                     return Err(HostError::Failed {
-                        message: "The session's project directory is unavailable or belongs to another storage bucket.".into(),
+                        message: pt(PMsg::CliSessionSProjectDirectoryUnavailableBelongs).into(),
                     });
                 }
             }
@@ -2026,7 +2272,7 @@ impl Background {
             };
             if entry.needs_newer_version {
                 return Err(HostError::Failed {
-                    message: "Update AtomCode before opening this session.".into(),
+                    message: needs_newer_version(&entry.id),
                 });
             }
             working_dir = crate::host::resume_working_dir(entry, working_dir, true)?;
@@ -2210,7 +2456,7 @@ impl Background {
         // its approval mode still follows the conversation that assigned it.
         let mode = control
             .runtime()
-            .mode()
+            .mode_for_new_session()
             .await
             .map_err(crate::host::refused)?;
         // 说得出范围的(审查就是),顺手把"这次有几个文件在变"算出来 —— 那行要说它。
@@ -2460,6 +2706,10 @@ impl HostControl for Background {
             HostCommand::BackgroundQuestion { target } => self.question(target),
             HostCommand::AnswerBackground { target, id, value } => self.answer(target, id, value),
             HostCommand::Resume { session, target } => self.resume(session, target, false).await,
+            HostCommand::NewSession { session } if self.front_gave_up() => {
+                let _op = self.op.lock().await;
+                self.replace_front(session, None, false, false).await
+            }
             HostCommand::ResumeAcrossProjects { session, target } => {
                 self.resume(session, target, true).await
             }
@@ -2472,7 +2722,12 @@ impl HostControl for Background {
 
     fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.watchers.lock().expect("watchers poisoned").push(tx);
+        let front = self.front_control();
+        let mut watchers = self.watchers.lock().expect("watchers poisoned");
+        if let Some(queue) = front.queue_snapshot() {
+            let _ = tx.send(queue);
+        }
+        watchers.push(tx);
         rx
     }
 }
@@ -2492,38 +2747,45 @@ fn embedded_navigation_error(error: HostError) -> atomcode_daemon::live_hub::Hub
         // session is gone — the variant reaches here from the target lookup
         // AND from the source/front checks, where the session exists but the
         // front moved on (issue #1740).
-        HostError::NotFound => HubError::RuntimeRejected(
-            "Session not found: one of the sessions involved in this switch is no longer available. Refresh the session list and try again."
-                .into(),
+        HostError::NotFound => {
+            HubError::RuntimeRejected(pt(PMsg::CliSessionFoundOneSessionsInvolvedSwitch).into())
+        }
+        HostError::SessionInUse { id } => HubError::RuntimeRejected(
+            pt(PMsg::CliSessionAlreadyOpenAnotherAtomcodeWindow {
+                id: &id.to_string(),
+            })
+            .into_owned(),
         ),
-        HostError::SessionInUse { id } => HubError::RuntimeRejected(format!(
-            "Session {id} is already open in another AtomCode window; close it there before switching."
-        )),
         // Typed, so /cd renders the shared RuntimeUnavailable wording (with
         // the restart action) instead of a shorter second copy living here.
         HostError::Unavailable => HubError::RuntimeUnavailable,
-        HostError::Cancelled => HubError::RuntimeRejected(
-            "The session switch was cancelled before it finished.".into(),
-        ),
+        HostError::Cancelled => {
+            HubError::RuntimeRejected(pt(PMsg::CliSessionSwitchCancelledBeforeFinished).into())
+        }
         HostError::ProviderUnavailable { reason } => {
             let message = match reason {
                 ProviderUnavailableReason::NotConfigured => {
-                    "No model provider is configured. Configure one, then try the switch again."
+                    pt(PMsg::CliModelProviderConfiguredConfigureOneTry)
                 }
                 ProviderUnavailableReason::AuthenticationRequired => {
-                    "The model provider needs authentication. Sign in or set its credentials, then try again."
+                    pt(PMsg::CliModelProviderNeedsAuthenticationSignSet)
                 }
                 ProviderUnavailableReason::UnsupportedBuild => {
-                    "The configured model provider is not supported on this build."
+                    pt(PMsg::CliConfiguredModelProviderNotSupportedBuild)
                 }
-                _ => "The model provider is unavailable. Check the provider setup and try again.",
+                _ => pt(PMsg::CliModelProviderUnavailableCheckProviderSetup),
             };
             HubError::RuntimeRejected(message.into())
         }
-        HostError::UndoOutOfRange { requested, available } => {
-            let reason = format!(
-                "Undo history does not extend that far: {requested} requested, {available} available. Try again with a smaller step."
-            );
+        HostError::UndoOutOfRange {
+            requested,
+            available,
+        } => {
+            let reason = pt(PMsg::CliUndoHistoryExtendFarRequestedAvailable {
+                requested: &requested.to_string(),
+                available: &available.to_string(),
+            })
+            .into_owned();
             HubError::RuntimeRejected(reason)
         }
         // The session moved on since the switch was started. Typed, so /cd
@@ -2539,10 +2801,7 @@ fn embedded_navigation_error(error: HostError) -> atomcode_daemon::live_hub::Hub
             // this is the only place the unmapped variant and its payload are
             // kept at all.
             tracing::warn!(?error, "embedded navigation: unmapped host error");
-            HubError::RuntimeRejected(
-                "The switch was rejected for an unexpected reason. Try again; if it persists, open a new session."
-                    .into(),
-            )
+            HubError::RuntimeRejected(pt(PMsg::CliSwitchRejectedUnexpectedReasonTryAgain).into())
         }
     }
 }
@@ -2694,7 +2953,7 @@ mod tests {
         };
         let not_found = reason(HostError::NotFound);
         assert_ne!(not_found, "NotFound");
-        assert!(not_found.contains("not found"), "{not_found}");
+        assert!(not_found.contains("找不到会话"), "{not_found}");
         assert_eq!(
             reason(HostError::Failed {
                 message: "hold on".into()
@@ -2719,7 +2978,7 @@ mod tests {
         let provider = reason(HostError::ProviderUnavailable {
             reason: ProviderUnavailableReason::NotConfigured,
         });
-        assert!(provider.contains("No model"), "{provider}");
+        assert!(provider.contains("没有配置模型"), "{provider}");
         assert!(!provider.contains("ProviderUnavailable"), "{provider}");
         let undo = reason(HostError::UndoOutOfRange {
             requested: 5,
@@ -2776,7 +3035,7 @@ mod tests {
         assert_eq!(
             changed_files(&dir, "working_tree").await,
             Some(2),
-            "两个还没提交的文件,包括 git 还没看见的那个"
+            "两个还没提交的文件，包括 git 还没看见的那个"
         );
         std::fs::create_dir(dir.join("nested")).unwrap();
         std::fs::write(dir.join("nested/c.txt"), "three").unwrap();
@@ -2796,7 +3055,7 @@ mod tests {
         );
         // 一个选项不是 ref:交给 git 就成了 `--output=…`,它会去写那个文件。
         assert_eq!(changed_files(&dir, "--output=written").await, None);
-        assert!(!dir.join("written..HEAD").exists(), "git 没把它当选项");
+        assert!(!dir.join("written...HEAD").exists(), "git 没把它当选项");
         // 问不出来的地方说"问不出来",而不是一个谁都没量过的零。
         assert_eq!(
             changed_files(std::path::Path::new("/"), "working_tree").await,
@@ -3001,7 +3260,14 @@ mod tests {
         // A real provider failure, with no tool result behind it, keeps its name.
         log.remove(1);
         let report = completion_report(&log, &StopReason::ProviderError);
-        assert!(report.contains("ProviderError"), "{report}");
+        assert!(!report.contains("ProviderError"), "{report}");
+        assert_eq!(
+            report,
+            atomcode_i18n::screen::t(atomcode_i18n::screen::Msg::BackgroundIncomplete {
+                reason: &atomcode_i18n::provider_error::advice_with_original(failure),
+                partial: "",
+            })
+        );
     }
 
     /// 投回去的是最后一个回合的结论;最后一个回合没出字,就没有结论可投。
@@ -3036,10 +3302,10 @@ mod tests {
         second.push(said(2, ""));
         assert_eq!(last_turn_answer(&second), None);
         let failed = completion_report(&second, &StopReason::ProviderError);
-        assert!(failed.contains("ProviderError"));
+        assert!(failed.contains(&atomcode_coding::ended_because(StopReason::ProviderError)));
         assert!(!failed.contains("结论:两处要改"));
         let cancelled = completion_report(&second, &StopReason::Cancelled);
-        assert!(cancelled.contains("Cancelled"));
+        assert!(cancelled.contains(&atomcode_coding::ended_because(StopReason::Cancelled)));
 
         second.push(said(2, "补充:第三处也要改"));
         assert_eq!(

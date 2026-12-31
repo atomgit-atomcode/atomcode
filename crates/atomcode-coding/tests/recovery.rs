@@ -855,6 +855,10 @@ async fn a_bare_400_that_never_clears_still_ends_the_turn() {
         "resending and compacting are both bounded: {} attempts",
         run.attempts
     );
+    // Nowhere near the window: not reported as a full context.
+    let error = run.error.unwrap_or_default();
+    assert!(error.contains("HTTP 400"), "{error}");
+    assert!(!error.contains("/compact"), "{error}");
 }
 
 #[tokio::test]
@@ -1285,6 +1289,61 @@ async fn a_broken_stream_keeps_what_it_produced() {
     assert!(transcript.contains("and then finished"));
 }
 
+/// The proxy cut at three minutes: the reply stream ends mid-sentence without a
+/// finish reason or `[DONE]`. That is an interrupted stream, never a clean stop
+/// the person should mistake for the model choosing to finish. With recovery
+/// disabled the turn ends as a provider failure and keeps what streamed; it does
+/// not replay the partial reply blindly.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_proxy_cut_mid_reply_is_not_a_normal_finish() {
+    use atomcode_kernel::stream::StreamEvent;
+    let (app, provider, _) = streamed_app(
+        vec![
+            vec![
+                StreamEvent::TextDelta("好的，继续处理。".into()),
+                transport(),
+            ],
+            finished(),
+        ],
+        &["[[patch]]\nid = \"llm-stream-recovery\"\nconfig = { max_recoveries = 0 }"],
+    )
+    .await;
+
+    let outcome = run_turn(&app, "继续").await.unwrap();
+    assert_eq!(
+        outcome.stop,
+        StopReason::ProviderError,
+        "a stream cut before completion must not look like a normal stop"
+    );
+    assert!(
+        outcome
+            .provider_error
+            .as_ref()
+            .and_then(|error| error.code.as_deref())
+            == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE),
+        "the interruption stays classified as a transport failure: {:?}",
+        outcome.error
+    );
+    assert_eq!(
+        provider.recorded().len(),
+        1,
+        "an unrecovered partial reply is not replayed on its own"
+    );
+    let transcript = app
+        .context()
+        .only_session()
+        .unwrap()
+        .derive_messages()
+        .iter()
+        .map(|m| m.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        transcript.contains("好的，继续处理。"),
+        "what streamed before the cut is kept for the next turn: {transcript}"
+    );
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn stream_recovery_is_bounded() {
     let dir = scratch("partial-forever");
@@ -1396,7 +1455,8 @@ async fn streamed_app(
     Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let dir = scratch("confirmed-stream");
-    let provider = Arc::new(atomcode_kernel::testkit::RecordingProvider::new(scripts));
+    let provider =
+        Arc::new(atomcode_kernel::testkit::RecordingProvider::new(scripts).with_vision());
     let mut registry = atomcode_coding::on_harness::catalog();
     registry.register(Arc::new(StreamScript(provider.clone())));
     let mut layers =
@@ -2835,6 +2895,9 @@ impl atomcode_kernel::provider::LlmProvider for SilentAfterImages {
     fn model_name(&self) -> &str {
         "silent-after-images"
     }
+    fn supports_vision(&self) -> bool {
+        true
+    }
     async fn chat_stream(
         &self,
         messages: &[atomcode_kernel::message::Message],
@@ -3057,7 +3120,9 @@ async fn mixed_failures_share_six_attempts_and_keep_partial_progress() {
         .into_iter()
         .filter_map(|e| match e.event {
             SessionEvent::Notice {
-                retry: Some(retry), ..
+                notice: atomcode_harness::session::NoticeKind::ProviderRetry,
+                retry: Some(retry),
+                ..
             } => Some((retry.attempt, retry.max_attempts)),
             _ => None,
         })

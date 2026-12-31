@@ -84,6 +84,7 @@ class SseParser {
                 json.string("call_id").orEmpty(),
                 json.string("arguments").orEmpty(),
                 json.string("approval_id").orEmpty(),
+                json.boolean("once") ?: false,
             )
             "tokens" -> ChatEvent.Tokens(json.int("prompt") ?: 0, json.int("completion") ?: 0, json.int("total") ?: 0)
             "warning" -> ChatEvent.Warning(json.string("message").orEmpty())

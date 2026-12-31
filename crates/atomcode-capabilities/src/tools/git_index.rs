@@ -2,9 +2,99 @@
 //! This is an accident-prevention guard for literal shell invocations, not an
 //! OS sandbox for arbitrary programs, aliases, or dynamically generated scripts.
 use super::bash::{bash_invocations, parse_bash};
-use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
+use crate::world::{Chunk, FileSystem, FsErrorKind, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Volatile per-agent evidence, never a claim of authorship. Record the exact
+/// encoded bytes at a successful write, without a racy read-back or a copy of
+/// the source text in the session. The host scopes this to native file tools
+/// ([`track`](Self::track)) and to the calls that run other programs
+/// ([`follow`](Self::follow)).
+#[derive(Clone, Default)]
+pub struct WrittenFiles(Arc<Mutex<HashMap<PathBuf, [u8; 32]>>>);
+
+tokio::task_local! {
+    static WRITTEN_FILES: WrittenFiles;
+}
+
+impl WrittenFiles {
+    pub async fn track<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        WRITTEN_FILES.scope(self.clone(), work).await
+    }
+
+    /// Run `work`, a program this agent started (a command, a delegated agent), and
+    /// keep up with what it does to the files written so far: a formatter, `git
+    /// checkout` or `sed -i` leaves the agent's own content behind, not somebody
+    /// else's. A file that no longer held what was written when `work` began stays
+    /// as recorded, so an edit from outside is still reported.
+    pub async fn follow<T>(
+        &self,
+        world: &dyn FileSystem,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let mut ours = Vec::new();
+        for (path, expected) in self.files() {
+            if matches!(world.read_bytes(&path).await, Ok(bytes) if digest(&bytes) == expected) {
+                ours.push(path);
+            }
+        }
+        let done = work.await;
+        for path in ours {
+            match world.read_bytes(&path).await {
+                Ok(bytes) => self.record(path, &bytes),
+                Err(e) if e.kind == FsErrorKind::NotFound => self.forget(&path),
+                Err(_) => {}
+            }
+        }
+        done
+    }
+
+    pub(super) fn files(&self) -> Vec<(PathBuf, [u8; 32])> {
+        let files = self.0.lock().expect("write evidence poisoned");
+        files
+            .iter()
+            .map(|(path, seen)| (path.clone(), *seen))
+            .collect()
+    }
+
+    fn record(&self, path: PathBuf, bytes: &[u8]) {
+        let digest = digest(bytes);
+        self.0
+            .lock()
+            .expect("write evidence poisoned")
+            .insert(path, digest);
+    }
+
+    fn forget(&self, path: &Path) {
+        self.0.lock().expect("write evidence poisoned").remove(path);
+    }
+
+    fn digest(&self, path: &Path) -> Option<[u8; 32]> {
+        self.0
+            .lock()
+            .expect("write evidence poisoned")
+            .get(path)
+            .copied()
+    }
+}
+
+pub(super) fn note_write(path: &Path, bytes: &[u8]) {
+    let _ = WRITTEN_FILES
+        .try_with(|files| files.record(crate::pathnorm::strip_verbatim_path(path), bytes));
+}
+
+/// Content without its line endings: Git stores LF for a CRLF file under `autocrlf`
+/// (what Git for Windows sets) or a `text` attribute, and that is the same content.
+pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for part in bytes.split(|byte| *byte == b'\r') {
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
 
 /// A classification failure contains no arguments, paths or shell text.
 /// Callers can give specific advice without parsing a diagnostic or re-scanning input.
@@ -743,6 +833,8 @@ fn args(words: &[&str]) -> Vec<String> {
 pub struct Review {
     pub fingerprint: String,
     pub summary: String,
+    /// Also send the warning on the live channel for non-interactive approval policies.
+    pub write_warning: Option<String>,
 }
 
 fn preview_path(path: &str) -> String {
@@ -757,6 +849,17 @@ fn preview_path(path: &str) -> String {
 /// Snapshot HEAD, staged paths with their object IDs/modes, and (for bulk staging) the
 /// candidate path list. No index mutation, refresh, diff contents or Git hooks.
 pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Option<Review>, String> {
+    inspect_with_writes(shell, plan, cwd, &WrittenFiles::default()).await
+}
+
+/// Like `inspect`, also check the actual staged blobs of files this agent
+/// wrote. A worktree read would miss a subsequent edit after `git add`.
+pub async fn inspect_with_writes(
+    shell: &dyn Shell,
+    plan: &Plan,
+    cwd: &Path,
+    writes: &WrittenFiles,
+) -> Result<Option<Review>, String> {
     let mut broad = matches!(plan.operation, Operation::Commit);
     if let Operation::Stage {
         paths,
@@ -893,6 +996,11 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
     }
     let mut lines = Vec::new();
     let mut count = 0usize;
+    let mut different = Vec::new();
+    let mut unchecked = 0usize;
+    let mut checks = 0usize;
+    let started = tokio::time::Instant::now();
+    let root = Path::new(root.trim_end_matches(['\r', '\n']));
     for pair in fields.chunks_exact(2) {
         count += 1;
         if lines.len() < 30 {
@@ -903,6 +1011,39 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
                 .unwrap_or("?")
                 .to_string();
             lines.push(format!("{status} {}", preview_path(&path)));
+        }
+        if !matches!(plan.operation, Operation::Commit) {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(pair[1]) else {
+            continue;
+        };
+        let Some(expected) = writes.digest(&root.join(path)) else {
+            continue;
+        };
+        let header = String::from_utf8_lossy(pair[0]);
+        let mut raw = header.split_ascii_whitespace();
+        let mode = raw.nth(1);
+        let oid = raw.nth(1).unwrap_or_default();
+        if !matches!(mode, Some("100644" | "100755")) {
+            different.push(preview_path(path));
+            continue;
+        }
+        // Bound the extra work even for very large commits. Never include
+        // blob data in a diagnostic. Probe only the reviewed object IDs.
+        checks += 1;
+        if checks > 30
+            || started.elapsed() >= std::time::Duration::from_secs(5)
+            || !matches!(oid.len(), 40 | 64)
+            || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            unchecked += 1;
+            continue;
+        }
+        match probe(shell, plan, cwd, &args(&["cat-file", "blob", oid]), false).await {
+            Ok(bytes) if digest(&bytes) != expected => different.push(preview_path(path)),
+            Ok(_) => {}
+            Err(_) => unchecked += 1,
         }
     }
     let summary = if matches!(plan.operation, Operation::Stage { .. }) {
@@ -935,9 +1076,25 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
     } else {
         format!("Git commit includes {count} staged entries, including anything staged before this task. Review scope and any sensitive paths/deletions: {}{}", lines.join("; "), if count>30 { "; additional entries omitted" } else { "" })
     };
+    let mut warning = String::new();
+    if !different.is_empty() {
+        let names = different[..different.len().min(10)].join(", ");
+        warning = format!(
+            "Staged content differs from this session's last write in {} file(s): {names}. \
+             Check git diff --cached for concurrent edits or partial staging before committing. ",
+            different.len()
+        );
+    }
+    if unchecked > 0 {
+        warning.push_str(&format!(
+            "Could not compare {unchecked} staged file(s) with this session's writes. "
+        ));
+    }
+    let summary = format!("{warning}{summary}");
     Ok(Some(Review {
         fingerprint: format!("{:x}", Sha256::digest(&snapshot)),
         summary,
+        write_warning: (!warning.is_empty()).then_some(warning),
     }))
 }
 
@@ -1297,6 +1454,46 @@ mod tests {
             "{}",
             review.summary
         );
+    }
+
+    #[tokio::test]
+    async fn compares_known_writes_to_the_index_even_when_the_worktree_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        let path = root.join("file.txt");
+        let shell = crate::world::LocalShell;
+        let plan = classify("git commit -m reviewed").unwrap().unwrap();
+        let writes = WrittenFiles::default();
+        writes
+            .track(async {
+                note_write(&path, b"ours");
+            })
+            .await;
+        std::fs::write(&path, "ours plus a private concurrent hunk").unwrap();
+        git(&root, &["add", "--", "file.txt"]);
+        std::fs::write(&path, "ours").unwrap();
+        let changed = inspect_with_writes(&shell, &plan, &root, &writes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            changed.summary.starts_with("Staged content differs"),
+            "{}",
+            changed.summary
+        );
+        assert!(changed.summary.contains("file.txt"));
+        assert!(!changed.summary.contains("private concurrent hunk"));
+        let recheck = inspect(&shell, &plan, &root).await.unwrap().unwrap();
+        assert!(recheck.write_warning.is_none());
+        assert_eq!(changed.fingerprint, recheck.fingerprint);
+        git(&root, &["add", "--", "file.txt"]);
+        let same = inspect_with_writes(&shell, &plan, &root, &writes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!same.summary.contains("differs"), "{}", same.summary);
+        assert_ne!(changed.fingerprint, same.fingerprint);
     }
 
     #[tokio::test]

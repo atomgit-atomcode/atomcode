@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.1</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.2</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">Home</a>
@@ -58,12 +58,14 @@
 <a class="sl" href="./subagents.html"><i>Sa</i><span>Subagents</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
 <a class="sl" href="./skills.html"><i>Sk</i><span>Skills</span></a>
+<a class="sl" href="./hooks.html"><i>Hk</i><span>Hooks</span></a>
 <a class="sl" href="./mcp.html"><i>Mc</i><span>MCP</span></a>
 <a class="sl on" href="./plugins.html" aria-current="page"><i>Pl</i><span>Plugins</span></a>
 <a class="sl" href="./memory.html"><i>Me</i><span>Memory</span></a>
 <a class="sl" href="./project-instructions.html"><i>Pi</i><span>Project instructions</span></a>
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>Remote access</span></a>
+<a class="sl" href="./acp.html"><i>Ed</i><span>Editors (ACP)</span></a>
 </div>
 <div class="sg" style="--sc:var(--ph)"><div class="sg-t">Help</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>FAQ</span></a>
@@ -76,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Plugin System</b><em>9 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Plugin System</b><em>10 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="plugin-system">Plugin System</h1>
       <p class="lede">A plugin is a bundle of skills / commands / hooks distributed over a git repository. One <code>/plugin install</code> drops someone else's workflow into AtomCode and you can use it immediately. AtomCode's plugin protocol is compatible with Claude Code — CC-ecosystem plugin repos install and run out of the box.</p>
@@ -204,7 +206,7 @@ atomcode plugin marketplace remove|update|list</code></pre>
           <tr><td><code>SessionEnd</code></td><td>Session end</td><td>Cleanup, archiving</td></tr>
           <tr><td><code>Stop</code></td><td>Turn ended — normal stop, safety fuse, user cancel, or rate-limit pause</td><td>Notify the plugin the turn has ended; trigger follow-up actions</td></tr>
           <tr><td><code>StopFailure</code></td><td>Turn ended because of an API/provider error (stream failure / timeout)</td><td>Notify the plugin the turn failed; alert / log</td></tr>
-          <tr><td><code>Notification</code></td><td>System notification</td><td>Forward to external alert channels</td></tr>
+          <tr><td><code>PermissionRequest</code></td><td>A tool call is waiting for approval; not fired when Auto mode, a permission rule or "always allow" lets it through</td><td>Tell the user they are needed (notification only: an allow/deny printed by the hook is ignored)</td></tr>
         </tbody>
       </table></div>
       <p>Every turn end fires <strong>exactly one</strong> of <code>Stop</code> / <code>StopFailure</code> — never both, never none. <code>StopFailure</code> is reserved for turns that ended <em>because of</em> an API/provider failure; a tool error mid-turn does <strong>not</strong> fire it (the turn continues and ends with its real terminal instead). The stdin payload carries <code>hook_event_name</code>, <code>session_id</code>, <code>cwd</code>, the session's <code>transcript_path</code> (the append-only JSONL transcript, <code>null</code> for non-persistent runs), a CC-style <code>stop_hook_active</code> flag (true when <em>another</em> terminal hook is configured and fires alongside — use it to avoid a Stop hook recursively re-triggering itself), and a kernel <code>stop_reason</code> (e.g. <code>Stopped</code>, <code>ProviderError</code>, <code>Timeout</code>, <code>Cancelled</code>) so a hook can refine the outcome without parsing anything else.
@@ -245,8 +247,14 @@ atomcode plugin marketplace remove|update|list</code></pre>
         <li><strong>JSON on stdout</strong> <code>{"decision": "block", "reason": "..."}</code> — block with an explicit reason.</li>
         <li><strong>JSON on stdout</strong> <code>{"hookSpecificOutput": {"additionalContext": "..."}}</code> — append <code>additionalContext</code> to the user message as extra LLM context.</li>
         <li><strong>Plain text on stdout</strong> — the whole block is injected as <code>additionalContext</code>.</li>
-        <li><strong>Empty stdout / unparseable JSON</strong> — passthrough; the prompt reaches the LLM unchanged.</li>
+        <li><strong>Empty stdout, or JSON with none of the fields above</strong> — passthrough; the prompt reaches the LLM unchanged. Unparseable JSON is treated as plain text.</li>
       </ul>
+      <p>Every event that fires accepts these two fields, next to any others:</p>
+      <ul>
+        <li><code>{"systemMessage": "..."}</code> — shown to the user only; not sent to the LLM or saved in the session. It appears as <code>[hook EventName] ...</code>, at most 1,000 characters.</li>
+        <li><code>{"suppressOutput": true}</code> — accepted for Claude Code compatibility. A hook's stdout is never shown to the user anyway; a block or other decision printed beside it still applies.</li>
+      </ul>
+      <p>When <code>SessionStart</code> prints a JSON object, only its <code>additionalContext</code> reaches the LLM; plain text is used whole as context. Write debug output to stderr. <code>docs/hooks.md</code> in the repository lists the full stdout format of each event.</p>
       <p>When parsing stdout, AtomCode first tries the <strong>last non-empty line</strong> as JSON; on failure it falls back to whole-text injection — so a hook script can print debug output earlier without affecting the final decision.</p>
 
       <h3 id="path-variables">Path variables</h3>

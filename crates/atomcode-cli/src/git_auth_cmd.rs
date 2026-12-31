@@ -7,6 +7,7 @@ use std::{
 
 use clap::Subcommand;
 
+use atomcode_auth::git_ssh::RegistrationStatus;
 use atomcode_i18n::product::{t, Msg};
 use serde::Serialize;
 use tokio::process::Command;
@@ -58,8 +59,8 @@ struct Report {
     ssh_agent: AgentStatus,
     credential_helper: HelperStatus,
     remote_authentication_verified: bool,
-    registered_keys: usize,
-    pending_cleanup: usize,
+    #[serde(flatten)]
+    registrations: RegistrationStatus,
 }
 
 // Discard BOTH streams: helper configuration can contain embedded secrets and
@@ -97,7 +98,7 @@ fn helper_status(code: Option<i32>) -> HelperStatus {
     }
 }
 
-async fn inspect(cwd: &Path) -> Report {
+async fn inspect(cwd: &Path, root: &Path) -> anyhow::Result<Report> {
     let mut agent = Command::new("ssh-add");
     agent.arg("-l").current_dir(cwd);
     let mut git = Command::new("git");
@@ -107,15 +108,29 @@ async fn inspect(cwd: &Path) -> Report {
         "--get-regexp",
         r"^credential(\..*)?\.helper$",
     ]);
-    let (agent, helper) = tokio::join!(probe(&mut agent), probe(&mut git));
-    Report {
+    let root = root.to_path_buf();
+    let (agent, helper, registrations) = tokio::join!(
+        probe(&mut agent),
+        probe(&mut git),
+        tokio::task::spawn_blocking(move || atomcode_auth::git_ssh::registration_status(&root)),
+    );
+    Ok(Report {
         ssh_auth_sock_inherited: std::env::var_os("SSH_AUTH_SOCK").is_some(),
         ssh_agent: agent_status(agent),
         credential_helper: helper_status(helper),
         remote_authentication_verified: false,
-        registered_keys: 0,
-        pending_cleanup: 0,
-    }
+        registrations: registrations??,
+    })
+}
+
+fn registration_text(status: &RegistrationStatus) -> String {
+    t(Msg::GitAuthRegistered {
+        registered: status.registered_keys,
+        pending_cleanup: status.pending_cleanup,
+        missing: status.missing_credentials,
+        unavailable: status.unavailable_credentials,
+    })
+    .into_owned()
 }
 
 /// The one refusal a person can act on, in their language.
@@ -127,8 +142,7 @@ pub(crate) fn in_words(error: anyhow::Error) -> anyhow::Error {
 }
 
 pub(crate) async fn status_text(root: &Path) -> anyhow::Result<String> {
-    let report = inspect(&std::env::current_dir()?).await;
-    let (active, pending) = atomcode_auth::git_ssh::registration_status(root)?;
+    let report = inspect(&std::env::current_dir()?, root).await?;
     Ok(format!(
         "{}\n{}\n{}\n{}",
         atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthSshAgent {
@@ -148,10 +162,7 @@ pub(crate) async fn status_text(root: &Path) -> anyhow::Result<String> {
                 HelperStatus::ProbeFailed => "probe_failed",
             },
         }),
-        atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthRegistered {
-            registered: active,
-            pending_cleanup: pending,
-        }),
+        registration_text(&report.registrations),
         atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthLocalOnly)
     ))
 }
@@ -192,9 +203,7 @@ pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {
             println!("{}", t(Msg::GitAuthForgotten));
         }
         GitAuthCli::Status { json } => {
-            let mut report = inspect(&std::env::current_dir()?).await;
-            (report.registered_keys, report.pending_cleanup) =
-                atomcode_auth::git_ssh::registration_status(&root)?;
+            let report = inspect(&std::env::current_dir()?, &root).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -209,13 +218,7 @@ pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {
                         },
                     })
                 );
-                println!(
-                    "{}",
-                    t(Msg::GitAuthRegistered {
-                        registered: report.registered_keys,
-                        pending_cleanup: report.pending_cleanup,
-                    })
-                );
+                println!("{}", registration_text(&report.registrations));
                 println!(
                     "{}",
                     t(Msg::GitAuthSockInherited {
@@ -284,8 +287,7 @@ mod tests {
             ssh_agent: AgentStatus::IdentitiesLoaded,
             credential_helper: HelperStatus::SettingPresent,
             remote_authentication_verified: false,
-            registered_keys: 0,
-            pending_cleanup: 0,
+            registrations: RegistrationStatus::default(),
         };
         let value = serde_json::to_value(report).unwrap();
         assert_eq!(value["remote_authentication_verified"], false);

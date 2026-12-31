@@ -278,8 +278,10 @@ impl Panel {
         moved
     }
 
-    /// 列表换了:光标要是在等一个会话出现,它出现了就落上去;否则夹在列表里。
-    pub fn settle(&mut self, view: &BgView) {
+    /// 列表换了:光标要是在等一个会话出现,它出现了就落上去;否则跟着它原来所在的那个
+    /// 会话(`under`)走 —— 新任务插进来会把行往下挤,留在原来那一行,回车打开的就是
+    /// 另一个会话。那个会话没了才夹在列表里。
+    pub fn settle(&mut self, view: &BgView, under: Option<&str>) {
         if let Some(aim) = self.aim.as_deref() {
             if let Some(at) = view.position(aim) {
                 self.cursor = at;
@@ -287,7 +289,10 @@ impl Panel {
                 return;
             }
         }
-        self.cursor = self.cursor.min(view.sessions().len().saturating_sub(1));
+        self.cursor = under
+            .and_then(|id| view.position(id))
+            .unwrap_or(self.cursor)
+            .min(view.sessions().len().saturating_sub(1));
         if let Some(replying) = self.replying.as_deref() {
             // 回复的对象没了,回复也就没了。
             if view.position(replying).is_none() {
@@ -491,6 +496,32 @@ mod tests {
         }
     }
 
+    /// 列表在人看着的时候插进一行:光标还在他选的那个会话上,回车打开的是它。
+    #[test]
+    fn the_cursor_stays_on_its_session_when_the_list_changes() {
+        let before = view();
+        let mut panel = Panel::default();
+        panel.cursor = before.position("running").unwrap();
+        let after = BgView::new(vec![
+            session("done", Group::Completed),
+            session("fresh", Group::NeedsInput),
+            session("running", Group::Working),
+            session("asking", Group::NeedsInput),
+        ]);
+        assert_ne!(after.position("running"), before.position("running"));
+        panel.settle(&after, Some("running"));
+        assert_eq!(
+            key(&after, &mut panel, press(Key::Enter)),
+            Step::Open {
+                id: "running".into()
+            }
+        );
+        // 那个会话没了,才留在那一行。
+        let gone = BgView::new(vec![session("done", Group::Completed)]);
+        panel.settle(&gone, Some("running"));
+        assert_eq!(panel.cursor, 0);
+    }
+
     /// 停在「没干完」的那一刻说一次:之前就失败的、干完的、还在跑的都不说。
     #[test]
     fn a_session_that_stops_unfinished_is_named_once() {
@@ -540,7 +571,7 @@ mod tests {
     fn esc_returns_to_the_conversation_the_panel_was_opened_from() {
         let view = view();
         let mut moved = Panel::new(Some("done".into()));
-        moved.settle(&view);
+        moved.settle(&view, None);
         assert_eq!(moved.cursor, 2, "光标落在刚移走的那个上");
         assert_eq!(
             key(&view, &mut moved, press(Key::Esc)),

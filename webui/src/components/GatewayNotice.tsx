@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { useT } from '../settings';
+import { Notice } from './Notice';
 import { gatewaySigningAvailable } from '../lib/androidHost';
 
 /**
@@ -27,16 +28,6 @@ export function GatewayNotice() {
   const [hidden, setHidden] = useState(false);
   if (signing !== false || hidden) return null;
   return (
-    <div class="compat-notice gateway-notice" role="status">
-      <span>{t('gateway.unsigned')}</span>
-      <button
-        type="button"
-        class="compat-notice-close"
-        aria-label={t('gateway.dismiss')}
-        onClick={() => setHidden(true)}
-      >
-        ×
-      </button>
-    </div>
+    <Notice tone="error" class="gateway-notice" live="polite" dismissLabel={t('gateway.dismiss')} onDismiss={() => setHidden(true)}>{t('gateway.unsigned')}</Notice>
   );
 }

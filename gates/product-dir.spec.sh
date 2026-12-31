@@ -31,6 +31,7 @@ mod declared_elsewhere;
 const RULES: &str = ".atomcode.md";
 const MANIFEST: &str = ".atomcode-plugin/marketplace.json";
 const LABEL: &str = "com.atomcode.schedule";
+const BUNDLES: [&str; 2] = ["com.atomgit.atomcode.desktop", "com.atomgit.atomcode"];
 #[cfg(test)]
 mod tests {
     fn t() { let _ = std::path::Path::new("/home/u/.atomcode/x"); }
@@ -38,7 +39,7 @@ mod tests {
 printf 'fn t() { let _ = ".atomcode/x"; }\n' >"$tmp/crates/a/tests/it.rs"
 printf 'pub const HOME_DIR_NAME: &str = ".atomcode";\n' >"$tmp/crates/atomcode-config/src/distribution.rs"
 echo 0 >"$tmp/base"
-check 0 "注释、测试模块、tests/、distribution.rs、.atomcode.md/.atomcode-plugin/com.atomcode 都不算"
+check 0 "注释、测试模块、tests/、distribution.rs、.atomcode.md/.atomcode-plugin/com.atomcode、应用包名都不算"
 
 # ── 该算的 ──
 put dir.rs 'fn f(h: &std::path::Path) -> std::path::PathBuf { h.join(".atomcode") }'
@@ -78,6 +79,12 @@ check 0 "……而且只数那一处"
 put dir.rs 'const W: &str = "%USERPROFILE%\\.atomcode\\skills";'
 echo 0 >"$tmp/base"
 check 1 "Windows 写法 \\.atomcode\\ 判红"
+
+put dir.rs 'fn f(h: &P) -> PathBuf { open("com.atomgit.atomcode"); h.join(".atomcode") }'
+check 1 "同一行有应用包名，也不遮住真的目录名"
+
+put dir.rs 'const S: &str = "/data/com.atomgit.atomcode/files";'
+check 1 "路径里的 com.atomgit.atomcode/ 不是单独的包名，判红"
 
 # ── 降了要自动抬低基线 ──
 rm "$src/dir.rs"

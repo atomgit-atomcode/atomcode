@@ -8,7 +8,51 @@
 // `codeintel`, or no features at all) uses a subset, and that is expected.
 #![cfg_attr(not(feature = "tools"), allow(dead_code))]
 
+use crate::world::SkipDir;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// The real path that writing to `path` would create or change, `path` not having to
+/// exist: what is there of it is resolved, and the rest put behind that. A link to
+/// something that is not there is followed too, since creating a file through it creates
+/// it at the other end — taken for a file yet to be made, a link was a way out of the
+/// project.
+pub(crate) fn landing_path(path: &Path) -> std::io::Result<PathBuf> {
+    let refuse = |why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
+    let mut existing = path.to_path_buf();
+    let mut trailing = PathBuf::new();
+    let mut links = 0;
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            return Ok(if trailing.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(&trailing)
+            });
+        }
+        let parent = existing
+            .parent()
+            .ok_or_else(|| refuse("path has no resolvable ancestor"))?;
+        if let Ok(target) = std::fs::read_link(&existing) {
+            links += 1;
+            if links > 40 {
+                return Err(refuse("too many symbolic links"));
+            }
+            existing = parent.join(target);
+            continue;
+        }
+        let name = existing
+            .file_name()
+            .ok_or_else(|| refuse("path has no file name"))?;
+        trailing = if trailing.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            Path::new(name).join(&trailing)
+        };
+        existing = parent.to_path_buf();
+    }
+}
 
 /// Directories never descended into during a walk (build artifacts / VCS / caches /
 /// temp). Shared by the `tools` walkers (grep/glob/list/search_replace) AND the
@@ -50,9 +94,74 @@ pub(crate) fn is_skip_dir(name: &str) -> bool {
 
 /// The skip test for a walk in a product whose per-project dir is named
 /// `dirs.project_dir_name()`: the fixed list plus that dir.
-pub(crate) fn skip_dir_for(dirs: &crate::ProductDirs) -> crate::world::SkipDir {
-    let own: std::sync::Arc<str> = dirs.project_dir_name().into();
-    std::sync::Arc::new(move |name: &str| is_skip_dir(name) || name == &*own)
+pub(crate) fn skip_dir_for(dirs: &crate::ProductDirs) -> SkipDir {
+    let own = dirs.project_dir_name().to_owned();
+    skip_named(move |name| is_skip_dir(name) || name == own)
+}
+
+/// A skip test that goes by the name of the directory alone.
+pub(crate) fn skip_named(skip: impl Fn(&str) -> bool + Send + Sync + 'static) -> SkipDir {
+    Arc::new(move |dir: &Path| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(&skip)
+    })
+}
+
+/// The directories a walk passed over for their name alone. Nothing ignores those, and
+/// some projects keep sources in a `build` or a `log`: an answer without them says so.
+#[derive(Default)]
+pub(crate) struct PassedOver(Arc<Mutex<BTreeSet<PathBuf>>>);
+
+impl PassedOver {
+    /// `skip`, with a note of each directory it holds back that may be of interest.
+    pub(crate) fn noting(&self, skip: SkipDir) -> SkipDir {
+        let seen = Arc::clone(&self.0);
+        Arc::new(move |dir: &Path| {
+            let skipped = skip(dir);
+            if skipped && !never_sources(dir) {
+                let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+                seen.insert(dir.to_path_buf());
+            }
+            skipped
+        })
+    }
+
+    /// Those of interest, each as seen from the first of `bases` it is under; `None` when
+    /// there is nothing to say.
+    pub(crate) fn named(&self, bases: &[PathBuf]) -> Option<String> {
+        const SHOWN: usize = 5;
+        let seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let shown: Vec<_> = seen
+            .iter()
+            .take(SHOWN)
+            .map(|dir| {
+                let inside = bases.iter().find_map(|base| dir.strip_prefix(base).ok());
+                crate::pathnorm::to_display(inside.unwrap_or(dir))
+            })
+            .collect();
+        let more = match seen.len() - shown.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        (!shown.is_empty()).then(|| format!("{}{more}", shown.join(", ")))
+    }
+
+    /// The line a search ends its answer with, empty when there is nothing to say.
+    pub(crate) fn note(&self, bases: &[PathBuf]) -> String {
+        self.named(bases).map_or_else(String::new, |dirs| {
+            format!(
+                "\nNot searched, as their names are usual for build output, dependencies or \
+                 logs: {dirs}. To search one, name it in `path`."
+            )
+        })
+    }
+}
+
+/// Whether nobody expects a search to look into `dir`, so that it need not be mentioned.
+fn never_sources(dir: &Path) -> bool {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    name.starts_with('.') || matches!(&*name, "node_modules" | "__pycache__" | "venv")
 }
 
 /// The user's home directory, dependency-free (`HOME`, or `USERPROFILE` on Windows).
@@ -159,6 +268,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_some_of_many_passed_over_directories_are_named() {
+        let passed_over = PassedOver::default();
+        assert_eq!(passed_over.note(&[]), "");
+        let skip = passed_over.noting(skip_named(is_skip_dir));
+        for at in 0..8 {
+            assert!(skip(Path::new(&format!("/w/{at}/build"))));
+        }
+        assert!(skip(Path::new("/w/node_modules")) && skip(Path::new("/w/.git")));
+        assert!(!skip(Path::new("/w/src")));
+        let note = passed_over.note(&["/elsewhere".into(), "/w".into()]);
+        assert!(
+            note.contains(": 0/build, 1/build, 2/build, 3/build, 4/build and 3 more."),
+            "{note}"
+        );
+    }
+
+    #[test]
     fn expands_leading_tilde_to_home() {
         let home = Path::new("/Users/csdn");
         assert_eq!(
@@ -248,13 +374,10 @@ mod tests {
 
 /// Explicitly expanding ignored content includes build/dependency directories,
 /// but never VCS metadata or the product's internal clones/artifacts.
-pub(crate) fn search_skip_dir_for(
-    dirs: &crate::ProductDirs,
-    respect_gitignore: bool,
-) -> crate::world::SkipDir {
+pub(crate) fn search_skip_dir_for(dirs: &crate::ProductDirs, respect_gitignore: bool) -> SkipDir {
     if respect_gitignore {
         return skip_dir_for(dirs);
     }
-    let own: std::sync::Arc<str> = dirs.project_dir_name().into();
-    std::sync::Arc::new(move |name| matches!(name, ".git" | ".hg" | ".svn") || name == &*own)
+    let own = dirs.project_dir_name().to_owned();
+    skip_named(move |name| matches!(name, ".git" | ".hg" | ".svn") || name == own)
 }
