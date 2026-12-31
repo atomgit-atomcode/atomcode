@@ -969,7 +969,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──
         Msg::McpNoneConfigured => "no MCP server is configured".into(),
-        Msg::McpUntrusted => "untrusted project — not started".into(),
+        Msg::McpUntrusted => "not trusted yet — not started".into(),
         Msg::McpNeedsAuthentication => "needs authentication".into(),
         Msg::McpFailed { message } => format!("failed: {message}").into(),
         Msg::McpDisabled => "disabled in its config file".into(),
@@ -992,7 +992,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
              /mcp help                this help".into(),
         Msg::McpServersHeader => "MCP servers:".into(),
         Msg::McpBlockedTrustHint { count } => format!(
-            "{count} server(s) held back because this project is not trusted. Run /mcp trust to load this project's MCP servers."
+            "{count} project MCP server(s) not trusted yet, so not started. Run /mcp trust to trust and start them."
         )
         .into(),
         Msg::McpToolsHeader { server } => format!("{server}'s tools:").into(),
@@ -1321,26 +1321,28 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MarketActionRemoveAbout => "take it away, and the plugins installed from it".into(),
 
         // ── how the conversation reads (`content.rs`) ──
-        Msg::TrustTitle => "Do you trust this project?".into(),
-        Msg::TrustWarning => "Only trust projects you know. Commands can run code from this directory.".into(),
+        Msg::TrustTitle => "Trust this folder?".into(),
+        Msg::TrustWarning => "Once you trust it, files here can run code on your computer.".into(),
         Msg::TrustAllow => "Trust and continue".into(),
-        Msg::TrustRestrict => "Open in restricted mode".into(),
-        Msg::TrustDetails => "View permissions".into(),
         Msg::TrustQuit => "Quit".into(),
-        Msg::TrustStandard => "Trusted · Regular edits and builds use your usual permissions. Sensitive actions still follow approval rules.".into(),
-        Msg::TrustLimited => "Restricted · Shell commands, debugging and file changes require confirmation each time.".into(),
-        Msg::TrustSeparate => "Project hooks, skill commands and allow rules use `atomcode trust`. MCP uses `/mcp trust`. Existing authorizations stay in effect.".into(),
-        Msg::TrustRemember => "Your choice is saved for this project. Change it with /trust.".into(),
+        Msg::TrustBrings => "The project brings the following. Trusting it turns them on:".into(),
+        Msg::TrustNewTitle => "This project has new content to authorize".into(),
+        Msg::TrustNewWarning => "Once authorized, it can run commands on your computer or skip approvals:".into(),
+        Msg::TrustNewAllow => "Authorize and continue".into(),
+        Msg::TrustNewSkip => "Not now".into(),
+        Msg::TrustMore { count } => format!("{count} more lines, PgUp/PgDn to read").into(),
+        Msg::TrustStandard => "Edits and ordinary commands in the project run directly. Risky actions still ask you first.".into(),
+        Msg::TrustLimited => "Every command, debugging step and file change asks you first.".into(),
+        Msg::TrustCovers => "Hooks, skill commands, allow rules and MCP servers the project brings are listed at startup and authorized together. You are asked again when they change.".into(),
         Msg::TrustKeys => "↑↓ select   Enter confirm   Esc quit".into(),
-        Msg::TrustBack => "↑↓ scroll   Esc back".into(),
         Msg::TrustStatusTrusted => "Trusted".into(),
-        Msg::TrustStatusRestricted => "Restricted".into(),
+        Msg::TrustStatusUntrusted => "Not trusted".into(),
         Msg::TrustAbout => "View or change project trust".into(),
         Msg::TrustUsage => "/trust allow · /trust revoke · /trust list".into(),
         Msg::TrustEmpty => "No project choices saved.".into(),
         Msg::TrustNoProject => "No project detected in this directory.".into(),
         Msg::TrustError { error } => format!("Cannot read or save project trust. No new permissions granted. {error}").into(),
-        Msg::TrustSmall => "Enlarge the terminal to review this project. Esc quits.".into(),
+        Msg::TrustSmall => "Enlarge the terminal to see everything. Esc quits.".into(),
         Msg::ProcessNote => "Thinking".into(),
         Msg::ThoughtLines { gutter, n } => format!("{gutter} thought, {n} lines").into(),
         Msg::ToolsRun { count } => format!("{count} tools were run").into(),

@@ -635,6 +635,8 @@ async fn model_setup_returns_from_cancel_then_opens_provider_and_yields_when_rea
     use atomcode_tui::surface::{Key, KeyPress};
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("ATOMCODE_HOME", home.path());
+    // The holiday decoration makes the header taller on its days.
+    std::fs::write(home.path().join("config.toml"), "[ui]\nfestive = false\n").unwrap();
     let project = tempfile::tempdir().unwrap();
     let count = Arc::new(Count::default());
     let _locale = atomcode_config::i18n::test_lock();

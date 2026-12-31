@@ -32,6 +32,15 @@ pub fn is_news(user_dir: &Path, key: &str, state: Option<&str>) -> bool {
     changed && state.is_some()
 }
 
+/// Whether `state` is what was last said under `key`. Records nothing: for a
+/// question the person can also leave without answering.
+pub fn is_told(user_dir: &Path, key: &str, state: &str) -> bool {
+    std::fs::read(user_dir.join(FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+        .is_some_and(|told| told.get(key).map(String::as_str) == Some(state))
+}
+
 fn save(path: &Path, told: &BTreeMap<String, String>) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -53,7 +62,9 @@ mod tests {
         assert!(news("a", Some("1")));
         assert!(!news("a", Some("1")));
         assert!(news("b", Some("1")), "each notice on its own");
+        assert!(!is_told(dir.path(), "a", "2") && is_told(dir.path(), "a", "1"));
         assert!(news("a", Some("2")), "it changed");
+        assert!(is_told(dir.path(), "a", "2"));
         assert!(!news("a", None));
         assert!(news("a", Some("2")), "it came back");
         std::fs::write(dir.path().join(FILE), "broken").unwrap();

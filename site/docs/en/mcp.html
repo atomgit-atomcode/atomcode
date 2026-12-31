@@ -257,9 +257,10 @@ Open the local test page, fill the authorized form and verify the result.
 
       <h2 id="project-trust-mcpjson">Project trust (.mcp.json)</h2>
       <p>Servers defined in a <strong>project-level</strong> <code>.mcp.json</code> are <strong>untrusted until you trust the project</strong>. A freshly-cloned repo that ships a <code>.mcp.json</code> cannot auto-spawn a subprocess on your machine — its project servers are withheld from the connect loop (fail-closed), and you'll see a <em>blocked-untrusted</em> notice listing them. User-global servers (<code>~/.atomcode/mcp.json</code>) are never affected.</p>
-      <p>Trust is per project directory and recorded in <code>~/.atomcode/mcp_trust.json</code>:</p>
+      <p>When you first open a project in the terminal, the servers, hooks, skill commands and allow rules it brings are listed, and trusting the folder authorizes them together. Each server is trusted for its exact entry: one that is added or changed later, by a <code>git pull</code> for example, does not connect, and the next start asks about it.</p>
+      <p>You can also decide at any time with these commands. The record is kept in <code>~/.atomcode/mcp_trust.json</code>:</p>
       <ul>
-        <li><code>/mcp trust</code> — trust the current project; its <code>.mcp.json</code> servers connect immediately (an implicit <code>/mcp reload</code> runs).</li>
+        <li><code>/mcp trust</code> — trust the current project's servers as they are now; they connect immediately (an implicit <code>/mcp reload</code> runs).</li>
         <li><code>/mcp untrust</code> — withdraw trust; the project's MCP tools are removed right away.</li>
       </ul>
       <p>In the <a href="./webui.html">Web UI</a> a <strong>Trust project</strong> button does the same over <code>POST /live/mcp/trust</code>, and the MCP status shows which servers are connected versus blocked.</p>

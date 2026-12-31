@@ -85,9 +85,10 @@ impl ProjectSetup {
                         entry.status = if server.disabled {
                             words("Configured, disabled", "已配置，已禁用")
                         } else if server.source == McpConfigSource::Project
-                            && !atomcode_capabilities::mcp::trust::is_project_trusted(
+                            && !atomcode_capabilities::mcp::trust::is_server_trusted(
                                 &self.root,
                                 self.dirs.user(),
+                                &server.name,
                             )
                         {
                             words("Configured, project untrusted", "已配置，项目未信任")

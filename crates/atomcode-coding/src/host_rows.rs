@@ -2154,7 +2154,9 @@ impl Plugin for McpHostPlugin {
                  `--global` the user file). Two things only the person can do, and both \
                  are on the MCP screen that `/mcp` opens, one server to a row: trusting \
                  the project, without which its own `.mcp.json` servers never connect, \
-                 and signing in to an OAuth server. The server's detail page also offers \
+                 and signing in to an OAuth server. Trust is for each server's exact \
+                 entry: one added to or changed in `.mcp.json` by hand waits for it \
+                 again; `atomcode mcp add` in a trusted project does not. The server's detail page also offers \
                  Reconnect, which replaces only that server while the session is idle. \
                  The top of `/mcp` offers Pause all / Resume (Ctrl+S), for this session only. \
                  Pause requires an idle session and leaves per-server configuration unchanged. \

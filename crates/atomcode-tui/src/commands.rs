@@ -3955,7 +3955,7 @@ fn directory_command(
     let describe = |path: &std::path::Path, decision| {
         let status = t(match decision {
             Decision::Trusted => Msg::TrustStatusTrusted,
-            Decision::Restricted => Msg::TrustStatusRestricted,
+            Decision::Restricted => Msg::TrustStatusUntrusted,
         });
         format!("{status} · {}", directory::shown(path))
     };
@@ -3978,21 +3978,23 @@ fn directory_command(
         "allow" => Decision::Trusted,
         "revoke" => Decision::Restricted,
         "" => {
-            return Ok(format!(
-                "{}\n{}\n{}\n{}\n{}",
-                describe(
-                    &project.root,
-                    match project.decision {
-                        Some(decision) => decision,
-                        None if project.needs_no_choice() => Decision::Trusted,
-                        None => Decision::Restricted,
-                    }
-                ),
-                t(Msg::TrustStandard),
-                t(Msg::TrustLimited),
-                t(Msg::TrustSeparate),
-                t(Msg::TrustUsage)
-            ))
+            let decision = match project.decision {
+                Some(decision) => decision,
+                None if project.needs_no_choice() => Decision::Trusted,
+                None => Decision::Restricted,
+            };
+            let mut said = vec![describe(&project.root, decision)];
+            // What is in force here, not what the other choice would do.
+            said.extend(
+                match decision {
+                    Decision::Trusted => &[Msg::TrustStandard, Msg::TrustCovers][..],
+                    Decision::Restricted => &[Msg::TrustLimited][..],
+                }
+                .iter()
+                .chain([&Msg::TrustUsage])
+                .map(|msg| t(*msg).into_owned()),
+            );
+            return Ok(said.join("\n"));
         }
         _ => return Ok(t(Msg::TrustUsage).into_owned()),
     };
@@ -11330,6 +11332,13 @@ mod setup_tests {
             directory::lookup(&dirs, &first).unwrap().unwrap().decision,
             Some(Decision::Trusted)
         );
+        // Only what is in force is said: nothing about the other choice.
+        let says = |dir: &std::path::Path, msg| {
+            let said = directory_command(&dirs, dir, "").unwrap();
+            said.contains(t(msg).as_ref())
+        };
+        assert!(says(&first, Msg::TrustStandard) && !says(&first, Msg::TrustLimited));
+        assert!(says(&second, Msg::TrustLimited) && !says(&second, Msg::TrustStandard));
         assert_eq!(
             directory::lookup(&dirs, &second).unwrap().unwrap().decision,
             None

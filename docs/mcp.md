@@ -78,18 +78,19 @@ TUI 里等价的是 `/mcp login <server>` / `/mcp logout <server>`。token 存 `
 
 ### 1.4 ⚠️ 项目信任门（容易踩的一步）
 
-终端首次打开项目时的「信任并继续」只影响命令和文件修改的审批。用 `/trust` 查看目录权限，`/trust allow` 恢复常规审批，`/trust revoke` 切换到受限模式，`/trust list` 列出已保存的选择。项目钩子和技能命令由 `atomcode trust` 单独授权。目录信任的变更不会授予或撤销 MCP 权限。
+终端首次打开项目时会问是否信任这个目录。项目自带 MCP 服务器、钩子、技能命令或放行规则时，会在同一屏列出，选「信任并继续」就一起授权。之后只有新增或改过的内容会在启动时再问一次，选「暂不启用」则不启动它们，内容再变之前不会重复问。
 
-在受限项目中，主动通过终端的 `/auto`、`/mode auto` 或模式快捷键开启 Auto，会在当前会话临时取消该项目的额外审批。退出 Auto、切换项目或新建会话后恢复原规则，`/trust revoke` 也会退出 Auto。临时授权不会写入信任列表，也不会自动启动项目 MCP 服务。
+**授权按服务器的内容记录**：`.mcp.json` 里新增的、或命令、参数、环境变量、免审批设置改过的 server，在重新授权前不会连接，状态显示「尚未信任，未启动」（`mcp/trust.rs::partition_by_trust`）。启用、停用不算改动。在已信任的项目里用 `atomcode mcp add` 添加、在 `/mcp` 面板里启用的 server 直接算已授权。用户级 `~/.atomcode/mcp.json` 不受此限。
 
-**项目级 `.mcp.json` 里的 server，在未信任的项目里根本不会连**，状态显示 `blocked: untrusted project`（`registry.rs::partition_by_trust`）。用户级 `~/.atomcode/mcp.json` 不受此限。
+不经过启动界面时（网页、ACP、`-p`，或会话中途改了配置）：
 
 ```
-/mcp trust        # 信任当前项目
+/mcp trust        # 信任当前项目现有的 MCP 服务器
 /mcp untrust      # 撤销
+atomcode trust    # 列出并授权项目自带的全部内容，包括 MCP 服务器
 ```
 
-信任记录在 `~/.atomcode/mcp_trust.json`（可用 `ATOMCODE_MCP_TRUST_STORE` 覆盖路径，测试用）。daemon 侧对应 `POST /live/mcp/trust`。
+信任记录在 `~/.atomcode/mcp_trust.json`。旧版本只记录了目录的项目照常连接，下次在终端打开时补记各个 server。daemon 侧对应 `POST /live/mcp/trust`。
 
 ### 1.5 生效
 

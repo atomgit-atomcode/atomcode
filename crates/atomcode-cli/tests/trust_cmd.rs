@@ -228,12 +228,68 @@ fn a_project_with_only_shell_examples_says_there_is_nothing_to_authorize() {
     let output = project.trust(&[]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert!(
-        stdout_of(&output)
-            .contains("No project hooks, skills or permission rules here ask to run commands."),
+        stdout_of(&output).contains(
+            "No project hooks, skills, allow rules or MCP servers here need authorizing."
+        ),
         "{}",
         stdout_of(&output)
     );
     assert!(project.store().is_empty(), "nothing may be recorded");
+}
+
+/// The project's MCP servers are part of the same decision, both ways.
+#[test]
+fn a_projects_mcp_servers_are_shown_and_authorized_too() {
+    let project = Project::new();
+    std::fs::remove_file(project.hooks_path()).unwrap();
+    std::fs::remove_dir_all(project.project.join(".atomcode")).unwrap();
+    let servers = |text: &str| std::fs::write(project.project.join(".mcp.json"), text).unwrap();
+    servers(r#"{"mcpServers":{"off":{"command":"unused","disabled":true}}}"#);
+    let nothing = project.trust(&[]);
+    assert_eq!(nothing.status.code(), Some(0), "{}", stdout_of(&nothing));
+
+    servers(
+        r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","docs\u001b[2K"],"env":{"TOKEN":"s3cret"},"trust":true}}}"#,
+    );
+    let refused = project.trust(&[]);
+    let said = stdout_of(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains(r"MCP server docs: npx -y docs\u{1b}[2K"),
+        "{said}"
+    );
+    assert!(said.contains("environment: TOKEN"), "{said}");
+    assert!(said.contains("all of its tools skip approval"), "{said}");
+    assert!(!said.contains("s3cret"), "{said}");
+
+    let trusted = |name| {
+        atomcode_capabilities::mcp::trust::is_server_trusted(&project.project, &project.home, name)
+    };
+    assert!(!trusted("docs"));
+    assert_eq!(project.trust(&["--yes"]).status.code(), Some(0));
+    assert!(trusted("docs"));
+    assert!(stdout_of(&project.trust(&[])).contains("Everything here is already authorized."));
+
+    // Added by the person, so there is nothing to ask; changed by somebody else.
+    let added = assert_cmd::Command::new(env!("CARGO_BIN_EXE_atomcode"))
+        .env("ATOMCODE_HOME", &project.home)
+        .env("HOME", &project.home)
+        .env("ATOMCODE_OFFLINE", "1")
+        .current_dir(&project.project)
+        .args(["mcp", "add", "mine", "--", "my-server"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", stderr_of(&added));
+    assert!(trusted("mine") && trusted("docs"));
+    servers(r#"{"mcpServers":{"docs":{"command":"other"}}}"#);
+    assert!(!trusted("docs"));
+
+    servers(r#"{"mcpServers":{"docs":{"command":"npx"}}}"#);
+    assert_eq!(project.trust(&["--yes"]).status.code(), Some(0));
+    let revoke = project.trust(&["--revoke"]);
+    assert!(stdout_of(&revoke).contains("Authorization removed for"));
+    assert!(!trusted("docs"));
 }
 
 #[test]

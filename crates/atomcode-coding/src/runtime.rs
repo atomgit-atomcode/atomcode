@@ -1995,9 +1995,10 @@ fn prepare_mcp_reconnect(
         .into_owned());
     }
     if config.source == McpConfigSource::Project
-        && !atomcode_capabilities::mcp::trust::is_project_trusted(
+        && !atomcode_capabilities::mcp::trust::is_server_trusted(
             &runtime.config.working_dir,
             runtime.config.dirs.user(),
+            &config.name,
         )
     {
         return Err(atomcode_capabilities::mcp::trust::PROJECT_NOT_TRUSTED.to_string());
@@ -2058,9 +2059,10 @@ async fn retained_mcp_connection(
         return false;
     }
     if config.source == McpConfigSource::Project
-        && !atomcode_capabilities::mcp::trust::is_project_trusted(
+        && !atomcode_capabilities::mcp::trust::is_server_trusted(
             &runtime.config.working_dir,
             runtime.config.dirs.user(),
+            &config.name,
         )
     {
         return false;

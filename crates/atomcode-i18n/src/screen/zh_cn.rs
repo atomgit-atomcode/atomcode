@@ -872,7 +872,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──
         Msg::McpNoneConfigured => "没有配置 MCP 服务器".into(),
-        Msg::McpUntrusted => "未信任项目，未启动".into(),
+        Msg::McpUntrusted => "尚未信任，未启动".into(),
         Msg::McpNeedsAuthentication => "需要认证".into(),
         Msg::McpFailed { message } => format!("失败：{message}").into(),
         Msg::McpDisabled => "配置里已停用".into(),
@@ -895,7 +895,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
              /mcp help                显示本帮助".into(),
         Msg::McpServersHeader => "MCP 服务器：".into(),
         Msg::McpBlockedTrustHint { count } => format!(
-            "有 {count} 个服务器因本项目未被信任而被拦截。运行 /mcp trust 可加载本项目的 MCP 服务器。"
+            "有 {count} 个项目 MCP 服务器尚未信任，未启动。运行 /mcp trust 信任并启动。"
         )
         .into(),
         Msg::McpToolsHeader { server } => format!("{server} 的工具：").into(),
@@ -1220,26 +1220,28 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MarketActionRemoveAbout => "连同从它装的插件一起拿掉".into(),
 
         // ── how the conversation reads (`content.rs`) ──
-        Msg::TrustTitle => "是否信任此项目？".into(),
-        Msg::TrustWarning => "命令可能执行目录中的代码。请只信任来源可靠的项目。".into(),
+        Msg::TrustTitle => "是否信任此目录？".into(),
+        Msg::TrustWarning => "信任后，这里的文件可以在你的电脑上运行代码。".into(),
         Msg::TrustAllow => "信任并继续".into(),
-        Msg::TrustRestrict => "以受限模式打开".into(),
-        Msg::TrustDetails => "查看权限详情".into(),
         Msg::TrustQuit => "退出".into(),
-        Msg::TrustStandard => "信任后，常规编辑和构建沿用现有权限，敏感操作仍按规则审批。".into(),
-        Msg::TrustLimited => "受限模式下，每次执行命令、调试程序或修改文件都需确认。".into(),
-        Msg::TrustSeparate => "项目钩子、技能命令和允许规则由 `atomcode trust` 单独管理，MCP 由 `/mcp trust` 管理。已有授权保持生效。".into(),
-        Msg::TrustRemember => "选择仅对此项目生效，下次自动沿用。可用 /trust 更改。".into(),
+        Msg::TrustBrings => "项目自带以下内容，信任后一起启用：".into(),
+        Msg::TrustNewTitle => "此项目有新内容需要授权".into(),
+        Msg::TrustNewWarning => "授权后，它们可以在你的电脑上运行命令，或免去审批：".into(),
+        Msg::TrustNewAllow => "授权并继续".into(),
+        Msg::TrustNewSkip => "暂不启用".into(),
+        Msg::TrustMore { count } => format!("还有 {count} 行，按 PgUp/PgDn 查看").into(),
+        Msg::TrustStandard => "项目内的编辑和普通命令直接执行，有风险的操作仍会先问你。".into(),
+        Msg::TrustLimited => "每次执行命令、调试程序或修改文件都会先问你。".into(),
+        Msg::TrustCovers => "项目自带的钩子、技能命令、放行规则和 MCP 服务器，启动时列出并一起授权，内容变化后会再问一次。".into(),
         Msg::TrustKeys => "↑↓ 选择   Enter 确认   Esc 退出".into(),
-        Msg::TrustBack => "↑↓ 滚动   Esc 返回".into(),
         Msg::TrustStatusTrusted => "已信任".into(),
-        Msg::TrustStatusRestricted => "受限".into(),
+        Msg::TrustStatusUntrusted => "未信任".into(),
         Msg::TrustAbout => "查看或更改项目信任设置".into(),
-        Msg::TrustUsage => "/trust allow 信任 · /trust revoke 设为受限 · /trust list 查看列表".into(),
+        Msg::TrustUsage => "/trust allow 信任 · /trust revoke 取消信任 · /trust list 查看列表".into(),
         Msg::TrustEmpty => "尚未保存任何项目信任记录。".into(),
         Msg::TrustNoProject => "当前目录未识别到项目。".into(),
         Msg::TrustError { error } => format!("无法读取或保存信任记录，未授予新权限。{error}").into(),
-        Msg::TrustSmall => "请放大终端以查看项目路径。按 Esc 退出。".into(),
+        Msg::TrustSmall => "请放大终端以查看完整内容。按 Esc 退出。".into(),
         Msg::ProcessNote => "思考过程".into(),
         Msg::ThoughtLines { gutter, n } => format!("{gutter} 思考 {n} 行").into(),
         Msg::ToolsRun { count } => format!("已执行了 {count} 个工具").into(),

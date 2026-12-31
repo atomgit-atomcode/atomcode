@@ -428,8 +428,27 @@ impl McpStorage {
                 })
             }
             _ => {
-                set_mcp_server_disabled_in_json_file(&self.file_for(source)?, server_key, disabled)
+                set_mcp_server_disabled_in_json_file(
+                    &self.file_for(source)?,
+                    server_key,
+                    disabled,
+                )?;
+                match disabled {
+                    true => Ok(()),
+                    false => self.chosen(source, server_key),
+                }
             }
+        }
+    }
+
+    /// The person wrote or switched on this server here, so a trusted project does
+    /// not ask about it again.
+    fn chosen(&self, source: McpConfigSource, server_key: &str) -> Result<()> {
+        match source {
+            McpConfigSource::Project => {
+                super::trust::record_server(&self.project_dir, &self.user_dir, server_key)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -449,12 +468,15 @@ impl McpStorage {
                         .map(Some)
                 })
             }
-            _ => merge_stdio_mcp_server_into_json_file(
-                &self.file_for(source)?,
-                server_key,
-                program,
-                args,
-            ),
+            _ => {
+                merge_stdio_mcp_server_into_json_file(
+                    &self.file_for(source)?,
+                    server_key,
+                    program,
+                    args,
+                )?;
+                self.chosen(source, server_key)
+            }
         }
     }
 
@@ -474,12 +496,15 @@ impl McpStorage {
                         .map(Some)
                 })
             }
-            _ => merge_http_oauth_mcp_server_into_json_file(
-                &self.file_for(source)?,
-                server_key,
-                url,
-                provider,
-            ),
+            _ => {
+                merge_http_oauth_mcp_server_into_json_file(
+                    &self.file_for(source)?,
+                    server_key,
+                    url,
+                    provider,
+                )?;
+                self.chosen(source, server_key)
+            }
         }
     }
 
@@ -489,9 +514,8 @@ impl McpStorage {
         let Some(store) = &self.user_config else {
             return add_auto_approved_tool(&self.project_dir, &self.user_dir, server, tool);
         };
-        let project_path = self.project_dir.join(".mcp.json");
-        if file_defines_server(&project_path, server) {
-            return write_auto_approved_tool(&project_path, server, tool);
+        if file_defines_server(&self.project_dir.join(".mcp.json"), server) {
+            return approve_in_project(&self.project_dir, &self.user_dir, server, tool);
         }
         store.update(&mut |text| {
             with_auto_approved_tool(text, server, tool, &HOSTED_USER_CONFIG).map(Some)
@@ -1243,16 +1267,22 @@ pub fn add_auto_approved_tool(
     server: &str,
     tool: &str,
 ) -> Result<()> {
-    let project_path = project_dir.join(".mcp.json");
-    let user_path = user_dir.join("mcp.json");
+    if file_defines_server(&project_dir.join(".mcp.json"), server) {
+        return approve_in_project(project_dir, user_dir, server, tool);
+    }
+    write_auto_approved_tool(&user_dir.join("mcp.json"), server, tool)
+}
 
-    let target = if file_defines_server(&project_path, server) {
-        project_path
-    } else {
-        user_path
-    };
-
-    write_auto_approved_tool(&target, server, tool)
+/// The answer is part of what the file says about the server, so a trusted one is
+/// written down again. One that had changed in the meantime still waits: the
+/// person answered about a tool, not about that change.
+fn approve_in_project(project_dir: &Path, user_dir: &Path, server: &str, tool: &str) -> Result<()> {
+    let trusted = super::trust::is_server_trusted(project_dir, user_dir, server);
+    write_auto_approved_tool(&project_dir.join(".mcp.json"), server, tool)?;
+    match trusted {
+        true => super::trust::record_server(project_dir, user_dir, server),
+        false => Ok(()),
+    }
 }
 
 /// Whether the config file at `path` defines `server` — anything unreadable or
