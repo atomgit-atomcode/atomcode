@@ -220,25 +220,41 @@ pub(super) fn read_text() -> Option<String> {
 ///
 /// A child that could not answer pauses the road it was on: the look's own
 /// gate after a look, the shared gate after a paste.
+/// The gates that pause a read, and which road each belongs to.
+struct Gates<'a> {
+    /// A paste could not read: the owner is not answering.
+    shared: &'a super::StallGate,
+    /// A look could not read.
+    own: &'a super::StallGate,
+}
+
 fn run_child(kind: &str) -> ChildRead {
+    let gates = Gates {
+        shared: &CLIPBOARD_STALL,
+        own: &LOOK_STALL,
+    };
+    run_child_with(kind, &gates, spawn_helper)
+}
+
+/// Read the clipboard in a child, unless a gate says the road is closed.
+///
+/// The gates and the spawning are separate so that the **sequence** can be
+/// judged without a clipboard: what matters is that a look which could not
+/// read leaves the paste's road open — the defect this shape exists to
+/// prevent, and one a helper-only criterion cannot see, because the helper
+/// never reads a gate.
+fn run_child_with(
+    kind: &str,
+    gates: &Gates<'_>,
+    spawn: impl FnOnce(&str) -> ChildRead,
+) -> ChildRead {
     let now = Instant::now();
     // An owner that did not answer one read will not answer the next either:
     // the clipboard is left alone for a while rather than asked again at once.
-    if paused_for(kind, &CLIPBOARD_STALL, &LOOK_STALL, now) {
+    if paused_for(kind, gates.shared, gates.own, now) {
         return ChildRead::Failed;
     }
-    let Some(exe) = std::env::current_exe().ok() else {
-        return ChildRead::Failed;
-    };
-    let mut command = Command::new(exe);
-    command.env(CLIPBOARD_HELPER_ENV, kind);
-    // Its own group, so a kill meant for the child reaches what it started —
-    // `wl-paste`'s window included — and reaches nothing else.
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    match super::read_child_with_limit(command, read_limit()) {
+    match spawn(kind) {
         ChildRead::Done(bytes) => ChildRead::Done(bytes),
         // The child could not read the clipboard: it exited non-zero (the
         // owner hung, or the display was gone). That is "could not read", not
@@ -254,14 +270,30 @@ fn run_child(kind: &str) -> ChildRead {
         // it would close the one road that does work, the `wl-paste` fallback
         // an explicit paste takes.
         ChildRead::Failed => {
-            trip_gate(kind);
+            trip_gate(kind, gates);
             ChildRead::Failed
         }
         ChildRead::TimedOut => {
-            trip_gate(kind);
+            trip_gate(kind, gates);
             ChildRead::TimedOut
         }
     }
+}
+
+/// Start the helper that reads the clipboard.
+fn spawn_helper(kind: &str) -> ChildRead {
+    let Some(exe) = std::env::current_exe().ok() else {
+        return ChildRead::Failed;
+    };
+    let mut command = Command::new(exe);
+    command.env(CLIPBOARD_HELPER_ENV, kind);
+    // Its own group, so a kill meant for the child reaches what it started —
+    // `wl-paste`'s window included — and reaches nothing else.
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    super::read_child_with_limit(command, read_limit())
 }
 
 /// Whether a road of reading is paused.
@@ -289,11 +321,11 @@ fn paused_for(kind: &str, shared: &super::StallGate, own: &super::StallGate, now
 ///
 /// The look has its own gate, the paste the shared one — the same two gates
 /// macOS keeps (`ImageMarks.stalled` and `CLIPBOARD_STALL`).
-fn trip_gate(kind: &str) {
+fn trip_gate(kind: &str, gates: &Gates<'_>) {
     if kind == KIND_MARK {
-        LOOK_STALL.trip(Instant::now());
+        gates.own.trip(Instant::now());
     } else {
-        CLIPBOARD_STALL.trip(Instant::now());
+        gates.shared.trip(Instant::now());
     }
 }
 
@@ -809,18 +841,72 @@ mod tests {
         );
     }
 
-    /// The look's gate is what the screen asks about before it records an
-    /// empty clipboard: "no picture" and "nobody answered" are different
-    /// facts, and only the second one keeps what was seen before.
+    /// The defect this criterion exists for, in the shape it actually had.
+    ///
+    /// A **look** that could not read, followed by an **explicit paste**. On
+    /// a session with no X11 bridge the look fails every time; if the look
+    /// and the paste shared one gate, the look would close the paste's road
+    /// and the paste would never be attempted at all — so the `wl-paste`
+    /// fallback, the only road on such a machine, would never be taken.
+    ///
+    /// Judged on the parent process's own sequence, because that is where the
+    /// gate is read: a criterion that runs the helper on its own never reads
+    /// a gate and cannot see this at all.
     #[test]
-    fn the_look_says_when_it_could_not_read() {
-        use super::{look_unavailable, trip_gate, KIND_MARK};
-        use std::time::Instant;
+    fn a_look_that_failed_does_not_stop_the_paste_that_follows_it() {
+        use super::{run_child_with, ChildRead, Gates, KIND_IMAGE, KIND_MARK};
+        use crate::surface::StallGate;
 
-        // The gate is process-wide, so this criterion only claims the
-        // direction: a tripped gate reads as unavailable. The clean state is
-        // not asserted — another test may have tripped it already.
-        trip_gate(KIND_MARK);
-        assert!(look_unavailable());
+        let shared = StallGate::new();
+        let own = StallGate::new();
+        let gates = Gates {
+            shared: &shared,
+            own: &own,
+        };
+
+        // The look: the child could not read.
+        let look = run_child_with(KIND_MARK, &gates, |_| ChildRead::Failed);
+        assert_eq!(look, ChildRead::Failed);
+        assert!(
+            own.holding(std::time::Instant::now()),
+            "the look's own road is paused"
+        );
+
+        // The paste that follows: it must still be attempted.
+        let mut spawned = false;
+        let paste = run_child_with(KIND_IMAGE, &gates, |_| {
+            spawned = true;
+            ChildRead::Done(Vec::new())
+        });
+        assert!(spawned, "the paste was attempted after a failed look");
+        assert_eq!(paste, ChildRead::Done(Vec::new()));
+    }
+
+    /// The reverse: a **paste** that could not read pauses the shared gate,
+    /// so the next read of any kind is not sent to wait out the same limit
+    /// again — an owner that did not answer once will not answer the next
+    /// either.
+    #[test]
+    fn a_paste_that_failed_stops_the_next_read_of_any_kind() {
+        use super::{run_child_with, ChildRead, Gates, KIND_IMAGE, KIND_MARK};
+        use crate::surface::StallGate;
+
+        let shared = StallGate::new();
+        let own = StallGate::new();
+        let gates = Gates {
+            shared: &shared,
+            own: &own,
+        };
+
+        let paste = run_child_with(KIND_IMAGE, &gates, |_| ChildRead::Failed);
+        assert_eq!(paste, ChildRead::Failed);
+
+        let mut spawned = false;
+        let next = run_child_with(KIND_MARK, &gates, |_| {
+            spawned = true;
+            ChildRead::Done(Vec::new())
+        });
+        assert!(!spawned, "the next read was not attempted");
+        assert_eq!(next, ChildRead::Failed);
     }
 }
