@@ -2006,6 +2006,7 @@ impl SessionManager {
         let id = lease.id();
         let times = self.load_transcript_timestamps(id).unwrap_or_default();
         let mut events = events_from_snapshot(&loaded.snapshot, 1);
+        end_each_turn(&mut events);
         stamp_turn_times(&mut events, &times);
 
         let meta = loaded.meta;
@@ -2395,6 +2396,48 @@ pub(super) const SNAPSHOT_FILES: [&str; 8] = [
     "rewind.txn.json",
     "todos.json",
 ];
+
+/// End every turn of a converted session where the next one starts. A snapshot
+/// holds only what was said, and a turn that never ended is in no record: recall
+/// and the worklog did not know it, and a page could not say how long it took.
+fn end_each_turn(events: &mut Vec<LoggedEvent>) {
+    let first = events.first().map_or(1, |logged| logged.seq);
+    let mut ended: Vec<LoggedEvent> = Vec::with_capacity(events.len());
+    let mut open = None;
+    for logged in events.drain(..) {
+        match logged.event {
+            SessionEvent::TurnStart { turn } => {
+                if let Some(turn) = open.replace(turn) {
+                    // A note left between the two came after the first was over.
+                    let at = ended
+                        .iter()
+                        .rposition(|said| !matches!(said.event, SessionEvent::Injected { .. }))
+                        .map_or(0, |last| last + 1);
+                    let end = SessionEvent::TurnEnd {
+                        turn,
+                        stop: atomcode_kernel::event::StopReason::Stopped,
+                        error: None,
+                    };
+                    ended.insert(
+                        at,
+                        LoggedEvent {
+                            seq: 0,
+                            at: 0,
+                            event: end,
+                        },
+                    );
+                }
+            }
+            SessionEvent::TurnEnd { .. } => open = None,
+            _ => {}
+        }
+        ended.push(logged);
+    }
+    for (seq, logged) in (first..).zip(&mut ended) {
+        logged.seq = seq;
+    }
+    *events = ended;
+}
 
 /// A converted session's facts carry the times its transcript recorded: a
 /// turn's facts when it started, its end when it completed.
@@ -6026,11 +6069,126 @@ mod tests {
                 (3, "three", 3000),
             ]
         );
-        let started: Vec<_> = turn_timestamps(&events)
+        let took: Vec<_> = turn_timestamps(&events)
             .into_iter()
-            .map(|(turn, time)| (turn, time.started_at))
+            .map(|(turn, time)| (turn, time.started_at, time.completed_at))
             .collect();
-        assert_eq!(started, [(1, Some(1000)), (2, Some(2000)), (3, Some(3000))]);
+        assert_eq!(
+            took,
+            [
+                (1, Some(1000), Some(1900)),
+                (2, Some(2000), Some(2900)),
+                (3, Some(3000), Some(3900)),
+            ]
+        );
+    }
+
+    /// Only the last turn of a converted session was ended, and what reads a log
+    /// turn by turn, as recall and the worklog do, knew no other.
+    #[test]
+    fn every_turn_of_a_converted_session_is_on_record() {
+        let (_dir, manager) = store();
+        let lease = manager.acquire_lease("s1").unwrap();
+        let mut snapshot = stored(&[
+            Ok("one"),
+            Err((1, 1)),
+            Ok("two"),
+            Err((2, 1)),
+            Ok("into two"),
+            Err((2, 2)),
+            Ok("never answered"),
+            Ok("four"),
+            Err((4, 1)),
+        ]);
+        // Left for the agent between the first turn and the second.
+        snapshot
+            .messages
+            .insert(3, Message::synthetic_user("switched modes"));
+        let presentation = crate::session::PresentationFile::default();
+        manager
+            .commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta("s1"))
+            .unwrap();
+        assert!(manager.open_as_events(&lease).unwrap(), "converted");
+        let events = manager.load_events("s1").unwrap();
+        assert!(same_conversation(
+            &derive_messages_with_meta(&events),
+            &snapshot.messages
+        ));
+        assert!(events
+            .iter()
+            .map(|logged| logged.seq)
+            .eq(1..=events.len() as u64));
+        let bounds: Vec<_> = events
+            .iter()
+            .filter_map(|logged| match &logged.event {
+                SessionEvent::TurnStart { turn } => Some(("start", *turn)),
+                SessionEvent::TurnEnd { turn, .. } => Some(("end", *turn)),
+                SessionEvent::Injected { turn, .. } => Some(("note", *turn)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                ("start", 1),
+                ("end", 1),
+                ("note", 1),
+                ("start", 2),
+                ("end", 2),
+                ("start", 3),
+                ("end", 3),
+                ("start", 4),
+                ("end", 4),
+            ]
+        );
+
+        let recorded = [
+            (1, "one", "turn 1 round 1"),
+            (2, "two", "turn 2 round 1turn 2 round 2"),
+            (4, "four", "turn 4 round 1"),
+        ];
+        let records = turn_records("s1", &events);
+        let of = |record: &TurnRecord| {
+            let tools: Vec<_> = record.tools.iter().map(|t| t.result.clone()).collect();
+            assert!(!tools.is_empty() && tools.iter().all(|result| result == "read it"));
+            (
+                record.turn_id,
+                record.user.clone(),
+                record.assistant.clone(),
+            )
+        };
+        let recorded = recorded.map(|(turn, user, said)| (turn, user.into(), said.into()));
+        assert_eq!(records.iter().map(of).collect::<Vec<_>>(), recorded);
+        let mut visited = Vec::new();
+        manager
+            .for_each_turn_record("s1", |record| visited.push(of(&record)))
+            .unwrap();
+        assert_eq!(visited, recorded);
+        let history = manager.read_history_text("s1").unwrap();
+        assert_eq!(history.turns.len(), 3);
+
+        // Every prompt can be gone back to, and one that opened its turn by one
+        // fact, the note left ahead of it included.
+        for (at, message) in snapshot.messages.iter().enumerate() {
+            if message.role != Role::User || message.synthetic {
+                continue;
+            }
+            let ahead = usize::from(snapshot.messages[..at].last().is_some_and(|m| m.synthetic));
+            let target = &snapshot.messages[..at - ahead];
+            let change = events_to_undo(&events, target, &[]);
+            let in_a_turn = message.text == "into two";
+            assert_eq!(change.len() == 1, !in_a_turn, "{:?}", message.text);
+            let mut after = events.clone();
+            for event in change {
+                let seq = next_seq(&after);
+                after.push(logged(seq, 0, event));
+            }
+            assert!(
+                same_conversation(&derive_messages_with_meta(&after), target),
+                "back to {:?}",
+                message.text
+            );
+        }
     }
 
     fn titles(manager: &SessionManager, id: &str) -> Vec<(String, bool)> {

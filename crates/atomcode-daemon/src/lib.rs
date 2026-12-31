@@ -17983,6 +17983,13 @@ mod task_spec_source_tests {
                 ("two", Some(2), Some(2000)),
             ]
         );
+        // How long a turn took is read off when its replies were done.
+        let done: Vec<_> = shown
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.created_at)
+            .collect();
+        assert_eq!(done, [Some(1900), Some(1900), Some(2900)]);
     }
 
     #[test]

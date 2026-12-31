@@ -52,8 +52,9 @@ pub struct WorklogTurn {
 
 impl WorklogTurn {
     fn from_record(project: PathBuf, r: &TurnRecord) -> Self {
-        // Clamp to ≥0: clock skew / a repaired record must never yield a negative.
-        let duration_ms = r.started_at.map(|s| (r.ts - s).max(0));
+        // A log converted from records without `started_at` has the end for both.
+        // Clock skew / a repaired record must never yield a negative either.
+        let duration_ms = r.started_at.map(|s| r.ts - s).filter(|took| *took > 0);
         let mut tools = Vec::new();
         let mut had_error = false;
         for t in &r.tools {
@@ -390,6 +391,67 @@ mod tests {
             tools: vec![],
             had_error: false,
             ts,
+        }
+    }
+
+    /// A session kept as a snapshot is converted when it is opened. Its worklog
+    /// then held the last turn alone, and recall found nothing said before it.
+    #[test]
+    fn a_converted_session_keeps_each_turn_on_its_day_and_in_recall() {
+        use crate::session::{PresentationFile, SessionMeta, StorageOwner};
+        use atomcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+        let day = 86_400_000;
+        let words = ["kiwi", "mango", "papaya"];
+        let mut messages = Vec::new();
+        let mut transcript = String::new();
+        // Early 5.0 releases kept no `started_at`: the last turn is one of theirs.
+        let took = [Some(7_000), Some(7_000), None];
+        for (turn_id, word) in (1..).zip(words) {
+            messages.push(Message::user(format!("ask about {word}")));
+            let mut reply = Message::assistant(format!("a {word} is a fruit"), vec![]);
+            reply.meta = Some(MessageMeta {
+                turn_id,
+                round: 1,
+                ..Default::default()
+            });
+            messages.push(reply);
+            let started = turn_id as i64 * day + 1_000;
+            let start = took[turn_id as usize - 1].map(|_| format!("\"started_at\":{started},"));
+            transcript.push_str(&format!(
+                "{{\"v\":1,\"ts\":{},{}\"session_id\":\"s1\",\"turn_id\":{turn_id}}}\n",
+                started + 7_000,
+                start.unwrap_or_default()
+            ));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let bucket = root.path().join("0123456789abcdef");
+        std::fs::create_dir(&bucket).unwrap();
+        let manager = SessionManager::with_root(&bucket);
+        let lease = manager.acquire_lease("s1").unwrap();
+        let mut meta = SessionMeta::new("s1", "/project", day);
+        meta.owner = StorageOwner::Native;
+        meta.updated_at = 4 * day;
+        manager
+            .commit_native_import(
+                &lease,
+                Some(&SessionSnapshot::new(messages)),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        std::fs::write(bucket.join("s1.jsonl"), transcript).unwrap();
+        assert!(manager.open_as_events(&lease).unwrap(), "converted");
+
+        for ((nth, word), took) in (1..).zip(words).zip(took) {
+            let on_day: Vec<_> = collect_day_turns(root.path(), nth * day, (nth + 1) * day)
+                .into_iter()
+                .map(|turn| (turn.user, turn.duration_ms))
+                .collect();
+            assert_eq!(on_day, [(format!("ask about {word}"), took)]);
+            let found = crate::session::RecallTool::new(&bucket)
+                .search_dir(&bucket, word, None, None, 8)
+                .unwrap();
+            assert!(found.contains(&format!("a {word} is a fruit")), "{found}");
         }
     }
 

@@ -223,6 +223,16 @@ test('a turn that started by itself neither folds the answer before it nor count
   const stored = turnProcesses([...asked, { ...woken, replyId: undefined, ts: 99_000 }]);
   assert.equal(stored.get(2)!.duration, undefined, 'no start is known: no time is claimed');
 });
+test('a turn of which only the end was kept is not said to have taken no time', () => {
+  const step: MsgPart = { kind: 'tool', tool: { id: 'a', name: 'bash', args: '{}', status: 'done' } };
+  const of = (asked: number, done: number) => turnProcesses([
+    { role: 'user', ts: asked, parts: [{ kind: 'text', text: 'build' }] },
+    { role: 'assistant', ts: done, parts: [step, { kind: 'text', text: 'built' }] },
+  ]).get(1)!.duration;
+  assert.equal(of(4000, 4000), undefined);
+  assert.equal(of(4000, 3000), undefined);
+  assert.equal(of(4000, 4001), 1);
+});
 test('turns without any clock keep their keys when earlier pages arrive', () => {
   const turn = (id: string, ts?: number): ProcessMessage[] => [
     { role: 'user', parts: [{ kind: 'text', text: 'go' }] },
