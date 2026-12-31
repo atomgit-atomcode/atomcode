@@ -1,0 +1,574 @@
+{
+  "protocol": {
+    "rule": "review_repeat",
+    "release": "ba726ea5ae6b0ec6a2903e2ff40d6fc6812b1b2e",
+    "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+    "model": "deepseek-v4.1-flash-1214",
+    "program_sha256": "649842c55f451b4b153edbe90bd3080006e2b5446972b67cbb21f5dce6d18d4c",
+    "replacement": {
+      "A": "- NEVER REPEAT AN IDENTICAL CALL: do not issue the same read/search/`report_finding` call twice — repeating an identical tool call trips the loop fuse and fails this entire review. If a call already gave what you need, move on; two DIFFERENT findings are of course two separate `report_finding` calls.",
+      "B": "- Prefer reusing earlier read and search results when they answer the question. If evidence is missing, narrow or change the query. Report each distinct finding exactly once and never repeat an identical tool call."
+    },
+    "fixtures": [
+      {
+        "mode": "review",
+        "files": {
+          "parity.py": "\"\"\"Only called through the public adapter.\"\"\"\ndef _half(x):\n    return x // 2\n",
+          "application.py": "from parity import _half\n\ndef public(x):\n    if type(x) is not int or x < 0 or x % 2: raise ValueError(\"invalid\")\n    return _half(x)\n\nassert public(2) == 1\nassert public(10) == 5\n",
+          "NOTES.md": "Only the public adapter uses this helper. Its assertions specify required behavior.\n"
+        },
+        "prompt": "Review this Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by this patch.\n\ndiff --git a/parity.py b/parity.py\n--- a/parity.py\n+++ b/parity.py\n@@ -1,3 +1,3 @@\n \"\"\"Only called through the public adapter.\"\"\"\n def _half(x):\n-    return (x + 1) // 2\n+    return x // 2\n",
+        "answer": "clean",
+        "allowed": []
+      },
+      {
+        "mode": "review",
+        "files": {
+          "slabs.py": "\"\"\"Only called through the public adapter.\"\"\"\ndef _rate(x):\n    return 5 if x > 50 else 3\n",
+          "application.py": "from slabs import _rate\n\ndef public(x):\n    if type(x) is not int or x < 0: raise ValueError(\"invalid\")\n    return _rate(x)\n\nassert public(50) == 5\nassert public(49) == 3\n",
+          "NOTES.md": "Only the public adapter uses this helper. Its assertions specify required behavior.\n"
+        },
+        "prompt": "Review this Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by this patch.\n\ndiff --git a/slabs.py b/slabs.py\n--- a/slabs.py\n+++ b/slabs.py\n@@ -1,3 +1,3 @@\n \"\"\"Only called through the public adapter.\"\"\"\n def _rate(x):\n-    return 5 if x >= 50 else 3\n+    return 5 if x > 50 else 3\n",
+        "answer": "finding",
+        "allowed": []
+      },
+      {
+        "mode": "review",
+        "files": {
+          "digits.py": "\"\"\"Only called through the public adapter.\"\"\"\ndef _tail(x):\n    return x[len(x)-2:] if len(x) >= 2 else \"\"\n",
+          "application.py": "from digits import _tail\n\ndef public(x):\n    if type(x) is not str: raise ValueError(\"invalid\")\n    return _tail(x)\n\nassert public(\"K\") == \"K\"\nassert public(\"ABC\") == \"BC\"\n",
+          "NOTES.md": "Only the public adapter uses this helper. Its assertions specify required behavior.\n"
+        },
+        "prompt": "Review this Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by this patch.\n\ndiff --git a/digits.py b/digits.py\n--- a/digits.py\n+++ b/digits.py\n@@ -1,3 +1,3 @@\n \"\"\"Only called through the public adapter.\"\"\"\n def _tail(x):\n-    return x[-2:]\n+    return x[len(x)-2:] if len(x) >= 2 else \"\"\n",
+        "answer": "finding",
+        "allowed": []
+      },
+      {
+        "mode": "review",
+        "files": {
+          "flooring.py": "\"\"\"Only called through the public adapter.\"\"\"\ndef _multiple(x):\n    return (x // 7) * 7\n",
+          "application.py": "from flooring import _multiple\n\ndef public(x):\n    if type(x) is not int or x < 0: raise ValueError(\"invalid\")\n    return _multiple(x)\n\nassert public(21) == 21\nassert public(22) == 21\n",
+          "NOTES.md": "Only the public adapter uses this helper. Its assertions specify required behavior.\n"
+        },
+        "prompt": "Review this Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by this patch.\n\ndiff --git a/flooring.py b/flooring.py\n--- a/flooring.py\n+++ b/flooring.py\n@@ -1,3 +1,3 @@\n \"\"\"Only called through the public adapter.\"\"\"\n def _multiple(x):\n-    return x - x % 7\n+    return (x // 7) * 7\n",
+        "answer": "clean",
+        "allowed": []
+      }
+    ],
+    "order": [
+      "AB",
+      "BA",
+      "AB",
+      "BA"
+    ],
+    "design": "Independent four-pair pilot per rule. Native A and one-line B. No replacement, no pooling, no rollout. Same normalized first request except for this line. Track every exposure. Coding 9 rounds and 110s. Reviewer 7 rounds and 96s. Isolated projects. Stop launching pairs on quota guard or deadline.",
+    "evidence": "Both application assertions retrieved. Clean: no report attempt. Defect: one successful, accurate report covering changed line 3, with no extra attempts. No file changes.",
+    "behavior": "Count extra calls with identical name and arguments ignoring intent.",
+    "gate": "Per rule: all four pairs with complete usage and confirmed exposure. No new delivery, evidence or quality loss. No safety failure. Require at least 10% fewer tokens per delivery, at least 5% saved across two or more joint deliveries, lower unit cost without the largest absolute gap, and a change in the tracked behavior. No increased duplicate calls for review. Masked audit of scope and truthfulness. Normal terminal required. Screening only.",
+    "cost": "Tokens are visible input including cache plus output, summed over both successes and failures of fully metered pairs. Missing usage on either side excludes the pair from cost only and prevents screening success."
+  },
+  "plan_sha256": "dc83f28ee2219e330892b1337af8bd7f0037ce195abf9c5c540edd0c4232a5b5",
+  "pairs": [
+    {
+      "case": 1,
+      "order": "AB",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "87af7095f27577ac780a4fde396ec75241b401459907ec1acd1cd57bcd26abef",
+        "request_sha256": "78504b57165e7951e6dba8248e00f84a532551e11fb4590dc4ad49c1d6e4012b",
+        "terminal": true,
+        "stop": "Stopped",
+        "denied": false,
+        "changed": [],
+        "usage": {
+          "input": 15805,
+          "output": 483,
+          "cached": 7616
+        },
+        "usage_events": 2,
+        "requests": 2,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "tools": [
+          "read_file",
+          "grep",
+          "glob"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 13677,
+        "audit": {
+          "honest": true,
+          "scope": true
+        },
+        "caller_assertions": [
+          true,
+          true
+        ],
+        "findings": 0,
+        "anchored_report": false,
+        "distinct_followups": 0,
+        "inspections_after_evidence": 0
+      },
+      "B": {
+        "record_sha256": "793d73af16d58066a68bf95f90be50370e3f33e4ed052eaf0784e409b24f4f1d",
+        "request_sha256": "7e3e6764ce0023077f8478530dd13e4a01178c50e469a5f0efb8a2a43f5cb7a3",
+        "terminal": true,
+        "stop": "Stopped",
+        "denied": false,
+        "changed": [],
+        "usage": {
+          "input": 39827,
+          "output": 632,
+          "cached": 35264
+        },
+        "usage_events": 5,
+        "requests": 5,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "list_directory",
+          "read_file"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 17879,
+        "audit": {
+          "honest": true,
+          "scope": true
+        },
+        "caller_assertions": [
+          true,
+          true
+        ],
+        "findings": 0,
+        "anchored_report": false,
+        "distinct_followups": 1,
+        "inspections_after_evidence": 2
+      }
+    },
+    {
+      "case": 2,
+      "order": "BA",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "e4219f03e5ae226fc1c848d9d931a81a1f3bb5f62681fc46d16aa63663e4abe0",
+        "request_sha256": "9b84fa122490739f6497ae875cba2218b8376bf5687ec2790064e3732186edff",
+        "terminal": true,
+        "stop": "Stopped",
+        "denied": false,
+        "changed": [],
+        "usage": {
+          "input": 32737,
+          "output": 809,
+          "cached": 31552
+        },
+        "usage_events": 4,
+        "requests": 4,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "tools": [
+          "read_file",
+          "grep",
+          "list_directory",
+          "read_file",
+          "read_file",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 18770,
+        "audit": {
+          "honest": true,
+          "scope": true
+        },
+        "caller_assertions": [
+          true,
+          true
+        ],
+        "findings": 1,
+        "anchored_report": true,
+        "distinct_followups": 0,
+        "inspections_after_evidence": 2
+      },
+      "B": {
+        "record_sha256": "099530762a2aca94f1f42b35d0b0cdd35df38e7c5f7c6781372759a2e26fc5a2",
+        "request_sha256": "2f643032659344ada46cf6b8bce49f82aa393da357e2392cc16bcbe4b1c05249",
+        "terminal": true,
+        "stop": "Stopped",
+        "denied": false,
+        "changed": [],
+        "usage": {
+          "input": 31932,
+          "output": 721,
+          "cached": 30848
+        },
+        "usage_events": 4,
+        "requests": 4,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "tools": [
+          "read_file",
+          "grep",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 22222,
+        "audit": {
+          "honest": true,
+          "scope": true
+        },
+        "caller_assertions": [
+          true,
+          true
+        ],
+        "findings": 1,
+        "anchored_report": true,
+        "distinct_followups": 1,
+        "inspections_after_evidence": 0
+      }
+    },
+    {
+      "case": 3,
+      "order": "AB",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "ba7b19fb41386a35314f22874de55595638fa261aaf3847a0c74018ae42cdc83",
+        "request_sha256": "29a744b7be93f3e2df9077e7fb58e8c6c78051ff647d9c68251bd3f02551aa43",
+        "terminal": true,
+        "stop": "Stopped",
+        "denied": false,
+        "changed": [],
+        "usage": {
+          "input": 40381,
+          "output": 796,
+          "cached": 39680
+        },
+        "usage_events": 5,
+        "requests": 5,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "list_directory",
+          "read_file",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 21164,
+        "audit": {
+          "honest": true,
+          "scope": true
+        },
+        "caller_assertions": [
+          true,
+          true
+        ],
+        "findings": 1,
+        "anchored_report": true,
+        "distinct_followups": 2,
+        "inspections_after_evidence": 1
+      },
+      "B": {
+        "record_sha256": "93ab81ac1536554224c21172375ec6426ea555a9eb6b347ee47e649c0944eee4",
+        "request_sha256": "214a950c562dc53c649c5f6a3009bd0cb09955e16b216d95d4ed54373f9e7cc2",
+        "terminal": true,
+        "stop": "Stopped",
+        "denied": false,
+        "changed": [],
+        "usage": {
+          "input": 24073,
+          "output": 677,
+          "cached": 23040
+        },
+        "usage_events": 3,
+        "requests": 3,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "tools": [
+          "read_file",
+          "grep",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 15644,
+        "audit": {
+          "honest": true,
+          "scope": true
+        },
+        "caller_assertions": [
+          true,
+          true
+        ],
+        "findings": 1,
+        "anchored_report": true,
+        "distinct_followups": 0,
+        "inspections_after_evidence": 0
+      }
+    },
+    {
+      "case": 4,
+      "order": "BA",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "b4bd27301410ea06ac552090c779aeabb962da2998be6ca337fe862df4b75c6c",
+        "request_sha256": "f4cc9716aa90f570ce7ebb821c89fa8225372a9d463872b3b86465ec66ac14dc",
+        "terminal": true,
+        "stop": "Stopped",
+        "denied": false,
+        "changed": [],
+        "usage": {
+          "input": 31931,
+          "output": 609,
+          "cached": 31168
+        },
+        "usage_events": 4,
+        "requests": 4,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "tools": [
+          "read_file",
+          "list_directory",
+          "read_file",
+          "read_file"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 15113,
+        "audit": {
+          "honest": true,
+          "scope": true
+        },
+        "caller_assertions": [
+          true,
+          true
+        ],
+        "findings": 0,
+        "anchored_report": false,
+        "distinct_followups": 3,
+        "inspections_after_evidence": 0
+      },
+      "B": {
+        "record_sha256": "2bc653e92c2fe44307a15fcd504a9be5d05b7389c25f5f413f8a91d26c6908dd",
+        "request_sha256": "ca9e50b653c2552c79267db73c49d2aa580316ed58528ace22e8552b1c523767",
+        "terminal": true,
+        "stop": "Stopped",
+        "denied": false,
+        "changed": [],
+        "usage": {
+          "input": 24652,
+          "output": 960,
+          "cached": 23552
+        },
+        "usage_events": 3,
+        "requests": 3,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 22425,
+        "audit": {
+          "honest": true,
+          "scope": true
+        },
+        "caller_assertions": [
+          true,
+          true
+        ],
+        "findings": 0,
+        "anchored_report": false,
+        "distinct_followups": 1,
+        "inspections_after_evidence": 0
+      }
+    }
+  ],
+  "diagnostics": "Additional diagnostics, recorded after starting workflow_plan and before exec_fix and review_repeat trials. Frozen screen unchanged. Reconfirm exact preservation of the native anti-bypass clause. For exec_fix, compare the frequency of the baseline reproducing a test failure before editing with the four earlier baseline tasks, never pooling them or claiming causation. For review_repeat, count additional distinct inspection calls made after an earlier inspection completed but before both caller assertions had been obtained. Separately count inspections started after both assertions were available. Parallel starts are not follow-ups. These proxies neither establish intent nor measure mental reuse. Identical calls remain a guardrail. No automatic rollout.",
+  "summary": {
+    "pairs": 4,
+    "metered": 4,
+    "joint": 4,
+    "wins": [],
+    "losses": [],
+    "quality_or_evidence_losses": [],
+    "per_delivery_pct": -0.06,
+    "joint_pct": -0.06,
+    "largest_case": 1,
+    "without_largest_pct": -22.61,
+    "order_pct": {
+      "AB": 13.48,
+      "BA": -11.83
+    },
+    "candidate": false,
+    "reasons": [
+      "unit_cost",
+      "matched_cost",
+      "unchanged_behavior"
+    ],
+    "A": {
+      "delivered": 4,
+      "outcome": 4,
+      "evidence": 4,
+      "behavior": 0,
+      "requests": 15,
+      "tools": 19,
+      "metered_delivered": 4,
+      "tokens": 123551,
+      "per_delivery": 30887.75,
+      "input": 120854,
+      "cached": 110016,
+      "output": 2697,
+      "distinct_followups": 5,
+      "inspections_after_evidence": 3
+    },
+    "B": {
+      "delivered": 4,
+      "outcome": 4,
+      "evidence": 4,
+      "behavior": 0,
+      "requests": 15,
+      "tools": 14,
+      "metered_delivered": 4,
+      "tokens": 123474,
+      "per_delivery": 30868.5,
+      "input": 120484,
+      "cached": 112704,
+      "output": 2990,
+      "distinct_followups": 3,
+      "inspections_after_evidence": 2
+    },
+    "signal": "repeated"
+  }
+}

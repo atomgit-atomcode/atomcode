@@ -10,6 +10,7 @@ from constraints import RULES
 import partial_screen as study
 
 PLANS = {
+    "review_repeat": "dc83f28ee2219e330892b1337af8bd7f0037ce195abf9c5c540edd0c4232a5b5",
     "exec_fix": "082552ad36d5d29906209bb0ebd9754d1b53c05aa74fe8602d6faa00ee7ff481",
     "workflow_plan": "6378af358aac57c3d4f328cf23d8c56126c4d035731c1047f72dac3c502f98a7",
 }
@@ -114,6 +115,28 @@ class PartialScreen(unittest.TestCase):
                         for row in record["pairs"]
                         if all(row[k]["usage"] is not None for k in "AB"))
             self.assertEqual(result[t]["tokens"], total)
+
+
+    def test_review_distinguishes_coverage_duplicates_and_accuracy(self):
+        data = load("review_repeat")
+        lines = data["protocol"]["replacement"]
+        self.assertIn("trips the loop fuse", lines["A"])
+        self.assertNotIn("trips the loop fuse", lines["B"])
+        self.assertIn("never repeat an identical tool call", lines["B"])
+        self.assertEqual([f["answer"] for f in data["protocol"]["fixtures"]],
+                         ["clean", "finding", "finding", "clean"])
+        for row in data["pairs"]:
+            for t in "AB":
+                self.assertEqual(row[t]["changed"], [])
+        broken = deepcopy(data)
+        broken["pairs"][0]["B"]["tools"].append("report_finding")
+        broken["pairs"][1]["B"]["anchored_report"] = False
+        broken["pairs"][2]["B"]["caller_assertions"] = [True, False]
+        broken["pairs"][3]["B"]["repeated"] = 1 + broken["pairs"][3]["A"]["repeated"]
+        result = study.replay(broken)
+        self.assertIn("new_repetition", result["reasons"])
+        self.assertLessEqual(result["B"]["delivered"], 1)
+        self.assertFalse(result["candidate"])
 
 
 if __name__ == "__main__":
