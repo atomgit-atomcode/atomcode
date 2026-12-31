@@ -41,6 +41,41 @@ fn status_uses_only_local_probes_and_never_prints_probe_output_or_creates_a_prof
 }
 
 #[test]
+fn status_separates_unverifiable_and_pending_keys_and_never_repairs_on_read() {
+    let root = tempfile::tempdir().unwrap();
+    probe_script(root.path(), "git", "exit 1");
+    probe_script(root.path(), "ssh-add", "exit 1");
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(profile.join("auth")).unwrap();
+    let path = profile.join("auth/ssh-keys.json");
+    // Foreign namespaces must fail before any access to the developer's keyring.
+    let registry = r#"{"version":1,"keys":[
+        {"path":"/PRIVATE_A","digest":"a","namespace":"other","lifetime_secs":null,"active":true},
+        {"path":"/PRIVATE_B","digest":"b","namespace":"other","lifetime_secs":null,"active":false}
+    ]}"#;
+    std::fs::write(&path, registry).unwrap();
+    let output = assert_cmd::Command::cargo_bin("atomcode")
+        .unwrap()
+        .args(["git-auth", "status", "--json"])
+        .current_dir(root.path())
+        .env("PATH", root.path())
+        .env("ATOMCODE_HOME", &profile)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("PRIVATE"));
+    let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(status["registered_keys"], 0);
+    assert_eq!(status["pending_cleanup"], 1);
+    assert_eq!(status["missing_credentials"], 0);
+    assert_eq!(status["unavailable_credentials"], 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), registry);
+    assert!(!profile.join("auth/ssh-keys.lock").exists());
+}
+
+#[test]
 fn status_distinguishes_empty_and_unreachable_agents_and_missing_helpers() {
     let root = tempfile::tempdir().unwrap();
     probe_script(root.path(), "git", "exit 1");

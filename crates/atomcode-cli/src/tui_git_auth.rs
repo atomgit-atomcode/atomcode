@@ -122,7 +122,7 @@ fn load_registered(
     ctx: &Context,
 ) {
     // One small file; with nothing registered there is nothing to start.
-    if matches!(atomcode_auth::git_ssh::registered_count(root), Ok(0)) {
+    if matches!(atomcode_auth::git_ssh::has_registrations(root), Ok(false)) {
         return;
     }
     let mut held = state.lock().expect("git-auth state poisoned");
@@ -192,8 +192,10 @@ fn open(title: &str, rows: Vec<Row>, summary: &str) -> Outcome {
             .empty(t(Msg::GitAuthNoKeys)),
     )))
 }
-fn menu(root: &Path, busy: bool) -> anyhow::Result<Outcome> {
-    let keys = atomcode_auth::git_ssh::registered_keys(root)?;
+async fn menu(root: &Path, busy: bool) -> anyhow::Result<Outcome> {
+    use atomcode_auth::git_ssh::{registered_keys, RegistrationState};
+    let root = root.to_path_buf();
+    let keys = tokio::task::spawn_blocking(move || registered_keys(&root)).await??;
     let mut rows = vec![
         Row::new("/git-auth keys", t(Msg::GitAuthRowKeys)).about(t(Msg::GitAuthRowKeysAbout)),
         Row::new("/git-auth unlock", t(Msg::GitAuthRowUnlock)).about(t(Msg::GitAuthRowUnlockAbout)),
@@ -205,15 +207,16 @@ fn menu(root: &Path, busy: bool) -> anyhow::Result<Outcome> {
                 command_path("key", &key.path),
                 key.path.display().to_string(),
             )
-            .about(if key.active {
-                match key.lifetime_secs {
+            .about(match key.state {
+                RegistrationState::Active => match key.lifetime_secs {
                     Some(seconds) => t(Msg::GitAuthKeyLoadsFor {
                         minutes: seconds / 60,
                     }),
                     None => t(Msg::GitAuthKeyLoads),
-                }
-            } else {
-                t(Msg::GitAuthKeyOff)
+                },
+                RegistrationState::PendingCleanup => t(Msg::GitAuthKeyOff),
+                RegistrationState::Missing => t(Msg::GitAuthKeyMissing),
+                RegistrationState::Unavailable => t(Msg::GitAuthKeyUnavailable),
             }),
         );
     }
@@ -278,15 +281,15 @@ impl CommandSet for GitAuthCommands {
             );
         }
         if verb.is_empty() || verb == "help" {
-            return menu(&self.root, self.state.lock().unwrap().operation.is_some())
-                .unwrap_or_else(|e| {
-                    Outcome::Refused(
-                        t(Msg::GitAuthRegistryUnreadable {
-                            error: &e.to_string(),
-                        })
-                        .into_owned(),
-                    )
-                });
+            let busy = self.state.lock().unwrap().operation.is_some();
+            return menu(&self.root, busy).await.unwrap_or_else(|e| {
+                Outcome::Refused(
+                    t(Msg::GitAuthRegistryUnreadable {
+                        error: &e.to_string(),
+                    })
+                    .into_owned(),
+                )
+            });
         }
         if verb == "keys" {
             let paths = dirs::home_dir()

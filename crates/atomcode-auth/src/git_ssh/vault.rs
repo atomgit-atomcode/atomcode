@@ -5,10 +5,36 @@ use zeroize::Zeroizing;
 pub(super) trait Vault {
     fn set(&self, account: &str, secret: &str) -> Result<()>;
     fn get(&self, account: &str) -> Result<Zeroizing<String>>;
+    // Only probed inside the isolated worker. Backends without a distinct
+    // not-found result must report uncertainty, never infer deletion.
+    fn contains(&self, account: &str) -> Result<bool> {
+        self.get(account).map(|_| true)
+    }
     fn delete(&self, account: &str) -> Result<()>;
 }
 pub(super) struct SystemVault;
 const SERVICE: &str = "ssh-agent-passphrase";
+
+#[cfg(target_os = "macos")]
+fn keychain_contains(account: &str) -> Result<bool> {
+    use security_framework::{
+        item::{ItemClass, ItemSearchOptions},
+        os::macos::keychain::{SecKeychain, SecPreferencesDomain},
+    };
+    let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
+    // SecItemCopyMatching without a return-data flag only tests existence.
+    match ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .keychains(&[keychain])
+        .service(SERVICE)
+        .account(account)
+        .search()
+    {
+        Ok(_) => Ok(true),
+        Err(e) if e.code() == -25300 => Ok(false), // errSecItemNotFound
+        Err(e) => Err(e.into()),
+    }
+}
 
 #[cfg(any(target_os = "macos", windows))]
 impl Vault for SystemVault {
@@ -29,25 +55,84 @@ impl Vault for SystemVault {
             .map(Zeroizing::new)
             .map_err(|_| anyhow::anyhow!(t(Msg::AuthOsKeyringLockedUnavailableSavedPassphrase)))
     }
+    #[cfg(target_os = "macos")]
+    fn contains(&self, account: &str) -> Result<bool> {
+        let _no_ui =
+            security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()?;
+        keychain_contains(account)
+    }
+
+    #[cfg(windows)]
+    fn contains(&self, account: &str) -> Result<bool> {
+        match keyring::Entry::new(SERVICE, account).and_then(|entry| entry.get_attributes()) {
+            Ok(_) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => bail!(t(Msg::AuthOsKeyringLockedUnavailableSavedPassphrase)),
+        }
+    }
+
     fn delete(&self, account: &str) -> Result<()> {
         match keyring::Entry::new(SERVICE, account).and_then(|entry| entry.delete_credential()) {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
             Err(_) => bail!(t(Msg::AuthDeleteSshPassphraseOsKeyring)),
         }
+        // The macOS keyring backend discards SecKeychainItemDelete's status.
+        // Keep the cleanup record unless absence can actually be confirmed.
+        #[cfg(target_os = "macos")]
+        if !matches!(keychain_contains(account), Ok(false)) {
+            bail!(t(Msg::AuthDeleteSshPassphraseOsKeyring));
+        }
+        Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
 fn secret_tool(args: &[&str], input: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
+    let program = ["/usr/bin/secret-tool", "/bin/secret-tool"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSecretServiceRequiresSystemLibsecretSecret)))?;
+    run_client(program, args, input)
+}
+
+// secret-tool cannot distinguish an absent item from a locked one. When
+// available, ask Secret Service for both lists without requesting any secrets.
+// Only a positive, unambiguous empty reply can confirm absence.
+#[cfg(target_os = "linux")]
+fn confirmed_missing(account: &str) -> bool {
+    let Some(program) = ["/usr/bin/gdbus", "/bin/gdbus"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+    else {
+        return false;
+    };
+    // The account is the hex digest of the registration, never user text.
+    let attributes = format!("{{'service': '{SERVICE}', 'account': '{account}'}}");
+    let result = run_client(
+        program,
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.secrets",
+            "--object-path",
+            "/org/freedesktop/secrets",
+            "--method",
+            "org.freedesktop.Secret.Service.SearchItems",
+            &attributes,
+        ],
+        None,
+    );
+    result.is_ok_and(|reply| reply.trim_ascii() == b"(@ao [], @ao [])")
+}
+
+#[cfg(target_os = "linux")]
+fn run_client(program: &str, args: &[&str], input: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
     use std::{
         io::{Read, Write},
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
-    let program = ["/usr/bin/secret-tool", "/bin/secret-tool"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .ok_or_else(|| anyhow::anyhow!(t(Msg::AuthSecretServiceRequiresSystemLibsecretSecret)))?;
     let mut command = Command::new(program);
     command.env_clear().env("PATH", "/usr/bin:/bin");
     // Preserve the user's OS credential-store session, not loader/module hooks.
@@ -158,9 +243,19 @@ impl Vault for SystemVault {
         }
         Ok(Zeroizing::new(value.to_owned()))
     }
+    fn contains(&self, account: &str) -> Result<bool> {
+        match self.get(account) {
+            Ok(_) => Ok(true),
+            Err(_) if confirmed_missing(account) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
     fn delete(&self, account: &str) -> Result<()> {
-        secret_tool(&["clear", "service", SERVICE, "account", account], None)?;
-        Ok(())
+        match secret_tool(&["clear", "service", SERVICE, "account", account], None) {
+            Ok(_) => Ok(()),
+            Err(_) if confirmed_missing(account) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 

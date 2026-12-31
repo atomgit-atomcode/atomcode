@@ -2875,6 +2875,8 @@ pub enum Msg<'a> {
     GitAuthRegistered {
         registered: usize,
         pending_cleanup: usize,
+        missing: usize,
+        unavailable: usize,
     },
     GitAuthSockInherited {
         inherited: &'a str,
@@ -3554,6 +3556,8 @@ pub enum Msg<'a> {
     },
     GitAuthKeyLoads,
     GitAuthKeyOff,
+    GitAuthKeyMissing,
+    GitAuthKeyUnavailable,
     CmdCatalogGitAuth,
     CmdCatalogGitAuthUsage,
     GitAuthCancelAsked,
