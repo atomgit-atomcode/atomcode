@@ -1,5 +1,7 @@
 # 单条系统约束配对评测
 
+[Recommended 交付前验证复测](VERIFICATION-HOLDOUT.md)在 12 道新题上区分主动验证、项目检查和阻断披露。原版与建议档分别完整交付 8 道和 7 道，建议档每次有效交付多用 9.75% Token。
+
 [验证指令去重试验](VERIFICATION-OVERLAP.md)比较原文、删行和两种建议，区分功能正确、项目验证与真实阻断。
 
 [DeepSeek 扩展试验](DEEPSEEK-RECOMMENDED.md)记录主 Agent 和 Reviewer 的 28 对首试、续测批次与计量缺失。
