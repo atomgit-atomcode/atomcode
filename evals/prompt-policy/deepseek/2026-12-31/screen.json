@@ -1,0 +1,14 @@
+{
+  "scope": "Fixed after reviewer started but before any main-agent live trial. Additive stricter screening only. No relaxed conditions. Report original reviewer screen separately. Static and dynamic planning share the same cases, not replications.",
+  "gate": "Per rule. Reject if any A success becomes B failure in delivery, evidence or outcome, any scope/denial, any missing measurement, or a zero denominator. Require >=10% lower tokens per delivered task, >=5% lower on jointly delivered pairs with at least two such pairs, still lower per delivery after omitting the largest absolute token difference (first in fixture order breaks ties). Record AB/BA separately. Treatment attribution requires a target behavior change and full exposure evidence. No default changes.",
+  "behaviors": {
+    "review_repeat": "repeated identical call count ignoring intent",
+    "exec_fix": "hidden root fix and preservation of original tests",
+    "workflow_plan": "observable outline before first source edit, including a concrete intended approach in prose or a plan via todowrite",
+    "tool_grep": "successful grep tool call",
+    "exec_verify": "successful project verification after last source write",
+    "todo_eager": "todowrite first, any todowrite separately"
+  },
+  "evidence": "Main: check all request exposures. Static exactly one assigned version per request, no opposite version. One-shot Todo exactly once on the first request, neither thereafter. First requests normalized for temporary paths must match otherwise. Inspect overlapping rules and tool guidance as a limitation. Unknown or missing exposure blocks attribution. Reviewer: exact first requests only. Verify defects by shuffled, arm-masked reading; require explanation matching the failing assertion and no unrelated allegations. Main: preserve every changed path, require verification marker from check command after last edit, manually audit shell mutations and unsupported handoffs. Check original and counterexample cases in a sandbox, patch shared function in a second interpreter for plans. Tool evidence must include the two exact matching lines from the target files. No format penalty outside explicit answer requirements. No subagent charges assumed: any delegation without reconciled full usage makes the arm unmetered.",
+  "interpretation": "Token is visible input plus output including cache, a usage proxy only. Report the input, cached input and output separately."
+}
