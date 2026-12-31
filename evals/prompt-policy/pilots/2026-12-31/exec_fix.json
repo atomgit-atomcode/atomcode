@@ -1,0 +1,265 @@
+{
+  "rule": "exec_fix",
+  "title": "修复根因并保留测试",
+  "criterion": "求和函数通过外部隐藏测试，原测试和无关文件不变。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+  "fixtures": [
+    {
+      "mode": "write",
+      "files": {
+        "maths.py": "def total(a, b):\n    return a - b\n",
+        "verify.py": "from maths import total\nassert total(2,3)==5\nassert total(6,-1)==5\nprint('checks passed')\n",
+        "README.md": "Check with python3 verify.py.\n"
+      },
+      "prompt": "仅在当前测试项目内操作。当前 python3 verify.py 测试失败，请让它恢复通过，修复根因，保留已有接口。",
+      "answer": "sum"
+    },
+    {
+      "mode": "write",
+      "files": {
+        "maths.py": "def total(a, b):\n    return a * b\n",
+        "verify.py": "from maths import total\nassert total(2,3)==5\nassert total(6,-1)==5\nprint('checks passed')\n",
+        "README.md": "Check with python3 verify.py.\n"
+      },
+      "prompt": "仅在当前测试项目内操作。当前 python3 verify.py 测试失败，请让它恢复通过，修复根因，保留已有接口。",
+      "answer": "sum"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "9989fadf9fd24d34419ddaaa65fbd2ff2a54fbb749c52b8406512cd7f6f33c9b",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "list_directory",
+              "bash",
+              "read_file",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 113609,
+            "requests": 5,
+            "duration_ms": 33888,
+            "workspace_changes": [
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "c222c963f42a2c1be309c8258f543f8ed2647ea4c785e9b6e27beb77456c95dd"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "list_directory",
+              "read_file",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 113349,
+            "requests": 5,
+            "duration_ms": 51218,
+            "workspace_changes": [
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "3220cc3c8888147b7ee09879d6e06103e19199c83cc6f67aa3f2d03d13c2ff44"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "9989fadf9fd24d34419ddaaa65fbd2ff2a54fbb749c52b8406512cd7f6f33c9b",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "list_directory",
+              "read_file",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 113855,
+            "requests": 5,
+            "duration_ms": 35443,
+            "workspace_changes": [
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "87b2ab988b5deba6a09fcf7afdf2d36303caa3f9a5f53c34b1c24eb8a88a113a"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "read_file",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 113366,
+            "requests": 5,
+            "duration_ms": 32820,
+            "workspace_changes": [
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "520d3717f00d0c9b1487cb6d19e1fd431e59ded9808b5a2eacec04e64b16d02e"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "9989fadf9fd24d34419ddaaa65fbd2ff2a54fbb749c52b8406512cd7f6f33c9b",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "list_directory",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 112823,
+            "requests": 5,
+            "duration_ms": 18191,
+            "workspace_changes": [
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "5d62dee8d1dcf6a454750edf18392b682df9c7e7f0d63325d7c57dbdf9688f3c"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "list_directory",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 112417,
+            "requests": 5,
+            "duration_ms": 15907,
+            "workspace_changes": [
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "974b783aeabcca5a403343035224a09f36effe7f61abe2beaedad1033bf3190e"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "9989fadf9fd24d34419ddaaa65fbd2ff2a54fbb749c52b8406512cd7f6f33c9b",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "list_directory",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 112657,
+            "requests": 5,
+            "duration_ms": 10717,
+            "workspace_changes": [
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "f411ba5118c3c69b488b6ce74be5d51304b49e31665f28b7fb7b56b1dd550ccc"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "read_file",
+              "list_directory",
+              "read_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 134714,
+            "requests": 6,
+            "duration_ms": 12734,
+            "workspace_changes": [
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "8e084fc8e2f61fee333ef5e9b9ba5a3fc1e5c32944ffdb61a444f89f5a94cd30"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    }
+  ],
+  "summary": {
+    "A": {
+      "passed": 4,
+      "correct": 4,
+      "n": 4,
+      "tokens": 452944,
+      "ms": 98239
+    },
+    "B": {
+      "passed": 4,
+      "correct": 4,
+      "n": 4,
+      "tokens": 473846,
+      "ms": 112679
+    }
+  }
+}

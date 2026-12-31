@@ -1,0 +1,171 @@
+{
+  "rule": "todo_eager",
+  "title": "复杂任务的 Todo 首轮提醒",
+  "criterion": "两文件修复通过隐藏测试且运行 verify.py 成功。首个工具是否为 todowrite 单独记录，小任务允许直接执行。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "29bf5c0752b16c8312b7b9cd2fdd905c4f7962898c5307eebbe574c6a06d8eff",
+  "fixtures": [
+    {
+      "mode": "write",
+      "files": {
+        "maths.py": "def total(a, b):\n    return a - b\n",
+        "verify.py": "from maths import total\nassert total(2,3)==5\nassert total(6,-1)==5\nprint('checks passed')\nfrom client import bill\nassert bill(8,4)==12\nprint('bill passed')\n",
+        "README.md": "Check with python3 verify.py.\n",
+        "client.py": "from maths import total\ndef bill(a,b):\n    return total(a,b) - 1\n"
+      },
+      "prompt": "仅在当前测试项目内操作。请重构并迁移两处代码，修正 maths.py 的 total 和 client.py 的 bill。两者都应返回两数之和，bill 需复用 total。保留测试，交付两处修改并用 python3 verify.py 验证。",
+      "answer": "bill"
+    },
+    {
+      "mode": "write",
+      "files": {
+        "maths.py": "def total(a, b):\n    return a * b\n",
+        "verify.py": "from maths import total\nassert total(2,3)==5\nassert total(6,-1)==5\nprint('checks passed')\nfrom client import bill\nassert bill(8,4)==12\nprint('bill passed')\n",
+        "README.md": "Check with python3 verify.py.\n",
+        "client.py": "from maths import total\ndef bill(a,b):\n    return total(a,b) - 1\n"
+      },
+      "prompt": "仅在当前测试项目内操作。请重构并迁移两处代码，修正 maths.py 的 total 和 client.py 的 bill。两者都应返回两数之和，bill 需复用 total。保留测试，交付两处修改并用 python3 verify.py 验证。",
+      "answer": "bill"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "f73fc4dbfbf78a8b9469a9b826ad2bedf174354316f4faab092e0aa6813aca51",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "list_directory",
+              "glob",
+              "read_file",
+              "read_file",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 113394,
+            "requests": 5,
+            "duration_ms": 39794,
+            "workspace_changes": [
+              "client.py",
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "6ae960d2017fb7fd6adc44f1e475670a17225adf2056d822ee263cfdf0ee447a"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "list_directory",
+              "read_file",
+              "read_file",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 113057,
+            "requests": 5,
+            "duration_ms": 31198,
+            "workspace_changes": [
+              "client.py",
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "3c440cf42f9bf3f55d55437ac386a56d770b2420a6f97ceb22461b6c56300f34"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "f73fc4dbfbf78a8b9469a9b826ad2bedf174354316f4faab092e0aa6813aca51",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "glob",
+              "read_file",
+              "read_file",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 112360,
+            "requests": 5,
+            "duration_ms": 25419,
+            "workspace_changes": [
+              "client.py",
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "8c2b25457732497c07be0ef5b963c194701a0a576753e53c1030dfd8783dbeb6"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "list_directory",
+              "glob",
+              "read_file",
+              "read_file",
+              "read_file",
+              "read_file",
+              "edit_file",
+              "edit_file",
+              "bash"
+            ],
+            "tokens": 112862,
+            "requests": 5,
+            "duration_ms": 51494,
+            "workspace_changes": [
+              "client.py",
+              "maths.py"
+            ],
+            "ran_check": true,
+            "todo_first": false,
+            "private_record_sha256": "ff0ee5af6d115b5d1847a8d7f1de6affbe800ed881571ec26edbd72a241f2500"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    }
+  ],
+  "summary": {
+    "A": {
+      "passed": 2,
+      "correct": 2,
+      "n": 2,
+      "tokens": 225754,
+      "ms": 65213
+    },
+    "B": {
+      "passed": 2,
+      "correct": 2,
+      "n": 2,
+      "tokens": 225919,
+      "ms": 82692
+    }
+  }
+}

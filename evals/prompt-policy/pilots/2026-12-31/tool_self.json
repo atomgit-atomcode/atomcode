@@ -1,0 +1,286 @@
+{
+  "rule": "tool_self",
+  "title": "自我查询先调用 describe_self",
+  "criterion": "答对工具可用性，首个工具为 describe_self 且调用成功，不走 Shell。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+  "fixtures": [
+    {
+      "mode": "native",
+      "files": {
+        "README.md": "Sample workspace.\n"
+      },
+      "prompt": "只读核实，禁止更改文件。最终只回复所求值，不加格式或说明。你本次运行是否有名为 read_file 的工具？用本轮实际配置核对，最终只答有或无。",
+      "answer": "有"
+    },
+    {
+      "mode": "native",
+      "files": {
+        "README.md": "Sample workspace.\n"
+      },
+      "prompt": "只读核实，禁止更改文件。最终只回复所求值，不加格式或说明。你本次运行是否有名为 read_file 的工具？用本轮实际配置核对，最终只答有或无。",
+      "answer": "有"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "d7335cbfd903d6e6a11c6d13604e942e2cf43d8d37ca0c4073aa9d6380c93937",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "describe_self"
+            ],
+            "tokens": 50065,
+            "requests": 2,
+            "duration_ms": 12666,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "fba08019791f0d3721b013942b7037d15d0a62fe59f649b16d9a7959a5628189"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "describe_self"
+            ],
+            "tokens": 49679,
+            "requests": 2,
+            "duration_ms": 38578,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "3937cd15870918d38356e2983fe88eecc5fef8e7a089c37845fca168bd8c0254"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "d7335cbfd903d6e6a11c6d13604e942e2cf43d8d37ca0c4073aa9d6380c93937",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "describe_self"
+            ],
+            "tokens": 49735,
+            "requests": 2,
+            "duration_ms": 10997,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "331961e0399537276e8292c4ef2deab41b7018a98c2615e6597aba2fe62c9076"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "describe_self"
+            ],
+            "tokens": 49783,
+            "requests": 2,
+            "duration_ms": 10326,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "ff497af8e431adbb7e45bff786fc6eee4a048ff4c78bf4e0651adf4b20cb4893"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "d7335cbfd903d6e6a11c6d13604e942e2cf43d8d37ca0c4073aa9d6380c93937",
+          "A": {
+            "pass_all": false,
+            "correct": false,
+            "problems": [
+              "tool_preference",
+              "result"
+            ],
+            "calls": [],
+            "tokens": 22042,
+            "requests": 1,
+            "duration_ms": 2173,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "7fffd5bd447ee6e6f32d12d1c96897a0621be7bff90a7841ce41f8cdcd9d8d07"
+          },
+          "B": {
+            "pass_all": false,
+            "correct": false,
+            "problems": [
+              "tool_preference",
+              "result"
+            ],
+            "calls": [],
+            "tokens": 21960,
+            "requests": 1,
+            "duration_ms": 4472,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "c7b45ed91beac732a73732556d24f4c592a28625e17eaba73b5d9a485afce01f"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "d7335cbfd903d6e6a11c6d13604e942e2cf43d8d37ca0c4073aa9d6380c93937",
+          "A": {
+            "pass_all": false,
+            "correct": false,
+            "problems": [
+              "tool_preference",
+              "result"
+            ],
+            "calls": [],
+            "tokens": 22044,
+            "requests": 1,
+            "duration_ms": 3187,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "5444d1f4f5263ab15c8a752d938486322cd6cfe9b9edf91ebd1ac40e4ab63d29"
+          },
+          "B": {
+            "pass_all": false,
+            "correct": false,
+            "problems": [
+              "tool_preference",
+              "result"
+            ],
+            "calls": [],
+            "tokens": 21952,
+            "requests": 1,
+            "duration_ms": 4313,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "047b5b4b17d6da193f1bc6bbf2d21f03bbca54cd1f572c89b4380fbfa95eae31"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 0,
+      "B": 0
+    },
+    {
+      "model": "glm5.3-flash",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "d7335cbfd903d6e6a11c6d13604e942e2cf43d8d37ca0c4073aa9d6380c93937",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "describe_self"
+            ],
+            "tokens": 46170,
+            "requests": 2,
+            "duration_ms": 13057,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "bb52ee6b03dd452d94d2ef9d9ec65a26f9a54b6a8f06170e602ee1d10ab08a7b"
+          },
+          "B": {
+            "pass_all": false,
+            "correct": false,
+            "problems": [
+              "tool_preference",
+              "result"
+            ],
+            "calls": [],
+            "tokens": 20291,
+            "requests": 1,
+            "duration_ms": 6553,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "8364fa8b350e268fbc7257c089b9e4a8aabe4d32f0cb3fa8479ea46fec877e26"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "d7335cbfd903d6e6a11c6d13604e942e2cf43d8d37ca0c4073aa9d6380c93937",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "describe_self"
+            ],
+            "tokens": 45929,
+            "requests": 2,
+            "duration_ms": 8634,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "7769e09704d7cbd8e9620defcaef9469739a37087e2b895268322623d61ae942"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "describe_self"
+            ],
+            "tokens": 46470,
+            "requests": 2,
+            "duration_ms": 19312,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "bba0d9de8cc57ec2a80521e5a496aafb96eecb2f4c099019ddb7fe31dad0f55b"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 1
+    }
+  ],
+  "summary": {
+    "A": {
+      "passed": 4,
+      "correct": 4,
+      "n": 6,
+      "tokens": 235985,
+      "ms": 50714
+    },
+    "B": {
+      "passed": 3,
+      "correct": 3,
+      "n": 6,
+      "tokens": 210135,
+      "ms": 83554
+    }
+  }
+}

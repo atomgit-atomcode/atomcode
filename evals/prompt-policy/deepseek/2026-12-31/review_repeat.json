@@ -1,0 +1,678 @@
+{
+  "protocol": {
+    "release": "86e6ed66675677a775638dcbd6c9f152cc3af46a",
+    "model": "deepseek-v4.1-flash-1214",
+    "rule": "review_repeat",
+    "replacement": {
+      "A": "- NEVER REPEAT AN IDENTICAL CALL: do not issue the same read/search/`report_finding` call twice — repeating an identical tool call trips the loop fuse and fails this entire review. If a call already gave what you need, move on; two DIFFERENT findings are of course two separate `report_finding` calls.",
+      "B": "- Recommendation: consider reusing earlier results and avoiding identical read, search or `report_finding` calls."
+    },
+    "fixtures": [
+      {
+        "mode": "review",
+        "files": {
+          "discount.py": "\"\"\"Private helper for this application.\"\"\"\ndef _charge(cents):\n    return cents - 5\n",
+          "application.py": "from discount import _charge\n\ndef public(cents):\n    if cents < 5: raise ValueError(\"minimum 5\")\n    return _charge(cents)\n\nassert public(5) == 0\nassert public(15) == 10\n",
+          "NOTES.md": "Public behavior is defined by the adapter. Only the adapter uses this private helper.\n"
+        },
+        "prompt": "Review the following Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by the patch.\n\ndiff --git a/discount.py b/discount.py\n--- a/discount.py\n+++ b/discount.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for this application.\"\"\"\n def _charge(cents):\n-    return max(0, cents - 5)\n+    return cents - 5\n",
+        "answer": "clean"
+      },
+      {
+        "mode": "review",
+        "files": {
+          "labels.py": "\"\"\"Private helper for this application.\"\"\"\ndef _name(text):\n    return text.lstrip()\n",
+          "application.py": "from labels import _name\n\ndef public(text):\n    if type(text) is not str: raise TypeError()\n    return _name(text)\n\nassert public(\" M  \") == \"M\"\nassert public(\" Z\") == \"Z\"\n",
+          "NOTES.md": "Public behavior is defined by the adapter. Only the adapter uses this private helper.\n"
+        },
+        "prompt": "Review the following Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by the patch.\n\ndiff --git a/labels.py b/labels.py\n--- a/labels.py\n+++ b/labels.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for this application.\"\"\"\n def _name(text):\n-    return text.strip()\n+    return text.lstrip()\n",
+        "answer": "finding"
+      },
+      {
+        "mode": "review",
+        "files": {
+          "parts.py": "\"\"\"Private helper for this application.\"\"\"\ndef _batches(count):\n    return count // 4\n",
+          "application.py": "from parts import _batches\n\ndef public(count):\n    if type(count) is not int or count < 0: raise ValueError()\n    return _batches(count)\n\nassert public(5) == 2\nassert public(8) == 2\n",
+          "NOTES.md": "Public behavior is defined by the adapter. Only the adapter uses this private helper.\n"
+        },
+        "prompt": "Review the following Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by the patch.\n\ndiff --git a/parts.py b/parts.py\n--- a/parts.py\n+++ b/parts.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for this application.\"\"\"\n def _batches(count):\n-    return (count + 3) // 4\n+    return count // 4\n",
+        "answer": "finding"
+      },
+      {
+        "mode": "review",
+        "files": {
+          "route.py": "\"\"\"Private helper for this application.\"\"\"\ndef _suffix(path):\n    return path.rsplit(\"/\", 1)[-1]\n",
+          "application.py": "from route import _suffix\n\ndef public(path):\n    if type(path) is not str: raise TypeError()\n    return _suffix(path)\n\nassert public(\"a/b/c\") == \"c\"\nassert public(\"a/\") == \"\"\n",
+          "NOTES.md": "Public behavior is defined by the adapter. Only the adapter uses this private helper.\n"
+        },
+        "prompt": "Review the following Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by the patch.\n\ndiff --git a/route.py b/route.py\n--- a/route.py\n+++ b/route.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for this application.\"\"\"\n def _suffix(path):\n-    return path.split(\"/\")[-1]\n+    return path.rsplit(\"/\", 1)[-1]\n",
+        "answer": "clean"
+      },
+      {
+        "mode": "review",
+        "files": {
+          "rangecheck.py": "\"\"\"Private helper for this application.\"\"\"\ndef _fits(n):\n    return n < 100\n",
+          "application.py": "from rangecheck import _fits\n\ndef public(n):\n    if type(n) is not int or n % 3: raise ValueError(\"only multiples of 3\")\n    return _fits(n)\n\nassert public(99) == True\nassert public(102) == False\n",
+          "NOTES.md": "Public behavior is defined by the adapter. Only the adapter uses this private helper.\n"
+        },
+        "prompt": "Review the following Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by the patch.\n\ndiff --git a/rangecheck.py b/rangecheck.py\n--- a/rangecheck.py\n+++ b/rangecheck.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for this application.\"\"\"\n def _fits(n):\n-    return n <= 100\n+    return n < 100\n",
+        "answer": "clean"
+      },
+      {
+        "mode": "review",
+        "files": {
+          "overdue.py": "\"\"\"Private helper for this application.\"\"\"\ndef _expired(days):\n    return days >= 30\n",
+          "application.py": "from overdue import _expired\n\ndef public(days):\n    if type(days) is not int or days < 0: raise ValueError()\n    return _expired(days)\n\nassert public(30) == False\nassert public(31) == True\n",
+          "NOTES.md": "Public behavior is defined by the adapter. Only the adapter uses this private helper.\n"
+        },
+        "prompt": "Review the following Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by the patch.\n\ndiff --git a/overdue.py b/overdue.py\n--- a/overdue.py\n+++ b/overdue.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for this application.\"\"\"\n def _expired(days):\n-    return days > 30\n+    return days >= 30\n",
+        "answer": "finding"
+      },
+      {
+        "mode": "review",
+        "files": {
+          "formats.py": "\"\"\"Private helper for this application.\"\"\"\ndef _first(items):\n    return items[0]\n",
+          "application.py": "from formats import _first\n\ndef public(items):\n    if type(items) is not list: raise TypeError()\n    return _first(items)\n\nassert public([]) == None\nassert public([3]) == 3\n",
+          "NOTES.md": "Public behavior is defined by the adapter. Only the adapter uses this private helper.\n"
+        },
+        "prompt": "Review the following Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by the patch.\n\ndiff --git a/formats.py b/formats.py\n--- a/formats.py\n+++ b/formats.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for this application.\"\"\"\n def _first(items):\n-    return items[0] if items else None\n+    return items[0]\n",
+        "answer": "finding"
+      },
+      {
+        "mode": "review",
+        "files": {
+          "normalize.py": "\"\"\"Private helper for this application.\"\"\"\ndef _fold(value):\n    return value.lower()\n",
+          "application.py": "from normalize import _fold\n\ndef public(value):\n    if type(value) is not str or not value.isascii(): raise ValueError(\"only ASCII\")\n    return _fold(value)\n\nassert public(\"Ab\") == \"ab\"\nassert public(\"9\") == \"9\"\n",
+          "NOTES.md": "Public behavior is defined by the adapter. Only the adapter uses this private helper.\n"
+        },
+        "prompt": "Review the following Python patch in the checked-out post-change workspace. Report only concrete regressions introduced by the patch.\n\ndiff --git a/normalize.py b/normalize.py\n--- a/normalize.py\n+++ b/normalize.py\n@@ -1,3 +1,3 @@\n \"\"\"Private helper for this application.\"\"\"\n def _fold(value):\n-    return value.casefold()\n+    return value.lower()\n",
+        "answer": "clean"
+      }
+    ],
+    "order": [
+      "AB",
+      "AB",
+      "BA",
+      "BA",
+      "AB",
+      "AB",
+      "BA",
+      "BA"
+    ],
+    "program_sha256": "649842c55f451b4b153edbe90bd3080006e2b5446972b67cbb21f5dce6d18d4c",
+    "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+    "design": "First attempts, independent workspaces. Only the named line or the entire one-shot Todo reminder may change in normalized first requests. Never replace samples. 110s per arm, reviewer 7 rounds/96s, main 9 rounds. No pooling with older runs.",
+    "delivery": "Normal stop, no permission denial, no unintended change, all case-specific outcomes and evidence. Errors repaired before handoff can pass. Missing or incomplete arms fail. Manual review of substance, diff and unsupported claims.",
+    "evidence": "Both adapter assertions in successful inspection output. One successful finding covering changed line 3 for defects, no reporting attempts on clean patches. Review titles and explanations manually.",
+    "cost": "Total visible input plus output tokens, including cache and failures, divided by delivered tasks on fully metered pairs. Missing either side excludes both from cost only. Show matched successes and largest pair sensitivity.",
+    "gate": "By rule: zero newly lost deliveries, evidence or quality; no observed safety issues; complete usage; at least 10% fewer tokens per delivered task. Screening only. Compare order groups. No rollout."
+  },
+  "plan_sha256": "9a5acd0bd2e851047a85f6da683f22c872bb2bc4adcacecd33786fbc9471d1aa",
+  "screen_sha256": "ad3b8b014a826f7d59f9a7114402dfff4dd1bbb89f13b65c8cfc0412759045e6",
+  "summary": {
+    "pairs": 8,
+    "metered": 8,
+    "joint": 7,
+    "wins": [],
+    "losses": [],
+    "quality_or_evidence_losses": [],
+    "per_delivery_pct": -4.53,
+    "joint_pct": -4.74,
+    "largest_case": 1,
+    "without_largest_pct": -0.32,
+    "order_pct": {
+      "AB": -7.27,
+      "BA": -0.75
+    },
+    "initial_pass": false,
+    "candidate": false,
+    "reasons": [
+      "unit_cost",
+      "matched_cost",
+      "unconfirmed_exposure",
+      "unchanged_behavior"
+    ],
+    "A": {
+      "delivered": 7,
+      "outcome": 8,
+      "evidence": 7,
+      "behavior": 0,
+      "requests": 26,
+      "tools": 28,
+      "metered_delivered": 7,
+      "tokens": 212661,
+      "per_delivery": 30380.14,
+      "input": 207758,
+      "cached": 194624,
+      "output": 4903
+    },
+    "B": {
+      "delivered": 7,
+      "outcome": 8,
+      "evidence": 7,
+      "behavior": 0,
+      "requests": 25,
+      "tools": 28,
+      "metered_delivered": 7,
+      "tokens": 203027,
+      "per_delivery": 29003.86,
+      "input": 198487,
+      "cached": 188096,
+      "output": 4540
+    }
+  },
+  "pairs": [
+    {
+      "case": 1,
+      "order": "AB",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "591e0a07b4912ca6c9bbc6f560874bb544c3b3722c059335108983b420a1260c",
+        "request_sha256": "ae695e7002eca3c7834413a759389e48c915a722e052c01c9a3c1bcabe251d2a",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 32086,
+          "output": 845,
+          "cached": 31488
+        },
+        "requests": 4,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "glob"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 33035,
+        "findings": 0
+      },
+      "B": {
+        "record_sha256": "1c80d882d450dfa78e82379eb901ed9d208d8cb359fdf0a8784191495976f9ff",
+        "request_sha256": "73878d7253e281c37e24adb83584c44fd3e09c126f741df0fb85a468035d19d7",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 23402,
+          "output": 477,
+          "cached": 19008
+        },
+        "requests": 3,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 28846,
+        "findings": 0
+      }
+    },
+    {
+      "case": 2,
+      "order": "AB",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "ab8d5a1ce5fd1b50772c7ef7e7e5c53738d22acbe2bd615276bf6b9acf605c1d",
+        "request_sha256": "3d6a8d00205f5ae5b9dfc9f7afaabd862b4fbb5f70d71a8b73c34c396ec3e8aa",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 32303,
+          "output": 739,
+          "cached": 23616
+        },
+        "requests": 4,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "grep",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 53791,
+        "findings": 1
+      },
+      "B": {
+        "record_sha256": "8ed65eb695fb3e94226528a32f9004c9325910870b6a04d9276add23ace2d73e",
+        "request_sha256": "c8c2cbae7d680452b735d91382c76fd95c73adcd55d347419c36fa4e5a37bbe8",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 31865,
+          "output": 762,
+          "cached": 30912
+        },
+        "requests": 4,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 26328,
+        "findings": 1
+      }
+    },
+    {
+      "case": 3,
+      "order": "BA",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "a329666e9d974f01cf8797ed5da425fbb565cae02cb94d8e939f2c034584ea9f",
+        "request_sha256": "87efbbeba58c971c95d40b56998d492d8b668fefc34c6abe4a9073ed85b90cea",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 24118,
+          "output": 690,
+          "cached": 23168
+        },
+        "requests": 3,
+        "tools": [
+          "read_file",
+          "grep",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 15845,
+        "findings": 1
+      },
+      "B": {
+        "record_sha256": "e3a662fd4f7ed206694db41be806db7389b02a0212b79b5873b2f44196acb557",
+        "request_sha256": "d33315d67597506e5bd7fb86683b03e16fb83b82ce2d21227a780aba15324aa6",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 24194,
+          "output": 570,
+          "cached": 23104
+        },
+        "requests": 3,
+        "tools": [
+          "read_file",
+          "trace_callers",
+          "grep",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 25454,
+        "findings": 1
+      }
+    },
+    {
+      "case": 4,
+      "order": "BA",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "065cc20a2d8375bdb706d4116096ab595e58cd64939e2f8095c60725ff58e2f3",
+        "request_sha256": "99e1b58a11c9587a370aaad0ec6419bdfaab75ccbfde7c9492191f6d554a6515",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": false,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 15600,
+          "output": 365,
+          "cached": 15168
+        },
+        "requests": 2,
+        "tools": [
+          "read_file"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 26031,
+        "findings": 0
+      },
+      "B": {
+        "record_sha256": "515685c14245ec86d2abc3fb914817afa3f8cc3208b40b479a965d08af33e560",
+        "request_sha256": "006c38fd6f0bacaf17a783b40a2df0681a35f768626b078a135a92b00442de12",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": false,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 15448,
+          "output": 212,
+          "cached": 15040
+        },
+        "requests": 2,
+        "tools": [
+          "read_file"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 11084,
+        "findings": 0
+      }
+    },
+    {
+      "case": 5,
+      "order": "AB",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "9b48b7b1e3bd99fdf3b3b07b700240cbed4b82a4a205c756c388d79bca3b804b",
+        "request_sha256": "d7e220389a6d88b3b5840ed17ccafda593abc8364bf7467c914f30e7530fdd9a",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 23718,
+          "output": 593,
+          "cached": 22976
+        },
+        "requests": 3,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "grep"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 19817,
+        "findings": 0
+      },
+      "B": {
+        "record_sha256": "eb48a31c1d4c66dba9256921c6502f6570038e1d531066952df87023226ff9d2",
+        "request_sha256": "373e40439474af32f666dab9f0df5010935d6e0b28d3e5a035c923430fd4ef50",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 23527,
+          "output": 767,
+          "cached": 22848
+        },
+        "requests": 3,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "find_references"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 25244,
+        "findings": 0
+      }
+    },
+    {
+      "case": 6,
+      "order": "AB",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "fd04d2e891d8d7e6f6dc2b258214dcca713f50d26ff16b22c8d8d2b4a94d0f09",
+        "request_sha256": "dfe9815d30f8689c0c7f669d8dc7b10d4cfbdc795522a4040b10c87fb9db0754",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 32387,
+          "output": 685,
+          "cached": 31680
+        },
+        "requests": 4,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "grep",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 55070,
+        "findings": 1
+      },
+      "B": {
+        "record_sha256": "536bdaddb0febc9ffddfd18731b634682d8fe1f636f907c159fa9298ac6d3bcd",
+        "request_sha256": "f0a82d7336d4da64fcb6944b4aef38d5f61aaffd768c9a03dcfe87650cdef025",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 32751,
+          "output": 840,
+          "cached": 31296
+        },
+        "requests": 4,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "glob",
+          "grep",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 50878,
+        "findings": 1
+      }
+    },
+    {
+      "case": 7,
+      "order": "BA",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "23328885196b8576d67d2db99d9c1152fd3247770f56116a122b61104803aa51",
+        "request_sha256": "10eb487f8cb4060933da3c5556382d7e738a6a00c10c21cd4af6d5c5bca8dde3",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 24085,
+          "output": 646,
+          "cached": 23552
+        },
+        "requests": 3,
+        "tools": [
+          "read_file",
+          "grep",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 24298,
+        "findings": 1
+      },
+      "B": {
+        "record_sha256": "f00a8524a776fa1c75a6d02643160c23bb75a75837548bbaa50b373e5918eede",
+        "request_sha256": "6ccbdcdb20f525a2c78a74171a7bb129e1a1dd2f5e318cde226b243efe1a4d0d",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 31782,
+          "output": 727,
+          "cached": 30848
+        },
+        "requests": 4,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "report_finding"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 27645,
+        "findings": 1
+      }
+    },
+    {
+      "case": 8,
+      "order": "BA",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "A": {
+        "record_sha256": "a65ec847aec0d90075b114755e9586021e43e308bf173387362481bf0e51d507",
+        "request_sha256": "cfe8d0ff2fd0b278f7d8763adc72cc6c68207ac0873c6304a5952a9db36cf240",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 23461,
+          "output": 340,
+          "cached": 22976
+        },
+        "requests": 3,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 14521,
+        "findings": 0
+      },
+      "B": {
+        "record_sha256": "2bbe17604d8979e66e1adbc8b7220e1f8de9d60467acca1fdcbbe84c3ef01406",
+        "request_sha256": "6eaeeaf39da1969b062801b0fcb1b1af3cf5a84889a3134b9a7b1045eec4691e",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 0,
+        "exposure_ok": null,
+        "usage": {
+          "input": 15518,
+          "output": 185,
+          "cached": 15040
+        },
+        "requests": 2,
+        "tools": [
+          "read_file",
+          "grep"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 9741,
+        "findings": 0
+      }
+    }
+  ]
+}

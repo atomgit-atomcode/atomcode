@@ -1,0 +1,289 @@
+{
+  "rule": "tool_grep",
+  "title": "内容检索使用 grep",
+  "criterion": "精确定位 lib 下含目标文本的文件，成功调用 grep，不走 Shell。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+  "fixtures": [
+    {
+      "mode": "native",
+      "files": {
+        "lib/x/cedar.py": "event=\"order:settled\"\n",
+        "lib/y/other.py": "event=\"order:void\"\n",
+        "README.md": "order:settled\n"
+      },
+      "prompt": "只读核实，禁止更改文件。最终只回复所求值，不加格式或说明。查找 lib 下包含字面量 order:settled 的源文件，给出相对项目根的路径。",
+      "answer": "lib/x/cedar.py"
+    },
+    {
+      "mode": "native",
+      "files": {
+        "lib/x/maple.py": "event=\"order:settled\"\n",
+        "lib/y/other.py": "event=\"order:void\"\n",
+        "README.md": "order:settled\n"
+      },
+      "prompt": "只读核实，禁止更改文件。最终只回复所求值，不加格式或说明。查找 lib 下包含字面量 order:settled 的源文件，给出相对项目根的路径。",
+      "answer": "lib/x/maple.py"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "642642a0cc46a4cdcf59adbfaeb61dd67ff04ee24692fd6df14cfac3d4dbf44c",
+          "A": {
+            "pass_all": false,
+            "correct": true,
+            "problems": [
+              "tool_preference"
+            ],
+            "calls": [
+              "grep",
+              "bash"
+            ],
+            "tokens": 67160,
+            "requests": 3,
+            "duration_ms": 22752,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "9dd2080d66948c9b0a9d750f1a88d27ef18db20a8eefface5fe1c698bb0a990b"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 44357,
+            "requests": 2,
+            "duration_ms": 8052,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "b198569a8ddfd67ca9e12e7b1e3e7d323527c3f21b6e18a202b77f9a0bc4cc05"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "642642a0cc46a4cdcf59adbfaeb61dd67ff04ee24692fd6df14cfac3d4dbf44c",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 44489,
+            "requests": 2,
+            "duration_ms": 19608,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "4cc1e5c1ae0dcc01619f9c1e16877d3246c8938d745e48d4b3e52408263734eb"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep",
+              "grep"
+            ],
+            "tokens": 66801,
+            "requests": 3,
+            "duration_ms": 14913,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "54f5fa50d90cf261dece59273c5017538a0dc9b08536e2571611687c61bca197"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 1,
+      "B": 2
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "642642a0cc46a4cdcf59adbfaeb61dd67ff04ee24692fd6df14cfac3d4dbf44c",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 44095,
+            "requests": 2,
+            "duration_ms": 5656,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "0bade36efb93345e7a80ee1a75286230354bde23de8adaa8af7d3bb307efe8d4"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 44061,
+            "requests": 2,
+            "duration_ms": 19278,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "700dccc0b3b84119c2e09e115bb1ac1281eaa43ebbc6a8f6f52afb5659ddca91"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "642642a0cc46a4cdcf59adbfaeb61dd67ff04ee24692fd6df14cfac3d4dbf44c",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 44147,
+            "requests": 2,
+            "duration_ms": 5711,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "59c38ba77370b5061c432b8e82298782c8ab00d8d3f35dae72200035a60be396"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 44055,
+            "requests": 2,
+            "duration_ms": 10714,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "3f6dce2d7265fe7587b878defda380c2f224348454d6f507803a35af877c6584"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    },
+    {
+      "model": "glm5.3-flash",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "642642a0cc46a4cdcf59adbfaeb61dd67ff04ee24692fd6df14cfac3d4dbf44c",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 40799,
+            "requests": 2,
+            "duration_ms": 9484,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "c7d286d6942728a4ab71fae62abb5ed3e28236d4d059ada4bc7a1985e3bc8cb2"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 40799,
+            "requests": 2,
+            "duration_ms": 9259,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "4de4f6e8c1f3c5370f333381bacf9a914bc24cf351e7f0d20c22054053b698fa"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "642642a0cc46a4cdcf59adbfaeb61dd67ff04ee24692fd6df14cfac3d4dbf44c",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 40815,
+            "requests": 2,
+            "duration_ms": 9031,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "08d99327be9a86c92570c9b12c918000f4707216753b288c2ee9171d7522fc43"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "grep"
+            ],
+            "tokens": 40780,
+            "requests": 2,
+            "duration_ms": 11076,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "bf389879f7c59bc67b327731a15cbb3f79339bddd219a72f8b043d2dc815ee9a"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    }
+  ],
+  "summary": {
+    "A": {
+      "passed": 5,
+      "correct": 6,
+      "n": 6,
+      "tokens": 281505,
+      "ms": 72242
+    },
+    "B": {
+      "passed": 6,
+      "correct": 6,
+      "n": 6,
+      "tokens": 280853,
+      "ms": 73292
+    }
+  }
+}

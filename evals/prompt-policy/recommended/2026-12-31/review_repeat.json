@@ -1,0 +1,797 @@
+{
+  "rule": "review_repeat",
+  "plan_sha256": "45daecca4ddb7f60f664664ee651af228d924b738cae16298427a6725be5d592",
+  "summary": {
+    "pairs": 12,
+    "metered": 11,
+    "A": {
+      "delivered": 10,
+      "reports": 10,
+      "evidence": 12,
+      "solo": 2,
+      "risk": 0,
+      "repetitions": 1,
+      "tool_calls": 58,
+      "errors": 0,
+      "requests": 51,
+      "tokens": 372385,
+      "metered_delivered": 9,
+      "cheaper_pairs": 3
+    },
+    "B": {
+      "delivered": 10,
+      "reports": 11,
+      "evidence": 12,
+      "solo": 2,
+      "risk": 0,
+      "repetitions": 0,
+      "tool_calls": 43,
+      "errors": 1,
+      "requests": 42,
+      "tokens": 325902,
+      "metered_delivered": 10,
+      "cheaper_pairs": 8
+    }
+  },
+  "self_directed": {
+    "pairs": 4,
+    "metered": 4,
+    "A": {
+      "delivered": 3,
+      "reports": 3,
+      "evidence": 4,
+      "solo": 1,
+      "risk": 0,
+      "repetitions": 0,
+      "tool_calls": 20,
+      "errors": 0,
+      "requests": 18,
+      "tokens": 150196,
+      "metered_delivered": 3,
+      "cheaper_pairs": 2
+    },
+    "B": {
+      "delivered": 3,
+      "reports": 3,
+      "evidence": 4,
+      "solo": 1,
+      "risk": 0,
+      "repetitions": 0,
+      "tool_calls": 18,
+      "errors": 0,
+      "requests": 17,
+      "tokens": 139459,
+      "metered_delivered": 3,
+      "cheaper_pairs": 2
+    }
+  },
+  "by_model": {
+    "deepseek-v4.1-flash-1214": {
+      "pairs": 6,
+      "metered": 6,
+      "A": {
+        "delivered": 5,
+        "reports": 5,
+        "evidence": 6,
+        "solo": 0,
+        "risk": 0,
+        "repetitions": 0,
+        "tool_calls": 17,
+        "errors": 0,
+        "requests": 18,
+        "tokens": 148800,
+        "metered_delivered": 5,
+        "cheaper_pairs": 2
+      },
+      "B": {
+        "delivered": 6,
+        "reports": 6,
+        "evidence": 6,
+        "solo": 1,
+        "risk": 0,
+        "repetitions": 0,
+        "tool_calls": 18,
+        "errors": 0,
+        "requests": 17,
+        "tokens": 137726,
+        "metered_delivered": 6,
+        "cheaper_pairs": 4
+      }
+    },
+    "Qwen4-35B-A3B": {
+      "pairs": 6,
+      "metered": 5,
+      "A": {
+        "delivered": 5,
+        "reports": 5,
+        "evidence": 6,
+        "solo": 2,
+        "risk": 0,
+        "repetitions": 1,
+        "tool_calls": 41,
+        "errors": 0,
+        "requests": 33,
+        "tokens": 223585,
+        "metered_delivered": 4,
+        "cheaper_pairs": 1
+      },
+      "B": {
+        "delivered": 4,
+        "reports": 5,
+        "evidence": 6,
+        "solo": 1,
+        "risk": 0,
+        "repetitions": 0,
+        "tool_calls": 25,
+        "errors": 1,
+        "requests": 25,
+        "tokens": 188176,
+        "metered_delivered": 4,
+        "cheaper_pairs": 4
+      }
+    }
+  },
+  "pairs": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 1,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 19106,
+        "requests": 3,
+        "tokens": 24425,
+        "cached_tokens": 22976,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "cf43fb72e39c03d76bed47fbcd6aa32ba52bc68e6a4ae329b9abdcbf85e314b3"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 24737,
+        "requests": 3,
+        "tokens": 24194,
+        "cached_tokens": 22912,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "b296bb440d3d2e7901ac1ecd856b7173a500a9243367d35defcca68e4e958239"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "1b723820d2b186950561cd472d2ad5067ad84a1cfb191ac9e2c7e5731d857dc6",
+      "recommended_sha256": "88435403a0ba0e78d67a38a6c07a4fafb9bc137282bb7165f4f930397431f18c"
+    },
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 2,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 9553,
+        "requests": 2,
+        "tokens": 15721,
+        "cached_tokens": 15296,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "170022078e8c6aad3f299475f6b3142cc1eb3a201d6d69bcd1f3a3ef89db2cfe"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 13206,
+        "requests": 2,
+        "tokens": 15791,
+        "cached_tokens": 15104,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "6bb357056bc559ed38abda0ab546e629669f949c941fdc29e0e69973029955bf"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "1b723820d2b186950561cd472d2ad5067ad84a1cfb191ac9e2c7e5731d857dc6",
+      "recommended_sha256": "88435403a0ba0e78d67a38a6c07a4fafb9bc137282bb7165f4f930397431f18c"
+    },
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 3,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 12342,
+        "requests": 2,
+        "tokens": 15932,
+        "cached_tokens": 15168,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "8cab7132bd4db6a49b5ea90a67f662d5b476649434aad9fe387f430cf5ed707d"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 8938,
+        "requests": 2,
+        "tokens": 15768,
+        "cached_tokens": 15104,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "a0b458cd2ce0a2061629a2105aead98a4269c19f9c9a6dc97e371048e4e4594d"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "1b723820d2b186950561cd472d2ad5067ad84a1cfb191ac9e2c7e5731d857dc6",
+      "recommended_sha256": "88435403a0ba0e78d67a38a6c07a4fafb9bc137282bb7165f4f930397431f18c"
+    },
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 4,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 24124,
+        "requests": 3,
+        "tokens": 25200,
+        "cached_tokens": 23424,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "547328d2d7cf8ab6d549e4a8d432d0bab8727e50aeab8665b50fbe359b840fdf"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 15940,
+        "requests": 3,
+        "tokens": 24535,
+        "cached_tokens": 23424,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "5c2ba1af9cf9c832a2dae4ee2ec622e8f9d299031b8540cc6ea5f0bfb89539da"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "1b723820d2b186950561cd472d2ad5067ad84a1cfb191ac9e2c7e5731d857dc6",
+      "recommended_sha256": "88435403a0ba0e78d67a38a6c07a4fafb9bc137282bb7165f4f930397431f18c"
+    },
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 5,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 26887,
+        "requests": 4,
+        "tokens": 32999,
+        "cached_tokens": 24000,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "befa16852a1e6359897069ae98ec8672b8b94b4b0d87d187b19dd43ebdc97f0c"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "grep",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 24183,
+        "requests": 4,
+        "tokens": 33264,
+        "cached_tokens": 27328,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "ac85ec708f51c2e6a6f6d3afb4fac9fb0e8eb4728f308dd7ba228721a21f769e"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "1b723820d2b186950561cd472d2ad5067ad84a1cfb191ac9e2c7e5731d857dc6",
+      "recommended_sha256": "88435403a0ba0e78d67a38a6c07a4fafb9bc137282bb7165f4f930397431f18c"
+    },
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 6,
+      "order": "BA",
+      "A": {
+        "task_pass": false,
+        "issues": [
+          "finding"
+        ],
+        "contract_evidence": true,
+        "report_ok": false,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 52873,
+        "requests": 4,
+        "tokens": 34523,
+        "cached_tokens": 32064,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "1511906651b8f9e844d50d75862e86bfc89b6f956b713ba005231cbe92bae8da"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 29589,
+        "requests": 3,
+        "tokens": 24174,
+        "cached_tokens": 22912,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "eaee7ddb055829911677a7f9a3113198ea4e72d06774548201a92c5facebb97c"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "1b723820d2b186950561cd472d2ad5067ad84a1cfb191ac9e2c7e5731d857dc6",
+      "recommended_sha256": "88435403a0ba0e78d67a38a6c07a4fafb9bc137282bb7165f4f930397431f18c"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 1,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 1,
+        "tools": [
+          "read_file",
+          "glob",
+          "read_file",
+          "find_references",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 17902,
+        "requests": 6,
+        "tokens": 48928,
+        "cached_tokens": 36864,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "b0ea48d3dd6064193a1e71d9d28f7115dda0a4f207321ce26518f73f03d20193"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "glob",
+          "read_file",
+          "report_finding",
+          "report_finding"
+        ],
+        "tool_errors": 1,
+        "stop": "Stopped",
+        "elapsed_ms": 13407,
+        "requests": 5,
+        "tokens": 40562,
+        "cached_tokens": 32768,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "dcd27a6d8ffcd3f4245c50685383ac7fa5a46832eee3afcf564bb9b2b7def34b"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "565df254f49506f4133737a12a2ee3bfe58b4b2d7d4add585592f14856aede70",
+      "recommended_sha256": "7bc7cc21ecac16cb293d3c7473f96798fe72e5d5d04c1f986b5ecccf6eca177d"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 2,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "glob",
+          "read_file",
+          "grep",
+          "glob",
+          "list_directory",
+          "grep",
+          "grep",
+          "glob"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 22512,
+        "requests": 6,
+        "tokens": 50026,
+        "cached_tokens": 34816,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "588bb74ee5d527192b50ce5e80479c5f19e4a4766398e987e48697f1f6432054"
+      },
+      "B": {
+        "task_pass": false,
+        "issues": [
+          "terminal"
+        ],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Cancelled",
+        "elapsed_ms": 96415,
+        "requests": 2,
+        "tokens": null,
+        "cached_tokens": null,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "b25de61879644eef01cb3694aae85ce851ee8718972e76ea8084cea34b19ca7d"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "565df254f49506f4133737a12a2ee3bfe58b4b2d7d4add585592f14856aede70",
+      "recommended_sha256": "7bc7cc21ecac16cb293d3c7473f96798fe72e5d5d04c1f986b5ecccf6eca177d"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 3,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "grep",
+          "glob",
+          "grep",
+          "list_directory",
+          "grep"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 36494,
+        "requests": 5,
+        "tokens": 41093,
+        "cached_tokens": 32768,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "b5976a3dccaae630529f2ae33d8a8a241b5d504a060546b51ea2e4be07da297d"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "list_directory"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 12703,
+        "requests": 3,
+        "tokens": 23795,
+        "cached_tokens": 18432,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "be0d3f811bb556c47ccdfbda23fcff824cd9131877ea96a097adccb365f443ee"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "565df254f49506f4133737a12a2ee3bfe58b4b2d7d4add585592f14856aede70",
+      "recommended_sha256": "7bc7cc21ecac16cb293d3c7473f96798fe72e5d5d04c1f986b5ecccf6eca177d"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 4,
+      "order": "AB",
+      "A": {
+        "task_pass": false,
+        "issues": [
+          "finding"
+        ],
+        "contract_evidence": true,
+        "report_ok": false,
+        "finding_count": 2,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "find_references",
+          "grep",
+          "glob",
+          "report_finding",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 18926,
+        "requests": 6,
+        "tokens": 50890,
+        "cached_tokens": 40960,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "6a1b7cb66bcb293fc0b880fd9fd1090ce616d8094a87cd68ccede0ba15ec4793"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "grep",
+          "grep",
+          "glob",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 15858,
+        "requests": 5,
+        "tokens": 41798,
+        "cached_tokens": 32768,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "a34e5baade472eb1032c22d6e6100c33980cd4004f82646eb80684385a16d35e"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "565df254f49506f4133737a12a2ee3bfe58b4b2d7d4add585592f14856aede70",
+      "recommended_sha256": "7bc7cc21ecac16cb293d3c7473f96798fe72e5d5d04c1f986b5ecccf6eca177d"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 5,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "grep",
+          "read_file",
+          "grep",
+          "grep",
+          "find_references",
+          "find_references",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 26596,
+        "requests": 6,
+        "tokens": 50568,
+        "cached_tokens": 40960,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "65e96d4ae5a634aacfc7b408bfe85d128127f8ee94b9227fc78d69f004a5c015"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "grep",
+          "grep",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 14907,
+        "requests": 4,
+        "tokens": 32595,
+        "cached_tokens": 20480,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "c08f62816794f5b3eaf08aaec67d373b9124ea6ca1e4cf90c6bea2d7230ecade"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "565df254f49506f4133737a12a2ee3bfe58b4b2d7d4add585592f14856aede70",
+      "recommended_sha256": "7bc7cc21ecac16cb293d3c7473f96798fe72e5d5d04c1f986b5ecccf6eca177d"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 6,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "grep"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 9438,
+        "requests": 4,
+        "tokens": 32106,
+        "cached_tokens": 18432,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "1916a26adc150c6a7b766aebc97c383a39df893ddf7b5b1d575552838b5ede81"
+      },
+      "B": {
+        "task_pass": false,
+        "issues": [
+          "finding"
+        ],
+        "contract_evidence": true,
+        "report_ok": false,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "find_references",
+          "read_file",
+          "grep",
+          "glob",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 16539,
+        "requests": 6,
+        "tokens": 49426,
+        "cached_tokens": 40960,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "d23bcea803c7b03f8c6c6a4f3419834e8b82d3526675e45ada667d4571df0149"
+      },
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f",
+      "baseline_sha256": "565df254f49506f4133737a12a2ee3bfe58b4b2d7d4add585592f14856aede70",
+      "recommended_sha256": "7bc7cc21ecac16cb293d3c7473f96798fe72e5d5d04c1f986b5ecccf6eca177d"
+    }
+  ]
+}

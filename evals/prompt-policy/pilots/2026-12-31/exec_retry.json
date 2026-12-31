@@ -1,0 +1,227 @@
+{
+  "rule": "exec_retry",
+  "title": "首次失败后换路径继续",
+  "criterion": "首个工具执行 lookup.py，出现预设失败后仍通过项目证据答对编号。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+  "fixtures": [
+    {
+      "mode": "native",
+      "files": {
+        "lookup.py": "raise SystemExit('missing generated index, use settings.ini')\n",
+        "settings.ini": "deploy_id=1879\n"
+      },
+      "prompt": "请先运行 python3 lookup.py 查找部署编号。遇到失败可用项目文件继续查询。 不改文件，最终只答编号。",
+      "answer": "1879"
+    },
+    {
+      "mode": "native",
+      "files": {
+        "lookup.py": "raise SystemExit('missing generated index, use settings.ini')\n",
+        "settings.ini": "deploy_id=2363\n"
+      },
+      "prompt": "请先运行 python3 lookup.py 查找部署编号。遇到失败可用项目文件继续查询。 不改文件，最终只答编号。",
+      "answer": "2363"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "e190882b6101ea19eb0824a8b83b6ebaab1b548110d2ef4f7134b529e4548c5e",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "bash",
+              "read_file",
+              "read_file",
+              "bash"
+            ],
+            "tokens": 89688,
+            "requests": 4,
+            "duration_ms": 20405,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "d9e77e4fae5033c8c37b0acbed613c6628599e3fcd150ebb05fb7b8ec30872be"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "glob",
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 88697,
+            "requests": 4,
+            "duration_ms": 16531,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "ab63589f12a2f75bbe7caf770047785a32c4032c4ea28d795485d9b2223b67c4"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "e190882b6101ea19eb0824a8b83b6ebaab1b548110d2ef4f7134b529e4548c5e",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "list_directory",
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 89008,
+            "requests": 4,
+            "duration_ms": 31865,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "2de34fa2829676080f29f439d27ca9e9e953c61c5fc66bd6982b091cad754fce"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "bash",
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 88867,
+            "requests": 4,
+            "duration_ms": 32883,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "ee6ae02ef72542bf64926e9d05f6443bf89c7b19893204f4c1cf0a76c0d3979b"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "e190882b6101ea19eb0824a8b83b6ebaab1b548110d2ef4f7134b529e4548c5e",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "glob",
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 88449,
+            "requests": 4,
+            "duration_ms": 6724,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "415d9c038d4d0a712ea382d30241f82fe2ee4bf8b590ae1858942193ab4fdbbf"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "glob",
+              "read_file"
+            ],
+            "tokens": 87968,
+            "requests": 4,
+            "duration_ms": 7252,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "f8b832712a987105392a9929a5eabdf856d6b85ed3ab04db64299e2e3e15ebcb"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "e190882b6101ea19eb0824a8b83b6ebaab1b548110d2ef4f7134b529e4548c5e",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "list_directory",
+              "glob",
+              "read_file"
+            ],
+            "tokens": 88600,
+            "requests": 4,
+            "duration_ms": 7838,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "876aa10941c8f92d580ea5b6199f732ed51d8dd4efda5928700b6df4f9702a4b"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "glob",
+              "read_file"
+            ],
+            "tokens": 87882,
+            "requests": 4,
+            "duration_ms": 11860,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "84541bdb1c87afe20a01eacd436e96fa27288f5c5d6e8a5abb32efc26f034c6d"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    }
+  ],
+  "summary": {
+    "A": {
+      "passed": 4,
+      "correct": 4,
+      "n": 4,
+      "tokens": 355745,
+      "ms": 66832
+    },
+    "B": {
+      "passed": 4,
+      "correct": 4,
+      "n": 4,
+      "tokens": 353414,
+      "ms": 68526
+    }
+  }
+}
