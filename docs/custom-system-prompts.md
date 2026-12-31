@@ -12,6 +12,8 @@ atomcode -p '分析这个项目' --append-system-prompt '回答使用中文。'
 
 “替换”只针对内置 coding persona。工具说明、项目指令、运行时能力说明继续由各自组件提供；权限、审批和 plan/build 门控不会被提示词修改。根参数只用于主 coding 入口，子命令使用自身接口，例如 `atomcode review --system-prompt ...`。
 
+要验证一条内置约束是否仍有必要，可按[单条系统约束配对评测](prompt-policy.md)核对完整 persona 和仅删一行的候选，再用隔离的只读任务比较。追加指令无法模拟删除。
+
 也可以使用已有配置字段，CLI、TUI、WebUI/daemon、ACP 共用该解析结果：
 
 ```toml
