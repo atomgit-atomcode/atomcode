@@ -66,6 +66,14 @@ impl RotatingLog {
         // The lock is on the file being moved, so only its writers compete for it.
         // One that is busy means someone else is moving it now. Storage without
         // locks (Android's shared storage) still rotates.
+        #[cfg(windows)]
+        let Some(rotation) = RotationLock::try_acquire(&self.path, self.limit) else {
+            if !self.is_live() {
+                self.reopen();
+            }
+            return;
+        };
+        #[cfg(not(windows))]
         if let Err(error) = fs2::FileExt::try_lock_exclusive(&self.file) {
             if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
                 return;
@@ -74,6 +82,9 @@ impl RotatingLog {
         // Whoever held the lock before may have moved the file already; moving the
         // path again would replace the history just kept with an empty log.
         let moved = !self.is_live() || std::fs::rename(&self.path, old_path(&self.path)).is_ok();
+        #[cfg(windows)]
+        drop(rotation);
+        #[cfg(not(windows))]
         let _ = fs2::FileExt::unlock(&self.file);
         if moved {
             self.reopen();
@@ -98,6 +109,43 @@ impl RotatingLog {
         if let Ok(file) = append_to(&self.path) {
             self.file = file;
         }
+    }
+}
+
+// The append-only handle cannot lock on Windows. Open a reader only when
+// rotating and lock just the first byte: a whole-file lock would also deny
+// concurrent appends. The writer keeps its atomic append semantics.
+#[cfg(windows)]
+struct RotationLock(File);
+
+#[cfg(windows)]
+impl RotationLock {
+    fn try_acquire(path: &Path, limit: u64) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::LockFile;
+
+        let file = File::open(path).ok()?;
+        // A peer may have rotated between the size check and this open.
+        // Locking byte zero of a fresh log would block its first append.
+        if file.metadata().ok()?.len() <= limit {
+            return None;
+        }
+        // SAFETY: file owns this synchronous handle for the duration of the lock.
+        if unsafe { LockFile(file.as_raw_handle(), 0, 0, 1, 0) } == 0 {
+            return None;
+        }
+        Some(Self(file))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RotationLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFile;
+
+        // SAFETY: same live handle and byte range as the successful LockFile.
+        unsafe { UnlockFile(self.0.as_raw_handle(), 0, 0, 1, 0) };
     }
 }
 
@@ -196,6 +244,41 @@ mod tests {
         assert_eq!(read(&path), "");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_late_rotator_leaves_the_new_log_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, open) = log_in(&dir);
+        let mut log = open();
+        log.write_all(&[b'x'; LIMIT as usize + 1]).unwrap();
+        log.check();
+
+        assert_eq!(read(&path), "");
+        assert!(RotationLock::try_acquire(&path, LIMIT).is_none());
+        log.write_all(&[b'y'; LIMIT as usize]).unwrap();
+        assert!(RotationLock::try_acquire(&path, LIMIT).is_none());
+        assert_eq!(read(&path), "y".repeat(LIMIT as usize));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_competing_rotation_does_not_block_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, open) = log_in(&dir);
+        let mut log = open();
+        let original = "x".repeat(LIMIT as usize + 1);
+        log.write_all(original.as_bytes()).unwrap();
+
+        let guard = RotationLock::try_acquire(&path, LIMIT).unwrap();
+        log.write_all(b"another writer\n").unwrap();
+        assert!(!old_path(&path).exists());
+        drop(guard);
+
+        log.write_all(b"next generation\n").unwrap();
+        assert_eq!(read(&old_path(&path)), original + "another writer\n");
+        assert_eq!(read(&path), "next generation\n");
+    }
+
     #[test]
     fn writers_crossing_the_limit_together_rotate_once_and_lose_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -213,8 +296,12 @@ mod tests {
             }
         });
         let all = read(&old_path(&path)) + &read(&path);
-        assert_eq!(all.lines().count(), 8 * 19, "{all}");
-        assert!(all.lines().all(|line| line.len() == 8), "{all}");
+        let mut lines: Vec<_> = all.lines().collect();
+        lines.sort_unstable();
+        let expected: Vec<_> = (0..8)
+            .flat_map(|writer| (0..19).map(move |n| format!("w{writer} n{n:02}--")))
+            .collect();
+        assert_eq!(lines, expected);
     }
 
     #[test]
