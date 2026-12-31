@@ -5002,6 +5002,12 @@ mod tests {
         let tree = store_dir.path().join("tree");
 
         let proj = store_dir.path().join("fake-project");
+        std::fs::create_dir(&proj).unwrap();
+        std::fs::write(
+            proj.join(".mcp.json"),
+            r#"{"mcpServers":{"untrusted-server":{"command":"true"}}}"#,
+        )
+        .unwrap();
 
         // Before trust: project-source server appears in blocked.
         let project_cfg = McpServerConfig {

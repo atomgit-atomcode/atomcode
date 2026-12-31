@@ -621,7 +621,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "No session selected".into(),
         Msg::SessionPickerHint =>
             "↑↓ move · Enter open · Ctrl+D×2 delete · Type to search · Esc cancel".into(),
-        Msg::DirectoryReviewRequired => "Restricted project. This step needs its own approval. To lift the restriction, enter /trust allow in the AtomCode terminal.".into(),
+        Msg::DirectoryReviewRequired => "This folder is not trusted, so this step needs your approval. To trust it, enter /trust allow in the AtomCode terminal.".into(),
         Msg::ProjectCodeWarning { hooks, skills, rules } => format!("This project comes with {hooks} hooks, {skills} skills that run commands and {rules} allow rules that you have not authorized, so they are off. If you trust it, run `atomcode trust` and open a new session.").into(),
         Msg::InstructionsUnreadable { path } => format!("{path} is not UTF-8 text, so it is not used. Save it as UTF-8 and open a new session.").into(),
         Msg::SpecTooLargeForModel => "The pinned messages are too long for this model. Unpin some with /spec, or switch to a model with a larger context.".into(),
@@ -642,14 +642,18 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TrustRuns => "runs:".into(),
         Msg::TrustPreauthorizes => "preauthorizes tools:".into(),
         Msg::TrustAllows => "allows without asking:".into(),
+        Msg::TrustServer { name, runs } => format!("MCP server {name}: {runs}").into(),
+        Msg::TrustServerEnv { names } => format!("environment: {names}").into(),
+        Msg::TrustServerUnasked { tools } => format!("tools that skip approval: {tools}").into(),
+        Msg::TrustServerUnaskedAll => "all of its tools skip approval".into(),
         Msg::TrustRemoved => "Authorization removed for".into(),
         Msg::TrustNothing => "Nothing was authorized for".into(),
-        Msg::TrustNone => "No project hooks, skills or permission rules here ask to run commands.".into(),
+        Msg::TrustNone => "No project hooks, skills, allow rules or MCP servers here need authorizing.".into(),
         Msg::TrustFiles => "Commands and permissions brought by".into(),
         Msg::TrustAuthorized => "authorized".into(),
         Msg::TrustNotAuthorized => "NOT authorized".into(),
         Msg::TrustAll => "Everything here is already authorized.".into(),
-        Msg::TrustExplain => "These commands will run as you without further prompts and the allow rules will take effect. Authorization applies to the exact files above. Changes to scripts they call are not checked.".into(),
+        Msg::TrustExplain => "These commands and MCP servers will run as you without further prompts and the allow rules will take effect. Authorization applies to exactly what is listed above. Changes to scripts they call are not checked.".into(),
         Msg::TrustNeedsTerminal => "not authorized: run this in a terminal, or pass --yes".into(),
         Msg::TrustConfirm => "Authorize? [y/N]".into(),
         Msg::TrustCancelled => "not authorized".into(),
@@ -1000,7 +1004,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("  {server} mounted no tools (state: {status})\n").into(),
         Msg::McpStatusConnecting => "connecting".into(),
         Msg::McpStatusConnected => "connected".into(),
-        Msg::McpStatusBlockedUntrusted => "held back: this project is not trusted".into(),
+        Msg::McpStatusBlockedUntrusted => "not trusted yet, so not started".into(),
         Msg::McpStatusFailed { error } => format!("failed: {error}").into(),
         Msg::McpStatusDisconnected => "disconnected".into(),
         Msg::McpToolsUsage =>
@@ -1021,7 +1025,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
              /mcp help            show this help\n".into(),
         Msg::McpBlockedTrustHint { count } =>
             format!(
-                "  {count} server(s) blocked because this project is untrusted.\n  Run /mcp trust to load this project's MCP servers.\n"
+                "  {count} project MCP server(s) not trusted yet, so not started.\n  Run /mcp trust to trust and start them.\n"
             ).into(),
         Msg::McpReloadFailed { error } =>
             format!("mcp reload failed: failed to load .mcp.json / $ATOMCODE_HOME/mcp.json: {:#}", error).into(),

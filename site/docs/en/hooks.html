@@ -96,7 +96,7 @@
 }</code></pre>
 <p>Commands receive the event as JSON on standard input. This example only logs to standard error. To block a tool call, a PreToolUse command can print a reason and exit with code 2.</p>
 <h2 id="trust">Project trust</h2>
-<p>Project hooks run local commands. Review the configuration and referenced scripts, then run <code>atomcode trust</code> in the project directory. Project hooks stay inactive until authorized. Editing the configuration requires fresh authorization. The check does not cover changes to external scripts. Revoke authorization with <code>atomcode trust --revoke</code>.</p>
+<p>Project hooks run local commands and stay inactive until authorized. When you open a project in the terminal, AtomCode lists the hooks, skill commands, allow rules and MCP servers it brings, and trusting the folder authorizes them together. Without the terminal screen, review the configuration and referenced scripts, then run <code>atomcode trust</code> in the project directory. Editing the configuration requires fresh authorization. The check does not cover changes to external scripts. Revoke authorization with <code>atomcode trust --revoke</code>.</p>
 <h2 id="check">Verify the hook</h2>
 <p>Check the paths and loaded hooks first. The last command executes matching hooks with a synthetic event.</p>
 <pre><code>atomcode hooks paths

@@ -1081,7 +1081,7 @@ enum Commands {
     /// Validate skill files and directories, then exit.
     #[command(subcommand)]
     Skill(skill_cmd::SkillCli),
-    /// Review and authorize the commands this project brought (.hooks.json, skills)
+    /// Review and authorize what this project brought (hooks, skill commands, allow rules, MCP servers)
     Trust {
         /// Authorize without asking. For automation that has reviewed the files.
         #[arg(long, conflicts_with = "revoke")]
@@ -3125,7 +3125,12 @@ async fn run(process_start: std::time::Instant, parsed: Option<Cli>) -> Result<i
         }
         if !cli.no_tools {
             let theme = screen_theme(cli.theme.as_deref(), config.ui.theme);
-            match trust_picker::open(&working_dir, &runtime_cfg.dirs, theme.as_deref())? {
+            match trust_picker::open(
+                &working_dir,
+                &runtime_cfg.dirs,
+                &config.skills.extra_dirs,
+                theme.as_deref(),
+            )? {
                 trust_picker::Opened::Quit => return Ok(0),
                 trust_picker::Opened::Go(notice) => trust_notice = notice,
             }
@@ -5037,10 +5042,11 @@ async fn handle_command(
             global,
             dir,
         }) => {
-            let path = if global || matches!(scope, Some(McpAddScope::User)) {
-                Config::config_dir().join("mcp.json")
-            } else {
-                resolve_working_dir(dir).join(".mcp.json")
+            let project = (!global && !matches!(scope, Some(McpAddScope::User)))
+                .then(|| resolve_working_dir(dir));
+            let path = match &project {
+                Some(project) => project.join(".mcp.json"),
+                None => Config::config_dir().join("mcp.json"),
             };
             let (target, args) = command
                 .split_first()
@@ -5079,6 +5085,9 @@ async fn handle_command(
                     }
                 }
             }
+            if let Some(project) = &project {
+                record_added_server(project, &name);
+            }
             Ok(())
         }
         Commands::Mcp(McpCli::AddGithubOauth { name, global, dir }) => {
@@ -5101,6 +5110,9 @@ async fn handle_command(
                     path: &path.display().to_string()
                 })
             );
+            if !global {
+                record_added_server(&base, &name);
+            }
             Ok(())
         }
         Commands::Mcp(McpCli::Login {
@@ -5227,6 +5239,17 @@ async fn handle_command(
         Commands::Askpass { .. } => {
             unreachable!("__askpass is handled early in run() before handle_command")
         }
+    }
+}
+
+/// The person added this server to the project themselves: a project they trust
+/// does not ask about it again. A record that cannot be written only means the
+/// next start asks.
+fn record_added_server(project: &std::path::Path, name: &str) {
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    if let Err(error) = atomcode_capabilities::mcp::trust::record_server(project, dirs.user(), name)
+    {
+        tracing::debug!(%error, "could not record an added MCP server");
     }
 }
 

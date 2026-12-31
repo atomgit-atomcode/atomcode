@@ -379,7 +379,7 @@ impl View for Status {
                 && vp.moment.temporary_project_access)
         {
             parts.push(Part::kept(
-                t(Msg::TrustStatusRestricted).into_owned(),
+                t(Msg::TrustStatusUntrusted).into_owned(),
                 theme::fg(Role::Warning),
             ));
         }
@@ -2411,7 +2411,7 @@ mod tests {
             assert!(trusted.contains("auto"), "{trusted}");
 
             m.project_trusted = Some(false);
-            let warning = t(Msg::TrustStatusRestricted);
+            let warning = t(Msg::TrustStatusUntrusted);
             let line = draw::<Status>(&st, 96, &m);
             assert!(line.starts_with(warning.as_ref()), "{line}");
             assert!(line.contains("auto") && line.contains("project"), "{line}");

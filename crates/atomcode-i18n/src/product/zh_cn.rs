@@ -591,7 +591,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "未选中会话".into(),
         Msg::SessionPickerHint =>
             "↑↓ 移动 · Enter 打开 · Ctrl+D×2 删除 · 输入内容搜索 · Esc 取消".into(),
-        Msg::DirectoryReviewRequired => "当前项目受限，这一步需要单独确认。要解除限制，请在终端的 AtomCode 里输入 /trust allow。".into(),
+        Msg::DirectoryReviewRequired => "当前目录未信任，这一步需要确认。要信任它，请在终端的 AtomCode 里输入 /trust allow。".into(),
         Msg::ProjectCodeWarning { hooks, skills, rules } => format!("项目自带的 {hooks} 个钩子、{skills} 个会运行命令的技能、{rules} 条免审批规则未授权，暂不生效。信任它就运行 `atomcode trust`，再新建会话。").into(),
         Msg::InstructionsUnreadable { path } => format!("{path} 不是 UTF-8 编码，没有生效。请另存为 UTF-8，再新建会话。").into(),
         Msg::SpecTooLargeForModel => "固定的消息太长，当前模型放不下。用 /spec 取消一部分，或换上下文更大的模型。".into(),
@@ -612,14 +612,18 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TrustRuns => "运行命令".into(),
         Msg::TrustPreauthorizes => "预授权工具".into(),
         Msg::TrustAllows => "免审批规则".into(),
-        Msg::TrustRemoved => "已撤销项目文件授权".into(),
-        Msg::TrustNothing => "没有已授权的项目文件".into(),
-        Msg::TrustNone => "当前目录没有需要授权的项目钩子、技能或权限规则。".into(),
+        Msg::TrustServer { name, runs } => format!("MCP 服务器 {name}：{runs}").into(),
+        Msg::TrustServerEnv { names } => format!("环境变量：{names}").into(),
+        Msg::TrustServerUnasked { tools } => format!("免审批工具：{tools}").into(),
+        Msg::TrustServerUnaskedAll => "它的全部工具免审批".into(),
+        Msg::TrustRemoved => "已撤销授权".into(),
+        Msg::TrustNothing => "没有已授权的内容".into(),
+        Msg::TrustNone => "当前目录没有需要授权的项目钩子、技能、放行规则或 MCP 服务器。".into(),
         Msg::TrustFiles => "项目命令与权限".into(),
         Msg::TrustAuthorized => "已授权".into(),
         Msg::TrustNotAuthorized => "未授权".into(),
         Msg::TrustAll => "以上内容均已授权。".into(),
-        Msg::TrustExplain => "授权后，以上命令可以你的身份免确认运行，允许规则也会生效。授权仅绑定上面列出的文件内容，不检查它们调用的脚本是否有变化。".into(),
+        Msg::TrustExplain => "授权后，以上命令和 MCP 服务器会以你的身份运行，不再确认，放行规则也会生效。授权只对上面列出的内容有效，不检查它们调用的脚本是否有变化。".into(),
         Msg::TrustNeedsTerminal => "尚未授权。请在终端中运行，或传入 --yes。".into(),
         Msg::TrustConfirm => "是否授权？[y/N]".into(),
         Msg::TrustCancelled => "未授权".into(),
@@ -970,7 +974,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("  {server} 没有挂上任何工具（状态：{status}）\n").into(),
         Msg::McpStatusConnecting => "连接中".into(),
         Msg::McpStatusConnected => "已连接".into(),
-        Msg::McpStatusBlockedUntrusted => "项目未被信任，已拦截".into(),
+        Msg::McpStatusBlockedUntrusted => "尚未信任，未启动".into(),
         Msg::McpStatusFailed { error } => format!("失败：{error}").into(),
         Msg::McpStatusDisconnected => "已断开".into(),
         Msg::McpToolsUsage =>
@@ -991,7 +995,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
              /mcp help               显示本帮助\n".into(),
         Msg::McpBlockedTrustHint { count } =>
             format!(
-                "  有 {count} 个服务器因本项目未被信任而被拦截。\n  运行 /mcp trust 可加载本项目的 MCP 服务器。\n"
+                "  有 {count} 个项目 MCP 服务器尚未信任，未启动。\n  运行 /mcp trust 信任并启动。\n"
             ).into(),
         Msg::McpReloadFailed { error } =>
             format!("MCP 重载失败：无法加载 .mcp.json / $ATOMCODE_HOME/mcp.json：{:#}", error).into(),

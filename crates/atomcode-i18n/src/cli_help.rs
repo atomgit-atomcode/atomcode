@@ -198,7 +198,7 @@ pub fn zh(path: &str) -> Option<&'static str> {
         "skill check <paths>" => "要检查的文件或目录，代替已配置的目录",
         "skill check --json" => "以 JSON 输出检查结果",
         "skill check --strict" => "有警告时以非零状态退出",
-        "trust" => "查看并授权此项目自带的命令（.hooks.json、技能）",
+        "trust" => "查看并授权此项目自带的内容（钩子、技能命令、放行规则、MCP 服务器）",
         "trust --yes" => "不询问直接授权。用于已检查过这些文件的自动化流程",
         "trust --revoke" => "收回对此目录的授权",
         "schedule" => "管理本地定时任务（添加、列出、移除、启用、停用）",

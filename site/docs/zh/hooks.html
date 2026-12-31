@@ -96,7 +96,7 @@
 }</code></pre>
 <p>命令从标准输入读取事件 JSON。示例只向标准错误写日志。要阻止工具执行，PreToolUse 命令可以输出原因并以状态码 2 退出。</p>
 <h2 id="trust">项目信任</h2>
-<p>项目钩子会在本机执行命令。先检查配置和它调用的脚本，再在项目目录运行 <code>atomcode trust</code>。授权前项目钩子不会执行。配置文件变更后需重新授权，外部脚本的内容不在授权校验范围内。使用 <code>atomcode trust --revoke</code> 撤销授权。</p>
+<p>项目钩子会在本机执行命令，授权前不会执行。在终端打开项目时，AtomCode 会列出项目自带的钩子、技能命令、放行规则和 MCP 服务器，信任目录就一起授权。不经过终端界面时，先检查配置和它调用的脚本，再在项目目录运行 <code>atomcode trust</code>。配置文件变更后需重新授权，外部脚本的内容不在授权校验范围内。使用 <code>atomcode trust --revoke</code> 撤销授权。</p>
 <h2 id="check">验证与排查</h2>
 <p>先查看配置路径和已加载的钩子。最后一条命令会用模拟事件实际执行匹配的钩子。</p>
 <pre><code>atomcode hooks paths

@@ -56,36 +56,48 @@ That's it — the command runs on the matching event.
 The global file always loads. The project file came with the repository, so it
 loads only after you authorize it, and is then added to the global ones.
 
-### Directory trust in the terminal
+### Trusting a project in the terminal
 
-When you first open a project, check the absolute path before choosing **Trust
-and continue**. Subdirectories share their repository's decision, and so does
-every worktree added from it, `/worktree` included, until you choose otherwise
-there. Trust keeps the usual approval rules for edits and commands. **Open in
-restricted mode** asks for each file change and for each step that starts a
-program: shell commands, background commands, the debugger, opening a file, and
-external agents that may write. A restriction also covers repositories inside
-the project, such as submodules. Esc exits without saving a choice.
+The first time you open a project, the terminal shows its absolute path and asks
+one question: trust this folder, or quit. If the project brings hooks, skill
+commands, allow rules or MCP servers, they are listed there, and trusting the
+folder authorizes them together. Nothing of theirs runs before you answer.
 
-Use `/trust` to see the current project and its permissions, `/trust allow` to
-trust it, `/trust revoke` to switch to restricted mode, or `/trust list` to
-list saved choices. The user directory holds these choices in
-`directory_trust.json`. If that file cannot be read, the terminal still opens,
-names the file, and treats projects as restricted until it is repaired. Other
-drivers honor saved restrictions without showing the startup picker. With no
-choice on file they keep their existing approval policies.
+Trust does not change the approval mode: edits and ordinary commands inside the
+project run directly, risky actions still ask. For no questions at all, use
+`/auto`.
 
-In a restricted project, choosing Auto in the terminal with `/auto`,
-`/mode auto` or the mode shortcut temporarily lifts the extra directory
-checks for this session. Leaving Auto, switching projects or starting another
-session restores the saved policy. `/trust revoke` also exits Auto.
-Starting with an Auto flag does not grant this exception.
+When something in that list is new or has changed, a `git pull` for example, the
+next start lists only that and asks again. **Not now** opens the project without
+it and is remembered until the content changes again.
 
-Project hook files, skill commands and permission rules still need the
-separate review below. MCP servers use `/mcp trust`. Switching directory
-trust leaves those grants unchanged.
+Subdirectories share their repository's decision, and so does every worktree
+added from it, `/worktree` included. What a checkout brings is authorized for
+that checkout.
+
+Use `/trust` to see where the current project stands, `/trust allow` to trust it,
+`/trust revoke` to stop trusting it, or `/trust list` to list saved choices. In a
+project you no longer trust, every file change and every step that starts a
+program asks first: shell commands, background commands, the debugger, opening a
+file, and external agents that may write. The same goes for repositories inside
+it, such as submodules, and for a project you move into with `/cd` before
+choosing. `/trust revoke` leaves the authorizations below as they are; take those
+back with `atomcode trust --revoke`.
+
+The user directory holds these choices in `directory_trust.json`. If that file
+cannot be read, the terminal still opens, names the file, and treats projects as
+not trusted until it is repaired. Other front ends honor a saved choice without
+asking for one, and without one keep their existing approval policies.
+
+Choosing Auto in the terminal with `/auto`, `/mode auto` or the mode shortcut
+lifts these extra questions in an untrusted project for the current session.
+Leaving Auto, switching projects or starting another session brings them back.
+`/trust revoke` also exits Auto. Starting with an Auto flag does not lift them.
 
 ### Authorizing a project's commands
+
+The terminal asks when you open the project. Without a terminal, or to look at
+the list again:
 
 ```bash
 cd <project>
@@ -112,6 +124,10 @@ atomcode trust --revoke   # take it back
   are left out and the calls ask as usual. `permissions.deny` always applies. A rule
   you save from an approval prompt authorizes the file it is written to; the choice
   is not offered while that file has allow rules you have not authorized.
+- It also covers the servers the project's `.mcp.json` turns on, each for its exact
+  entry: a server that is added or changed later waits for a new authorization.
+  `/mcp trust` authorizes the servers alone. One you add with `atomcode mcp add`, or
+  switch on in `/mcp`, in a project you trust is authorized right away.
 - A `deny` rule for the shell also holds a skill's snippets, authorized or not.
 
 Each entry:

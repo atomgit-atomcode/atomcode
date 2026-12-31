@@ -3271,12 +3271,12 @@ mod tests {
     async fn cancelling_registry_ends_initial_connection_wait() {
         let trust_store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        super::super::trust::trust_project(project.path(), trust_store.path()).unwrap();
         std::fs::write(
             project.path().join(".mcp.json"),
             r#"{"mcpServers":{"slow":{"command":"sh","args":["-c","sleep 5"],"timeout_ms":5000}}}"#,
         )
         .unwrap();
+        super::super::trust::trust_project(project.path(), trust_store.path()).unwrap();
         let registry = McpRegistry::from_config_background(project.path(), trust_store.path());
         tokio::task::yield_now().await;
 

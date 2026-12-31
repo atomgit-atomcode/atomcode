@@ -54,7 +54,8 @@ allowed-tools: [read_file, write_file, edit_file, bash]
 
 别人仓库里提交的 `.mcp.json` 默认**不连接**——查 `/mcp/status` 能看到该项目
 `trusted: false`、服务器列在 `blocked` 里。这是防止打开一个仓库就自动拉起它的进程。
-信任之后才会连接；本机自己的项目放心确认即可。
+信任之后才会连接；本机自己的项目放心确认即可。信任只对当时的配置有效，之后新增或
+改过的服务器要再信任一次。
 
 ## 验证
 
@@ -69,4 +70,4 @@ allowed-tools: [read_file, write_file, edit_file, bash]
 - `ok` 但工具数 0：服务器连上了但没声明工具，先确认它自己的 `tools/list` 返回什么。
 - 一直 `connecting`：stdio 的 `command` 找不到（Android 上多半是 exec 被拒或路径不在
   `PATH`），`url` 的端口没起。
-- 服务器出现在 `blocked`：项目没被信任，见上一节。
+- 服务器出现在 `blocked`：项目没被信任，或这个服务器是信任之后新增、改过的，见上一节。

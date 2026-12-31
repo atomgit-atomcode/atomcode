@@ -842,6 +842,17 @@ pub enum Msg<'a> {
     TrustRuns,
     TrustPreauthorizes,
     TrustAllows,
+    TrustServer {
+        name: &'a str,
+        runs: &'a str,
+    },
+    TrustServerEnv {
+        names: &'a str,
+    },
+    TrustServerUnasked {
+        tools: &'a str,
+    },
+    TrustServerUnaskedAll,
     TrustRemoved,
     TrustNothing,
     TrustNone,

@@ -257,9 +257,10 @@ atomcode</code></pre>
 
       <h2 id="项目信任mcpjson">项目信任(.mcp.json)</h2>
       <p>定义在<strong>项目级</strong> <code>.mcp.json</code> 里的 server <strong>在你信任该项目前都是不受信任的</strong>。一个刚 clone 下来、自带 <code>.mcp.json</code> 的仓库不会在你机器上自动拉起子进程 —— 它的项目级 server 会被挡在连接循环之外(fail-closed),你会看到一条 <em>blocked-untrusted</em> 提示列出它们。用户全局 server(<code>~/.atomcode/mcp.json</code>)不受影响。</p>
-      <p>信任按项目目录记录,存于 <code>~/.atomcode/mcp_trust.json</code>:</p>
+      <p>在终端首次打开项目时,会列出它自带的 server、钩子、技能命令和放行规则,信任目录就一起授权。授权按每个 server 的内容记录:之后新增或改过的 server(比如 <code>git pull</code> 带来的)不会连接,下次启动时会单独再问。</p>
+      <p>也可以随时用命令处理,记录存于 <code>~/.atomcode/mcp_trust.json</code>:</p>
       <ul>
-        <li><code>/mcp trust</code> —— 信任当前项目;它的 <code>.mcp.json</code> server 立即连接(隐式跑一次 <code>/mcp reload</code>)。</li>
+        <li><code>/mcp trust</code> —— 信任当前项目现有的 server;它们立即连接(隐式跑一次 <code>/mcp reload</code>)。</li>
         <li><code>/mcp untrust</code> —— 撤销信任;该项目的 MCP tools 立刻移除。</li>
       </ul>
       <p>在 <a href="./webui.html">Web UI</a> 里,一个 <strong>信任项目</strong> 按钮通过 <code>POST /live/mcp/trust</code> 做同样的事,MCP 状态会显示哪些 server 已连接、哪些被挡下。</p>
