@@ -2584,6 +2584,14 @@ impl LiveViewHub {
                     stats.tool_call_count,
                     stats.duration,
                 );
+                if let Some(bound) = state.binding.as_ref() {
+                    let session = &bound.identity;
+                    crate::attention::turn_ended(
+                        &session.working_dir,
+                        &session.session_id,
+                        *reason,
+                    );
+                }
                 replay = false;
             }
             CodingRuntimeEvent::TurnFinished(TurnCompletion::SnapshotUnavailable {

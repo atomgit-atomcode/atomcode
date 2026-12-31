@@ -180,3 +180,72 @@ fn an_unconfigured_provider_is_visible_in_the_run_ledger() {
         matches!(events.last().unwrap(),atomcode_schedule::RunEvent::Finished {status,error,..} if status=="error" && error.is_some())
     );
 }
+
+/// Nobody watches a scheduled run, so what it produced is left marked as new.
+#[test]
+fn a_finished_run_leaves_its_session_unread() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"
+default_model = "fake"
+[provider_accounts.local]
+provider = "openai-compatible"
+base_url = "http://{}/v1"
+api_key = "fixture"
+[models.fake]
+account = "local"
+model = "fixture"
+"#,
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let (mut length, mut line) = (0, String::new());
+            while stream.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                line.clear();
+            }
+            let _ = stream.read_exact(&mut vec![0; length]);
+            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let _ = write!(
+                stream.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let store = atomcode_schedule::Store::new(home.path().join("schedules"));
+    let task = serde_json::from_value(serde_json::json!({"id":"nightly","title":"Nightly","prompt":"Review","cwd":project.path(),"schedule":{"kind":"hourly"}})).unwrap();
+    store.put(&task, None).unwrap();
+    Command::cargo_bin("atomcode")
+        .unwrap()
+        .args(["schedule", "run", "nightly"])
+        .env("ATOMCODE_HOME", home.path())
+        .env("ATOMCODE_TELEMETRY", "0")
+        .env("NO_PROXY", "127.0.0.1")
+        .env_remove("ATOMCODE_OFFLINE")
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success();
+
+    let bucket = atomcode_capabilities::session::SessionManager::for_project(
+        project.path(),
+        &atomcode_capabilities::ProductDirs::new(home.path(), ".atomcode"),
+    );
+    let sessions = bucket.list();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert!(bucket.is_unread(&sessions[0].id));
+}

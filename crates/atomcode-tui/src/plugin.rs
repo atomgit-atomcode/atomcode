@@ -3056,6 +3056,7 @@ impl UserInterface for Tui {
                         // or, where the history stood it down, after what is
                         // there. Once: the list is drained.
                         stale |= say_opening_notices(&mut opening_notices);
+                        stale |= self.offer_interrupted_turn();
                         // Try once per view; SessionChanged raises this again
                         // and replaces the stream, including its opening marker.
                         owes_opening = false;
@@ -9017,6 +9018,20 @@ impl Tui {
         false
     }
 
+    /// Offer to go on with a turn that was cut off when its process went away.
+    /// Asked once, when the session comes on screen; nothing is sent by itself.
+    fn offer_interrupted_turn(&self) -> bool {
+        let session = {
+            let views = self.client.view.lock().expect("client poisoned");
+            match views.screen() {
+                Some(screen) if last_turn_was_cut_off(&screen.events) => views.on_screen.clone(),
+                _ => return false,
+            }
+        };
+        let text = t_verbatim(Msg::ComposerContinueInterrupted);
+        took_suggestion(&self.host.moment, &session, &text)
+    }
+
     /// Offer an open item on a live completion while the model suggestion is pending.
     fn offer_current_todo(&self) -> bool {
         use atomcode_capabilities::tools::todo::TodoStatus;
@@ -14236,6 +14251,24 @@ fn retract_decision(
 /// surface the moment they cleared the line — a sentence appearing in front of
 /// a person who just decided not to say anything reads as the screen having
 /// thought of it for them.
+/// Whether the conversation ends in a turn that was closed for it, because the
+/// process running it went away, and that nobody has taken back since.
+fn last_turn_was_cut_off(events: &[atomcode_kernel::session::LoggedEvent]) -> bool {
+    use atomcode_kernel::session::{NoticeKind, SessionEvent};
+    events
+        .iter()
+        .rev()
+        .find_map(|logged| match &logged.event {
+            SessionEvent::Notice {
+                notice: NoticeKind::SessionInterrupted,
+                ..
+            } => Some(true),
+            SessionEvent::TurnStart { .. } | SessionEvent::Rewound { .. } => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 pub fn took_suggestion(
     moment: &std::sync::RwLock<crate::moment::Moment>,
     session: &str,
@@ -15602,6 +15635,47 @@ mod suggestion_tests {
         assert_eq!(host.moment.read().unwrap().input, "later\nfix the bug");
     }
 
+    /// Only a conversation that ends in the turn its process left behind is
+    /// offered to be gone on with: a later turn or a rewind settles it.
+    #[test]
+    fn a_cut_off_turn_is_offered_until_something_follows_it() {
+        use atomcode_kernel::event::StopReason;
+        use atomcode_kernel::session::{LoggedEvent, NoticeKind, SessionEvent};
+
+        let log = |events: &[SessionEvent]| -> Vec<LoggedEvent> {
+            events
+                .iter()
+                .enumerate()
+                .map(|(i, event)| LoggedEvent {
+                    seq: i as u64 + 1,
+                    at: 0,
+                    event: event.clone(),
+                })
+                .collect()
+        };
+        let ended = |turn, stop| SessionEvent::TurnEnd {
+            turn,
+            stop,
+            error: None,
+        };
+        let mut events = vec![
+            SessionEvent::TurnStart { turn: 1 },
+            SessionEvent::Notice {
+                turn: 1,
+                notice: NoticeKind::SessionInterrupted,
+                detail: String::new(),
+                retry: None,
+            },
+            ended(1, StopReason::InternalError),
+        ];
+        assert!(super::last_turn_was_cut_off(&log(&events)));
+        assert!(!super::last_turn_was_cut_off(&log(&events[2..])));
+        assert!(!super::last_turn_was_cut_off(&[]));
+        events.push(SessionEvent::TurnStart { turn: 2 });
+        events.push(ended(2, StopReason::Stopped));
+        assert!(!super::last_turn_was_cut_off(&log(&events)));
+    }
+
     #[test]
     fn a_live_completion_offers_the_open_todo_without_waiting_for_the_model() {
         use atomcode_kernel::event::{AgentEvent, StopReason};
@@ -16449,6 +16523,7 @@ mod resume_preview_tests {
                     needs_newer_version: false,
                     scheduled: false,
                     held: None,
+                    ..Default::default()
                 })
                 .collect(),
         );

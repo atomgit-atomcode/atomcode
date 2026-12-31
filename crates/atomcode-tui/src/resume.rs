@@ -29,6 +29,10 @@ pub struct Session {
     pub scheduled: bool,
     /// 另一个 runtime(别的终端)正拿着它在做什么;选中会 Fork 一份。
     pub held: Option<Held>,
+    /// 上次没做完:进程没了,那一轮没有结尾。
+    pub interrupted: bool,
+    /// 有一轮结束了,还没有人看过。
+    pub unread: bool,
 }
 
 /// 别处拿着这个会话时它在做的事。
@@ -289,6 +293,7 @@ mod delete_tests {
                 needs_newer_version: false,
                 scheduled: false,
                 held: None,
+                ..Default::default()
             },
             Session {
                 id: "bbb".into(),
@@ -299,6 +304,7 @@ mod delete_tests {
                 needs_newer_version: false,
                 scheduled: false,
                 held: None,
+                ..Default::default()
             },
         ])
     }
@@ -354,6 +360,7 @@ mod tests {
             needs_newer_version: false,
             scheduled: false,
             held: None,
+            ..Default::default()
         }
     }
 

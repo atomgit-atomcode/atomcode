@@ -408,6 +408,9 @@ interface ChatProps {
   onOpenPage: (page: 'skills' | 'mcp') => void;
   /** A scoped new-task request. Prefill only; never submits or writes a task. */
   composerInsert?: { text: string; seq: number; sessionId: string } | null;
+  /** Go on with the turn this session was cut off in, once it is open. */
+  continueSession?: string | null;
+  onContinued?: () => void;
   /** 打开插件页：落地区「还差 N 个基础运行时」的唯一入口。 */
   onOpenPackages?: () => void;
 }
@@ -589,7 +592,7 @@ const SLASH_ICONS: Record<string, typeof ReviewIcon> = {
   undo: UndoIcon, fork: CopyIcon, context: InfoIcon, memory: ChatIcon, skills: SparklesIcon, mcp: PuzzleIcon,
 };
 
-export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, skillInsert, onOpenPage, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
+export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, skillInsert, onOpenPage, composerInsert, continueSession, onContinued, onSessionRenamed, onOpenPackages }: ChatProps) {
   const t = useT();
   const [compactTimeline, setCompactTimeline] = useState(() => window.matchMedia('(max-width: 767px)').matches);
   const limits = timelineLimits(compactTimeline);
@@ -5682,6 +5685,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       || (sync && liveSessionIdRef.current !== sessionId)) return;
     void deliver(t('chat.continuePrompt'), []);
   }
+  const continueNow = !!continueSession && continueSession === sessionId && !browseSession && !awaitingConversation && sendReady && !modeState.pendingMode && (!sync || stopSessionId === sessionId);
+  useEffect(() => {
+    if (!continueNow) return;
+    onContinued?.();
+    // Opening it may have sent a message nothing was done with yet.
+    if (!busyRef.current) void deliver(t('chat.continuePrompt'), []);
+  }, [continueNow]);
   const goalBarSession = sync && sessionId === liveSessionIdRef.current ? sessionId : null;
   const goalControlId = goalProgress?.control_id;
   const showGoalBar = goalBarSession && goalControlId !== undefined && goalProgress?.condition?.trim()

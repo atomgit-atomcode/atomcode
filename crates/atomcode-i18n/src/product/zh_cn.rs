@@ -839,6 +839,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("[错误：{msg}]").into(),
 
         // ── 升级 ──
+        Msg::InterruptedTasks { count } =>
+            format!("上次退出时有 {count} 个任务没做完，用 /resume 接着做。").into(),
         Msg::UpgradeSuccess { from, to } =>
             format!("  ✓ 已升级 {} → {}\n", from, to).into(),
         Msg::UpgradeManifestFetched { version } =>

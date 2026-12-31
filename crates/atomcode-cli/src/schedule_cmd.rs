@@ -890,7 +890,7 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     .await?;
 
     // 7. Mark session origin = Scheduled.
-    {
+    let (store, sid) = {
         let session_info = runtime
             .session
             .as_ref()
@@ -906,7 +906,8 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
         manager.update_meta(&sid, |m| {
             m.origin = SessionOrigin::Scheduled;
         })?;
-    }
+        (manager, sid)
+    };
 
     // 8. Re-assert the mode on the live runtime.
     //    The cap was already written into `runtime_cfg.initial_mode`, so the
@@ -954,6 +955,10 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
         true,  // strict_unattended=true — deny risky/out-of-workspace bash
     )
     .await?;
+    // It ran with nobody watching: the session lists say there is a result.
+    if let Err(error) = store.set_unread(&sid, true) {
+        tracing::debug!(session = %sid, %error, "scheduled run not marked unread");
+    }
 
     // Completion is recorded in the run ledger, never written over the task.
     //

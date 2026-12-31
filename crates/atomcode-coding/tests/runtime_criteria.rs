@@ -6194,6 +6194,7 @@ async fn recovers_abandoned_progress(how: ColdResume) {
         )
         .unwrap();
     drop(lease);
+    manager.set_unread(&id, true).unwrap();
     let resuming = |session: SessionMode| {
         production_start(env.project.path(), &recorder, |start| {
             start.prepare.session = session;
@@ -6232,6 +6233,7 @@ async fn recovers_abandoned_progress(how: ColdResume) {
         recorder.requests.lock().unwrap().is_empty(),
         "resume must not generate or repeat work automatically"
     );
+    assert!(!manager.is_unread(&id), "opening it is looking at it");
     assert!(manager
         .load_events(&id)
         .unwrap()

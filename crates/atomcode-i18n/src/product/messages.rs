@@ -1090,6 +1090,10 @@ pub enum Msg<'a> {
     },
 
     // ── Upgrade messages ──
+    /// Said once at a launch: turns of this project that were cut off.
+    InterruptedTasks {
+        count: usize,
+    },
     UpgradeSuccess {
         from: &'a str,
         to: &'a str,

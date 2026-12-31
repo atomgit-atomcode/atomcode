@@ -356,6 +356,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ResumeHeldRunning => "● running elsewhere".into(),
         Msg::ResumeHeldWaiting => "● waiting elsewhere".into(),
         Msg::ResumeHeldOpen => "● open elsewhere".into(),
+        Msg::ResumeInterrupted => "● unfinished".into(),
+        Msg::ResumeUnread => "● new result".into(),
         Msg::ResumePreviewWaiting => "reading what it last talked about…".into(),
         Msg::ResumeDeleted { id } => format!("Session {id} is gone").into(),
         Msg::ResumeDeleteFailed { why } => format!("It was not deleted: {why}").into(),
@@ -1931,6 +1933,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PersonaAppendUnknown => "Appended instructions: unknown".into(),
         Msg::ContextNoPrompt => "There is no system prompt to show here.".into(),
         Msg::ComposerSuggested { text } => text.to_string().into(),
+        Msg::ComposerContinueInterrupted => "Continue the unfinished task".into(),
         Msg::ComposerContinueTodo { title } => format!("Continue with {title}").into(),
         Msg::ComposerPlaceholder => "Ask AtomCode to do Anything".into(),
         Msg::WaitsForTheTurn { command } => format!(

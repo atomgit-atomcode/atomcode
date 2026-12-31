@@ -3960,7 +3960,10 @@ impl SessionManager {
 
     /// Scan newest complete lines first. Keep one line, not the entire log or
     /// growing windows; older history is never read after a decisive boundary.
-    fn activity_from_log_tail(&self, id: &str) -> SessionResult<Option<SessionActivity>> {
+    pub(super) fn activity_from_log_tail(
+        &self,
+        id: &str,
+    ) -> SessionResult<Option<SessionActivity>> {
         let path = self.events_path(id)?;
         let mut file = open_read_file(&path)?;
         let len = file.metadata().map_err(|error| io_at(&path, error))?.len();

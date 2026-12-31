@@ -493,6 +493,10 @@ pub enum Msg<'a> {
     ResumeHeldWaiting,
     /// Another runtime has this session open, between turns.
     ResumeHeldOpen,
+    /// The session's last turn was cut off when its process went away.
+    ResumeInterrupted,
+    /// A turn of the session ended and nobody has looked since.
+    ResumeUnread,
     /// While the last words of the selected session are being fetched.
     ResumePreviewWaiting,
     ResumeDeleted {
@@ -2842,6 +2846,9 @@ pub enum Msg<'a> {
     ComposerSuggested {
         text: &'a str,
     },
+    /// Offered in the empty field of a session whose last turn was cut off; sent
+    /// to the model as it stands.
+    ComposerContinueInterrupted,
     ComposerContinueTodo {
         title: &'a str,
     },

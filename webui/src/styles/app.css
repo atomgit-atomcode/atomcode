@@ -5209,6 +5209,14 @@ button.connection-status {
 .session-item:hover .session-running-dot, .session-item.menu-open .session-running-dot { visibility: hidden; }
 @media (hover: none) { .session-running-dot { margin-right: 26px; } .session-item:hover .session-running-dot { visibility: visible; } }
 .session-open-mark { background: transparent; color: var(--app-caption-foreground); }
+/* Finished while nobody looked. Not the orange of a running one, and the name
+   is heavier too, so the colour is not the only thing that says it. */
+.session-unread-dot { flex-shrink: 0; width: 7px; height: 7px; margin: 0 2px; border-radius: 50%; background: var(--app-success-foreground); }
+.session-item.unread .session-item-name { font-weight: 600; }
+.interrupted-sessions ul { margin: 4px 0 0; padding: 0; list-style: none; }
+.interrupted-sessions li { display: flex; align-items: center; gap: 10px; min-height: 30px; }
+.interrupted-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.interrupted-sessions li .notice-actions button { margin: 0; white-space: nowrap; }
 
 .task-specifications { width: min(760px, calc(100vw - 24px)); max-height: 85vh; overflow: auto; padding: 20px; border-radius: 12px; }
 .task-specifications header, .task-specifications footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

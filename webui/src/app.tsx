@@ -16,8 +16,9 @@ import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
 import { CwdPicker } from './components/CwdPicker';
 import type { ProjectState } from './api';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
-import { ApiCallError, getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, SessionMetaWithProject, type SessionActivity } from './api';
+import { ApiCallError, getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, setSessionUnread, SessionMetaWithProject, type SessionActivity } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
+import { InterruptedSessions } from './components/InterruptedSessions';
 import { Notice } from './components/Notice';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ListIcon, MenuIcon, RightPanelIcon } from './components/icons';
@@ -208,6 +209,9 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   const automationNavigation = useRef(0);
   useLayoutEffect(() => { automationNavigation.current++; }, [page]);
   const composerSequence = useRef(0);
+  const [continueSession, setContinueSession] = useState<string | null>(null);
+  // Moved on to another session before that one was open: no longer wanted.
+  useEffect(() => setContinueSession(wanted => wanted === sessionId ? wanted : null), [sessionId]);
   const [composerInsert, setComposerInsert] = useState<{text: string; seq: number; sessionId: string} | null>(null);
   const [showSourceControl, setShowSourceControl] = useState(false);
   // 插件页现在是一个真实的路由页（`#packages`），不再是叠在对话之上的遮罩层。
@@ -700,6 +704,18 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
     setHistoryWorkbench(open => open && open === browseSession?.id ? open : null);
   }, [browseSession?.id]);
 
+  // A turn that ended in front of a person is read. The sidebar takes the mark
+  // off too, but only once the list tells it, and they may have moved on by then.
+  const ranHere = useRef<string | null>(null);
+  useEffect(() => {
+    if (executionActive) { ranHere.current = sessionId; return; }
+    const ended = ranHere.current;
+    ranHere.current = null;
+    if (!ended || ended !== sessionId || browseSession || document.hidden) return;
+    const hash = activeSession?.id === ended ? activeSession.project_hash : projectHash;
+    if (hash) setSessionUnread(hash, ended, false).catch(() => {});
+  }, [executionActive, sessionId]);
+
   const displayedSessionId = browseSession?.id ?? sessionId;
   const displayedCwd = browseSession?.working_dir || activeSession?.working_dir || cwd;
   const browsing = browseSession !== null;
@@ -1001,6 +1017,11 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
           {infoSession && <SessionInfo sessionId={infoSession.id} projectHash={infoSession.project_hash} cwd={infoSession.working_dir || cwd}
             info={conversationInfo} running={executionActive} teamCount={teamCount} onTeamHost={setTeamRosterHost}
             placement={infoPlacement} onClose={infoPlacement === 'over' ? closeInfo : () => chooseInfo(false)} />}
+          <InterruptedSessions onContinue={session => {
+            const at = Math.floor(session.at / 1000);
+            activateSession({ ...session, created_at: at, updated_at: at, message_count: 0 });
+            setContinueSession(session.id);
+          }} />
           {newChatHeld && <Notice class="session-fork-notice">{t('context.newChatHeld')}</Notice>}
           {forkNotice?.id === sessionId && <Notice class="session-fork-notice" onDismiss={() => setForkNotice(null)}>{forkNotice.text}</Notice>}
           <ArtifactWorkspaceProvider version={`${sessionListVersion}:${executionActive}:${browseActivity}`} value={{
@@ -1039,6 +1060,8 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             skillInsert={skillInsert}
             onOpenPage={setPage}
             composerInsert={composerInsert}
+            continueSession={continueSession}
+            onContinued={() => setContinueSession(null)}
             onForkSession={handleForkSession}
             onSessionRenamed={(name) => setActiveSession((prev) => prev ? { ...prev, name } : prev)}
             onOpenPackages={runtimePackages ? openPackages : undefined}

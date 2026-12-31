@@ -869,6 +869,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("[Error: {msg}]").into(),
 
         // ── Upgrade ──
+        Msg::InterruptedTasks { count } =>
+            format!("Tasks cut off when AtomCode last exited: {count}. Use /resume to continue.").into(),
         Msg::UpgradeSuccess { from, to } =>
             format!("  ✓ Upgraded {} → {}\n", from, to).into(),
         Msg::UpgradeManifestFetched { version } =>

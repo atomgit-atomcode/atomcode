@@ -319,6 +319,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ResumeHeldRunning => "● 运行中（别处）".into(),
         Msg::ResumeHeldWaiting => "● 待回答（别处）".into(),
         Msg::ResumeHeldOpen => "● 已在别处打开".into(),
+        Msg::ResumeInterrupted => "● 没做完".into(),
+        Msg::ResumeUnread => "● 有新结果".into(),
         Msg::ResumePreviewWaiting => "正在读它最后聊了什么…".into(),
         Msg::ResumeDeleted { id } => format!("会话 {id} 已删除").into(),
         Msg::ResumeDeleteFailed { why } => format!("没删掉：{why}").into(),
@@ -1783,6 +1785,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PersonaAppendUnknown => "追加指令：未知".into(),
         Msg::ContextNoPrompt => "这里没有可显示的系统提示词。".into(),
         Msg::ComposerSuggested { text } => text.to_string().into(),
+        Msg::ComposerContinueInterrupted => "继续上次没做完的任务".into(),
         Msg::ComposerContinueTodo { title } => format!("接着做完「{title}」").into(),
         Msg::ComposerPlaceholder => "使用 AtomCode 开始工作".into(),
         Msg::WaitsForTheTurn { command } => {
