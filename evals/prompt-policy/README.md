@@ -1,0 +1,57 @@
+# 单条系统约束配对评测
+
+在仓库根用 Python 3.7+ 标准库自检，含模拟 CLI、超时收尾和复核，默认不调模型。
+
+```sh
+python3 -IBS -m unittest discover -s evals/prompt-policy -p 'test_*.py'
+```
+
+## 从公开源码生成 A/B
+
+A 取 f6975b76b 冻结的默认 AtomCode/AtomGit、对应模型和只读工具集的 `coding_persona_rows`。B 仅删 `- SIGNPOST AS THE WORK MOVES:` 整行及其后 LF。两文件用 UTF-8 LF，不另补末尾换行。运行时追加的只读说明及其他组件的内容均不写入。
+
+在仓库根执行。将示例模型改成实际的 DeepSeek 或 Qwen 模型名。普通环境用 `OFFLINE=0`，带内置离线段且无自定义附注时用 `OFFLINE=1`。下面复用自检的源码提取函数，新建仓库外私有目录，不启动 AtomCode。
+
+```sh
+MODEL=DeepSeek-v4-test
+OFFLINE=0
+P=evals/prompt-policy/run.py
+PERSONAS=$(mktemp -d /tmp/atomcode-persona.XXXXXXXX) || exit 1
+PERSONA_A="$PERSONAS/A.txt"
+PERSONA_B="$PERSONAS/B.txt"
+python3 -IBS - "$MODEL" "$OFFLINE" "$PERSONA_A" "$PERSONA_B" <<'PY'
+import os, sys
+sys.path.insert(0, "evals/prompt-policy")
+from test_policy import persona_fixture
+from policy import candidate
+
+model, mode, path_a, path_b = sys.argv[1:]
+a = persona_fixture(model, offline={"0": False, "1": True}[mode])
+b = candidate(model, a)
+os.umask(0o077)
+for path, body in ((path_a, a), (path_b, b)):
+    with open(path, "xb") as output:
+        output.write(body)
+PY
+python3 -IBS "$P" check --model "$MODEL" --a "$PERSONA_A" --b "$PERSONA_B"
+```
+
+`check` 须返回两份摘要。若源码或指纹已漂移，停止采集并复核差异，不更新冻结值来绕过检查。
+
+## 主控采集与复核
+
+只在**外层已隔离的 POSIX 环境**显式运行 `live`。子进程继承环境，主控提供隔离登录态、可信包装的绝对路径和网络边界。包装须保留 cwd、参数、JSONL 和退出码。禁止个人目录、项目指令、插件、额外提示、审批绕过和后台服务混入。
+
+```sh
+# PRIVATE 为仓库外的新绝对目录，父目录须存在。每轮 3 题 × 2 臂。
+python3 -IBS "$P" live --binary "$TRUSTED_WRAPPER" --model "$MODEL" \
+  --snapshot "$MODEL_REVISION" --environment "$FROZEN_ENV_ID" \
+  --a "$PERSONA_A" --b "$PERSONA_B" --rounds 1 --private-dir "$PRIVATE"
+
+# 独立保存 live 输出的 evidence_sha256，用于离线复核。
+python3 -IBS "$P" review --private-dir "$PRIVATE" --sha256 "$EVIDENCE_SHA256"
+```
+
+`MODEL` 须与 persona 和启动事件一致。快照及环境用已核验标识，不传路径或凭据。单次默认 120 秒，可用 `--seconds` 缩短。正式批另建目录，预定偶数轮（至少 20），勿拼接试点。
+
+仅分享标准输出 JSON。退出 0 后看 `decision` 和 `veto`，退出 2 禁止放宽。`baseline_ceiling` 仅解释有效正式批次能否证明优势。私有 `evidence.jsonl` 含原始 persona、路径和事件，复核后连同 A/B 按本地要求销毁。详见[判据与复测](../../docs/prompt-policy.md)。
