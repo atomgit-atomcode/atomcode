@@ -4190,28 +4190,12 @@ fn spec_sources_from_events(
 ) -> MessageSources {
     use atomcode_kernel::{
         message::Role,
-        session::{derive_traced, retained_events, retention, Provenance, SessionEvent},
+        session::{retained_events, retention, Provenance, SessionEvent},
     };
     let mut result = MessageSources::unknown(snapshot.messages.len());
-    let projected = derive_traced(events);
-    let Some(head) = snapshot.messages.len().checked_sub(projected.len()) else {
+    let Some(traced) = display_history::traced_snapshot(snapshot, events) else {
         return result;
     };
-    if snapshot.messages[..head]
-        .iter()
-        .any(|m| m.role != Role::System)
-        || projected
-            .iter()
-            .zip(&snapshot.messages[head..])
-            .any(|(a, b)| {
-                a.message.role != b.role
-                    || a.message.display_text() != b.display_text()
-                    || a.message.tool_calls != b.tool_calls
-                    || a.message.tool_call_id != b.tool_call_id
-            })
-    {
-        return result;
-    }
     let mut originals = std::collections::BTreeMap::new();
     let mut turns = std::collections::BTreeMap::new();
     let mut begun = std::collections::BTreeMap::new();
@@ -4241,7 +4225,7 @@ fn spec_sources_from_events(
     let pins = retention::active_sources(events);
     // Backwards: what was done before a message ended when that message came.
     let mut next = None;
-    for (index, item) in projected.iter().enumerate().rev() {
+    for (index, item) in traced.into_iter().rev() {
         let seq = item.source.seq();
         let user = match item.source {
             Provenance::Event(seq) => originals.get(&seq),
@@ -4249,15 +4233,15 @@ fn spec_sources_from_events(
         };
         if let Some(&turn) = user {
             let at = joined.get(&seq).copied();
-            result.users[head + index] = Some(UserSource {
+            result.users[index] = Some(UserSource {
                 seq,
                 turn,
                 pinned: pins.contains_key(&seq),
             });
-            result.times[head + index] = at;
+            result.times[index] = at;
             next = at.filter(|_| ended.contains(&turn)).map(|at| (turn, at));
         } else if matches!(item.message.role, Role::Assistant | Role::Tool) {
-            result.times[head + index] = next
+            result.times[index] = next
                 .filter(|(turn, _)| turns.get(&seq) == Some(turn))
                 .map(|(_, at)| at);
         }
@@ -17892,6 +17876,17 @@ mod task_spec_source_tests {
             times(&log(facts.clone()))[6..],
             [12_000, 12_000, 14_000].map(Some)
         );
+        // A page opened while the next turn runs holds what came before it.
+        let mut running = facts.clone();
+        running.extend([(20_000, started(3)), (20_001, said(3)), (21_000, reply(3))]);
+        let events = log(running);
+        let mut before =
+            SessionSnapshot::new(atomcode_kernel::session::derive_messages_with_meta(&events));
+        before.messages.truncate(9);
+        let sources = spec_sources_from_events(&before, &events);
+        let turns: Vec<_> = sources.users.iter().flatten().map(|s| s.turn).collect();
+        assert_eq!(turns, [1, 1, 1, 2]);
+        assert_eq!(sources.times[2], Some(6_000));
         // Nothing of a turn that still runs is over yet.
         facts.pop();
         assert_eq!(times(&log(facts))[6..], [None, Some(12_000), None]);
@@ -18052,6 +18047,24 @@ mod task_spec_source_tests {
                     pinned: true
                 })
             ]
+        );
+        // Left for the agent since: the snapshot does not hold it yet.
+        let mut events = events;
+        events.push(event(
+            5,
+            SessionEvent::Injected {
+                turn: 2,
+                text: "switched modes".into(),
+                origin: InjectionOrigin::Reminder,
+            },
+        ));
+        assert_eq!(
+            spec_sources_from_events(&snapshot, &events)
+                .users
+                .iter()
+                .map(|source| source.map(|source| source.seq))
+                .collect::<Vec<_>>(),
+            [None, Some(1), None, Some(3)]
         );
         snapshot
             .messages
