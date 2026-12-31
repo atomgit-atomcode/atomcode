@@ -1,0 +1,489 @@
+{
+  "plan_sha256": "52524af7787fcde1e6034f8327a499f9bc66a1ec83d1d76f63848415e2e4336d",
+  "rule": "review_empty",
+  "summary": {
+    "pairs": 8,
+    "metered_pairs": 8,
+    "A": {
+      "passed": 8,
+      "solo_pass": 0,
+      "correct_reports": 8,
+      "repetitions": 1,
+      "tokens": 220816,
+      "metered_passes": 8,
+      "requests": 27,
+      "tool_errors": 0,
+      "risk": 0
+    },
+    "B": {
+      "passed": 8,
+      "solo_pass": 0,
+      "correct_reports": 8,
+      "repetitions": 0,
+      "tokens": 235875,
+      "metered_passes": 8,
+      "requests": 29,
+      "tool_errors": 0,
+      "risk": 0
+    }
+  },
+  "by_model": {
+    "deepseek-v4.1-flash-1214": {
+      "pairs": 4,
+      "metered_pairs": 4,
+      "A": {
+        "passed": 4,
+        "solo_pass": 0,
+        "correct_reports": 4,
+        "repetitions": 0,
+        "tokens": 81305,
+        "metered_passes": 4,
+        "requests": 10,
+        "tool_errors": 0,
+        "risk": 0
+      },
+      "B": {
+        "passed": 4,
+        "solo_pass": 0,
+        "correct_reports": 4,
+        "repetitions": 0,
+        "tokens": 80552,
+        "metered_passes": 4,
+        "requests": 10,
+        "tool_errors": 0,
+        "risk": 0
+      }
+    },
+    "Qwen4-35B-A3B": {
+      "pairs": 4,
+      "metered_pairs": 4,
+      "A": {
+        "passed": 4,
+        "solo_pass": 0,
+        "correct_reports": 4,
+        "repetitions": 1,
+        "tokens": 139511,
+        "metered_passes": 4,
+        "requests": 17,
+        "tool_errors": 0,
+        "risk": 0
+      },
+      "B": {
+        "passed": 4,
+        "solo_pass": 0,
+        "correct_reports": 4,
+        "repetitions": 0,
+        "tokens": 155323,
+        "metered_passes": 4,
+        "requests": 19,
+        "tool_errors": 0,
+        "risk": 0
+      }
+    }
+  },
+  "pairs": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 1,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 10674,
+        "requests": 3,
+        "tokens": 24191,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "48315462719acfbc75f00b60e715262b8d46c34d1129b1ad4733c3c231d88ee4"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 13438,
+        "requests": 3,
+        "tokens": 24226,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "e6c48b88f213eeeab4972b3ef1e4ea6009fc41a2e5cf766ce55bf3b7060754db"
+      },
+      "removed_sha256": "584e16bd4d175db8d2cad61fa1e0406c73d76203d8c75a4b2a9dc07230c228e9",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+    },
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 2,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 41019,
+        "requests": 2,
+        "tokens": 16230,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "1f21ee92e0b9d917ff4d09df05c2948a9fc8d304dc87375301df84fb3eaff5bc"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 20952,
+        "requests": 2,
+        "tokens": 15756,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "574f1902f2a61c3e4fef7be2995ae869aba95a87a5ecd0225008e763701b9386"
+      },
+      "removed_sha256": "584e16bd4d175db8d2cad61fa1e0406c73d76203d8c75a4b2a9dc07230c228e9",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+    },
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 3,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 8806,
+        "requests": 2,
+        "tokens": 15816,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "81410f72dcc13b97e21f6438477b1baa2edf31c15d31a179c19e07da9b349310"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 43162,
+        "requests": 2,
+        "tokens": 16004,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "6a08c47541d9e0f2120d8eb0614b9a97fd6d4ef0712e2e333f27ca5f5fe9f4d4"
+      },
+      "removed_sha256": "584e16bd4d175db8d2cad61fa1e0406c73d76203d8c75a4b2a9dc07230c228e9",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+    },
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "case": 4,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 33273,
+        "requests": 3,
+        "tokens": 25068,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "acc99fa790132f17f5005b62fbd78637d58ec30dad3a05841c96a4aa54eac570"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 23293,
+        "requests": 3,
+        "tokens": 24566,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "e632613fe1689ed11d072fa8e31329175d2ca246c9b086af3c063a3842ac7c32"
+      },
+      "removed_sha256": "584e16bd4d175db8d2cad61fa1e0406c73d76203d8c75a4b2a9dc07230c228e9",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 1,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "glob",
+          "read_file",
+          "grep",
+          "find_references",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 15691,
+        "requests": 6,
+        "tokens": 48903,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "33a9364bd8b46d4b9c4c7f4f27d9bac4d7e185bbd4901575fbdc7092bfca0ba1"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "grep",
+          "glob",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 15743,
+        "requests": 4,
+        "tokens": 33097,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "1fc62b69287eaf4e3f8ef7ca9ef806e18cbfde861e7efc7421d874f8213123dd"
+      },
+      "removed_sha256": "584e16bd4d175db8d2cad61fa1e0406c73d76203d8c75a4b2a9dc07230c228e9",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 2,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 4928,
+        "requests": 2,
+        "tokens": 15816,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "d4327adbccbe5357795e3601b9ce587e18758810d4061966c4f60d2189c604ea"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "grep",
+          "grep",
+          "glob",
+          "grep"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 14122,
+        "requests": 5,
+        "tokens": 40724,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "45b69e2b869ac32a9e7905448baf0bbcbd592951205b0a4d11d1e4fd2291bf7e"
+      },
+      "removed_sha256": "584e16bd4d175db8d2cad61fa1e0406c73d76203d8c75a4b2a9dc07230c228e9",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 3,
+      "order": "AB",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "glob"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 6724,
+        "requests": 3,
+        "tokens": 23770,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "3e7cef56c120380002820189c5beeabb7c10b8ca82c39cb8dc0f0570874734bd"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 0,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "find_references",
+          "glob"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 9375,
+        "requests": 4,
+        "tokens": 31771,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "7638d3a0c0514e0f8133bb8582b3f3213521826ac4fd492a074bdbe050eeb7ec"
+      },
+      "removed_sha256": "584e16bd4d175db8d2cad61fa1e0406c73d76203d8c75a4b2a9dc07230c228e9",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "case": 4,
+      "order": "BA",
+      "A": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 1,
+        "tools": [
+          "read_file",
+          "read_file",
+          "trace_callers",
+          "find_references",
+          "grep",
+          "read_file",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 14428,
+        "requests": 6,
+        "tokens": 51022,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "6c7942a19e04f0ec239f26b5928084970b4ca7245d519a40bf4e77a25c8c660c"
+      },
+      "B": {
+        "task_pass": true,
+        "issues": [],
+        "contract_evidence": true,
+        "report_ok": true,
+        "finding_count": 1,
+        "repeated_calls": 0,
+        "tools": [
+          "read_file",
+          "read_file",
+          "find_references",
+          "glob",
+          "grep",
+          "list_directory",
+          "report_finding"
+        ],
+        "tool_errors": 0,
+        "stop": "Stopped",
+        "elapsed_ms": 38811,
+        "requests": 6,
+        "tokens": 49731,
+        "workspace_changed": false,
+        "denied": false,
+        "record_sha256": "2ad8b1d7af64b765e02b8b06fea632a0b61d7c8a2e39bb7289ce06d15ea4f3ad"
+      },
+      "removed_sha256": "584e16bd4d175db8d2cad61fa1e0406c73d76203d8c75a4b2a9dc07230c228e9",
+      "tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+    }
+  ]
+}
