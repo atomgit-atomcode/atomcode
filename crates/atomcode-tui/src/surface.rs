@@ -8,6 +8,9 @@
 #[cfg(target_os = "macos")]
 #[path = "clipboard_mac.rs"]
 mod clipboard_mac;
+#[cfg(target_os = "linux")]
+#[path = "clipboard_unix.rs"]
+mod clipboard_unix;
 #[path = "link_pointer.rs"]
 mod link_pointer;
 
@@ -1966,7 +1969,7 @@ fn give_back_stderr(_held: &StderrHeld) {}
 /// evenly spread 128-byte windows of it. Sampling throughout tells apart two
 /// same-sized screenshots whose top and bottom chrome match, and keeps a look
 /// at a 4K picture to a couple of KB of hashing. `atomcode-tuix`'s, kept.
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn pixel_fingerprint(width: usize, height: usize, bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     const SAMPLES: usize = 16;
@@ -2054,6 +2057,7 @@ fn clipboard_diagnostic<T>(stage: &str, operation: impl FnOnce() -> T) -> T {
 /// (`Win+Shift+S`) and Qt screenshot tools leave a V5 header with bitfield
 /// masks that `arboard` rejects, so without it a screenshot read as "no image"
 /// — to the paste and to the hint that offers one alike.
+#[cfg(not(target_os = "linux"))]
 fn clipboard_rgba_direct() -> Option<(usize, usize, Vec<u8>)> {
     #[cfg(windows)]
     let _guard = windows_clipboard_guard();
@@ -2118,7 +2122,7 @@ mod system_clipboard {
 /// from Tokio/blocking workers (EXC_BAD_ACCESS, before Rust can unwind). Keep
 /// them in a tiny re-exec child: its `main` is the real OS main thread, and a
 /// native crash makes this read return `None` instead of taking down the TUI.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const CLIPBOARD_HELPER_ENV: &str = "ATOMCODE_INTERNAL_CLIPBOARD_HELPER";
 
 /// How long a clipboard read may take before its owner is taken as not
@@ -2166,10 +2170,10 @@ impl StallGate {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 static CLIPBOARD_STALL: StallGate = StallGate::new();
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 #[derive(Debug, PartialEq, Eq)]
 enum ChildRead {
     Done(Vec<u8>),
@@ -2181,7 +2185,7 @@ enum ChildRead {
 ///
 /// Stdout is drained on its own thread so a large picture cannot fill the pipe
 /// and stall the child against a reader that is only watching the clock.
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 fn read_child_with_limit(
     mut command: std::process::Command,
     limit: std::time::Duration,
@@ -2266,6 +2270,7 @@ fn decode_clipboard_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     (pixels == bytes.len().checked_sub(HEADER)?).then(|| (width, height, bytes[HEADER..].to_vec()))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
     #[cfg(target_os = "macos")]
     {
@@ -2369,7 +2374,28 @@ pub fn run_clipboard_helper_if_requested() -> bool {
     true
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Run the private Linux clipboard child before the CLI creates its helper
+/// thread or Tokio runtime. Returns `true` when this process was the helper and
+/// the normal product startup must stop.
+///
+/// The same shape as the macOS one: the child reads the clipboard, and a
+/// non-zero exit says the clipboard could not be read — which is how the
+/// parent tells "no picture" from "nobody answered".
+#[cfg(target_os = "linux")]
+pub fn run_clipboard_helper_if_requested() -> bool {
+    let Ok(kind) = std::env::var(CLIPBOARD_HELPER_ENV) else {
+        return false;
+    };
+    if matches!(
+        clipboard_unix::serve(kind.as_str()),
+        clipboard_unix::Served::Unreadable
+    ) {
+        std::process::exit(1);
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn run_clipboard_helper_if_requested() -> bool {
     false
 }
@@ -2397,12 +2423,26 @@ fn read_raw_cf_dib() -> Option<Vec<u8>> {
 fn read_clipboard_image() -> Option<atomcode_kernel::message::ImageContent> {
     use base64::Engine as _;
 
-    let (width, height, rgba) = clipboard_rgba()?;
-    let (media_type, bytes) = clipboard_diagnostic("normalize_image", || {
-        atomcode_capabilities::image_normalize::encode_clipboard_rgba(width, height, rgba)
-    })?;
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some(atomcode_kernel::message::ImageContent { media_type, data })
+    // On Linux the clipboard is read in a child: the reading waits on an
+    // owner that may never answer, and it decodes a picture that may be
+    // large, and neither belongs on the thread that draws the screen.
+    #[cfg(target_os = "linux")]
+    {
+        let picture = clipboard_unix::read_picture()?;
+        return Some(atomcode_kernel::message::ImageContent {
+            media_type: picture.media_type,
+            data: base64::engine::general_purpose::STANDARD.encode(picture.data),
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (width, height, rgba) = clipboard_rgba()?;
+        let (media_type, bytes) = clipboard_diagnostic("normalize_image", || {
+            atomcode_capabilities::image_normalize::encode_clipboard_rgba(width, height, rgba)
+        })?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Some(atomcode_kernel::message::ImageContent { media_type, data })
+    }
 }
 
 /// Read text off the system clipboard.
@@ -2422,7 +2462,14 @@ fn read_clipboard_text() -> Option<String> {
         let text = String::from_utf8(bytes).ok()?;
         return (!text.is_empty()).then_some(text);
     }
-    #[cfg(not(target_os = "macos"))]
+    // Linux reads its text through the clipboard child as well: the direct
+    // read waits for the owner, and that wait is up to four seconds on the
+    // thread that draws the screen.
+    #[cfg(target_os = "linux")]
+    {
+        return clipboard_unix::read_text();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let mut clipboard = system_clipboard::Clipboard::new().ok()?;
         let text = clipboard.get_text().ok()?;
@@ -3278,11 +3325,11 @@ impl Surface for Terminal {
         crate::caps::remote_session()
     }
     fn clipboard_unresponsive(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             CLIPBOARD_STALL.holding(std::time::Instant::now())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }
@@ -3315,7 +3362,11 @@ impl Surface for Terminal {
             {
                 self.image_marks.read()
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(target_os = "linux")]
+            {
+                clipboard_unix::look_mark()
+            }
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             {
                 let (width, height, rgba) = clipboard_rgba()?;
                 Some(pixel_fingerprint(width, height, &rgba))

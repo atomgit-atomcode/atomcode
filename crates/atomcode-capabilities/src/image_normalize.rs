@@ -162,6 +162,177 @@ fn check_image(raw: &[u8]) -> Result<(&'static str, u32, u32), &'static str> {
     Ok((media_type, w, h))
 }
 
+/// The longest edge a **clipboard** picture may have.
+///
+/// A screenshot of a scrolling window is taller than it is wide, and a tall
+/// one goes past the edge the *send* path accepts — the picture is shrunk
+/// before it is sent, but only if it could be read at all. The strict ceiling
+/// of [`MAX_EDGE_DECODE`] is the send path's rule; reading a clipboard
+/// picture is a different job with a different bound, and the pixel ceiling
+/// still guards the memory.
+const MAX_EDGE_CLIPBOARD: u32 = 50_000;
+
+/// Whether the bytes begin like a picture this build can decode.
+///
+/// The check is on the magic alone, so it costs nothing and cannot be
+/// tricked into allocating for a picture that is not there.
+///
+/// Only the formats compiled into this build count. `image`'s magic table
+/// knows every format there is, but the decoders are behind features, and
+/// this crate enables `png`, `jpeg`, `bmp`, `gif` and `webp` only. A format
+/// this build cannot decode would answer "yes" here and "no" at the decode,
+/// and the difference is visible: the hint would offer a picture that can
+/// never be pasted.
+pub fn looks_like_image(raw: &[u8]) -> bool {
+    use image::ImageFormat;
+    matches!(
+        image::guess_format(raw),
+        Ok(ImageFormat::Png)
+            | Ok(ImageFormat::Jpeg)
+            | Ok(ImageFormat::Bmp)
+            | Ok(ImageFormat::Gif)
+            | Ok(ImageFormat::WebP)
+    )
+}
+
+/// Decode image bytes into `(width, height, RGBA8)` by what the bytes **are**,
+/// not by the name they were handed over with.
+///
+/// The name on a clipboard is a claim, not a fact. Qt-based screenshot tools
+/// (WeChat's among them) put a plain 24bpp BMP on the clipboard and advertise
+/// it under *every* image MIME at once — `image/png`, `image/jpeg`,
+/// `image/bmp`, `application/x-qt-image` — so a reader that believes the name
+/// gets bytes its PNG decoder refuses, and the picture reads as "no image".
+/// The bytes are the only trustworthy witness, and they carry their own magic.
+///
+/// So the format is sniffed here, and the picture is decoded as what it
+/// really is. A caller that has a name in hand must not pass it in: the whole
+/// point is that the name may be wrong.
+///
+/// A picture too large to decode is refused rather than allocated, so a
+/// hostile clipboard cannot make the reader spend an unbounded amount of
+/// memory.
+pub fn decode_rgba(raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let format = image::guess_format(raw).ok()?;
+    // The header is read **first**, before anything is allocated for the
+    // pixels: a picture that claims more pixels than the ceiling allows is
+    // refused on its claim, not after a buffer the size of the claim has
+    // already been reserved.
+    let (claimed_width, claimed_height) =
+        image::ImageReader::with_format(std::io::Cursor::new(raw), format)
+            .into_dimensions()
+            .ok()?;
+    if claimed_width == 0
+        || claimed_height == 0
+        || u64::from(claimed_width) * u64::from(claimed_height) > MAX_PIXELS
+        || claimed_width > MAX_EDGE_CLIPBOARD
+        || claimed_height > MAX_EDGE_CLIPBOARD
+    {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(raw), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_EDGE_CLIPBOARD);
+    limits.max_image_height = Some(MAX_EDGE_CLIPBOARD);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    // Checked again on what was decoded: the header may have claimed less
+    // than the pixels hold.
+    if decoded.width() == 0
+        || decoded.height() == 0
+        || u64::from(decoded.width()) * u64::from(decoded.height()) > MAX_PIXELS
+    {
+        return None;
+    }
+    let rgba = decoded.into_rgba8();
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+/// A picture read off a clipboard, ready to be sent: `(media_type, bytes)`.
+///
+/// The whole job in one place, because the order of the steps is the point:
+///
+/// 1. **Sniff the format.** The MIME name is a claim; the bytes are not.
+/// 2. **Read it whole**, even when it is taller than the send path's edge
+///    ceiling — a long screenshot is exactly the picture that must not be
+///    refused for being long.
+/// 3. **Shrink it** to the send budget, so a 34-megapixel screenshot does not
+///    become a 136-megabyte PNG that is re-sent on every turn.
+/// 4. **Re-encode it** into a format a model accepts: BMP is what a Qt
+///    screenshot tool hands over, and no model takes BMP.
+///
+/// The last step is why this lives here rather than at the call site: the
+/// picture's format on the clipboard and the picture's format on the wire are
+/// two different facts, and only this layer knows both.
+pub fn clipboard_image(raw: &[u8]) -> Option<(String, Vec<u8>)> {
+    let (width, height, rgba) = decode_rgba(raw)?;
+    let (w, h) = (width as usize, height as usize);
+    // A buffer that does not describe the pixels it claims is refused: the
+    // picture would be decoded from the wrong offsets.
+    if w == 0 || h == 0 || rgba.len() != w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let edge = w.max(h);
+    // The TUI build enables `clipboard-image` and gets the SIMD resizer; a build
+    // without it still shrinks a pasted picture, just on the older path.
+    #[cfg(feature = "clipboard-image")]
+    {
+        if edge <= MAX_EDGE_DECODE as usize {
+            return encode_clipboard_rgba(w, h, rgba);
+        }
+        // Taller than the send path's decoder edge ceiling (but still inside
+        // the clipboard ceiling): shrink it here, or it would be sent at a
+        // height no provider takes.
+        let pixels = image::RgbaImage::from_raw(width, height, rgba)?;
+        let shrunk = shrink_for_send(pixels);
+        return encode_normalized(
+            &image::DynamicImage::ImageRgba8(shrunk),
+            CompressionType::Fast,
+        );
+    }
+    #[cfg(not(feature = "clipboard-image"))]
+    {
+        let pixels = image::RgbaImage::from_raw(width, height, rgba)?;
+        let picture = image::DynamicImage::ImageRgba8(pixels);
+        let picture = if edge > MAX_EDGE as usize {
+            picture.resize(MAX_EDGE, MAX_EDGE, image::imageops::FilterType::Lanczos3)
+        } else {
+            picture
+        };
+        encode_normalized(&picture, CompressionType::Default)
+    }
+}
+
+/// Shrink a picture to the send budget.
+///
+/// The SIMD resizer first; the plain one second, for the rare picture it
+/// refuses. Either way the result is shrunk: a picture that cannot be
+/// shrunk is not sent at its full height, because the edge it has is past
+/// what any provider takes — and encoding it whole would cost more than the
+/// read's own time limit allows.
+#[cfg(feature = "clipboard-image")]
+fn shrink_for_send(pixels: image::RgbaImage) -> image::RgbaImage {
+    let (width, height) = (pixels.width(), pixels.height());
+    let edge = width.max(height);
+    if edge <= MAX_EDGE {
+        return pixels;
+    }
+    let scale = f64::from(MAX_EDGE) / f64::from(edge);
+    let scaled = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+    let mut small = image::RgbaImage::new(scaled(width), scaled(height));
+    if fast_image_resize::Resizer::new()
+        .resize(&pixels, &mut small, None)
+        .is_ok()
+    {
+        return small;
+    }
+    let picture = image::DynamicImage::ImageRgba8(pixels);
+    picture
+        .resize(MAX_EDGE, MAX_EDGE, image::imageops::FilterType::Lanczos3)
+        .into_rgba8()
+}
+
 /// Normalize raw image bytes. `Some((media_type, bytes))` when the image was resized /
 /// re-encoded (the returned media_type reflects the new encoding — png↔jpeg); `None`
 /// when it is already within budget or could not be processed, in which case the caller
@@ -595,6 +766,184 @@ mod dib_tests {
             dib_to_rgba(&oversized).is_none(),
             "header beyond the buffer"
         );
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    //! The shapes a **clipboard** hands over, where the MIME name and the bytes
+    //! can disagree. A reader that believes the name gets refused bytes; a
+    //! reader that sniffs the magic gets the picture.
+
+    use super::{
+        clipboard_image, decode_rgba, looks_like_image, MAX_EDGE, MAX_EDGE_CLIPBOARD,
+        MAX_EDGE_DECODE,
+    };
+
+    fn push32(v: u32, out: &mut Vec<u8>) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push16(v: u16, out: &mut Vec<u8>) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// What Qt puts on the clipboard for a screenshot: a plain 24bpp `BI_RGB`
+    /// BMP, bottom-up, rows padded to four bytes — advertised under every
+    /// image MIME at once.
+    fn qt_bmp(width: u32, height: u32, pixels_bgr: &[u8]) -> Vec<u8> {
+        let row = ((width * 24 + 31) / 32) * 4;
+        let mut file = Vec::new();
+        // The 14-byte file header.
+        file.extend_from_slice(b"BM");
+        push32(0, &mut file); // size, patched below
+        push32(0, &mut file); // reserved
+        push32(54, &mut file); // pixel offset
+                               // The 40-byte BITMAPINFOHEADER.
+        push32(40, &mut file);
+        push32(width, &mut file);
+        push32(height, &mut file);
+        push16(1, &mut file);
+        push16(24, &mut file);
+        push32(0, &mut file); // BI_RGB
+        push32(pixels_bgr.len() as u32, &mut file);
+        push32(0, &mut file);
+        push32(0, &mut file);
+        push32(0, &mut file);
+        push32(0, &mut file);
+        // The pixels, bottom-up, each row padded to four bytes.
+        for y in 0..height as usize {
+            let mut row_bytes = pixels_bgr[y * width as usize * 3..][..width as usize * 3].to_vec();
+            while row_bytes.len() < row as usize {
+                row_bytes.push(0);
+            }
+            file.extend_from_slice(&row_bytes);
+        }
+        let size = file.len() as u32;
+        file[2..6].copy_from_slice(&size.to_le_bytes());
+        file
+    }
+
+    /// 2x2 bottom-up BGR: memory rows are [red, green] (bottom) then
+    /// [blue, white] (top), all opaque.
+    const PIXELS_2X2: [u8; 12] = [
+        0x00, 0x00, 0xff, // red
+        0x00, 0xff, 0x00, // green
+        0xff, 0x00, 0x00, // blue
+        0xff, 0xff, 0xff, // white
+    ];
+
+    #[test]
+    fn a_bmp_offered_as_png_is_decoded_as_the_bmp_it_is() {
+        let bmp = qt_bmp(2, 2, &PIXELS_2X2);
+        let (w, h, rgba) = decode_rgba(&bmp).expect("the BMP decodes");
+        assert_eq!((w, h), (2, 2));
+        // Top row first (the array is bottom-up), BGR → RGBA.
+        let px: Vec<[u8; 4]> = rgba
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect();
+        assert_eq!(
+            px,
+            vec![
+                [0, 0, 255, 255],
+                [255, 255, 255, 255],
+                [255, 0, 0, 255],
+                [0, 255, 0, 255]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_png_is_decoded_as_a_png() {
+        let mut buf = image::RgbaImage::new(3, 2);
+        buf.put_pixel(0, 0, image::Rgba([1, 2, 3, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(buf)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let (w, h, rgba) = decode_rgba(&png).expect("the PNG decodes");
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(&rgba[..4], &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn bytes_that_are_no_image_are_refused() {
+        assert!(decode_rgba(b"not an image at all").is_none());
+        assert!(decode_rgba(&[]).is_none());
+    }
+
+    #[test]
+    fn a_picture_whose_pixels_are_cut_short_is_refused() {
+        let bmp = qt_bmp(2, 2, &PIXELS_2X2);
+        assert!(decode_rgba(&bmp).is_some());
+        // A truncated BMP: a valid 54-byte header, only the pixel tail cut.
+        let cut = &bmp[..bmp.len() - 4];
+        assert!(
+            decode_rgba(cut).is_none(),
+            "a picture cut short must not decode"
+        );
+    }
+
+    /// A 54-byte BMP header claiming `width`×`height` and carrying no pixels:
+    /// enough to exercise the header-only ceilings before any allocation.
+    fn bmp_header(width: u32, height: u32) -> Vec<u8> {
+        let mut file = Vec::new();
+        file.extend_from_slice(b"BM");
+        push32(54, &mut file);
+        push32(0, &mut file);
+        push32(54, &mut file);
+        push32(40, &mut file);
+        push32(width, &mut file);
+        push32(height, &mut file);
+        push16(1, &mut file);
+        push16(24, &mut file);
+        push32(0, &mut file); // BI_RGB
+        push32(0, &mut file);
+        push32(0, &mut file);
+        push32(0, &mut file);
+        push32(0, &mut file);
+        push32(0, &mut file);
+        file
+    }
+
+    #[test]
+    fn a_claimed_size_over_the_ceilings_is_refused_before_decoding() {
+        // One edge past the clipboard ceiling.
+        assert!(decode_rgba(&bmp_header(MAX_EDGE_CLIPBOARD + 1, 1)).is_none());
+        // Within the edge ceiling but past the pixel ceiling (50 MP).
+        assert!(decode_rgba(&bmp_header(10_001, 10_001)).is_none());
+    }
+
+    #[test]
+    fn a_tall_screenshot_over_the_decode_ceiling_still_decodes_and_shrinks() {
+        // Taller than the send path's decoder edge ceiling (20000) yet inside
+        // the clipboard ceiling: a long screenshot must still be readable.
+        let mut buf = image::RgbaImage::new(64, 20_001);
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(buf)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let (w, h, _) = decode_rgba(&png).expect("a tall screenshot decodes");
+        assert_eq!((w, h), (64, 20_001));
+        assert!(h > MAX_EDGE_DECODE);
+
+        let (media_type, out) = clipboard_image(&png).expect("re-encoded");
+        assert!(media_type == "image/png" || media_type == "image/jpeg");
+        let (out_w, out_h, _) = decode_rgba(&out).expect("the output is a picture");
+        assert!(
+            out_w.max(out_h) <= MAX_EDGE,
+            "edge {} > {MAX_EDGE}",
+            out_w.max(out_h)
+        );
+    }
+
+    #[test]
+    fn a_clipboard_picture_is_always_re_encoded_into_a_sendable_format() {
+        // A BMP off the clipboard is re-encoded (no model takes BMP).
+        let (media_type, out) =
+            clipboard_image(&qt_bmp(2, 2, &PIXELS_2X2)).expect("a clipboard BMP is re-encoded");
+        assert!(media_type == "image/png" || media_type == "image/jpeg");
+        assert!(looks_like_image(&out));
     }
 }
 

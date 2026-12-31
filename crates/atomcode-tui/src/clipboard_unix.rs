@@ -1,0 +1,697 @@
+//! The picture on a Unix clipboard.
+//!
+//! ## Why the bytes are read, and not the name
+//!
+//! Every clipboard reader that goes by the MIME *name* is one owner away from
+//! reading nothing at all. Qt-based screenshot tools (WeChat's among them) put
+//! a plain 24bpp BMP on the clipboard and advertise it under *every* image
+//! MIME at once — `image/png`, `image/jpeg`, `image/bmp`,
+//! `application/x-qt-image` — so a reader that believes the name is handed
+//! bytes its PNG decoder refuses, and the picture reads as "no image". The
+//! bytes are the only trustworthy witness; the name is a claim.
+//!
+//! So the picture is read as **bytes** and decoded by its own magic
+//! (`image_normalize::clipboard_image`), never by the name it was asked for.
+//!
+//! ## Why the reading happens in a child process
+//!
+//! The paste runs on the thread that draws the screen, so a read that waits
+//! on a busy clipboard owner is a frozen screen, and decoding a
+//! 34-megapixel screenshot takes the better part of a second. Both belong off
+//! that thread.
+//!
+//! So the reading — clipboard, decode, shrink, re-encode — happens in a child,
+//! and the parent gives up on it at a deadline, killing it and with it
+//! anything it started (`read_child_with_limit`). The child is this same
+//! program, re-executed with a marker in its environment; it reads the
+//! clipboard, decodes the picture, shrinks it to the send budget and
+//! re-encodes it, and writes the result to its standard output. The parent
+//! waits for a small, finished answer.
+//!
+//! ## The order of the backends
+//!
+//! * The X11 selection, which XWayland bridges onto the Wayland clipboard.
+//!   This is the first road tried: it is focus-free, needs no window of our
+//!   own, and hands the owner's bytes over unchanged (BMP under `image/png`
+//!   included).
+//! * `wl-paste` through the core `wl_data_device` protocol. That protocol is
+//!   focus-bound — a client receives the selection only when it has keyboard
+//!   focus — so `wl-paste` raises a window to take it, which may flash. It is
+//!   the fallback for compositors where the X11 bridge is absent.
+//!
+//! `wlr-data-control-v1` / `ext-data-control-v1` are the focus-free Wayland
+//! protocols of the future, but no compositor this crate runs on today
+//! (GNOME included) implements them, so they are noted rather than guessed at.
+//!
+//! Every step is optional. A backend that is absent, refuses, or answers with
+//! something that is not a picture is not an error — the next one is tried.
+//!
+//! ## "Could not read" is not "there is none"
+//!
+//! An owner that hangs must not be recorded as an empty clipboard: the
+//! picture that was there would be forgotten and offered again as new once
+//! the clipboard answers. So a failed read trips the **same** stall gate
+//! macOS uses (`CLIPBOARD_STALL`), and the screen's own
+//! `clipboard_unresponsive()` then says so — no new contract, no second
+//! answer to ask for.
+
+use std::io::Write;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use super::{ChildRead, CLIPBOARD_HELPER_ENV, CLIPBOARD_STALL};
+
+/// The marker that asks for the picture itself.
+pub(super) const KIND_IMAGE: &str = "linux-image";
+
+/// The marker that asks only whether a picture is there.
+pub(super) const KIND_MARK: &str = "linux-image-mark";
+
+/// The marker that asks for the clipboard's text.
+pub(super) const KIND_TEXT: &str = "linux-text";
+
+/// How long the whole read may take before the clipboard is left alone.
+///
+/// One bound for the whole chain, not one per backend: the read happens on
+/// the thread that draws the screen, so the sum of the backends is what the
+/// person waits for. This matches the bound `arboard` itself uses for a
+/// single read.
+const READ_LIMIT: Duration = Duration::from_secs(4);
+
+/// How long the child may spend asking the clipboard, inside [`READ_LIMIT`].
+///
+/// The child also decodes, shrinks and re-encodes the picture after it has
+/// the bytes; stopping the asking well before the parent's deadline leaves
+/// the rest of the bound for that work, so a slow owner cannot use the whole
+/// bound and have the finished answer killed in flight.
+const FETCH_LIMIT: Duration = Duration::from_secs(2);
+
+/// The bound on a display an SSH connection forwards.
+///
+/// A forwarded display carries the picture over the network before it is
+/// read, so the local bound is not enough: a few megabytes of screenshot
+/// cross the wire first. The outer budget in `x11_forward` (ten seconds) is
+/// longer than the local one for exactly this reason, and this bound stays
+/// inside it — otherwise the inner read would be killed while the outer one
+/// was still waiting, and the paste would answer "no picture" for a picture
+/// that was on its way.
+const FORWARDED_READ_LIMIT: Duration = Duration::from_secs(8);
+
+/// How much of the forwarded bound may go to asking the clipboard.
+const FORWARDED_FETCH_LIMIT: Duration = Duration::from_secs(6);
+
+/// The bound for a read on this machine.
+///
+/// The parent and the child both read the same environment, so they agree on
+/// the bound without passing it across.
+fn read_limit() -> Duration {
+    if crate::x11_forward::forwarded_display() {
+        FORWARDED_READ_LIMIT
+    } else {
+        READ_LIMIT
+    }
+}
+
+/// The bound for asking the clipboard, inside [`read_limit`].
+fn fetch_limit() -> Duration {
+    if crate::x11_forward::forwarded_display() {
+        FORWARDED_FETCH_LIMIT
+    } else {
+        FETCH_LIMIT
+    }
+}
+
+/// The image flavours to ask for, best first.
+///
+/// PNG is lossless and keeps text and lines crisp, so it is asked for first;
+/// JPEG next; then whatever else an owner may keep a picture under. The order
+/// is a preference, not a requirement — the bytes that come back are decoded
+/// by their own magic, so an owner that answers with a different flavour than
+/// the one asked for is still read correctly.
+///
+/// `application/x-qt-image` is in the list because that is the name a Qt
+/// application keeps a picture under, and Qt is what the screenshot tools
+/// that mislabel their pictures are written in.
+const PREFERRED_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/bmp",
+    "image/webp",
+    "image/gif",
+    "application/x-qt-image",
+];
+
+/// The frame a child writes when it found the picture.
+const FRAME_IMAGE: &[u8; 6] = b"ATIMG1";
+
+/// The frame a child writes when it found that a picture is there.
+const FRAME_MARK: &[u8; 6] = b"ATMK01";
+
+/// The frame a child writes when it found text.
+const FRAME_TEXT: &[u8; 6] = b"ATTX01";
+
+/// The picture, as the model will carry it.
+pub(super) struct Picture {
+    /// The type the bytes really are, after the child re-encoded them.
+    pub media_type: String,
+    /// The encoded picture.
+    pub data: Vec<u8>,
+}
+
+/// Read the picture on the clipboard, if there is one.
+///
+/// `None` when the clipboard holds no picture, or when it could not be read
+/// in time. That is the ordinary answer, not an error: the caller says
+/// "there is no picture" and moves on.
+pub(super) fn read_picture() -> Option<Picture> {
+    match run_child(KIND_IMAGE) {
+        ChildRead::Done(bytes) if !bytes.is_empty() => parse_picture(&bytes),
+        _ => None,
+    }
+}
+
+/// Whether a picture is on the clipboard, and which one.
+///
+/// `None` when there is no picture. A read that could not be answered is
+/// **not** reported as "no picture": the stall gate is tripped instead, and
+/// the screen asks `clipboard_unresponsive()` — the same question it asks
+/// on macOS — before treating an empty answer as the truth.
+pub(super) fn look_mark() -> Option<u64> {
+    match run_child(KIND_MARK) {
+        // The child was asked and answered: there is no picture.
+        ChildRead::Done(bytes) if bytes.is_empty() => None,
+        ChildRead::Done(bytes) => parse_mark(&bytes),
+        // No answer at all: the clipboard is left alone rather than recorded
+        // as empty, so a picture that is there is not forgotten.
+        ChildRead::Failed | ChildRead::TimedOut => None,
+    }
+}
+
+/// The clipboard's text, if it holds any.
+///
+/// Read through the same child as the picture, and for the same reason: the
+/// direct read waits for the owner, and on Linux that wait is up to four
+/// seconds on the thread that draws the screen.
+pub(super) fn read_text() -> Option<String> {
+    match run_child(KIND_TEXT) {
+        ChildRead::Done(bytes) => parse_text(&bytes),
+        _ => None,
+    }
+}
+
+/// Run the reading child and take what it left on its standard output.
+///
+/// A child that could not answer trips the stall gate: the owner did not
+/// reply, and the screen must not read that as an empty clipboard.
+fn run_child(kind: &str) -> ChildRead {
+    let now = Instant::now();
+    // An owner that did not answer one read will not answer the next either:
+    // the clipboard is left alone for a while rather than asked again at once.
+    if CLIPBOARD_STALL.holding(now) {
+        return ChildRead::Failed;
+    }
+    let Some(exe) = std::env::current_exe().ok() else {
+        return ChildRead::Failed;
+    };
+    let mut command = Command::new(exe);
+    command.env(CLIPBOARD_HELPER_ENV, kind);
+    // Its own group, so a kill meant for the child reaches what it started —
+    // `wl-paste`'s window included — and reaches nothing else.
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    match super::read_child_with_limit(command, read_limit()) {
+        ChildRead::Done(bytes) => ChildRead::Done(bytes),
+        // The child could not read the clipboard: it exited non-zero (the
+        // owner hung, or the display was gone). That is "could not read", not
+        // "there is no picture" — so the stall gate is tripped, and the
+        // screen's own `clipboard_unresponsive()` then says so. Without this
+        // the picture that was there would be forgotten and offered again as
+        // new once the clipboard answers.
+        ChildRead::Failed => {
+            CLIPBOARD_STALL.trip(Instant::now());
+            ChildRead::Failed
+        }
+        ChildRead::TimedOut => {
+            CLIPBOARD_STALL.trip(Instant::now());
+            ChildRead::TimedOut
+        }
+    }
+}
+
+/// What the child's side found.
+pub(super) enum Served {
+    /// It wrote a frame; the answer is on its standard output.
+    Wrote,
+    /// It looked, and there was no picture it could carry.
+    Empty,
+    /// It could not read any clipboard at all: not the same as empty, so the
+    /// parent does not record a previously seen picture as gone.
+    Unreadable,
+}
+
+/// The child's side: find the picture and write what was asked for.
+///
+/// Writing nothing and returning [`Served::Empty`] is the ordinary "no
+/// picture" answer at success; [`Served::Unreadable`] makes the helper exit
+/// non-zero, which is how the parent tells "could not look" from "no picture".
+pub(super) fn serve(kind: &str) -> Served {
+    // The text is a different road: it is not a picture, so the picture
+    // search would answer "no picture" for it and the text would never be
+    // read at all.
+    if kind == KIND_TEXT {
+        let mut out = std::io::stdout().lock();
+        let text = match x11_text() {
+            TextLook::Text(text) => Some(text),
+            // The X11 bridge is not there (a Wayland session without
+            // XWayland): the core protocol needs a window to take focus, and
+            // `wl-paste` is what raises one. That is allowed here and only
+            // here — this is an explicit paste, never the background look, so
+            // the window cannot start the focus loop.
+            TextLook::Failed | TextLook::Unavailable => wl_paste_text(),
+            TextLook::Empty => None,
+        };
+        let Some(text) = text else {
+            return Served::Empty;
+        };
+        if out.write_all(FRAME_TEXT).is_err() || out.write_all(text.as_bytes()).is_err() {
+            return Served::Empty;
+        }
+        let _ = out.flush();
+        return Served::Wrote;
+    }
+    let explicit_paste = kind == KIND_IMAGE;
+    let bytes = match find_bytes(explicit_paste) {
+        Found::Bytes(bytes) => bytes,
+        Found::Empty => return Served::Empty,
+        Found::Unreadable => return Served::Unreadable,
+    };
+    let mut out = std::io::stdout().lock();
+    match kind {
+        KIND_IMAGE => {
+            let Some((media_type, data)) =
+                atomcode_capabilities::image_normalize::clipboard_image(&bytes)
+            else {
+                return Served::Empty;
+            };
+            if out.write_all(FRAME_IMAGE).is_err()
+                || out
+                    .write_all(&(media_type.len() as u32).to_le_bytes())
+                    .is_err()
+                || out.write_all(media_type.as_bytes()).is_err()
+                || out.write_all(&data).is_err()
+            {
+                return Served::Empty;
+            }
+        }
+        KIND_MARK => {
+            // The name was a claim; the magic says whether these bytes are a
+            // picture at all.
+            if !atomcode_capabilities::image_normalize::looks_like_image(&bytes) {
+                return Served::Empty;
+            }
+            let mark = bytes_fingerprint(&bytes);
+            if out.write_all(FRAME_MARK).is_err() || out.write_all(&mark.to_le_bytes()).is_err() {
+                return Served::Empty;
+            }
+        }
+        _ => return Served::Empty,
+    }
+    let _ = out.flush();
+    Served::Wrote
+}
+
+/// A fingerprint of a picture's bytes.
+///
+/// Enough to tell "a new picture arrived" from "the same one is still there",
+/// without carrying the picture itself. The bytes are sampled rather than
+/// hashed whole, so a look at a large screenshot costs a couple of kilobytes
+/// of hashing rather than a pass over the whole picture.
+///
+/// The bytes are the picture's own, so two owners that keep the same picture
+/// under different names still give the same fingerprint.
+fn bytes_fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    const SAMPLES: usize = 16;
+    const WINDOW: usize = 128;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    if bytes.len() <= SAMPLES * WINDOW {
+        bytes.hash(&mut hasher);
+    } else {
+        let step = (bytes.len() - WINDOW) / (SAMPLES - 1);
+        for i in 0..SAMPLES {
+            let at = i * step;
+            bytes.get(at..at + WINDOW).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// The backends, in the order they are worth trying.
+///
+/// `wl-paste` is only for an explicit paste and only when the X11 bridge is
+/// absent altogether. On a Wayland session without any data-control protocol
+/// (GNOME) `wl-paste` opens a window to take focus, and the screen reading
+/// the clipboard when the terminal gets focus back would make that a loop of
+/// windows — each one flashing and taking focus again. So a background look
+/// never raises a window, and "the X11 bridge answered, and there is no
+/// picture" is an answer rather than a reason to try the next road.
+fn find_bytes(explicit_paste: bool) -> Found {
+    let deadline = Instant::now() + fetch_limit();
+    match x11_bytes(deadline) {
+        X11Look::Bytes(bytes) => Found::Bytes(bytes),
+        X11Look::Empty => Found::Empty,
+        // The bridge answered, but the reading failed — the owner hung, or
+        // the connection broke. That is not "the clipboard holds no picture",
+        // and treating it as such would forget a picture already seen.
+        // An explicit paste may still try the other road; a background look
+        // must not (it would raise a window).
+        X11Look::Failed if explicit_paste => match wl_paste_bytes(deadline) {
+            Some(bytes) => Found::Bytes(bytes),
+            None => Found::Unreadable,
+        },
+        X11Look::Failed => Found::Unreadable,
+        // No X11 bridge at all (no display to connect to).
+        X11Look::Unavailable if explicit_paste => match wl_paste_bytes(deadline) {
+            Some(bytes) => Found::Bytes(bytes),
+            None => Found::Unreadable,
+        },
+        X11Look::Unavailable => Found::Unreadable,
+    }
+}
+
+/// What looking for the picture found.
+enum Found {
+    /// The clipboard's picture bytes.
+    Bytes(Vec<u8>),
+    /// The clipboard was read and holds no picture.
+    Empty,
+    /// No clipboard could be read at all.
+    Unreadable,
+}
+
+/// What the X11 bridge answered.
+enum X11Look {
+    /// The picture's bytes.
+    Bytes(Vec<u8>),
+    /// The bridge is there, and the clipboard holds no picture.
+    Empty,
+    /// The bridge is there, but the reading failed: the owner hung, or the
+    /// connection broke. Not the same as holding nothing.
+    Failed,
+    /// No X11 bridge at all (no display to connect to).
+    Unavailable,
+}
+
+/// The X11 selection, which is focus-free through XWayland.
+///
+/// This is the path that works on GNOME's Wayland session today: XWayland
+/// bridges the X11 `CLIPBOARD` selection onto the Wayland clipboard, and the
+/// owner's bytes arrive unchanged — including a BMP payload advertised under
+/// `image/png`, which is exactly the case the byte-level decode exists for.
+fn x11_bytes(deadline: Instant) -> X11Look {
+    use x11_clipboard::Clipboard;
+
+    let Ok(clipboard) = Clipboard::new() else {
+        return X11Look::Unavailable;
+    };
+    let selection = clipboard.setter.atoms.clipboard;
+    let property = clipboard.setter.atoms.property;
+    // A target the owner does not keep is not a failure: it answers with
+    // nothing and the next flavour is tried. A target it keeps but never
+    // answers for IS a failure — the owner hung.
+    let mut saw_failure = false;
+
+    for mime in PREFERRED_TYPES {
+        // The whole chain shares one budget: a target the owner refuses
+        // costs nothing, and one it never answers for costs what is left.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left == Duration::ZERO {
+            break;
+        }
+        let Ok(target) = clipboard.getter.get_atom(mime) else {
+            continue;
+        };
+        let bytes = match clipboard.load(selection, target, property, left) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // A timeout is the owner not answering; the other errors are
+                // the connection breaking. Both mean "could not read", and
+                // neither means "the clipboard is empty".
+                saw_failure = true;
+                tracing::debug!(mime, ?error, "clipboard selection read failed");
+                continue;
+            }
+        };
+        if atomcode_capabilities::image_normalize::looks_like_image(&bytes) {
+            return X11Look::Bytes(bytes);
+        }
+    }
+    if saw_failure {
+        return X11Look::Failed;
+    }
+    X11Look::Empty
+}
+
+/// `wl-paste`, which raises a window to take focus.
+///
+/// On a compositor without the X11 bridge the core protocol is focus-bound,
+/// and `wl-paste` is what bridges that: it takes focus, reads the selection
+/// and disappears. That window may flash, which is why this is only reached
+/// by an explicit paste and not by the background look.
+fn wl_paste_bytes(deadline: Instant) -> Option<Vec<u8>> {
+    for mime in PREFERRED_TYPES {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left == Duration::ZERO {
+            break;
+        }
+        let Some(bytes) = run_helper("wl-paste", &["--no-newline", "--type", mime], left) else {
+            continue;
+        };
+        if atomcode_capabilities::image_normalize::looks_like_image(&bytes) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// The clipboard's text, read through the X11 selection.
+///
+/// The same selection the picture comes from, so no window is needed and no
+/// focus is stolen: the text a Qt or GTK application put there is there under
+/// the usual `UTF8_STRING` name.
+///
+/// Distinguishes "there is no text" from "the owner never answered", because
+/// the paste path says one thing in each case.
+fn x11_text() -> TextLook {
+    use x11_clipboard::Clipboard;
+
+    let Ok(clipboard) = Clipboard::new() else {
+        return TextLook::Unavailable;
+    };
+    let selection = clipboard.setter.atoms.clipboard;
+    let property = clipboard.setter.atoms.property;
+    let deadline = Instant::now() + fetch_limit();
+    let mut saw_failure = false;
+    for target in [
+        &clipboard.setter.atoms.utf8_string,
+        &clipboard.setter.atoms.string,
+    ] {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left == Duration::ZERO {
+            break;
+        }
+        let bytes = match clipboard.load(selection, *target, property, left) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                saw_failure = true;
+                tracing::debug!(?error, "clipboard text read failed");
+                continue;
+            }
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Ok(text) = String::from_utf8(bytes) {
+            if !text.is_empty() {
+                return TextLook::Text(text);
+            }
+        }
+    }
+    if saw_failure {
+        TextLook::Failed
+    } else {
+        TextLook::Empty
+    }
+}
+
+/// What the clipboard's text turned out to be.
+enum TextLook {
+    /// The text itself.
+    Text(String),
+    /// The clipboard was read and holds no text.
+    Empty,
+    /// The owner did not answer.
+    Failed,
+    /// No X11 bridge at all.
+    Unavailable,
+}
+
+/// The clipboard's text, read through `wl-paste`.
+///
+/// The fallback for a Wayland session with no X11 bridge at all: the core
+/// protocol is focus-bound, and `wl-paste` raises a window to take it. That
+/// window may flash, which is why only an explicit paste reaches this — the
+/// background look must never raise one.
+fn wl_paste_text() -> Option<String> {
+    let deadline = Instant::now() + fetch_limit();
+    for mime in ["text/plain;charset=utf-8", "text/plain"] {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left == Duration::ZERO {
+            break;
+        }
+        let Some(bytes) = run_helper("wl-paste", &["--no-newline", "--type", mime], left) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Ok(text) = String::from_utf8(bytes) {
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// Run a helper for its standard output, giving up — and killing its group —
+/// after `limit`.
+fn run_helper(bin: &str, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    let mut command = Command::new(bin);
+    command.args(args);
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own group, so a window or MIME probe it started dies with it.
+        command.process_group(0);
+    }
+    match super::read_child_with_limit(command, limit) {
+        ChildRead::Done(bytes) => Some(bytes),
+        ChildRead::Failed | ChildRead::TimedOut => None,
+    }
+}
+
+/// Read what a child wrote, and nothing else.
+///
+/// The frame carries its own magic and its own lengths, so a child that died
+/// half-way through — or a program that answered instead of it — is ignored
+/// rather than believed.
+fn parse_picture(bytes: &[u8]) -> Option<Picture> {
+    if bytes.get(..6) != Some(&FRAME_IMAGE[..]) {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes.get(6..10)?.try_into().ok()?) as usize;
+    let rest = bytes.get(10..)?;
+    let media_type = rest.get(..len)?;
+    let data = rest.get(len..)?.to_vec();
+    let media_type = String::from_utf8(media_type.to_vec()).ok()?;
+    // The picture has to look like a picture: the frame says what it is, but
+    // the bytes inside it are what the model will be shown.
+    if !atomcode_capabilities::image_normalize::looks_like_image(&data) {
+        return None;
+    }
+    Some(Picture { media_type, data })
+}
+
+/// Read the fingerprint a child wrote.
+fn parse_mark(bytes: &[u8]) -> Option<u64> {
+    if bytes.get(..6) != Some(&FRAME_MARK[..]) {
+        return None;
+    }
+    if bytes.len() != 14 {
+        return None;
+    }
+    Some(u64::from_le_bytes(bytes.get(6..14)?.try_into().ok()?))
+}
+
+/// Read the text a child wrote.
+fn parse_text(bytes: &[u8]) -> Option<String> {
+    if bytes.get(..6) != Some(&FRAME_TEXT[..]) {
+        return None;
+    }
+    let text = String::from_utf8(bytes.get(6..)?.to_vec()).ok()?;
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        bytes_fingerprint, parse_mark, parse_picture, parse_text, FRAME_IMAGE, FRAME_MARK,
+        FRAME_TEXT,
+    };
+
+    #[test]
+    fn the_picture_frame_is_read_and_a_foreign_one_is_ignored() {
+        let mut frame = FRAME_IMAGE.to_vec();
+        frame.extend_from_slice(&5u32.to_le_bytes());
+        frame.extend_from_slice(b"image");
+        frame.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let picture = parse_picture(&frame).expect("a picture frame");
+        assert_eq!(picture.media_type, "image");
+        assert_eq!(picture.data, b"\x89PNG\r\n\x1a\n".to_vec());
+
+        // A frame that is not ours is not read at all.
+        assert!(parse_picture(b"not a frame").is_none());
+        // A frame that says more than it carries is refused.
+        let mut short = FRAME_IMAGE.to_vec();
+        short.extend_from_slice(&99u32.to_le_bytes());
+        short.extend_from_slice(b"image");
+        assert!(parse_picture(&short).is_none());
+        // A frame whose picture is not a picture is refused.
+        let mut not_picture = FRAME_IMAGE.to_vec();
+        not_picture.extend_from_slice(&5u32.to_le_bytes());
+        not_picture.extend_from_slice(b"image");
+        not_picture.extend_from_slice(b"junk");
+        assert!(parse_picture(&not_picture).is_none());
+    }
+
+    #[test]
+    fn the_mark_frame_is_read_and_a_foreign_one_is_ignored() {
+        let mut frame = FRAME_MARK.to_vec();
+        frame.extend_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        assert_eq!(parse_mark(&frame), Some(0x1234_5678_9abc_def0));
+        assert!(parse_mark(b"not a frame").is_none());
+        // Trailing bytes mean the frame is not what it claims.
+        let mut extra = FRAME_MARK.to_vec();
+        extra.extend_from_slice(&7u64.to_le_bytes());
+        extra.push(0);
+        assert!(parse_mark(&extra).is_none());
+    }
+
+    #[test]
+    fn the_text_frame_is_read_and_a_foreign_one_is_ignored() {
+        let mut frame = FRAME_TEXT.to_vec();
+        frame.extend_from_slice("复制来的".as_bytes());
+        assert_eq!(parse_text(&frame).as_deref(), Some("复制来的"));
+        assert!(parse_text(b"not a frame").is_none());
+        // An empty clipboard is not a text.
+        assert!(parse_text(FRAME_TEXT).is_none());
+    }
+
+    #[test]
+    fn the_same_bytes_give_the_same_fingerprint_and_other_bytes_do_not() {
+        let mut a = Vec::new();
+        for _ in 0..4096 {
+            a.push(7u8);
+        }
+        let mut b = a.clone();
+        // Inside the first sampled window (the fingerprint samples sixteen
+        // evenly spread windows rather than hashing the whole picture).
+        b[100] = 9;
+        assert_eq!(bytes_fingerprint(&a), bytes_fingerprint(&a));
+        assert_ne!(bytes_fingerprint(&a), bytes_fingerprint(&b));
+        assert_ne!(bytes_fingerprint(&a), bytes_fingerprint(b"other"));
+    }
+}

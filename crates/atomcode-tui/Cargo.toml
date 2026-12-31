@@ -87,6 +87,13 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The Linux clipboard child reads the X11 selection, which XWayland bridges
+# onto the Wayland clipboard: focus-free and unchanged bytes, so a BMP that Qt
+# advertised as PNG arrives as the BMP it is. `wl-paste` (a helper command,
+# not a crate) is the fallback where the X11 bridge is absent.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11-clipboard = "0.9"
+
 # The raw `CF_DIB` behind a Windows clipboard picture, for the screenshots
 # `arboard` cannot decode (the Snipping Tool's and Qt tools' V5 headers). The
 # same crate `arboard` already uses there, so nothing new is built.
