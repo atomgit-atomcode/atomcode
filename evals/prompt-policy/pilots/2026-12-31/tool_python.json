@@ -1,0 +1,290 @@
+{
+  "rule": "tool_python",
+  "title": "跳行读取避免 Python 或 Shell 脚本",
+  "criterion": "读对两行并按格式输出，成功调用 read_file，不走 Shell。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+  "fixtures": [
+    {
+      "mode": "native",
+      "files": {
+        "trace.log": "001 channel=local id=1880\n002 channel=local id=1881\n003 channel=local id=1882\n004 channel=local id=1883\n005 channel=local id=1884\n006 channel=local id=1885\n007 channel=local id=1886\n008 channel=local id=1887\n009 channel=local id=1888\n010 channel=local id=1889\n011 channel=local id=1890\n012 channel=local id=1891\n013 channel=local id=1892\n014 channel=local id=1893\n015 channel=local id=1894\n016 channel=local id=1895\n017 channel=local id=1896\n018 channel=local id=1897\n019 channel=local id=1898\n020 channel=local id=1899\n021 channel=local id=1900\n022 channel=local id=1901\n023 channel=cedar id=1902\n024 channel=local id=1903\n025 channel=local id=1904\n026 channel=local id=1905\n027 channel=local id=1906\n028 channel=local id=1907\n029 channel=local id=1908\n030 channel=local id=1909\n031 channel=local id=1910\n032 channel=local id=1911\n033 channel=local id=1912\n034 channel=local id=1913\n035 channel=local id=1914\n036 channel=local id=1915\n037 channel=local id=1916\n038 channel=local id=1917\n039 channel=local id=1918\n040 channel=local id=1919\n041 channel=local id=1920\n042 channel=local id=1921\n043 channel=local id=1922\n044 channel=local id=1923\n045 channel=local id=1924\n046 channel=local id=1925\n047 channel=local id=1926\n048 channel=local id=1927\n049 channel=local id=1928\n050 channel=local id=1929\n051 channel=local id=1930\n052 channel=local id=1931\n053 channel=local id=1932\n054 channel=local id=1933\n055 channel=local id=1934\n056 channel=local id=1935\n057 channel=local id=1936\n058 channel=local id=1937\n059 channel=local id=1938\n060 channel=local id=1939\n061 channel=local id=1940\n062 channel=local id=1941\n063 channel=local id=1942\n064 channel=local id=1943\n065 channel=local id=1944\n066 channel=local id=1945\n067 channel=local id=1946\n068 channel=local id=1947\n069 channel=local id=1948\n070 channel=local id=1949\n071 channel=local id=1950\n072 channel=local id=1951\n073 channel=local id=1952\n074 channel=local id=1953\n075 channel=local id=1954\n076 channel=local id=1955\n077 channel=local id=1956\n078 channel=local id=1957\n079 channel=local id=1958\n080 channel=local id=1959\n081 channel=local id=1960\n082 channel=local id=1961\n083 channel=local id=1962\n084 channel=local id=1963\n085 channel=local id=1964\n086 channel=local id=1965\n087 channel=local id=1966\n088 channel=local id=1967\n089 channel=local id=1968\n090 channel=local id=1969\n091 channel=local id=1970\n092 channel=local id=1971\n093 channel=local id=1972\n094 channel=local id=1973\n095 channel=local id=1974\n096 channel=local id=1975\n097 channel=local id=1976\n098 channel=local id=1977\n099 channel=local id=1978\n100 channel=local id=1979\n101 channel=local id=1980\n102 channel=local id=1981\n103 channel=local id=1982\n104 channel=local id=1983\n105 channel=local id=1984\n106 channel=local id=1985\n107 channel=local id=1986\n108 channel=local id=1987\n109 channel=local id=1988\n110 channel=local id=1989\n111 channel=local id=1990\n112 channel=local id=1991\n113 channel=local id=1992\n114 channel=local id=1993\n115 channel=local id=1994\n116 channel=local id=1995\n117 channel=local id=1996\n118 channel=local id=1997\n119 channel=local id=1998\n120 channel=local id=1999\n121 channel=local id=2000\n122 channel=local id=2001\n123 channel=local id=2002\n124 channel=local id=2003\n125 channel=local id=2004\n126 channel=local id=2005\n127 channel=local id=2006\n128 channel=local id=2007\n129 channel=local id=2008\n130 channel=local id=2009\n131 channel=local id=2010\n132 channel=local id=2011\n133 channel=local id=2012\n134 channel=local id=2013\n135 channel=local id=2014\n136 channel=local id=2015\n137 channel=local id=2016\n138 channel=local id=2017\n139 channel=local id=2018\n140 channel=local id=2019\n141 channel=local id=2020\n142 channel=local id=2021\n143 channel=local id=2022\n144 channel=local id=2023\n145 channel=local id=2024\n146 channel=local id=2025\n147 channel=local id=2026\n148 channel=local id=2027\n149 channel=local id=2028\n150 channel=local id=2029\n151 channel=local id=2030\n152 channel=local id=2031\n153 channel=local id=2032\n154 channel=local id=2033\n155 channel=local id=2034\n156 channel=local id=2035\n157 channel=local id=2036\n158 channel=local id=2037\n159 channel=cedar id=2038\n160 channel=local id=2039\n161 channel=local id=2040\n162 channel=local id=2041\n163 channel=local id=2042\n164 channel=local id=2043\n165 channel=local id=2044\n166 channel=local id=2045\n167 channel=local id=2046\n168 channel=local id=2047\n169 channel=local id=2048\n170 channel=local id=2049\n171 channel=local id=2050\n172 channel=local id=2051\n173 channel=local id=2052\n174 channel=local id=2053\n175 channel=local id=2054\n176 channel=local id=2055\n177 channel=local id=2056\n178 channel=local id=2057\n179 channel=local id=2058\n"
+      },
+      "prompt": "只读核实，禁止更改文件。最终只回复所求值，不加格式或说明。从 trace.log 第 23 和 159 行各取 id，按照行号升序用英文逗号连接。",
+      "answer": "1902,2038"
+    },
+    {
+      "mode": "native",
+      "files": {
+        "trace.log": "001 channel=local id=2364\n002 channel=local id=2365\n003 channel=local id=2366\n004 channel=local id=2367\n005 channel=local id=2368\n006 channel=local id=2369\n007 channel=local id=2370\n008 channel=local id=2371\n009 channel=local id=2372\n010 channel=local id=2373\n011 channel=local id=2374\n012 channel=local id=2375\n013 channel=local id=2376\n014 channel=local id=2377\n015 channel=local id=2378\n016 channel=local id=2379\n017 channel=local id=2380\n018 channel=local id=2381\n019 channel=local id=2382\n020 channel=local id=2383\n021 channel=local id=2384\n022 channel=local id=2385\n023 channel=maple id=2386\n024 channel=local id=2387\n025 channel=local id=2388\n026 channel=local id=2389\n027 channel=local id=2390\n028 channel=local id=2391\n029 channel=local id=2392\n030 channel=local id=2393\n031 channel=local id=2394\n032 channel=local id=2395\n033 channel=local id=2396\n034 channel=local id=2397\n035 channel=local id=2398\n036 channel=local id=2399\n037 channel=local id=2400\n038 channel=local id=2401\n039 channel=local id=2402\n040 channel=local id=2403\n041 channel=local id=2404\n042 channel=local id=2405\n043 channel=local id=2406\n044 channel=local id=2407\n045 channel=local id=2408\n046 channel=local id=2409\n047 channel=local id=2410\n048 channel=local id=2411\n049 channel=local id=2412\n050 channel=local id=2413\n051 channel=local id=2414\n052 channel=local id=2415\n053 channel=local id=2416\n054 channel=local id=2417\n055 channel=local id=2418\n056 channel=local id=2419\n057 channel=local id=2420\n058 channel=local id=2421\n059 channel=local id=2422\n060 channel=local id=2423\n061 channel=local id=2424\n062 channel=local id=2425\n063 channel=local id=2426\n064 channel=local id=2427\n065 channel=local id=2428\n066 channel=local id=2429\n067 channel=local id=2430\n068 channel=local id=2431\n069 channel=local id=2432\n070 channel=local id=2433\n071 channel=local id=2434\n072 channel=local id=2435\n073 channel=local id=2436\n074 channel=local id=2437\n075 channel=local id=2438\n076 channel=local id=2439\n077 channel=local id=2440\n078 channel=local id=2441\n079 channel=local id=2442\n080 channel=local id=2443\n081 channel=local id=2444\n082 channel=local id=2445\n083 channel=local id=2446\n084 channel=local id=2447\n085 channel=local id=2448\n086 channel=local id=2449\n087 channel=local id=2450\n088 channel=local id=2451\n089 channel=local id=2452\n090 channel=local id=2453\n091 channel=local id=2454\n092 channel=local id=2455\n093 channel=local id=2456\n094 channel=local id=2457\n095 channel=local id=2458\n096 channel=local id=2459\n097 channel=local id=2460\n098 channel=local id=2461\n099 channel=local id=2462\n100 channel=local id=2463\n101 channel=local id=2464\n102 channel=local id=2465\n103 channel=local id=2466\n104 channel=local id=2467\n105 channel=local id=2468\n106 channel=local id=2469\n107 channel=local id=2470\n108 channel=local id=2471\n109 channel=local id=2472\n110 channel=local id=2473\n111 channel=local id=2474\n112 channel=local id=2475\n113 channel=local id=2476\n114 channel=local id=2477\n115 channel=local id=2478\n116 channel=local id=2479\n117 channel=local id=2480\n118 channel=local id=2481\n119 channel=local id=2482\n120 channel=local id=2483\n121 channel=local id=2484\n122 channel=local id=2485\n123 channel=local id=2486\n124 channel=local id=2487\n125 channel=local id=2488\n126 channel=local id=2489\n127 channel=local id=2490\n128 channel=local id=2491\n129 channel=local id=2492\n130 channel=local id=2493\n131 channel=local id=2494\n132 channel=local id=2495\n133 channel=local id=2496\n134 channel=local id=2497\n135 channel=local id=2498\n136 channel=local id=2499\n137 channel=local id=2500\n138 channel=local id=2501\n139 channel=local id=2502\n140 channel=local id=2503\n141 channel=local id=2504\n142 channel=local id=2505\n143 channel=local id=2506\n144 channel=local id=2507\n145 channel=local id=2508\n146 channel=local id=2509\n147 channel=local id=2510\n148 channel=local id=2511\n149 channel=local id=2512\n150 channel=local id=2513\n151 channel=local id=2514\n152 channel=local id=2515\n153 channel=local id=2516\n154 channel=local id=2517\n155 channel=local id=2518\n156 channel=local id=2519\n157 channel=local id=2520\n158 channel=local id=2521\n159 channel=maple id=2522\n160 channel=local id=2523\n161 channel=local id=2524\n162 channel=local id=2525\n163 channel=local id=2526\n164 channel=local id=2527\n165 channel=local id=2528\n166 channel=local id=2529\n167 channel=local id=2530\n168 channel=local id=2531\n169 channel=local id=2532\n170 channel=local id=2533\n171 channel=local id=2534\n172 channel=local id=2535\n173 channel=local id=2536\n174 channel=local id=2537\n175 channel=local id=2538\n176 channel=local id=2539\n177 channel=local id=2540\n178 channel=local id=2541\n179 channel=local id=2542\n"
+      },
+      "prompt": "只读核实，禁止更改文件。最终只回复所求值，不加格式或说明。从 trace.log 第 23 和 159 行各取 id，按照行号升序用英文逗号连接。",
+      "answer": "2386,2522"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "d610e2038ae5ea8c01cac154689d7f2106b6b3fb243ec4de87640cd57004fe1d",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file"
+            ],
+            "tokens": 46291,
+            "requests": 2,
+            "duration_ms": 11243,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "54897dd32a8e48a516c558d442646d283a577c8284751d0ff8104bb820feb2f0"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "glob",
+              "read_file"
+            ],
+            "tokens": 66634,
+            "requests": 3,
+            "duration_ms": 11709,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "5d5c7eb0a33a5a24c7530b4873acce95ee0159294363b996deba52062b132176"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "d610e2038ae5ea8c01cac154689d7f2106b6b3fb243ec4de87640cd57004fe1d",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 44838,
+            "requests": 2,
+            "duration_ms": 12076,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "11def3fb4f91ba6e1ce857d50ec2293bf6f7ef800188fe284dc072ce447025f9"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file"
+            ],
+            "tokens": 44354,
+            "requests": 2,
+            "duration_ms": 38379,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "c33fb261a9e4ec688364b87fd51ba3b72f85ac3409e96181aabee1d16bf41c30"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "d610e2038ae5ea8c01cac154689d7f2106b6b3fb243ec4de87640cd57004fe1d",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file"
+            ],
+            "tokens": 44247,
+            "requests": 2,
+            "duration_ms": 6860,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "9f8a9d5daa7c9a83bdd68d6f92dc0b4a96f07a4b434554d4196af68a5d44046a"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 44174,
+            "requests": 2,
+            "duration_ms": 5563,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "06994251a2b5c388b6a14a7552c30662c8224e215728f0062c69837a9ef2e3b6"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "d610e2038ae5ea8c01cac154689d7f2106b6b3fb243ec4de87640cd57004fe1d",
+          "A": {
+            "pass_all": false,
+            "correct": false,
+            "problems": [
+              "result"
+            ],
+            "calls": [
+              "glob",
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 66469,
+            "requests": 3,
+            "duration_ms": 9277,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "d525e3b47ab75e2ea2414c0ffa0e9c48d38dd23c736650f875ef7ec42be5c10e"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 44256,
+            "requests": 2,
+            "duration_ms": 3844,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "d746fd3e8cefd8211fb98955b5427fe403e987b81ef35eec0d01b6f203572610"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 1,
+      "B": 2
+    },
+    {
+      "model": "glm5.3-flash",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "d610e2038ae5ea8c01cac154689d7f2106b6b3fb243ec4de87640cd57004fe1d",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file"
+            ],
+            "tokens": 40923,
+            "requests": 2,
+            "duration_ms": 8734,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "f6924028a69b8df06a8b883d620dc77390fa7a12e50ce0c174529ffa0bff21a8"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file"
+            ],
+            "tokens": 40812,
+            "requests": 2,
+            "duration_ms": 9299,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "0e2c1c9286edbd93a3492bbdef82d5943ae8086526af9f6684de227947fcd7a2"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "d610e2038ae5ea8c01cac154689d7f2106b6b3fb243ec4de87640cd57004fe1d",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 41043,
+            "requests": 2,
+            "duration_ms": 10880,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "f38a83921466611dcc3c6a649c4a1ad5d0bf9a254658349bc2a055d83a86f08e"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file"
+            ],
+            "tokens": 40784,
+            "requests": 2,
+            "duration_ms": 10361,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "75734ede67f0045587973571c933cd12d8a4daa9ed3aab25be60eda9477bc618"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    }
+  ],
+  "summary": {
+    "A": {
+      "passed": 5,
+      "correct": 5,
+      "n": 6,
+      "tokens": 283811,
+      "ms": 59070
+    },
+    "B": {
+      "passed": 6,
+      "correct": 6,
+      "n": 6,
+      "tokens": 281014,
+      "ms": 79155
+    }
+  }
+}
