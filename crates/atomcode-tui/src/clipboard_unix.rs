@@ -525,12 +525,17 @@ fn x11_bytes(deadline: Instant) -> X11Look {
     // nothing and the next flavour is tried. A target it keeps but never
     // answers for IS a failure — the owner hung.
     let mut saw_failure = false;
+    // Running out of budget is not the same as an empty clipboard: the
+    // remaining types were never asked. Answering "nothing there" would
+    // forget a picture that is still on the clipboard.
+    let mut out_of_budget = false;
 
     for mime in PREFERRED_TYPES {
         // The whole chain shares one budget: a target the owner refuses
         // costs nothing, and one it never answers for costs what is left.
         let left = deadline.saturating_duration_since(Instant::now());
         if left == Duration::ZERO {
+            out_of_budget = true;
             break;
         }
         let Ok(target) = clipboard.getter.get_atom(mime) else {
@@ -551,7 +556,7 @@ fn x11_bytes(deadline: Instant) -> X11Look {
             return X11Look::Bytes(bytes);
         }
     }
-    if saw_failure {
+    if saw_failure || out_of_budget {
         return X11Look::Failed;
     }
     X11Look::Empty
@@ -623,7 +628,9 @@ fn wl_paste_bytes_with(
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left == Duration::ZERO {
-            break;
+            // Out of budget: the remaining types were never asked, so this is
+            // not "the clipboard holds no picture".
+            return Found::Unreadable;
         }
         match ask(mime, left) {
             Some(bytes) => {
@@ -738,6 +745,8 @@ enum TextLook {
 /// window may flash, which is why only an explicit paste reaches this — the
 /// background look must never raise one.
 fn wl_paste_text() -> TextLook {
+    // One deadline for the whole road: the types and the bytes share it, so
+    // the two steps cannot add up to more than the parent's bound allows.
     let deadline = Instant::now() + fetch_limit();
     let Some(offered) = wl_paste_types(deadline) else {
         // The types could not be read: the clipboard is not answering.
@@ -750,7 +759,9 @@ fn wl_paste_text() -> TextLook {
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left == Duration::ZERO {
-            break;
+            // Out of budget: the remaining types were never asked, so this is
+            // not "the clipboard holds no text".
+            return TextLook::Failed;
         }
         match run_helper("wl-paste", &["--no-newline", "--type", mime], left) {
             Some(bytes) => {
@@ -774,16 +785,17 @@ fn wl_paste_text() -> TextLook {
     }
 }
 
-/// Run a helper for its standard output, giving up — and killing its group —
-/// after `limit`.
+/// Run a helper for its standard output, giving up — and killing it — after
+/// `limit`.
+///
+/// The helper stays in **this** process's group rather than leading one of
+/// its own: the group that has to die with it is the one the parent kills
+/// when the read gives up, and a helper that left that group would outlive
+/// it — a `wl-paste` window still open, still holding the clipboard the next
+/// read is about to ask for.
 fn run_helper(bin: &str, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
     let mut command = Command::new(bin);
     command.args(args);
-    {
-        use std::os::unix::process::CommandExt;
-        // Its own group, so a window or MIME probe it started dies with it.
-        command.process_group(0);
-    }
     match super::read_child_with_limit(command, limit) {
         ChildRead::Done(bytes) => Some(bytes),
         ChildRead::Failed | ChildRead::TimedOut => None,

@@ -235,8 +235,20 @@ pub fn decode_rgba(raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     limits.max_image_width = Some(MAX_EDGE_CLIPBOARD);
     limits.max_image_height = Some(MAX_EDGE_CLIPBOARD);
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    let decoded = reader.decode().ok()?;
+    reader.limits(limits.clone());
+    // The decoder is built by hand so that the EXIF note can be read before
+    // the pixels are decoded — the same order `normalize_image_raw` uses.
+    // A phone writes the pixels as its sensor lies and notes how to turn
+    // them; the re-encoded picture carries no such note, so the turning has
+    // to happen here or the picture reaches the model on its side.
+    let mut decoder = reader.into_decoder().ok()?;
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let orientation = decoder.orientation();
+    let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Ok(orientation) = orientation {
+        decoded.apply_orientation(orientation);
+    }
     // Checked again on what was decoded: the header may have claimed less
     // than the pixels hold.
     if decoded.width() == 0
@@ -966,6 +978,31 @@ mod clipboard_tests {
         }
         // And the formats that DO have a decoder still read as pictures.
         assert!(looks_like_image(&qt_bmp(2, 2, &PIXELS_2X2)));
+    }
+
+    /// The clipboard path turns the picture the way the note says, the same
+    /// way the attachment path does.
+    ///
+    /// A phone writes the pixels as its sensor lies and notes how to turn
+    /// them; the re-encoded picture carries no such note, so the turning has
+    /// to happen during the decode. Without it a photo pasted from a phone
+    /// reaches the model on its side.
+    #[test]
+    fn a_clipboard_picture_is_turned_the_way_its_note_says() {
+        // A JPEG with one EXIF entry: orientation 6, "a quarter clockwise".
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(4, 2))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let note = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        jpeg.splice(2..2, note.iter().copied());
+
+        let (w, h, _) = decode_rgba(&jpeg).expect("the JPEG decodes");
+        // Turned a quarter: the 4×2 picture becomes 2×4.
+        assert_eq!((w, h), (2, 4), "the EXIF note was not applied");
     }
 }
 

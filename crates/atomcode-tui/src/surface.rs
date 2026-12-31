@@ -4912,16 +4912,44 @@ mod tests {
             .parse()
             .unwrap();
         // The grandchild is gone as well: the group was killed, not just the
-        // child. A moment is given to the kernel to reap it.
-        let mut alive = true;
+        // child.
+        //
+        // "Gone" is read as *not running*, not as *no such pid*: the
+        // grandchild is not this process's child, so nobody here reaps it and
+        // it can sit as a zombie until the init process gets to it. A zombie
+        // is dead, and waiting for the pid to disappear would make this
+        // criterion fail at random.
+        let mut running = true;
         for _ in 0..50 {
-            if unsafe { libc::kill(pid, 0) } == -1 {
-                alive = false;
+            if !process_is_running(pid) {
+                running = false;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(!alive, "the grandchild outlived the read that gave up");
+        assert!(!running, "the grandchild outlived the read that gave up");
+    }
+
+    /// Whether a process is still running.
+    ///
+    /// A zombie is not running: it has ended, and only its parent's reap is
+    /// outstanding. `kill(pid, 0)` cannot tell the two apart — it succeeds
+    /// for a zombie as well — so the state is asked for instead.
+    #[cfg(unix)]
+    fn process_is_running(pid: libc::pid_t) -> bool {
+        let Ok(output) = std::process::Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+        else {
+            // `ps` is not there: fall back to the weaker question.
+            return unsafe { libc::kill(pid, 0) } == 0;
+        };
+        if !output.status.success() {
+            // No such process.
+            return false;
+        }
+        let state = String::from_utf8_lossy(&output.stdout);
+        !state.trim_start().starts_with('Z')
     }
 
     #[cfg(unix)]
