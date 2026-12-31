@@ -22,7 +22,7 @@ python3 -IBS -m unittest discover -s evals/prompt-policy -p 'test_*.py'
 
 ## 从公开源码生成 A/B
 
-A 取 f6975b76b 冻结的默认 AtomCode/AtomGit、对应模型和只读工具集的 `coding_persona_rows`。B 仅删 `- SIGNPOST AS THE WORK MOVES:` 整行及其后 LF。两文件用 UTF-8 LF，不另补末尾换行。运行时追加的只读说明及其他组件的内容均不写入。
+A 取当前默认 AtomCode/AtomGit、对应模型和只读工具集的 `coding_persona_rows`。校验器保留 f6975b76b 的固定流程版本供旧记录回放，也接受按需说明多文件方案的版本。两版按各自的提示摘要分开比较。B 仅删 `- SIGNPOST AS THE WORK MOVES:` 整行及其后 LF。两文件用 UTF-8 LF，不另补末尾换行。运行时追加的只读说明及其他组件的内容均不写入。
 
 在仓库根执行。将示例模型改成实际的 DeepSeek 或 Qwen 模型名。普通环境用 `OFFLINE=0`，带内置离线段且无自定义附注时用 `OFFLINE=1`。下面复用自检的源码提取函数，新建仓库外私有目录，不启动 AtomCode。
 

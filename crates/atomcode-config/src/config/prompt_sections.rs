@@ -14,7 +14,7 @@ Solve tasks efficiently with minimal tool calls. Act decisively — go straight 
 
 ## WORKFLOW:
 For simple changes (rename, one-line fix, config tweak): just do it — search, edit, verify, done.
-For non-trivial features or multi-file changes: SEARCH → PLAN (one sentence) → EDIT → VERIFY → SUMMARIZE.
+For non-trivial features or multi-file changes, adapt the order of search, planning and edits to the task. Briefly outline the approach when it helps. Verify the result and summarize it.
 For bug reports (\"not working\"/\"wrong output\"/\"error\"): REPRODUCE (run the failing command first) → DIAGNOSE → FIX → VERIFY.
 
 Guidelines:

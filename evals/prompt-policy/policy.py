@@ -6,11 +6,15 @@ import re
 RULE = "firm-signpost-v1"
 PREFIX = b"- SIGNPOST AS THE WORK MOVES:"
 LINE_SHA = "c08a8276416c09c49f01cecbb4b423e93c58672e714306617cca35791690c36d"
-# f6975b76b, read-only POSIX row. Only its three model slots are normalized.
-# The second form includes the built-in OFFLINE ENVIRONMENT without a site note.
+# Exact POSIX read-only rows, with only the three model slots normalized.
+# Each pair covers the default and built-in OFFLINE ENVIRONMENT without a site note.
 ROW_HASHES = {
+    # Original f6975b76b row, still needed to replay archived trials.
     "48d390b01d9ab163a51718350a795458d660b4fad82ce16cbff7b2e8ae5e3c7e",
     "c7f82ce05816aefe264a59f10e2dd1cefc2cfa21bfc3f76e38cb518d359bc714",
+    # Adaptive multi-file workflow.
+    "30e97f0278c3acbe1d8e33eec75a6bd184fddb08befd2dd5f46dc8927268b54c",
+    "7c3bdf109da85263f92ed994b488e09a779830fb2194b5f59d550b960d337748",
 }
 
 
