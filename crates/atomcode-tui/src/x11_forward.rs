@@ -45,6 +45,18 @@ pub(crate) fn read<T: Send + 'static>(read: fn() -> Option<T>) -> Option<T> {
     })
 }
 
+/// Whether the display this process has is one an SSH connection forwards,
+/// so that reading it crosses the network first.
+///
+/// The clipboard child asks the same question, because a read of a forwarded
+/// display needs a longer bound than a read of the local one: the picture
+/// travels before it is read.
+pub(crate) fn forwarded_display() -> bool {
+    std::env::var("DISPLAY")
+        .ok()
+        .is_some_and(|display| is_forwarded(&display))
+}
+
 fn persons_own(
     env: impl Fn(&str) -> Option<String>,
     tmux: impl FnOnce(&[&str]) -> Option<String>,

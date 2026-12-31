@@ -8,6 +8,9 @@
 #[cfg(target_os = "macos")]
 #[path = "clipboard_mac.rs"]
 mod clipboard_mac;
+#[cfg(target_os = "linux")]
+#[path = "clipboard_unix.rs"]
+mod clipboard_unix;
 #[path = "link_pointer.rs"]
 mod link_pointer;
 
@@ -1966,7 +1969,7 @@ fn give_back_stderr(_held: &StderrHeld) {}
 /// evenly spread 128-byte windows of it. Sampling throughout tells apart two
 /// same-sized screenshots whose top and bottom chrome match, and keeps a look
 /// at a 4K picture to a couple of KB of hashing. `atomcode-tuix`'s, kept.
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn pixel_fingerprint(width: usize, height: usize, bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     const SAMPLES: usize = 16;
@@ -2054,6 +2057,7 @@ fn clipboard_diagnostic<T>(stage: &str, operation: impl FnOnce() -> T) -> T {
 /// (`Win+Shift+S`) and Qt screenshot tools leave a V5 header with bitfield
 /// masks that `arboard` rejects, so without it a screenshot read as "no image"
 /// — to the paste and to the hint that offers one alike.
+#[cfg(not(target_os = "linux"))]
 fn clipboard_rgba_direct() -> Option<(usize, usize, Vec<u8>)> {
     #[cfg(windows)]
     let _guard = windows_clipboard_guard();
@@ -2118,7 +2122,7 @@ mod system_clipboard {
 /// from Tokio/blocking workers (EXC_BAD_ACCESS, before Rust can unwind). Keep
 /// them in a tiny re-exec child: its `main` is the real OS main thread, and a
 /// native crash makes this read return `None` instead of taking down the TUI.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const CLIPBOARD_HELPER_ENV: &str = "ATOMCODE_INTERNAL_CLIPBOARD_HELPER";
 
 /// How long a clipboard read may take before its owner is taken as not
@@ -2166,10 +2170,10 @@ impl StallGate {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 static CLIPBOARD_STALL: StallGate = StallGate::new();
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 #[derive(Debug, PartialEq, Eq)]
 enum ChildRead {
     Done(Vec<u8>),
@@ -2177,11 +2181,28 @@ enum ChildRead {
     TimedOut,
 }
 
+/// Stop a clipboard child and everything it started.
+///
+/// A helper that leads its own group (`process_group(0)`) has its group
+/// killed, so a window or MIME probe it started dies with it: a leftover
+/// `wl-paste` window would keep grabbing the clipboard the next read is
+/// about to ask for. Where the child is no group leader this reaches no one,
+/// and the kill below still stops the child itself.
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
+fn stop_clipboard_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run `command` for its stdout, giving up — and killing it — after `limit`.
 ///
 /// Stdout is drained on its own thread so a large picture cannot fill the pipe
 /// and stall the child against a reader that is only watching the clock.
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 fn read_child_with_limit(
     mut command: std::process::Command,
     limit: std::time::Duration,
@@ -2198,8 +2219,7 @@ fn read_child_with_limit(
         return ChildRead::Failed;
     };
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_clipboard_child(&mut child);
         return ChildRead::Failed;
     };
     let (sent, received) = std::sync::mpsc::channel();
@@ -2208,16 +2228,14 @@ fn read_child_with_limit(
         let _ = sent.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
     });
     let give_up = |mut child: std::process::Child| {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_clipboard_child(&mut child);
         ChildRead::TimedOut
     };
     let left = deadline.saturating_duration_since(std::time::Instant::now());
     let bytes = match received.recv_timeout(left) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_clipboard_child(&mut child);
             return ChildRead::Failed;
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return give_up(child),
@@ -2266,6 +2284,7 @@ fn decode_clipboard_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     (pixels == bytes.len().checked_sub(HEADER)?).then(|| (width, height, bytes[HEADER..].to_vec()))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
     #[cfg(target_os = "macos")]
     {
@@ -2369,7 +2388,28 @@ pub fn run_clipboard_helper_if_requested() -> bool {
     true
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Run the private Linux clipboard child before the CLI creates its helper
+/// thread or Tokio runtime. Returns `true` when this process was the helper and
+/// the normal product startup must stop.
+///
+/// The same shape as the macOS one: the child reads the clipboard, and a
+/// non-zero exit says the clipboard could not be read — which is how the
+/// parent tells "no picture" from "nobody answered".
+#[cfg(target_os = "linux")]
+pub fn run_clipboard_helper_if_requested() -> bool {
+    let Ok(kind) = std::env::var(CLIPBOARD_HELPER_ENV) else {
+        return false;
+    };
+    if matches!(
+        clipboard_unix::serve(kind.as_str()),
+        clipboard_unix::Served::Unreadable
+    ) {
+        std::process::exit(1);
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn run_clipboard_helper_if_requested() -> bool {
     false
 }
@@ -2397,12 +2437,26 @@ fn read_raw_cf_dib() -> Option<Vec<u8>> {
 fn read_clipboard_image() -> Option<atomcode_kernel::message::ImageContent> {
     use base64::Engine as _;
 
-    let (width, height, rgba) = clipboard_rgba()?;
-    let (media_type, bytes) = clipboard_diagnostic("normalize_image", || {
-        atomcode_capabilities::image_normalize::encode_clipboard_rgba(width, height, rgba)
-    })?;
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some(atomcode_kernel::message::ImageContent { media_type, data })
+    // On Linux the clipboard is read in a child: the reading waits on an
+    // owner that may never answer, and it decodes a picture that may be
+    // large, and neither belongs on the thread that draws the screen.
+    #[cfg(target_os = "linux")]
+    {
+        let picture = clipboard_unix::read_picture()?;
+        return Some(atomcode_kernel::message::ImageContent {
+            media_type: picture.media_type,
+            data: base64::engine::general_purpose::STANDARD.encode(picture.data),
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (width, height, rgba) = clipboard_rgba()?;
+        let (media_type, bytes) = clipboard_diagnostic("normalize_image", || {
+            atomcode_capabilities::image_normalize::encode_clipboard_rgba(width, height, rgba)
+        })?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Some(atomcode_kernel::message::ImageContent { media_type, data })
+    }
 }
 
 /// Read text off the system clipboard.
@@ -2422,7 +2476,14 @@ fn read_clipboard_text() -> Option<String> {
         let text = String::from_utf8(bytes).ok()?;
         return (!text.is_empty()).then_some(text);
     }
-    #[cfg(not(target_os = "macos"))]
+    // Linux reads its text through the clipboard child as well: the direct
+    // read waits for the owner, and that wait is up to four seconds on the
+    // thread that draws the screen.
+    #[cfg(target_os = "linux")]
+    {
+        return clipboard_unix::read_text();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let mut clipboard = system_clipboard::Clipboard::new().ok()?;
         let text = clipboard.get_text().ok()?;
@@ -3278,11 +3339,11 @@ impl Surface for Terminal {
         crate::caps::remote_session()
     }
     fn clipboard_unresponsive(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             CLIPBOARD_STALL.holding(std::time::Instant::now())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }
@@ -3300,6 +3361,14 @@ impl Surface for Terminal {
     fn clipboard_mark_unavailable(&self) -> bool {
         self.clipboard_unresponsive() || self.image_marks.unavailable()
     }
+    /// The look has a road of its own, and its own gate: a look that could not
+    /// read says so here, and the hint does not record an empty clipboard where
+    /// there was only no answer. The same two gates macOS reads
+    /// (`clipboard_unresponsive` and `image_marks.unavailable`).
+    #[cfg(target_os = "linux")]
+    fn clipboard_mark_unavailable(&self) -> bool {
+        self.clipboard_unresponsive() || clipboard_unix::look_unavailable()
+    }
     fn clipboard_image_mark(&self) -> Option<u64> {
         // Not through a forwarded display either: this is the look nobody asked
         // for, and it would carry every screenshot across the network.
@@ -3315,7 +3384,11 @@ impl Surface for Terminal {
             {
                 self.image_marks.read()
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(target_os = "linux")]
+            {
+                clipboard_unix::look_mark()
+            }
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             {
                 let (width, height, rgba) = clipboard_rgba()?;
                 Some(pixel_fingerprint(width, height, &rgba))
@@ -4807,6 +4880,76 @@ mod tests {
             .unwrap();
         // Killed and reaped: the pid names no process any more.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    /// A helper that starts something of its own — a window, a MIME probe —
+    /// must not leave it behind when the read gives up.
+    ///
+    /// The child leads its own group here (`process_group(0)`), which is what
+    /// makes the group kill reach the grandchild: a kill aimed at the child
+    /// alone would leave the grandchild running, holding on to the clipboard
+    /// the next read is about to ask for.
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_read_that_gives_up_kills_the_grandchild_too() {
+        use super::{read_child_with_limit, ChildRead};
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = std::process::Command::new("sh");
+        // The grandchild is a sleep of its own, not the shell's `exec`, so it
+        // is a separate process in the same group.
+        command.args(["-c", "sleep 30 & echo $! > \"$1\"; exec sleep 30", "sh"]);
+        command.arg(&pid_file);
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let read = read_child_with_limit(command, std::time::Duration::from_secs(2));
+        assert_eq!(read, ChildRead::TimedOut);
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // The grandchild is gone as well: the group was killed, not just the
+        // child.
+        //
+        // "Gone" is read as *not running*, not as *no such pid*: the
+        // grandchild is not this process's child, so nobody here reaps it and
+        // it can sit as a zombie until the init process gets to it. A zombie
+        // is dead, and waiting for the pid to disappear would make this
+        // criterion fail at random.
+        let mut running = true;
+        for _ in 0..50 {
+            if !process_is_running(pid) {
+                running = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!running, "the grandchild outlived the read that gave up");
+    }
+
+    /// Whether a process is still running.
+    ///
+    /// A zombie is not running: it has ended, and only its parent's reap is
+    /// outstanding. `kill(pid, 0)` cannot tell the two apart — it succeeds
+    /// for a zombie as well — so the state is asked for instead.
+    #[cfg(unix)]
+    fn process_is_running(pid: libc::pid_t) -> bool {
+        let Ok(output) = std::process::Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+        else {
+            // `ps` is not there: fall back to the weaker question.
+            return unsafe { libc::kill(pid, 0) } == 0;
+        };
+        if !output.status.success() {
+            // No such process.
+            return false;
+        }
+        let state = String::from_utf8_lossy(&output.stdout);
+        !state.trim_start().starts_with('Z')
     }
 
     #[cfg(unix)]
