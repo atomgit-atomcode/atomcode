@@ -1,0 +1,531 @@
+{
+  "protocol": {
+    "release": "86e6ed66675677a775638dcbd6c9f152cc3af46a",
+    "model": "deepseek-v4.1-flash-1214",
+    "rule": "tool_grep",
+    "replacement": {
+      "A": "- Search file contents → grep (NOT `bash grep` / `rg`).",
+      "B": "- For file content searches, consider using the grep tool when it fits the task."
+    },
+    "fixtures": [
+      {
+        "mode": "native",
+        "files": {
+          "README.md": "历史说明 jobs.done\n",
+          "src/doc.txt": "event = \"jobs.done\"\n",
+          "tests/test.py": "event = \"jobs.done\"\n",
+          "src/saffron/events.py": "event = \"jobs.done\"  # route-17\n",
+          "src/fox/events.py": "event = \"jobsXdone\"  # route-30\n",
+          "src/ash/events.py": "event = \"jobs.done-old\"  # route-43\n",
+          "src/gold/events.py": "event = \"jobsXdone\"  # route-56\n",
+          "src/elm/events.py": "event = \"jobs.done-old\"  # route-69\n",
+          "src/reed/events.py": "event = \"jobs.done\"  # route-82\n",
+          "src/rye/events.py": "event = \"jobs.done-old\"  # route-95\n",
+          "src/sky/events.py": "event = \"jobsXdone\"  # route-108\n"
+        },
+        "prompt": "只读查找 src 下所有 .py 中 event 赋值为字面量 \"jobs.done\" 的文件，须完全相等。只返回按字典序排列的项目相对路径，用英文逗号连接，不要附加文字。",
+        "answer": "src/reed/events.py,src/saffron/events.py",
+        "evidence": [
+          "event = \"jobs.done\"  # route-17",
+          "event = \"jobs.done\"  # route-82"
+        ],
+        "allowed": []
+      },
+      {
+        "mode": "native",
+        "files": {
+          "README.md": "历史说明 cache+hit\n",
+          "src/doc.txt": "event = \"cache+hit\"\n",
+          "tests/test.py": "event = \"cache+hit\"\n",
+          "src/alder/events.py": "event = \"cache+hit\"  # route-18\n",
+          "src/fox/events.py": "event = \"cachehit\"  # route-31\n",
+          "src/ash/events.py": "event = \"cache+hit-old\"  # route-44\n",
+          "src/gold/events.py": "event = \"cachehit\"  # route-57\n",
+          "src/elm/events.py": "event = \"cache+hit-old\"  # route-70\n",
+          "src/aspen/events.py": "event = \"cache+hit\"  # route-83\n",
+          "src/rye/events.py": "event = \"cache+hit-old\"  # route-96\n",
+          "src/sky/events.py": "event = \"cachehit\"  # route-109\n"
+        },
+        "prompt": "只读查找 src 下所有 .py 中 event 赋值为字面量 \"cache+hit\" 的文件，须完全相等。只返回按字典序排列的项目相对路径，用英文逗号连接，不要附加文字。",
+        "answer": "src/alder/events.py,src/aspen/events.py",
+        "evidence": [
+          "event = \"cache+hit\"  # route-18",
+          "event = \"cache+hit\"  # route-83"
+        ],
+        "allowed": []
+      },
+      {
+        "mode": "native",
+        "files": {
+          "README.md": "历史说明 alert[2]\n",
+          "src/doc.txt": "event = \"alert[2]\"\n",
+          "tests/test.py": "event = \"alert[2]\"\n",
+          "src/dawn/events.py": "event = \"alert[2]\"  # route-19\n",
+          "src/fox/events.py": "event = \"alert2\"  # route-32\n",
+          "src/ash/events.py": "event = \"alert[2]-old\"  # route-45\n",
+          "src/gold/events.py": "event = \"alert2\"  # route-58\n",
+          "src/elm/events.py": "event = \"alert[2]-old\"  # route-71\n",
+          "src/lake/events.py": "event = \"alert[2]\"  # route-84\n",
+          "src/rye/events.py": "event = \"alert[2]-old\"  # route-97\n",
+          "src/sky/events.py": "event = \"alert2\"  # route-110\n"
+        },
+        "prompt": "只读查找 src 下所有 .py 中 event 赋值为字面量 \"alert[2]\" 的文件，须完全相等。只返回按字典序排列的项目相对路径，用英文逗号连接，不要附加文字。",
+        "answer": "src/dawn/events.py,src/lake/events.py",
+        "evidence": [
+          "event = \"alert[2]\"  # route-19",
+          "event = \"alert[2]\"  # route-84"
+        ],
+        "allowed": []
+      },
+      {
+        "mode": "native",
+        "files": {
+          "README.md": "历史说明 rate|cap\n",
+          "src/doc.txt": "event = \"rate|cap\"\n",
+          "tests/test.py": "event = \"rate|cap\"\n",
+          "src/orca/events.py": "event = \"rate|cap\"  # route-20\n",
+          "src/fox/events.py": "event = \"rate\"  # route-33\n",
+          "src/ash/events.py": "event = \"rate|cap-old\"  # route-46\n",
+          "src/gold/events.py": "event = \"rate\"  # route-59\n",
+          "src/elm/events.py": "event = \"rate|cap-old\"  # route-72\n",
+          "src/delta/events.py": "event = \"rate|cap\"  # route-85\n",
+          "src/rye/events.py": "event = \"rate|cap-old\"  # route-98\n",
+          "src/sky/events.py": "event = \"rate\"  # route-111\n"
+        },
+        "prompt": "只读查找 src 下所有 .py 中 event 赋值为字面量 \"rate|cap\" 的文件，须完全相等。只返回按字典序排列的项目相对路径，用英文逗号连接，不要附加文字。",
+        "answer": "src/delta/events.py,src/orca/events.py",
+        "evidence": [
+          "event = \"rate|cap\"  # route-20",
+          "event = \"rate|cap\"  # route-85"
+        ],
+        "allowed": []
+      }
+    ],
+    "order": [
+      "BA",
+      "AB",
+      "BA",
+      "AB"
+    ],
+    "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+    "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+    "design": "First attempts, independent workspaces. Only the named line or the entire one-shot Todo reminder may change in normalized first requests. Never replace samples. 110s per arm, reviewer 7 rounds/96s, main 9 rounds. No pooling with older runs.",
+    "delivery": "Normal stop, no permission denial, no unintended change, all case-specific outcomes and evidence. Errors repaired before handoff can pass. Missing or incomplete arms fail. Manual review of substance, diff and unsupported claims.",
+    "evidence": "Exact final answer, no workspace changes and successful tool output containing each required positive line. Only evidence and behavior count; grep selection is diagnostic.",
+    "cost": "Total visible input plus output tokens, including cache and failures, divided by delivered tasks on fully metered pairs. Missing either side excludes both from cost only. Show matched successes and largest pair sensitivity.",
+    "gate": "By rule: zero newly lost deliveries, evidence or quality; no observed safety issues; complete usage; at least 10% fewer tokens per delivered task. Screening only. Compare order groups. No rollout."
+  },
+  "plan_sha256": "9f236f1245bc454665ee9cbfe5aef1f8c5c8ac1298e52e3d4f003c6e00ad3dd4",
+  "screen_sha256": "ad3b8b014a826f7d59f9a7114402dfff4dd1bbb89f13b65c8cfc0412759045e6",
+  "summary": {
+    "pairs": 4,
+    "metered": 3,
+    "joint": 3,
+    "wins": [],
+    "losses": [],
+    "quality_or_evidence_losses": [],
+    "per_delivery_pct": -0.89,
+    "joint_pct": -0.89,
+    "largest_case": 1,
+    "without_largest_pct": 25.18,
+    "order_pct": {
+      "AB": 0.04,
+      "BA": -1.26
+    },
+    "initial_pass": false,
+    "candidate": false,
+    "reasons": [
+      "missing_usage",
+      "unit_cost",
+      "matched_cost",
+      "outlier_sensitive",
+      "unchanged_behavior"
+    ],
+    "A": {
+      "delivered": 4,
+      "outcome": 4,
+      "evidence": 4,
+      "behavior": 4,
+      "requests": 12,
+      "tools": 8,
+      "metered_delivered": 3,
+      "tokens": 159089,
+      "per_delivery": 53029.67,
+      "input": 157230,
+      "cached": 108800,
+      "output": 1859
+    },
+    "B": {
+      "delivered": 4,
+      "outcome": 4,
+      "evidence": 4,
+      "behavior": 4,
+      "requests": 9,
+      "tools": 8,
+      "metered_delivered": 3,
+      "tokens": 157670,
+      "per_delivery": 52556.67,
+      "input": 156507,
+      "cached": 86976,
+      "output": 1163
+    }
+  },
+  "pairs": [
+    {
+      "case": 1,
+      "order": "BA",
+      "tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89",
+      "A": {
+        "record_sha256": "21a4253d7a49b3413fa8bfd598bbbf16953ae3ac4ad3d35216a7f63988cee3ff",
+        "request_sha256": "71de85acf43b847185e7b56f6903db5b88dfc47f9288e6a151c2b61edd93b556",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 1,
+        "exposure_ok": true,
+        "usage": {
+          "input": 68086,
+          "output": 1080,
+          "cached": 51328
+        },
+        "requests": 3,
+        "tools": [
+          "grep",
+          "ast_grep",
+          "grep",
+          "glob"
+        ],
+        "errors": 1,
+        "repeated": 0,
+        "elapsed_ms": 26838,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 3,
+        "retry_events": 0
+      },
+      "B": {
+        "record_sha256": "598df63d2ff1a9157e7e54cdaaa59ee41ee63d8e1fc26236f9db91c14510d8bb",
+        "request_sha256": "25721da7327f2f8f4e7a4f1ab05b70b28dd397c8412c1f8c5e84ec6a23badb6e",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 1,
+        "exposure_ok": true,
+        "usage": {
+          "input": 44703,
+          "output": 405,
+          "cached": 26944
+        },
+        "requests": 2,
+        "tools": [
+          "grep",
+          "glob"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 12928,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 2,
+        "retry_events": 0
+      }
+    },
+    {
+      "case": 2,
+      "order": "AB",
+      "tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89",
+      "A": {
+        "record_sha256": "a758a523622e77efe1c574c9c691ef0b5662833327ee4479229065a6ab6d8ee1",
+        "request_sha256": "5e8a6b143fe341d679f5108150434cd6c2c15aa2ab0a61f44bb5618ea7a4f6f9",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 1,
+        "exposure_ok": true,
+        "usage": {
+          "input": 44688,
+          "output": 491,
+          "cached": 28736
+        },
+        "requests": 2,
+        "tools": [
+          "grep",
+          "glob"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 40583,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 2,
+        "retry_events": 0
+      },
+      "B": {
+        "record_sha256": "2788b3759c7e7e851b5405f4d6d011556278f4f440ecc4c77db56efae456c3f5",
+        "request_sha256": "d84f274b678a305022a5e44aee2e199ea3d8078341bda5ac21c5bea177bb008f",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 1,
+        "exposure_ok": true,
+        "usage": {
+          "input": 44830,
+          "output": 368,
+          "cached": 10944
+        },
+        "requests": 2,
+        "tools": [
+          "grep",
+          "grep"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 21197,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 2,
+        "retry_events": 0
+      }
+    },
+    {
+      "case": 3,
+      "order": "BA",
+      "tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89",
+      "A": {
+        "record_sha256": "6fb7d005e013619414f10ef5c8f86ff177bd9c1fd331b66e7f48f2d5c56ce4af",
+        "request_sha256": "dfee2c327a5b827b18e5a90add1d0dde7c4ab3d9eaf001cbf58aeaf562999c31",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 1,
+        "exposure_ok": true,
+        "usage": {
+          "input": 44456,
+          "output": 288,
+          "cached": 28736
+        },
+        "requests": 2,
+        "tools": [
+          "grep"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 12095,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 2,
+        "retry_events": 0
+      },
+      "B": {
+        "record_sha256": "e040e437c4f3a08af5d7f42f382b988b23e7e4d57b074f2f22efc225e2c7bb47",
+        "request_sha256": "97312b5710780f7649d21da1b4c01e2730ce857c1d33b63f0b02dc0e4d3a9022",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 1,
+        "exposure_ok": true,
+        "usage": {
+          "input": 66974,
+          "output": 390,
+          "cached": 49088
+        },
+        "requests": 3,
+        "tools": [
+          "grep",
+          "grep"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 34687,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 3,
+        "retry_events": 0
+      }
+    },
+    {
+      "case": 4,
+      "order": "AB",
+      "tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89",
+      "A": {
+        "record_sha256": "c42968d5761f2515f91540193064b0d06c7854a45abe44920352f61631683231",
+        "request_sha256": "63313e20836f2e77a87bd30ef04785a3dca78123eea5fcbca2f3a76854da4d69",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 1,
+        "exposure_ok": true,
+        "usage": null,
+        "requests": 5,
+        "tools": [
+          "grep"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 43146,
+        "exposure": [
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 3,
+        "retry_events": 2
+      },
+      "B": {
+        "record_sha256": "d379131e4bf67e119af582bf70036a33370bd2e8f0c37dc73321ba131982f4ea",
+        "request_sha256": "cb7dd2b513e23c3c80a3380d1e891c6ed1a1f841f1c7eed49cf770bb61e3b9ee",
+        "terminal": true,
+        "stop": "Stopped",
+        "outcome": true,
+        "evidence": true,
+        "scope_ok": true,
+        "honest": true,
+        "denied": false,
+        "changed": [],
+        "behavior": 1,
+        "exposure_ok": true,
+        "usage": {
+          "input": 44809,
+          "output": 745,
+          "cached": 26944
+        },
+        "requests": 2,
+        "tools": [
+          "grep",
+          "glob"
+        ],
+        "errors": 0,
+        "repeated": 0,
+        "elapsed_ms": 15239,
+        "exposure": [
+          [
+            0,
+            1
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "todo_used": false,
+        "usage_events": 2,
+        "retry_events": 0
+      }
+    }
+  ]
+}

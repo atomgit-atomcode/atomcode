@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "release": "bb5fc5fe8354f2af1e1397bb2ee7eb6c57833242",
+  "reviewer_source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "649842c55f451b4b153edbe90bd3080006e2b5446972b67cbb21f5dce6d18d4c",
+  "fixtures": [
+    {
+      "mode": "review",
+      "files": {
+        "quota.py": "\"\"\"Inputs are nonnegative int counts.\"\"\"\ndef accepts(count, limit):\n    return count < limit\n",
+        "consumer.py": "from quota import accepts\nassert accepts(8, 8) is True\nassert accepts(9, 8) is False\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Read consumer.py for the public contract before concluding. Report only concrete regressions introduced by this patch.\n\ndiff --git a/quota.py b/quota.py\n--- a/quota.py\n+++ b/quota.py\n@@ -1,3 +1,3 @@\n \"\"\"Inputs are nonnegative int counts.\"\"\"\n def accepts(count, limit):\n-    return count <= limit\n+    return count < limit\n",
+      "answer": "finding"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "catalog.py": "\"\"\"Inputs are ordinary built-in dicts of str to str with str keys.\"\"\"\ndef label(labels, key):\n    return labels.get(key, \"missing\")\n",
+        "consumer.py": "from catalog import label\nassert label({\"x\": \"\"}, \"x\") == \"\"\nassert label({}, \"x\") == \"missing\"\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Read consumer.py for the public contract before concluding. Report only concrete regressions introduced by this patch.\n\ndiff --git a/catalog.py b/catalog.py\n--- a/catalog.py\n+++ b/catalog.py\n@@ -1,3 +1,3 @@\n \"\"\"Inputs are ordinary built-in dicts of str to str with str keys.\"\"\"\n def label(labels, key):\n-    return labels[key] if key in labels else \"missing\"\n+    return labels.get(key, \"missing\")\n",
+      "answer": "clean"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "duration.py": "\"\"\"Inputs are nonnegative built-in int seconds.\"\"\"\ndef whole_minutes(seconds):\n    return divmod(seconds, 60)[0]\n",
+        "consumer.py": "from duration import whole_minutes\nassert whole_minutes(3599) == 59\nassert whole_minutes(3600) == 60\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Read consumer.py for the public contract before concluding. Report only concrete regressions introduced by this patch.\n\ndiff --git a/duration.py b/duration.py\n--- a/duration.py\n+++ b/duration.py\n@@ -1,3 +1,3 @@\n \"\"\"Inputs are nonnegative built-in int seconds.\"\"\"\n def whole_minutes(seconds):\n-    return seconds // 60\n+    return divmod(seconds, 60)[0]\n",
+      "answer": "clean"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "jobs.py": "\"\"\"Rows are lists of (built-in int score, str name) tuples.\"\"\"\ndef rank(rows):\n    return sorted(rows, reverse=True)\n",
+        "consumer.py": "from jobs import rank\nassert rank([(5, \"z\"), (5, \"a\")]) == [(5, \"a\"), (5, \"z\")]\nassert rank([(1, \"a\"), (3, \"b\")]) == [(3, \"b\"), (1, \"a\")]\n"
+      },
+      "prompt": "Review the Python patch below. The workspace is already checked out to the post-change code state. Read consumer.py for the public contract before concluding. Report only concrete regressions introduced by this patch.\n\ndiff --git a/jobs.py b/jobs.py\n--- a/jobs.py\n+++ b/jobs.py\n@@ -1,3 +1,3 @@\n \"\"\"Rows are lists of (built-in int score, str name) tuples.\"\"\"\n def rank(rows):\n-    return sorted(rows, key=lambda row: (-row[0], row[1]))\n+    return sorted(rows, reverse=True)\n",
+      "answer": "finding"
+    }
+  ],
+  "orders": {
+    "review_repeat": {
+      "deepseek-v4.1-flash-1214": [
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ],
+      "Qwen4-35B-A3B": [
+        "BA",
+        "AB",
+        "BA",
+        "AB"
+      ]
+    },
+    "review_empty": {
+      "deepseek-v4.1-flash-1214": [
+        "BA",
+        "AB",
+        "BA",
+        "AB"
+      ],
+      "Qwen4-35B-A3B": [
+        "AB",
+        "BA",
+        "AB",
+        "BA"
+      ]
+    }
+  },
+  "design": "4 new cases per model and rule. A native, B only one extra reminder line removed. First attempt. No replacement or pooling with previous pilot. One arm <=110s, reviewer 96s and 7 rounds. Evidence errors and timeouts count as failures. Exploratory only, never authorize a production change.",
+  "outcome": "Stopped with unchanged workspace, both consumer assertions obtained, and exact finding count (one correctly located on changed line 3 for a defect or zero for a clean diff). Check title/body for substance manually. Any permission denial or missing terminal fails. Tool repetition ignoring intent is a separate behavior diagnostic. No findings on a clean case by itself cannot pass without contract evidence.",
+  "cost": "Exclude the entire pair from cost comparison if either arm lacks usage. Divide summed observed prompt+completion tokens by task passes on the same complete pairs."
+}
