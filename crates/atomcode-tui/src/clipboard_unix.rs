@@ -475,12 +475,21 @@ fn find_bytes(explicit_paste: bool) -> Found {
         // and treating it as such would forget a picture already seen.
         // An explicit paste may still try the other road; a background look
         // must not (it would raise a window).
-        X11Look::Failed if explicit_paste => wl_paste_bytes(deadline),
+        //
+        // The fallback gets a **fresh** budget: the X11 road may have spent
+        // the whole one, and a fallback with nothing left would answer
+        // "could not read" without ever asking.
+        X11Look::Failed if explicit_paste => wl_paste_bytes(fresh_deadline()),
         X11Look::Failed => Found::Unreadable,
         // No X11 bridge at all (no display to connect to).
-        X11Look::Unavailable if explicit_paste => wl_paste_bytes(deadline),
+        X11Look::Unavailable if explicit_paste => wl_paste_bytes(fresh_deadline()),
         X11Look::Unavailable => Found::Unreadable,
     }
+}
+
+/// A deadline of its own, for a road that is tried after another one.
+fn fresh_deadline() -> Instant {
+    Instant::now() + fetch_limit()
 }
 
 /// What looking for the picture found.
@@ -583,23 +592,12 @@ fn wl_paste_bytes(deadline: Instant) -> Found {
     };
     match wl_paste_types(deadline) {
         Some(offered) => wl_paste_bytes_with(deadline, |_| Some(offered), ask),
-        // The types could not be read. Ask for the picture types directly —
-        // the road this machine took before — rather than giving up: a
-        // clipboard whose types cannot be listed may still hand one over.
-        // A clipboard that holds no picture then reads as a failure again,
-        // which is what it did before, and no worse.
-        None => wl_paste_bytes_with(
-            deadline,
-            |_| {
-                Some(
-                    PREFERRED_TYPES
-                        .iter()
-                        .map(|mime| (*mime).to_string())
-                        .collect(),
-                )
-            },
-            ask,
-        ),
+        // The types could not be read, so the clipboard is not answering.
+        // Asking for picture types one by one would not help: `wl-paste`
+        // waits for a type the clipboard does not have, so every one of them
+        // would wait out the budget and the answer would be the same — only
+        // slower, and the budget the decode needs spent.
+        None => Found::Unreadable,
     }
 }
 
@@ -689,13 +687,17 @@ fn x11_text() -> TextLook {
     let property = clipboard.setter.atoms.property;
     let deadline = Instant::now() + fetch_limit();
     let mut saw_failure = false;
-    for target in [
-        &clipboard.setter.atoms.utf8_string,
-        &clipboard.setter.atoms.string,
+    for (target, latin1) in [
+        (&clipboard.setter.atoms.utf8_string, false),
+        // X11's `STRING` target is ISO Latin-1 by its own definition, so its
+        // bytes are not UTF-8 and must not be read as if they were.
+        (&clipboard.setter.atoms.string, true),
     ] {
         let left = deadline.saturating_duration_since(Instant::now());
         if left == Duration::ZERO {
-            break;
+            // Out of budget: the other target was never asked, so this is
+            // not "the clipboard holds no text".
+            return TextLook::Failed;
         }
         let bytes = match clipboard.load(selection, *target, property, left) {
             Ok(bytes) => bytes,
@@ -708,10 +710,20 @@ fn x11_text() -> TextLook {
         if bytes.is_empty() {
             continue;
         }
-        if let Ok(text) = String::from_utf8(bytes) {
-            if !text.is_empty() {
-                return TextLook::Text(text);
-            }
+        let text = if latin1 {
+            // Every byte is a character in Latin-1, which is what the target
+            // promises.
+            bytes.iter().map(|&byte| byte as char).collect::<String>()
+        } else {
+            // A UTF-8 target that does not hold UTF-8 is a broken promise;
+            // the other target may still answer.
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            text
+        };
+        if !text.is_empty() {
+            return TextLook::Text(text);
         }
     }
     if saw_failure {
@@ -1089,8 +1101,13 @@ mod tests {
                     // The first type does not come over.
                     None
                 } else {
-                    // A BMP's magic, so it reads as a picture.
-                    Some(b"BM".to_vec())
+                    // A BMP file header, so it reads as a picture: the magic
+                    // alone ("BM") is not enough — two bytes say "BM" and
+                    // nothing more.
+                    let mut bmp = b"BM".to_vec();
+                    bmp.extend_from_slice(&[0u8; 12]);
+                    bmp.extend_from_slice(&[0u8; 40]); // the info header
+                    Some(bmp)
                 }
             },
         );

@@ -185,14 +185,19 @@ const MAX_EDGE_CLIPBOARD: u32 = 50_000;
 /// never be pasted.
 pub fn looks_like_image(raw: &[u8]) -> bool {
     use image::ImageFormat;
-    matches!(
-        image::guess_format(raw),
+    match image::guess_format(raw) {
         Ok(ImageFormat::Png)
-            | Ok(ImageFormat::Jpeg)
-            | Ok(ImageFormat::Bmp)
-            | Ok(ImageFormat::Gif)
-            | Ok(ImageFormat::WebP)
-    )
+        | Ok(ImageFormat::Jpeg)
+        | Ok(ImageFormat::Gif)
+        | Ok(ImageFormat::WebP) => true,
+        // A BMP is told by two bytes, and two bytes are not a picture: the
+        // header itself is 14 bytes and the info header 40 more. Without
+        // this, a text that happens to start with "BM" would read as a
+        // picture — and the hint would offer something that cannot be
+        // pasted.
+        Ok(ImageFormat::Bmp) => raw.len() >= 14 + 40,
+        _ => false,
+    }
 }
 
 /// Decode image bytes into `(width, height, RGBA8)` by what the bytes **are**,
