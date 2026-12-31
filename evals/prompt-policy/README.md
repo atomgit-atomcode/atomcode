@@ -1,5 +1,7 @@
 # 单条系统约束配对评测
 
+[Recommended 档 24 对实测](RECOMMENDED.md)对比强制指令和柔性建议，分别统计指定文件与自主核查时的交付质量和 Token 成本。
+
 [离线复算和 Reviewer 四档策略](EXPERIMENT.md)支持按模型试验单条规则。[两条 Reviewer 规则的 16 对复测](REVIEWER-RECHECK.md)列出任务交付、重复调用和成本差异。输出含中文，在非 UTF-8 环境可用 `python3 -X utf8 -IBS evals/prompt-policy/outcomes.py` 复算。
 
 [查看 21 条强约束试点和逐条复算方法](PILOT-2026-12-31.md)，或阅读[单条变体与首请求核对方法](CONSTRAINTS.md)。下文介绍进度汇报评测。
