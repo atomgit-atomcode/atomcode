@@ -17910,6 +17910,86 @@ mod task_spec_source_tests {
         );
     }
 
+    /// The page puts what was said into a running turn with that turn by its
+    /// number. A session kept by an older version gave it one of its own, and
+    /// every message after it the time of the turn before.
+    #[test]
+    fn a_converted_session_shows_a_message_sent_into_a_turn_with_that_turn() {
+        use atomcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use atomcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+        let reply = |turn_id, round| {
+            let mut reply = Message::assistant("done", vec![]);
+            reply.meta = Some(MessageMeta {
+                turn_id,
+                round,
+                ..Default::default()
+            });
+            reply
+        };
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user("one"),
+            reply(1, 1),
+            Message::user("into one"),
+            reply(1, 2),
+            Message::user("two"),
+            reply(2, 1),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = NativeSessionManager::with_root(dir.path());
+        let lease = storage.acquire_lease("older").unwrap();
+        let mut meta = SessionMeta::new("older", "/project", 1);
+        meta.owner = StorageOwner::Native;
+        storage
+            .commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        std::fs::write(
+            dir.path().join("older.jsonl"),
+            concat!(
+                r#"{"v":1,"ts":1900,"started_at":1000,"session_id":"older","turn_id":1}"#,
+                "\n",
+                r#"{"v":1,"ts":2900,"started_at":2000,"session_id":"older","turn_id":2}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert!(storage.open_as_events(&lease).unwrap());
+
+        let events = storage.load_events("older").unwrap();
+        let session = crate::legacy_convert::CatalogSessionView {
+            snapshot: storage.load_snapshot("older").unwrap(),
+            meta: storage.read_meta("older").unwrap(),
+            presentation: PresentationFile::default(),
+        };
+        let turns = session_turn_timestamps("", "older", Some(&events));
+        let shown =
+            merge_session_messages_for_display(&session, &turns, &storage, Some(&events), false)
+                .unwrap();
+        let said: Vec<_> = shown
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| {
+                (
+                    message.content.as_str(),
+                    message.turn_id,
+                    message.created_at,
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("one", Some(1), Some(1000)),
+                ("into one", Some(1), Some(1000)),
+                ("two", Some(2), Some(2000)),
+            ]
+        );
+    }
+
     #[test]
     fn source_buttons_use_native_event_ids_even_when_user_text_is_identical() {
         let text = "identical original text";

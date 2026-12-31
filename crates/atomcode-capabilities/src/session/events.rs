@@ -3238,10 +3238,14 @@ pub fn events_from_snapshot(snapshot: &SessionSnapshot, first_seq: SeqNo) -> Vec
                 }
             }
             Role::User if !message.synthetic => {
-                turn = turns[prompt];
+                let opens;
+                (turn, opens) = turns[prompt];
                 prompt += 1;
-                round = 0;
-                events.push(SessionEvent::TurnStart { turn });
+                // One sent into a running turn is said in it: its rounds go on.
+                if opens {
+                    round = 0;
+                    events.push(SessionEvent::TurnStart { turn });
+                }
                 events.push(SessionEvent::UserMessage {
                     turn,
                     text: message.text.clone(),
@@ -3329,24 +3333,51 @@ pub fn events_from_snapshot(snapshot: &SessionSnapshot, first_seq: SeqNo) -> Vec
         .collect()
 }
 
-/// The turn id each real user prompt opened, in order.
-fn turn_of_each_prompt(messages: &[Message]) -> Vec<u64> {
+/// The turn each real user prompt belongs to, in order, and whether it opened it.
+///
+/// A turn takes one number, whatever comes of it. So where fewer numbers went by
+/// between two replies than prompts were made, the first of those prompts were
+/// sent into the turn that was running. A number seen again is that same turn
+/// only while its rounds go on; otherwise the numbering had started over.
+fn turn_of_each_prompt(messages: &[Message]) -> Vec<(u64, bool)> {
     let mut turns = Vec::new();
     let mut last = 0u64;
-    for (index, message) in messages.iter().enumerate() {
-        if message.role != Role::User || message.synthetic {
-            continue;
+    let mut before: Option<(u64, u32)> = None;
+    let mut waiting = 0u64;
+    let mut place = |waiting: u64, before: Option<(u64, u32)>, after: Option<(u64, u32)>| {
+        let joined = match (before, after) {
+            (Some((from, _)), Some((to, _))) if to > from => waiting.saturating_sub(to - from),
+            (Some((from, round)), Some((to, next))) if to == from && next > round => waiting,
+            _ => 0,
+        };
+        for nth in 1..=waiting {
+            // Where the start of the running turn was folded away, the first
+            // prompt left of it opens it.
+            let opens = nth > joined || last == 0;
+            if opens {
+                let number = if nth <= joined {
+                    before
+                } else {
+                    after.filter(|_| nth == waiting)
+                };
+                last = number
+                    .map(|(turn, _)| turn)
+                    .filter(|turn| *turn > last)
+                    .unwrap_or(last + 1);
+            }
+            turns.push((last, opens));
         }
-        let stored = messages[index + 1..]
-            .iter()
-            .take_while(|m| m.role != Role::User || m.synthetic)
-            .filter_map(|m| m.meta.as_ref())
-            .map(|meta| meta.turn_id)
-            .find(|id| *id > 0);
-        let turn = stored.filter(|id| *id > last).unwrap_or(last + 1);
-        turns.push(turn);
-        last = turn;
+    };
+    for message in messages {
+        if message.role == Role::User && !message.synthetic {
+            waiting += 1;
+        } else if let Some(meta) = message.meta.as_ref().filter(|meta| meta.turn_id > 0) {
+            let after = Some((meta.turn_id, meta.round));
+            place(waiting, before, after);
+            (waiting, before) = (0, after);
+        }
     }
+    place(waiting, before, None);
     turns
 }
 
@@ -5945,6 +5976,63 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
+    /// The times of a turn are filed under its number. A message sent into a turn
+    /// moves none of them to another.
+    #[test]
+    fn turns_after_an_interjection_keep_their_own_times_when_converted() {
+        let (_dir, manager) = store();
+        let lease = manager.acquire_lease("s1").unwrap();
+        let snapshot = stored(&[
+            Ok("one"),
+            Err((1, 1)),
+            Ok("into one"),
+            Err((1, 2)),
+            Ok("two"),
+            Err((2, 1)),
+            Ok("three"),
+            Err((3, 1)),
+        ]);
+        let presentation = crate::session::PresentationFile::default();
+        manager
+            .commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta("s1"))
+            .unwrap();
+        let times: String = (1..=3)
+            .map(|turn| {
+                format!(
+                    "{{\"v\":1,\"ts\":{turn}900,\"started_at\":{turn}000,\"session_id\":\"s1\",\"turn_id\":{turn}}}\n"
+                )
+            })
+            .collect();
+        fs::write(manager.path_for("s1", "jsonl").unwrap(), times).unwrap();
+
+        assert!(manager.open_as_events(&lease).unwrap(), "converted");
+        let events = manager.load_events("s1").unwrap();
+        let sent: Vec<_> = events
+            .iter()
+            .filter_map(|logged| match &logged.event {
+                SessionEvent::UserMessage { turn, text, .. } => {
+                    Some((*turn, text.as_str(), logged.at))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (1, "one", 1000),
+                // When it was sent was not kept.
+                (1, "into one", 1000),
+                (2, "two", 2000),
+                (3, "three", 3000),
+            ]
+        );
+        let started: Vec<_> = turn_timestamps(&events)
+            .into_iter()
+            .map(|(turn, time)| (turn, time.started_at))
+            .collect();
+        assert_eq!(started, [(1, Some(1000)), (2, Some(2000)), (3, Some(3000))]);
+    }
+
     fn titles(manager: &SessionManager, id: &str) -> Vec<(String, bool)> {
         manager
             .load_events(id)
@@ -6543,6 +6631,171 @@ mod tests {
         assert!(!manager.index_path("s2").unwrap().exists());
         assert!(!manager.events_path("s2").unwrap().exists());
         assert!(manager.load_native_session("s1").is_ok());
+    }
+
+    fn reply_in(turn_id: u64, round: u32) -> Message {
+        let call = atomcode_kernel::tool::ToolCall {
+            id: "call".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        };
+        let mut reply = Message::assistant(format!("turn {turn_id} round {round}"), vec![call]);
+        reply.meta = Some(atomcode_kernel::message::MessageMeta {
+            turn_id,
+            round,
+            ..Default::default()
+        });
+        reply
+    }
+
+    /// A stored conversation: a prompt by its words, a reply by its turn and round.
+    fn stored(said: &[Result<&str, (u64, u32)>]) -> SessionSnapshot {
+        let mut messages = Vec::new();
+        for one in said {
+            match one {
+                Ok(prompt) => messages.push(Message::user(*prompt)),
+                Err((turn, round)) => {
+                    messages.push(reply_in(*turn, *round));
+                    messages.push(Message::tool_result("call", "read it", false));
+                }
+            }
+        }
+        SessionSnapshot::new(messages)
+    }
+
+    /// The turn of each prompt; one that did not open it is marked.
+    fn prompts_of(events: &[LoggedEvent]) -> Vec<(u64, &str, bool)> {
+        let mut started = None;
+        let mut prompts = Vec::new();
+        for logged in events {
+            match &logged.event {
+                SessionEvent::TurnStart { turn } => started = Some(*turn),
+                SessionEvent::UserMessage { turn, text, .. } => {
+                    prompts.push((*turn, text.as_str(), started.take() == Some(*turn)));
+                }
+                _ => {}
+            }
+        }
+        prompts
+    }
+
+    /// A message sent into a running turn was made a turn of its own, and every
+    /// later turn was given the number, and with it the times, of the one before.
+    #[test]
+    fn a_message_sent_into_a_running_turn_is_converted_into_that_turn() {
+        let snapshot = stored(&[
+            Ok("one"),
+            Err((1, 1)),
+            Ok("two"),
+            Err((2, 1)),
+            Err((2, 2)),
+            Ok("into two"),
+            Err((2, 3)),
+            Ok("and"),
+            Ok("again"),
+            Err((2, 4)),
+            Ok("three"),
+            Err((3, 1)),
+        ]);
+        let events = events_from_snapshot(&snapshot, 1);
+        assert_eq!(
+            prompts_of(&events),
+            [
+                (1, "one", true),
+                (2, "two", true),
+                (2, "into two", false),
+                (2, "and", false),
+                (2, "again", false),
+                (3, "three", true),
+            ]
+        );
+        assert!(same_conversation(
+            &derive_messages_with_meta(&events),
+            &snapshot.messages
+        ));
+        // A result is found by its turn and round: neither may come twice.
+        let mut rounds: Vec<_> = events
+            .iter()
+            .filter_map(|logged| match &logged.event {
+                SessionEvent::AssistantMessage { turn, round, .. } => Some((*turn, *round)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rounds, [(1, 1), (2, 1), (2, 2), (2, 3), (2, 4), (3, 1)]);
+        rounds.dedup();
+        assert_eq!(rounds.len(), 6);
+
+        // Any prompt can still be gone back to, those sent into a turn included.
+        for (at, message) in snapshot.messages.iter().enumerate() {
+            if message.role != Role::User {
+                continue;
+            }
+            let target = &snapshot.messages[..at];
+            let mut after = events.clone();
+            for event in events_to_undo(&events, target, &[]) {
+                let seq = next_seq(&after);
+                after.push(logged(seq, 0, event));
+            }
+            assert!(
+                same_conversation(&derive_messages_with_meta(&after), target),
+                "back to {:?}",
+                message.text
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_message_that_was_sent_into_a_turn_is_converted_into_it() {
+        type Said<'a> = Result<&'a str, (u64, u32)>;
+        let cases: [(&str, &[Said], &[(u64, &str, bool)]); 7] = [
+            (
+                "sent into a turn whose start was folded into a summary",
+                &[
+                    Err((5, 3)),
+                    Ok("a"),
+                    Err((5, 4)),
+                    Ok("b"),
+                    Err((5, 5)),
+                    Ok("c"),
+                    Err((6, 1)),
+                ],
+                &[(5, "a", true), (5, "b", false), (6, "c", true)],
+            ),
+            (
+                "stopped before it was answered: no number was taken for it",
+                &[Ok("a"), Err((5, 1)), Ok("b"), Ok("c"), Err((6, 1))],
+                &[(5, "a", true), (5, "b", false), (6, "c", true)],
+            ),
+            (
+                "a turn of its own that failed: it took a number",
+                &[Ok("a"), Err((5, 1)), Ok("b"), Ok("c"), Err((7, 1))],
+                &[(5, "a", true), (6, "b", true), (7, "c", true)],
+            ),
+            (
+                "the numbering started over: the rounds did too",
+                &[Ok("a"), Err((1, 1)), Err((1, 2)), Ok("b"), Err((1, 1))],
+                &[(1, "a", true), (2, "b", true)],
+            ),
+            (
+                "the last one, never answered: nothing says whose it was",
+                &[Ok("a"), Err((5, 1)), Ok("b")],
+                &[(5, "a", true), (6, "b", true)],
+            ),
+            (
+                "replies that carry no number",
+                &[Ok("a"), Err((0, 1)), Ok("b"), Err((0, 2))],
+                &[(1, "a", true), (2, "b", true)],
+            ),
+            (
+                "nothing answered before it",
+                &[Ok("a"), Ok("b"), Err((9, 1))],
+                &[(1, "a", true), (9, "b", true)],
+            ),
+        ];
+        for (why, said, expected) in cases {
+            let events = events_from_snapshot(&stored(said), 1);
+            assert_eq!(prompts_of(&events), expected, "{why}");
+        }
     }
 
     #[test]
