@@ -1,6 +1,6 @@
 # 单条系统约束配对评测
 
-[DeepSeek 扩展试验](DEEPSEEK-RECOMMENDED.md)记录主 Agent 和 Reviewer 的 23 对首试、计量缺失与未执行项。
+[DeepSeek 扩展试验](DEEPSEEK-RECOMMENDED.md)记录主 Agent 和 Reviewer 的 28 对首试、续测批次与计量缺失。
 
 [Recommended 档 24 对实测](RECOMMENDED.md)对比强制指令和柔性建议，分别统计指定文件与自主核查时的交付质量和 Token 成本。
 

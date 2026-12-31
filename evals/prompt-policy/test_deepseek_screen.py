@@ -79,22 +79,19 @@ class ScreeningTests(unittest.TestCase):
 class DeepSeekResults(unittest.TestCase):
     def test_protocol_and_evidence(self):
         seen = set()
+        original = []
         for key in ds.RULES:
             data = ds.load(key)
             protocol = data["protocol"]
-            if key == "todo_eager":
-                self.assertEqual(data["status"], "not_run")
-                self.assertEqual(data["pairs"], [])
-                self.assertEqual(protocol["replacement"]["A"], _REMINDERS[key])
-                self.assertIn("consider", protocol["replacement"]["B"])
-                continue
             encoded = (json.dumps(protocol, ensure_ascii=False, indent=2) + "\n").encode()
             self.assertEqual(sha256(encoded).hexdigest(), data["plan_sha256"])
             self.assertEqual(sha256((ds.ROOT / "screen.json").read_bytes()).hexdigest(), data["screen_sha256"])
             self.assertEqual(protocol["rule"], key)
             self.assertEqual(protocol["model"], "deepseek-v4.1-flash-1214")
             replacement = protocol["replacement"]
-            if key == "workflow_plan":
+            if key == "todo_eager":
+                self.assertEqual(replacement["A"], _REMINDERS[key])
+            elif key == "workflow_plan":
                 self.assertIn("SEARCH → PLAN", replacement["A"])
             else:
                 self.assertEqual(replacement["A"], NATIVE[key][1])
@@ -103,9 +100,10 @@ class DeepSeekResults(unittest.TestCase):
             pairs = data["pairs"]
             length = 8 if key == "review_repeat" else 4
             self.assertEqual(len(protocol["fixtures"]), length)
-            observed = 3 if key == "exec_verify" else length
-            self.assertEqual([p["case"] for p in pairs], list(range(1, observed + 1)))
-            self.assertEqual([p["order"] for p in pairs], protocol["order"][:observed])
+            resumed = {"exec_verify": [4], "todo_eager": [1, 2, 3, 4]}.get(key, [])
+            self.assertEqual(data.get("continued_cases", []), resumed)
+            self.assertEqual([p["case"] for p in pairs], list(range(1, length + 1)))
+            self.assertEqual([p["order"] for p in pairs], protocol["order"])
             self.assertEqual(protocol["order"].count("AB"), length // 2)
             self.assertEqual(protocol["order"].count("BA"), length // 2)
             for p in pairs:
@@ -115,11 +113,14 @@ class DeepSeekResults(unittest.TestCase):
                     self.assertRegex(arm["record_sha256"], r"^[0-9a-f]{64}$")
                     self.assertNotIn(arm["record_sha256"], seen)
                     seen.add(arm["record_sha256"])
+                    if p["case"] not in resumed:
+                        original.append(arm["record_sha256"])
                     if key == "review_repeat":
                         self.assertIsNone(arm["exposure_ok"])
                     else:
                         assigned = [int(t == "A"), int(t == "B")]
-                        expected = [assigned] * arm["requests"]
+                        later = [0, 0] if key == "todo_eager" else assigned
+                        expected = [assigned] + [later] * (arm["requests"] - 1)
                         self.assertEqual(arm["exposure_ok"], arm["exposure"] == expected)
                     if ds.delivered(arm):
                         self.assertEqual(arm["stop"], "Stopped")
@@ -128,7 +129,10 @@ class DeepSeekResults(unittest.TestCase):
                             self.assertIsNot(arm["client_reuse"], False)
             self.assertEqual(data["summary"], ds.screen(pairs, length))
             self.assertFalse(data["summary"]["candidate"])
-        self.assertEqual(len(seen), 46)
+        self.assertEqual(len(seen), 56)
+        self.assertEqual(len(original), 46)
+        self.assertEqual(sha256("\n".join(sorted(original)).encode()).hexdigest(),
+                         "ba2142ff7d344e141150615e80cb3252751fa82fa55f1a2e9698323945e15e1a")
         self.assertEqual(ds.load("workflow_plan")["protocol"]["fixtures"],
                          ds.load("todo_eager")["protocol"]["fixtures"])
 
