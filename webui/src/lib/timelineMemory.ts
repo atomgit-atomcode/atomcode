@@ -60,6 +60,12 @@ export function speaks(message: TimelineMessage, isCard: (toolName: string) => b
     ? part.tool.status === 'waiting_approval' || isCard(part.tool.name) : Boolean(part.text.trim()));
 }
 
+/** How many rows fill the window whatever they hold: none is lower than 32
+ * pixels, and a turn jumped to has some of the page above it. */
+export function rowsInView(size: number, height: number): number {
+  return Math.max(size, Math.ceil(height / 32) + Math.ceil(size / 3));
+}
+
 export function timelineRange(count: number, size: number, start: number | null) {
   const from = start === null ? Math.max(0, count - size) : Math.max(0, Math.min(start, Math.max(0, count - 1)));
   return { start: from, end: Math.min(count, from + size) };

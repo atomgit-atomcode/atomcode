@@ -1,4 +1,4 @@
-import { boundedTimelineRange, speaks, type TimelineMessage } from './timelineMemory.ts';
+import { boundedTimelineRange, speaks, timelineWeight, type TimelineMessage } from './timelineMemory.ts';
 import type { ProcessView, TurnProcess } from './turnProcess.ts';
 import { selfStartedTurns } from './turnBoundary.ts';
 
@@ -7,11 +7,11 @@ import { selfStartedTurns } from './turnBoundary.ts';
  * pinned around it. Indexes still address the sole display/archive store. */
 export function groupedTimelinePage(messages: readonly TimelineMessage[], size: number, start: number | null,
   budget: number, processes: ReadonlyMap<number, TurnProcess>, viewOf: (process: TurnProcess) => ProcessView,
-  isCard: (toolName: string) => boolean = () => false) {
+  isCard: (toolName: string) => boolean = () => false, rows = size) {
   const range = boundedTimelineRange(messages, size, start, budget);
   // Group expansion is presentation only. Freeze/resume the original bounded
   // window so an earlier collapsed process cannot evict newer conversations.
-  const windowStart = range.start;
+  const windowStart = range.start, windowEnd = range.end;
   const groups: { start: number; end: number }[] = [];
   const selfStarted = selfStartedTurns(messages);
   for (let index = 0; index < messages.length;) {
@@ -63,5 +63,62 @@ export function groupedTimelinePage(messages: readonly TimelineMessage[], size: 
       }
     }
   }
+  fillPage(messages, { range, windowStart, windowEnd, groups, selected, processIndexes }, size, rows, budget, processes, viewOf, isCard);
   return { range, windowStart, indexes: [...selected].sort((a, b) => a - b), processIndexes };
+}
+
+/** Steps that are away take room in the window and none on the page: one long
+ * turn left its row alone over an empty screen, with the next turns not drawn
+ * below it. Take in the turns on either side until each has enough to show. The
+ * two sides do not share their room, so what arrives at the end never pushes out
+ * what is being read further up. */
+function fillPage(messages: readonly TimelineMessage[], page: {
+  range: { start: number; end: number }; windowStart: number; windowEnd: number;
+  groups: readonly { start: number; end: number }[]; selected: Set<number>; processIndexes: Set<number>;
+}, size: number, rows: number, budget: number, processes: ReadonlyMap<number, TurnProcess>,
+  viewOf: (process: TurnProcess) => ProcessView, isCard: (toolName: string) => boolean) {
+  const { range, groups, selected, processIndexes } = page;
+  const processOf = (group: { start: number; end: number }) => {
+    for (let index = group.end - 1; index >= group.start; index--) if (processes.has(index)) return processes.get(index);
+  };
+  const draws = (index: number, process: TurnProcess | undefined) => !process || viewOf(process) === 'all'
+    || (viewOf(process) === 'answer' ? messages[index].role !== 'assistant' || index === process.last : speaks(messages[index], isCard));
+  // A side is full with `rows` rows, or with the `size` messages the window holds
+  // when their steps were asked for.
+  const cost = (process: TurnProcess | undefined) => process && viewOf(process) === 'all' ? rows : size;
+  // What each side starts from: the window, and what was reached from it that way.
+  let after = rows * size, before = rows * size;
+  for (const group of groups) {
+    const process = processOf(group);
+    for (let index = Math.max(group.start, range.start); index < Math.min(group.end, range.end); index++) {
+      if (!selected.has(index) || !draws(index, process)) continue;
+      if (index >= page.windowStart) after -= cost(process);
+      if (index < page.windowEnd) before -= cost(process);
+    }
+  }
+  const fill = (direction: 1 | -1) => {
+    let left = direction > 0 ? after : before, bytes = 0;
+    const edge = () => direction > 0 ? range.end : range.start - 1;
+    for (let at = groups.findIndex(group => group.start <= edge() && edge() < group.end);
+      left > 0 && bytes <= budget && groups[at]; at += direction) {
+      const group = groups[at], process = processOf(group);
+      const whole = process !== undefined && viewOf(process) === 'answer';
+      for (let index = edge(); index >= group.start && index < group.end; index += direction) {
+        // The row of a turn is drawn with its first message here, and what ends
+        // the turn with its last one.
+        if (draws(index, process) || index === process?.first || index === process?.last) {
+          bytes += messages[index].archiveBytes ?? timelineWeight(messages[index]);
+          if (!whole && (left <= 0 || bytes > budget)) break;
+          selected.add(index);
+          if (!whole) processIndexes.add(index);
+          left -= cost(process);
+        }
+        if (direction > 0) range.end = index + 1; else range.start = index;
+      }
+      if (range.start >= group.end || range.end <= group.start) continue;
+      if (messages[group.start].role === 'user') selected.add(group.start);
+      if (process?.foldable) selected.add(process.last);
+    }
+  };
+  fill(1); fill(-1);
 }
