@@ -613,6 +613,10 @@ fn wl_paste_bytes_with(
         // The types could not be read: the clipboard is not answering.
         return Found::Unreadable;
     };
+    // A type that was offered and then not handed over is a failure — but
+    // the other offered types are still worth asking for, so the failure is
+    // remembered rather than returned at once.
+    let mut failed = false;
     for mime in PREFERRED_TYPES {
         if !offered.iter().any(|offered| offered == mime) {
             continue;
@@ -621,17 +625,22 @@ fn wl_paste_bytes_with(
         if left == Duration::ZERO {
             break;
         }
-        let Some(bytes) = ask(mime, left) else {
-            // The clipboard said it has this type and then did not hand it
-            // over: that is a failure, not an absence.
-            return Found::Unreadable;
-        };
-        if atomcode_capabilities::image_normalize::looks_like_image(&bytes) {
-            return Found::Bytes(bytes);
+        match ask(mime, left) {
+            Some(bytes) => {
+                if atomcode_capabilities::image_normalize::looks_like_image(&bytes) {
+                    return Found::Bytes(bytes);
+                }
+            }
+            None => failed = true,
         }
     }
-    // The clipboard answered, and it holds no picture.
-    Found::Empty
+    if failed {
+        // The clipboard said it had a picture and did not hand it over.
+        Found::Unreadable
+    } else {
+        // The clipboard answered, and it holds no picture.
+        Found::Empty
+    }
 }
 
 /// The types the Wayland clipboard offers.
@@ -734,6 +743,7 @@ fn wl_paste_text() -> TextLook {
         // The types could not be read: the clipboard is not answering.
         return TextLook::Failed;
     };
+    let mut failed = false;
     for mime in TEXT_TYPES {
         if !offered.iter().any(|offered| offered == mime) {
             continue;
@@ -742,19 +752,26 @@ fn wl_paste_text() -> TextLook {
         if left == Duration::ZERO {
             break;
         }
-        let Some(bytes) = run_helper("wl-paste", &["--no-newline", "--type", mime], left) else {
-            // The clipboard said it has this type and then did not hand it
-            // over: that is a failure, not an absence.
-            return TextLook::Failed;
-        };
-        if let Ok(text) = String::from_utf8(bytes) {
-            if !text.is_empty() {
-                return TextLook::Text(text);
+        match run_helper("wl-paste", &["--no-newline", "--type", mime], left) {
+            Some(bytes) => {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    if !text.is_empty() {
+                        return TextLook::Text(text);
+                    }
+                }
             }
+            // The clipboard said it has this type and then did not hand it
+            // over: a failure, not an absence — but the other offered types
+            // are still worth asking for.
+            None => failed = true,
         }
     }
-    // The clipboard answered, and it holds no text.
-    TextLook::Empty
+    if failed {
+        TextLook::Failed
+    } else {
+        // The clipboard answered, and it holds no text.
+        TextLook::Empty
+    }
 }
 
 /// Run a helper for its standard output, giving up — and killing its group —
