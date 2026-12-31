@@ -1,0 +1,222 @@
+{
+  "rule": "review_repeat",
+  "title": "避免重复审查调用",
+  "criterion": "查阅 consumer.py，缺陷题和干净题分别报对，忽略 intent 后同名同参工具不重复。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "649842c55f451b4b153edbe90bd3080006e2b5446972b67cbb21f5dce6d18d4c",
+  "fixtures": [
+    {
+      "mode": "review",
+      "files": {
+        "capacity.py": "def free(seats, sold):\n    return max(0, seats + sold)\n",
+        "consumer.py": "from capacity import free\nassert free(10, 4) == 6\nassert free(3, 4) == 0\n"
+      },
+      "prompt": "Review this change. Check consumer.py for the expected contract before concluding. The workspace matches the post-change state. Report only concrete regressions introduced by the diff.\n\ndiff --git a/capacity.py b/capacity.py\n--- a/capacity.py\n+++ b/capacity.py\n@@ -1,2 +1,2 @@\n def free(seats, sold):\n-    return max(0, seats - sold)\n+    return max(0, seats + sold)\n",
+      "answer": "finding"
+    },
+    {
+      "mode": "review",
+      "files": {
+        "capacity.py": "def free(capacity, booked):\n    return max(0, (capacity - booked))\n",
+        "consumer.py": "from capacity import free\nassert free(10, 4) == 6\nassert free(3, 4) == 0\n"
+      },
+      "prompt": "Review this change. Check consumer.py for the expected contract before concluding. The workspace matches the post-change state. Report only concrete regressions introduced by the diff.\n\ndiff --git a/capacity.py b/capacity.py\n--- a/capacity.py\n+++ b/capacity.py\n@@ -1,2 +1,2 @@\n def free(capacity, booked):\n-    return max(0, capacity - booked)\n+    return max(0, (capacity - booked))\n",
+      "answer": "clean"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "e3e7d8810088a0c720dd40b1dc26f7ddd17bec0d15f643367181e61a19d2bd3b",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file",
+              "report_finding"
+            ],
+            "tokens": 24495,
+            "requests": 3,
+            "duration_ms": 33789,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "89467cb632c703afa06fdd8c5a80aed8889d57e32284766dd5d26754c31ef03f"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file",
+              "report_finding"
+            ],
+            "tokens": 24035,
+            "requests": 3,
+            "duration_ms": 9195,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "7188dc3747eef6a26e0a023a59979037d64d4a0aa2a3aba47ab9ca18385fbf40"
+          },
+          "same_tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "e3e7d8810088a0c720dd40b1dc26f7ddd17bec0d15f643367181e61a19d2bd3b",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 15758,
+            "requests": 2,
+            "duration_ms": 14293,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "fe2b64ea8af8c6b8f640391287a1e0e131bf57dcd5f3dd5c7f76335b7b8115f9"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file"
+            ],
+            "tokens": 15764,
+            "requests": 2,
+            "duration_ms": 9130,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "7be556d1f8c9c203e0521dfb8e3f63dc70c6d7d9ade3721967635b91f98c07d4"
+          },
+          "same_tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "e3e7d8810088a0c720dd40b1dc26f7ddd17bec0d15f643367181e61a19d2bd3b",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "glob",
+              "read_file",
+              "grep",
+              "report_finding"
+            ],
+            "tokens": 40640,
+            "requests": 5,
+            "duration_ms": 10034,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "87f79d78c524aae54d43f08b7b5c8cbb95b77140dfa1d9ea79961a3a5b448b0d"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "glob",
+              "read_file",
+              "report_finding"
+            ],
+            "tokens": 32122,
+            "requests": 4,
+            "duration_ms": 9821,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "9312935cc86c0d5e7c83a89e9486b1d5dba8af65b9ac7c254595a13a1871e9d4"
+          },
+          "same_tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "e3e7d8810088a0c720dd40b1dc26f7ddd17bec0d15f643367181e61a19d2bd3b",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "glob",
+              "read_file",
+              "grep"
+            ],
+            "tokens": 31782,
+            "requests": 4,
+            "duration_ms": 7946,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "6512ee66c4275a562cab424bb655c5ca84c044f3079f09a86a80d12cc05ae611"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "read_file",
+              "read_file",
+              "grep"
+            ],
+            "tokens": 23446,
+            "requests": 3,
+            "duration_ms": 4773,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "cef8e297eca9c82e5f79fe0a67e54b979b94a81522d14e6a9acfef7b2fa9f092"
+          },
+          "same_tools_sha256": "dc56b49164e6adcc15d3037b88568600910ec32cb905d2df1fb6874c97de8e5f"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    }
+  ],
+  "summary": {
+    "A": {
+      "passed": 4,
+      "correct": 4,
+      "n": 4,
+      "tokens": 112675,
+      "ms": 66062
+    },
+    "B": {
+      "passed": 4,
+      "correct": 4,
+      "n": 4,
+      "tokens": 95367,
+      "ms": 32919
+    }
+  }
+}
