@@ -1,5 +1,7 @@
 # 单条系统约束配对评测
 
+[验证指令去重试验](VERIFICATION-OVERLAP.md)比较原文、删行和两种建议，区分功能正确、项目验证与真实阻断。
+
 [DeepSeek 扩展试验](DEEPSEEK-RECOMMENDED.md)记录主 Agent 和 Reviewer 的 28 对首试、续测批次与计量缺失。
 
 [Recommended 档 24 对实测](RECOMMENDED.md)对比强制指令和柔性建议，分别统计指定文件与自主核查时的交付质量和 Token 成本。
