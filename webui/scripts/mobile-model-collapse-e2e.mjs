@@ -219,14 +219,15 @@ try {
     // because the tap blurs the field, not because it was already hidden.
     assert.equal(await sendButton.isVisible(), true, `${width}px: the send button is visible while the field has focus`);
 
-    // Wait for the request itself rather than for a fixed delay: a slow
-    // answer must not read as a failed send.
-    const posted = page.waitForRequest(
-      request => request.url().endsWith('/live/message') && request.method() === 'POST',
+    // Wait for the response rather than for the request itself: the fixture
+    // records the body before answering, so the response proves the message
+    // reached sentMessages and a slow runner cannot read as a failed send.
+    const answered = page.waitForResponse(
+      response => response.url().endsWith('/live/message') && response.request().method() === 'POST',
       { timeout: 5000 },
     );
     await sendButton.tap();
-    await posted;
+    await answered;
     assert.equal(sentMessages.length, beforeSend + 1, `${width}px: tapping send delivers the message`);
     assert.equal(sentMessages.at(-1)?.message, 'sent from a phone', `${width}px: the tapped message is the one that was sent`);
 

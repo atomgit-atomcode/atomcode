@@ -22,8 +22,12 @@ export type ComposerHoldDefer = (task: () => void) => () => void;
 
 export interface ComposerHoldCoreOptions {
   defer: ComposerHoldDefer;
-  /** Subscribes to releases that happen anywhere in the document. */
-  watch: (onPointer: (kind: 'up' | 'cancel') => void) => () => void;
+  /**
+   * Subscribes to releases that happen anywhere in the document. The pointer
+   * that initiated the gesture is passed along so a second finger's release
+   * does not end a hold that the first finger still owns.
+   */
+  watch: (onPointer: (kind: 'up' | 'cancel', pointerId?: number) => void) => () => void;
 }
 
 export interface ComposerToolbarHoldCore {
@@ -125,7 +129,7 @@ export function createComposerToolbarHoldCore(
 }
 
 export interface ComposerToolbarHold {
-  onPointerDown: (event: { currentTarget: HTMLElement }) => void;
+  onPointerDown: (event: { currentTarget: HTMLElement; pointerId?: number }) => void;
   onPointerUp: () => void;
   onPointerCancel: () => void;
 }
@@ -149,7 +153,7 @@ export interface ComposerHoldDomOptions {
   /** The composer that owns a pressed control, if any. */
   composerOf: (control: HTMLElement) => Element | null;
   /** Subscribes to releases that happen anywhere in the document. */
-  watch: (onPointer: (kind: 'up' | 'cancel') => void) => () => void;
+  watch: (onPointer: (kind: 'up' | 'cancel', pointerId?: number) => void) => () => void;
 }
 
 /**
@@ -159,7 +163,18 @@ export interface ComposerHoldDomOptions {
 export function createComposerToolbarHoldDom(
   options: ComposerHoldDomOptions,
 ): ComposerToolbarHold & { dispose: () => void } {
-  const core = createComposerToolbarHoldCore({ defer: options.defer, watch: options.watch });
+  // The pointer that started the current press. Document-level releases from
+  // any other pointer (a second finger touching another control) must not end
+  // this hold.
+  let pressedPointerId: number | null = null;
+  const core = createComposerToolbarHoldCore({
+    defer: options.defer,
+    watch: onPointer =>
+      options.watch((kind, pointerId) => {
+        if (pointerId !== undefined && pressedPointerId !== null && pointerId !== pressedPointerId) return;
+        onPointer(kind);
+      }),
+  });
 
   // The claim this instance owns on the composer it last pressed. A release
   // only gives up that claim, so a control that is still held keeps the
@@ -184,10 +199,11 @@ export function createComposerToolbarHoldDom(
     if (!claim) return;
     const { element, token } = claim;
     claim = null;
+    pressedPointerId = null;
     releaseClaim(element, token);
   };
 
-  const onPointerDown = (event: { currentTarget: HTMLElement }) => {
+  const onPointerDown = (event: { currentTarget: HTMLElement; pointerId?: number }) => {
     const element = options.composerOf(event.currentTarget);
     if (!element) {
       core.press(null);
@@ -197,6 +213,7 @@ export function createComposerToolbarHoldDom(
     // A new press takes over this instance's claim; the previous one has
     // already been given up by the core.
     giveUp();
+    pressedPointerId = typeof event.pointerId === 'number' ? event.pointerId : null;
     const token = {};
     let owners = holders.get(element);
     if (!owners) {
@@ -213,7 +230,10 @@ export function createComposerToolbarHoldDom(
       // not give up the newer claim.
       unmark: () => {
         releaseClaim(mine.element, mine.token);
-        if (claim === mine) claim = null;
+        if (claim === mine) {
+          claim = null;
+          pressedPointerId = null;
+        }
       },
     });
   };
@@ -262,8 +282,8 @@ export function useComposerToolbarHold(): ComposerToolbarHold {
       },
       composerOf: control => control.closest('.input-box'),
       watch: onPointer => {
-        const release = () => onPointer('up');
-        const cancel = () => onPointer('cancel');
+        const release = (event: PointerEvent) => onPointer('up', event.pointerId);
+        const cancel = (event: PointerEvent) => onPointer('cancel', event.pointerId);
         document.addEventListener('pointerup', release);
         document.addEventListener('pointercancel', cancel);
         return () => {
