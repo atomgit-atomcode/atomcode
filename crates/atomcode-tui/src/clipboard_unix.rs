@@ -105,11 +105,7 @@ const FORWARDED_FETCH_LIMIT: Duration = Duration::from_secs(6);
 /// The parent and the child both read the same environment, so they agree on
 /// the bound without passing it across.
 fn read_limit() -> Duration {
-    if crate::x11_forward::forwarded_display() {
-        FORWARDED_READ_LIMIT
-    } else {
-        READ_LIMIT
-    }
+    bounds_for(crate::x11_forward::forwarded_display()).0
 }
 
 /// The bound for asking the clipboard, inside [`read_limit`].
@@ -118,6 +114,20 @@ fn fetch_limit() -> Duration {
         FORWARDED_FETCH_LIMIT
     } else {
         FETCH_LIMIT
+    }
+}
+
+/// The bounds for a display, over the decision rather than the environment.
+///
+/// The decision is "is this display one an SSH connection forwards", and the
+/// environment answers it through [`crate::x11_forward::forwarded_display`].
+/// Judged here over that decision, so the rule can be read without a
+/// forwarded display in the room.
+fn bounds_for(forwarded: bool) -> (Duration, Duration) {
+    if forwarded {
+        (FORWARDED_READ_LIMIT, FORWARDED_FETCH_LIMIT)
+    } else {
+        (READ_LIMIT, FETCH_LIMIT)
     }
 }
 
@@ -838,6 +848,35 @@ mod tests {
         assert!(
             paused_for(KIND_MARK, &shared, &own, at),
             "and the look's road is paused with it"
+        );
+    }
+
+    /// A read of a forwarded display gets a longer bound.
+    ///
+    /// A picture of a few megabytes crosses the network before it is read, and
+    /// the outer budget in `x11_forward` is ten seconds for exactly that
+    /// reason. An inner bound of four seconds would kill the read while the
+    /// answer was still on its way, and the paste would say "no picture" for
+    /// a picture that was there.
+    #[test]
+    fn a_forwarded_display_gets_a_longer_bound_than_a_local_one() {
+        use super::bounds_for;
+
+        let (local_read, local_fetch) = bounds_for(false);
+        let (forwarded_read, forwarded_fetch) = bounds_for(true);
+        assert!(
+            forwarded_read > local_read,
+            "the read bound {forwarded_read:?} must outlast the local {local_read:?}"
+        );
+        assert!(
+            forwarded_fetch > local_fetch,
+            "the fetch bound {forwarded_fetch:?} must outlast the local {local_fetch:?}"
+        );
+        // And both must stay inside the outer budget, or the inner read would
+        // be killed while the outer one is still waiting.
+        assert!(
+            forwarded_read <= std::time::Duration::from_secs(10),
+            "the inner bound must fit inside the outer one"
         );
     }
 
