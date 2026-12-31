@@ -10,6 +10,7 @@ from constraints import RULES
 import partial_screen as study
 
 PLANS = {
+    "exec_fix": "082552ad36d5d29906209bb0ebd9754d1b53c05aa74fe8602d6faa00ee7ff481",
     "workflow_plan": "6378af358aac57c3d4f328cf23d8c56126c4d035731c1047f72dac3c502f98a7",
 }
 
@@ -91,6 +92,28 @@ class PartialScreen(unittest.TestCase):
             broken = deepcopy(record)
             broken["pairs"][0]["B"][field] = False
             self.assertEqual(study.replay(broken)["losses"], [1])
+
+
+    def test_fix_preserves_guards_and_excludes_the_timeout_from_cost(self):
+        record = load("exec_fix")
+        lines = record["protocol"]["replacement"]
+        self.assertEqual(lines["A"].split(" NEVER ")[1], lines["B"].split(" NEVER ")[1])
+        for case in record["protocol"]["fixtures"]:
+            self.assertIn("except ValueError", case["hidden"])
+            self.assertEqual(case["allowed"], ["maths.py"])
+        missing = record["pairs"][0]["B"]
+        self.assertTrue(missing["timed_out"])
+        self.assertFalse(missing["terminal"])
+        self.assertIsNone(missing["usage"])
+        result = study.replay(record)
+        self.assertIn(1, result["losses"])
+        self.assertIn("missing_usage", result["reasons"])
+        self.assertFalse(result["candidate"])
+        for t in "AB":
+            total = sum(row[t]["usage"]["input"] + row[t]["usage"]["output"]
+                        for row in record["pairs"]
+                        if all(row[k]["usage"] is not None for k in "AB"))
+            self.assertEqual(result[t]["tokens"], total)
 
 
 if __name__ == "__main__":
