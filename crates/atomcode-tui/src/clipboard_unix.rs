@@ -150,6 +150,14 @@ const FRAME_MARK: &[u8; 6] = b"ATMK01";
 /// The frame a child writes when it found text.
 const FRAME_TEXT: &[u8; 6] = b"ATTX01";
 
+/// The gate the **look** trips when it could not read the clipboard.
+///
+/// Separate from the paste's gate on purpose: on a session with no X11
+/// bridge the look fails every time — there is no focus-free road to look
+/// along — and if it shared the paste's gate it would close the one road
+/// that does work, the `wl-paste` fallback an explicit paste takes.
+static LOOK_STALL: super::StallGate = super::StallGate::new();
+
 /// The picture, as the model will carry it.
 pub(super) struct Picture {
     /// The type the bytes really are, after the child re-encoded them.
@@ -201,13 +209,17 @@ pub(super) fn read_text() -> Option<String> {
 
 /// Run the reading child and take what it left on its standard output.
 ///
-/// A child that could not answer trips the stall gate: the owner did not
-/// reply, and the screen must not read that as an empty clipboard.
+/// A child that could not answer pauses the road it was on: the look's own
+/// gate after a look, the shared gate after a paste.
 fn run_child(kind: &str) -> ChildRead {
     let now = Instant::now();
     // An owner that did not answer one read will not answer the next either:
     // the clipboard is left alone for a while rather than asked again at once.
-    if CLIPBOARD_STALL.holding(now) {
+    // Each gate pauses its own road: the look's own, and the shared one a
+    // paste trips. They are separate on purpose — a look that could not read
+    // must not shut the door on the paste that follows it, or the only road
+    // left on a session without an X11 bridge would never be taken.
+    if CLIPBOARD_STALL.holding(now) || (kind == KIND_MARK && LOOK_STALL.holding(now)) {
         return ChildRead::Failed;
     }
     let Some(exe) = std::env::current_exe().ok() else {
@@ -225,18 +237,37 @@ fn run_child(kind: &str) -> ChildRead {
         ChildRead::Done(bytes) => ChildRead::Done(bytes),
         // The child could not read the clipboard: it exited non-zero (the
         // owner hung, or the display was gone). That is "could not read", not
-        // "there is no picture" — so the stall gate is tripped, and the
-        // screen's own `clipboard_unresponsive()` then says so. Without this
-        // the picture that was there would be forgotten and offered again as
-        // new once the clipboard answers.
+        // "there is no picture" — so the gate for this road is tripped, and
+        // the screen's own `clipboard_unresponsive()` then says so. Without
+        // this the picture that was there would be forgotten and offered
+        // again as new once the clipboard answers.
+        //
+        // The gate is the one for the road that was taken: a look that could
+        // not read must not shut the door on the paste that follows it. On a
+        // session with no X11 bridge the look fails every time — there is no
+        // focus-free road to look along — and if it shared the paste's gate
+        // it would close the one road that does work, the `wl-paste` fallback
+        // an explicit paste takes.
         ChildRead::Failed => {
-            CLIPBOARD_STALL.trip(Instant::now());
+            trip_gate(kind);
             ChildRead::Failed
         }
         ChildRead::TimedOut => {
-            CLIPBOARD_STALL.trip(Instant::now());
+            trip_gate(kind);
             ChildRead::TimedOut
         }
+    }
+}
+
+/// Pause the road a failed read was on.
+///
+/// The look has its own gate, the paste the shared one — the same two gates
+/// macOS keeps (`ImageMarks.stalled` and `CLIPBOARD_STALL`).
+fn trip_gate(kind: &str) {
+    if kind == KIND_MARK {
+        LOOK_STALL.trip(Instant::now());
+    } else {
+        CLIPBOARD_STALL.trip(Instant::now());
     }
 }
 
@@ -693,5 +724,50 @@ mod tests {
         assert_eq!(bytes_fingerprint(&a), bytes_fingerprint(&a));
         assert_ne!(bytes_fingerprint(&a), bytes_fingerprint(&b));
         assert_ne!(bytes_fingerprint(&a), bytes_fingerprint(b"other"));
+    }
+
+    /// A look that could not read must not close the door on the paste that
+    /// follows it.
+    ///
+    /// On a session with no X11 bridge the look fails every time — there is
+    /// no focus-free road to look along — so if the look shared the paste's
+    /// gate it would shut the only road that does work: the `wl-paste`
+    /// fallback an explicit paste takes. The picture would then never be
+    /// pasteable on such a machine, and the look would keep re-opening the
+    /// door on itself.
+    #[test]
+    fn a_look_that_could_not_read_does_not_close_the_pastes_road() {
+        use super::{trip_gate, KIND_MARK, LOOK_STALL};
+        use crate::surface::CLIPBOARD_STALL;
+        use std::time::Instant;
+
+        trip_gate(KIND_MARK);
+        assert!(
+            LOOK_STALL.holding(Instant::now()),
+            "the look's own road is paused"
+        );
+        assert!(
+            !CLIPBOARD_STALL.holding(Instant::now()),
+            "the paste's road stays open"
+        );
+    }
+
+    /// A paste that could not read pauses the shared gate: an owner that did
+    /// not answer one paste will not answer the next either.
+    #[test]
+    fn a_paste_that_could_not_read_pauses_the_shared_gate() {
+        use super::{trip_gate, KIND_IMAGE, KIND_MARK, LOOK_STALL};
+        use crate::surface::CLIPBOARD_STALL;
+        use std::time::Instant;
+
+        trip_gate(KIND_IMAGE);
+        assert!(
+            CLIPBOARD_STALL.holding(Instant::now()),
+            "the paste's road is paused"
+        );
+        assert!(
+            !LOOK_STALL.holding(Instant::now()),
+            "the look's own road stays open"
+        );
     }
 }
