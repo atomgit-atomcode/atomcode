@@ -3361,6 +3361,14 @@ impl Surface for Terminal {
     fn clipboard_mark_unavailable(&self) -> bool {
         self.clipboard_unresponsive() || self.image_marks.unavailable()
     }
+    /// The look has a road of its own, and its own gate: a look that could not
+    /// read says so here, and the hint does not record an empty clipboard where
+    /// there was only no answer. The same two gates macOS reads
+    /// (`clipboard_unresponsive` and `image_marks.unavailable`).
+    #[cfg(target_os = "linux")]
+    fn clipboard_mark_unavailable(&self) -> bool {
+        self.clipboard_unresponsive() || clipboard_unix::look_unavailable()
+    }
     fn clipboard_image_mark(&self) -> Option<u64> {
         // Not through a forwarded display either: this is the look nobody asked
         // for, and it would carry every screenshot across the network.

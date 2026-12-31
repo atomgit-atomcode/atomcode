@@ -158,6 +158,15 @@ const FRAME_TEXT: &[u8; 6] = b"ATTX01";
 /// that does work, the `wl-paste` fallback an explicit paste takes.
 static LOOK_STALL: super::StallGate = super::StallGate::new();
 
+/// Whether the look has been unable to read the clipboard lately.
+///
+/// The screen asks this before it treats an empty answer as the truth: "no
+/// picture" and "nobody answered" are different facts, and only the second
+/// one is a reason to keep what was seen before.
+pub(super) fn look_unavailable() -> bool {
+    LOOK_STALL.holding(Instant::now())
+}
+
 /// The picture, as the model will carry it.
 pub(super) struct Picture {
     /// The type the bytes really are, after the child re-encoded them.
@@ -215,11 +224,7 @@ fn run_child(kind: &str) -> ChildRead {
     let now = Instant::now();
     // An owner that did not answer one read will not answer the next either:
     // the clipboard is left alone for a while rather than asked again at once.
-    // Each gate pauses its own road: the look's own, and the shared one a
-    // paste trips. They are separate on purpose — a look that could not read
-    // must not shut the door on the paste that follows it, or the only road
-    // left on a session without an X11 bridge would never be taken.
-    if CLIPBOARD_STALL.holding(now) || (kind == KIND_MARK && LOOK_STALL.holding(now)) {
+    if paused_for(kind, &CLIPBOARD_STALL, &LOOK_STALL, now) {
         return ChildRead::Failed;
     }
     let Some(exe) = std::env::current_exe().ok() else {
@@ -256,6 +261,27 @@ fn run_child(kind: &str) -> ChildRead {
             trip_gate(kind);
             ChildRead::TimedOut
         }
+    }
+}
+
+/// Whether a road of reading is paused.
+///
+/// The look has two gates: the shared one (a paste that could not read means
+/// the owner is not answering) and its own (a look that could not read). The
+/// paste has only the shared one.
+///
+/// The look's own gate must not pause the paste's road. On a session with no
+/// X11 bridge the look fails every time — there is no focus-free road to look
+/// along — so a shared gate would close the one road that does work: the
+/// `wl-paste` fallback an explicit paste takes.
+///
+/// Pure, over the two gates it reads, so that the boundary can be judged
+/// without a clipboard and without touching the process-wide ones.
+fn paused_for(kind: &str, shared: &super::StallGate, own: &super::StallGate, now: Instant) -> bool {
+    if kind == KIND_MARK {
+        shared.holding(now) || own.holding(now)
+    } else {
+        shared.holding(now)
     }
 }
 
@@ -735,19 +761,27 @@ mod tests {
     /// fallback an explicit paste takes. The picture would then never be
     /// pasteable on such a machine, and the look would keep re-opening the
     /// door on itself.
+    ///
+    /// Judged on the pure rule, over gates of its own: the process-wide ones
+    /// belong to the whole test binary, and a criterion that tripped them
+    /// would change what every other test sees.
     #[test]
     fn a_look_that_could_not_read_does_not_close_the_pastes_road() {
-        use super::{trip_gate, KIND_MARK, LOOK_STALL};
-        use crate::surface::CLIPBOARD_STALL;
+        use super::{paused_for, KIND_IMAGE, KIND_MARK};
+        use crate::surface::StallGate;
         use std::time::Instant;
 
-        trip_gate(KIND_MARK);
+        let shared = StallGate::new();
+        let own = StallGate::new();
+        let at = Instant::now();
+        // The look's own gate tripped.
+        own.trip(at);
         assert!(
-            LOOK_STALL.holding(Instant::now()),
-            "the look's own road is paused"
+            paused_for(KIND_MARK, &shared, &own, at),
+            "the look pauses its own road"
         );
         assert!(
-            !CLIPBOARD_STALL.holding(Instant::now()),
+            !paused_for(KIND_IMAGE, &shared, &own, at),
             "the paste's road stays open"
         );
     }
@@ -756,18 +790,37 @@ mod tests {
     /// not answer one paste will not answer the next either.
     #[test]
     fn a_paste_that_could_not_read_pauses_the_shared_gate() {
-        use super::{trip_gate, KIND_IMAGE, KIND_MARK, LOOK_STALL};
-        use crate::surface::CLIPBOARD_STALL;
+        use super::{paused_for, KIND_IMAGE, KIND_MARK};
+        use crate::surface::StallGate;
         use std::time::Instant;
 
-        trip_gate(KIND_IMAGE);
+        let shared = StallGate::new();
+        let own = StallGate::new();
+        let at = Instant::now();
+        // The shared gate tripped.
+        shared.trip(at);
         assert!(
-            CLIPBOARD_STALL.holding(Instant::now()),
+            paused_for(KIND_IMAGE, &shared, &own, at),
             "the paste's road is paused"
         );
         assert!(
-            !LOOK_STALL.holding(Instant::now()),
-            "the look's own road stays open"
+            paused_for(KIND_MARK, &shared, &own, at),
+            "and the look's road is paused with it"
         );
+    }
+
+    /// The look's gate is what the screen asks about before it records an
+    /// empty clipboard: "no picture" and "nobody answered" are different
+    /// facts, and only the second one keeps what was seen before.
+    #[test]
+    fn the_look_says_when_it_could_not_read() {
+        use super::{look_unavailable, trip_gate, KIND_MARK};
+        use std::time::Instant;
+
+        // The gate is process-wide, so this criterion only claims the
+        // direction: a tripped gate reads as unavailable. The clean state is
+        // not asserted — another test may have tripped it already.
+        trip_gate(KIND_MARK);
+        assert!(look_unavailable());
     }
 }
