@@ -1433,6 +1433,12 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                     .map_err(io::Error::from)?;
             }
             startup_warnings.append(&mut notes);
+            if !rebuilds_live_session {
+                // Opening it is looking at it.
+                if let Err(error) = manager.set_unread(id, false) {
+                    tracing::debug!(session = %id, %error, "unread mark not taken off");
+                }
+            }
             let (loaded, pending_resume_prompt, opened_log) = opened;
             // A version-mismatched snapshot must FAIL here, not fall through to the
             // kernel's empty-start seam — that would silently fresh-start under the

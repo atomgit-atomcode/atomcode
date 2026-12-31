@@ -449,6 +449,8 @@ export interface SessionMeta {
   opens_in_place?: boolean;
   /** Held by the embedded terminal: a page it follows can bring it to the front. */
   in_terminal?: boolean;
+  /** A turn ended and nobody has looked at the session since. */
+  unread?: boolean;
 }
 
 export type SessionActivity = 'open' | 'running' | 'waiting';
@@ -635,6 +637,45 @@ export async function getSessionActivity(projectHash: string, sessionId: string)
     opensInPlace: body?.opens_in_place === true,
     inTerminal: body?.in_terminal === true,
   };
+}
+
+function sessionPath(projectHash: string, sessionId: string): string {
+  return `/projects/${encodeURIComponent(projectHash)}/sessions/${encodeURIComponent(sessionId)}`;
+}
+
+export async function setSessionUnread(projectHash: string, sessionId: string, unread: boolean): Promise<void> {
+  const resp = await apiFetch(`${sessionPath(projectHash, sessionId)}/unread`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ unread }),
+  });
+  if (!resp.ok) throw await failure(resp);
+}
+
+/** A session whose last turn was cut off when its process went away. */
+export interface InterruptedSession {
+  project_hash: string;
+  id: string;
+  name: string;
+  working_dir: string;
+  /** When it last did something, Unix milliseconds. */
+  at: number;
+  /** Nothing was done with the message yet: opening the session sends it. */
+  unanswered: boolean;
+}
+
+export async function listInterruptedSessions(): Promise<InterruptedSession[]> {
+  const resp = await apiFetch('/sessions/interrupted', { headers: authHeaders() });
+  const list: unknown = await readJson(resp);
+  return Array.isArray(list) ? list as InterruptedSession[] : [];
+}
+
+export async function closeInterruptedSession(projectHash: string, sessionId: string): Promise<void> {
+  const resp = await apiFetch(`${sessionPath(projectHash, sessionId)}/interrupted/close`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!resp.ok) throw await failure(resp);
 }
 
 export interface CreateSessionResponse {

@@ -3842,6 +3842,8 @@ pub(crate) async fn load_resume_list(
                 atomcode_host_api::HeldActivity::Running => crate::resume::Held::Running,
                 atomcode_host_api::HeldActivity::Waiting => crate::resume::Held::Waiting,
             }),
+            interrupted: stored.interrupted,
+            unread: stored.unread,
         })
         .collect();
     let mut view = crate::resume::ResumeView::new(sessions);
@@ -10141,6 +10143,7 @@ mod tests {
                         needs_newer_version: false,
                         scheduled: false,
                         held: None,
+                        ..Default::default()
                     })
                     .collect(),
             }));
@@ -10198,6 +10201,7 @@ mod tests {
                         needs_newer_version: false,
                         scheduled: false,
                         held: None,
+                        ..Default::default()
                     },
                     atomcode_host_api::StoredSession {
                         id: "two".into(),
@@ -10209,6 +10213,7 @@ mod tests {
                         needs_newer_version: false,
                         scheduled: false,
                         held: None,
+                        ..Default::default()
                     },
                 ],
             }));

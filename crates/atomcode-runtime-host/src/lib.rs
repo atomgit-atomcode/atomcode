@@ -2012,7 +2012,7 @@ impl RuntimeControl {
                         needs_newer_version: entry.needs_newer_version,
                         scheduled: entry.origin
                             == atomcode_capabilities::session::manager::SessionOrigin::Scheduled,
-                        held: None,
+                        ..Default::default()
                     },
                 )
             })
@@ -2052,11 +2052,19 @@ impl RuntimeControl {
         let probed = atomcode_capabilities::session::side_by_side(&sessions, |session| {
             let bucket = SessionManager::with_root(sessions_root.join(buckets.get(&session.id)?));
             let held = held_activity(&bucket, &session.id);
-            Some((held, heading(&bucket, &session.id, session.title.clone())))
+            // A scheduled run answers to its schedule, which runs it again.
+            let interrupted = held.is_none()
+                && !session.scheduled
+                && matches!(bucket.interrupted_turn(&session.id), Ok(Some(_)));
+            let unread = bucket.is_unread(&session.id);
+            let title = heading(&bucket, &session.id, session.title.clone());
+            Some((held, interrupted, unread, title))
         });
         for (session, probed) in sessions.iter_mut().zip(probed) {
-            if let Some((held, title)) = probed {
+            if let Some((held, interrupted, unread, title)) = probed {
                 session.held = held;
+                session.interrupted = interrupted;
+                session.unread = unread;
                 session.title = title;
             }
         }

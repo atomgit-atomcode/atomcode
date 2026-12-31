@@ -37,6 +37,7 @@ mod api_recap;
 mod api_schedule;
 mod api_voice;
 pub mod approval_mode;
+mod attention;
 mod capability_admin;
 mod commands;
 mod display_history;
@@ -2257,6 +2258,9 @@ pub struct SessionSummary {
     /// the terminal follows can bring it to the terminal's front.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub in_terminal: bool,
+    /// A turn ended and nobody has looked at the session since.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 fn catalog_scan_in_root(
@@ -2371,6 +2375,7 @@ fn catalog_entry_to_session_summary(
         activity: None,
         opens_in_place: false,
         in_terminal: false,
+        unread: false,
     }
 }
 
@@ -2560,6 +2565,7 @@ fn project_sessions(
             activity,
             opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
             in_terminal: activity.is_some() && native_live::terminal_holds(&entry.id),
+            unread: bucket.is_unread(&entry.id),
             ..catalog_entry_to_session_summary(entry, &dirs)
         })
         .collect()
@@ -2624,7 +2630,13 @@ fn newest_sessions(
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     entries
         .iter()
-        .map(|entry| catalog_entry_with_project(entry, &dirs))
+        .map(|entry| {
+            let mut row = catalog_entry_with_project(entry, &dirs);
+            row.meta.unread =
+                NativeSessionManager::with_root(sessions_root.join(&entry.project_bucket))
+                    .is_unread(&entry.id);
+            row
+        })
         .collect()
 }
 
@@ -7592,6 +7604,9 @@ async fn process_chat_request(
             }
             if matches!(chat_event, ChatEvent::Done { .. }) {
                 terminal_sent.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(reason) = projector.terminal_reason {
+                    attention::turn_ended(&working_dir, &perm_session_key, reason);
+                }
             }
             let _ = event_tx.send(chat_event);
         }
@@ -10548,6 +10563,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         .route("/sessions", get(get_all_sessions).post(create_session))
         .route("/sessions/by-working-dir", get(get_sessions_by_working_dir))
         .route("/sessions/search", get(search_sessions))
+        .route("/sessions/interrupted", get(attention::interrupted))
         .route("/sessions/references", get(session_reference_candidates))
         .route("/sessions/resolve/:id", get(resolve_session))
         // Current project state (working directory)
@@ -10581,6 +10597,14 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             get(team_view::detail),
         )
         .route("/projects/:hash/sessions/:id/rename", patch(rename_session))
+        .route(
+            "/projects/:hash/sessions/:id/unread",
+            post(attention::set_unread),
+        )
+        .route(
+            "/projects/:hash/sessions/:id/interrupted/close",
+            post(attention::close_interrupted),
+        )
         .route("/projects/:hash/sessions/:id/repair", post(repair_session))
         // Model API
         .route("/models", get(get_models))

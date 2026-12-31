@@ -193,6 +193,36 @@ pub fn with_upgrade_notice(
     })
 }
 
+/// Work in this project the last run was cut off in, told once: with the same
+/// sessions still waiting, `/resume` shows them and the launch says nothing.
+pub fn with_interrupted_notice(
+    notice: Option<String>,
+    project: &Path,
+    dirs: &atomcode_capabilities::ProductDirs,
+) -> Option<String> {
+    let now = u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0);
+    let mut cut_off = atomcode_capabilities::session::SessionManager::for_project(project, dirs)
+        .recently_interrupted(now);
+    cut_off.sort();
+    let state = cut_off.join(" ");
+    let key = format!("interrupted {}", project.display());
+    if !atomcode_coding::told_once::is_news(
+        dirs.user(),
+        &key,
+        (!cut_off.is_empty()).then_some(state.as_str()),
+    ) {
+        return notice;
+    }
+    let said = atomcode_config::i18n::t(atomcode_config::i18n::Msg::InterruptedTasks {
+        count: cut_off.len(),
+    })
+    .into_owned();
+    Some(match notice {
+        Some(notice) => format!("{notice}\n{said}"),
+        None => said,
+    })
+}
+
 #[async_trait]
 impl Plugin for OpeningRow {
     fn name(&self) -> &'static str {
@@ -327,6 +357,53 @@ mod tests {
         assert_eq!(lines.len(), 2, "{said}");
         assert_eq!(lines[0], "forked from s-1");
         assert!(lines[1].contains("v5.1.0"), "{said}");
+    }
+
+    /// Work the last run was cut off in is told once, and again only when it is
+    /// about something else.
+    #[test]
+    fn unfinished_work_is_told_once() {
+        use atomcode_capabilities::session::{now_ms, SessionManager, SessionMeta, StorageOwner};
+        use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let dirs = atomcode_capabilities::ProductDirs::new(home.path(), ".atomcode-test");
+        let said = || with_interrupted_notice(Some("first".into()), project.path(), &dirs).unwrap();
+        assert_eq!(said(), "first");
+
+        let bucket = SessionManager::for_project(project.path(), &dirs);
+        let cut_off = |id: &str| {
+            let lease = bucket.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, project.path().to_string_lossy(), now_ms());
+            meta.owner = StorageOwner::Native;
+            bucket
+                .create_event_session(&lease, &SessionHeader::new(id), &meta)
+                .unwrap();
+            bucket
+                .append_events(
+                    &lease,
+                    &[LoggedEvent {
+                        seq: 1,
+                        at: 1,
+                        event: SessionEvent::TurnStart { turn: 1 },
+                    }],
+                )
+                .unwrap();
+        };
+        cut_off("one");
+        let told = said();
+        assert_eq!(told.lines().count(), 2, "{told}");
+        assert!(told.contains("/resume"), "{told}");
+        assert_eq!(said(), "first", "the same work is not told twice");
+        cut_off("two");
+        assert_eq!(said().lines().count(), 2);
+        for id in ["one", "two"] {
+            bucket
+                .close_interrupted_turn(&bucket.acquire_lease(id).unwrap())
+                .unwrap();
+        }
+        assert_eq!(said(), "first");
     }
 
     /// An ordinary launch says nothing, and says it as nothing rather than as an

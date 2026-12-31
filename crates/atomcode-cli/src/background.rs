@@ -1157,6 +1157,22 @@ fn take_up(mark: &Mutex<Mark>, session: &str) {
     }
 }
 
+/// Take the unread mark off the session `control` runs, or put it on.
+async fn mark_seen(control: &RuntimeControl, seen: bool) {
+    let dir = control.working_dir_now().await;
+    let session = control.session_id();
+    let _ = tokio::task::spawn_blocking(move || {
+        let bucket = atomcode_capabilities::session::SessionManager::for_project(
+            &dir,
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        if let Err(error) = bucket.set_unread(&session, !seen) {
+            tracing::debug!(%session, %error, "unread mark not changed");
+        }
+    })
+    .await;
+}
+
 /// Only an external report is evidence of a background delivery.
 fn external_report(event: &SessionEvent) -> Option<(&str, &str)> {
     match event {
@@ -1287,6 +1303,9 @@ impl Background {
         // 对话看了上下文自己决定的事,不由这里替它下令。
         if let AgentEvent::TurnComplete { reason, .. } = &event {
             self.deliver_home(id, reason);
+            if *reason != StopReason::Cancelled {
+                self.mark_unread(id);
+            }
         }
         let front = {
             let state = self.state.lock().expect("background poisoned");
@@ -1302,6 +1321,35 @@ impl Background {
         if changed && !front {
             self.announce_list();
         }
+    }
+
+    /// 后台那段对话有一轮结束了,人还没看到:在它旁边放一个未读标记。
+    ///
+    /// 替别的会话干活的不标:它的结果投回了发起它的那段对话,列表里也没有它。
+    fn mark_unread(&self, id: u64) {
+        let waiting = |state: &State| {
+            state
+                .slots
+                .iter()
+                .find(|slot| slot.id == id && slot.origin == slot.control.session_id())
+                .map(|slot| slot.control.clone())
+        };
+        let Some(control) = waiting(&self.state.lock().expect("background poisoned")) else {
+            return;
+        };
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let session = control.session_id();
+            mark_seen(&control, false).await;
+            // 标记落盘的工夫,人可能已经把它换到前台了:那就是看过了。
+            let in_front = me.upgrade().is_some_and(|background| {
+                let state = background.state.lock().expect("background poisoned");
+                state.front.control.session_id() == session
+            });
+            if in_front {
+                mark_seen(&control, true).await;
+            }
+        });
     }
 
     /// 把一个刚干完的后台会话说的话,投回发起它的那个会话。
@@ -1979,6 +2027,10 @@ impl Background {
             .map_err(|message| HostError::Failed { message })?
         };
         take_up(&mark, &target);
+        let shown = self.front_control();
+        if shown.session_id() == target {
+            mark_seen(&shown, true).await;
+        }
         // 人接手了:这条会话不再是无人认领的结果,不必再等它「回家」。
         self.remove_settle(&target);
         self.announce(HostEvent::SessionChanged {

@@ -1513,6 +1513,13 @@ pub struct StoredSession {
     /// elsewhere opens a copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldActivity>,
+    /// Its last turn was cut off when its process went away. Never set together
+    /// with `held`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    /// A turn ended and nobody has looked at the session since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 /// What the runtime holding a stored session is doing.
@@ -2370,6 +2377,8 @@ mod tests {
                     needs_newer_version: true,
                     scheduled: true,
                     held: Some(HeldActivity::Running),
+                    interrupted: true,
+                    unread: true,
                 }],
             },
             HostReply::Undone {
