@@ -2181,6 +2181,23 @@ enum ChildRead {
     TimedOut,
 }
 
+/// Stop a clipboard child and everything it started.
+///
+/// A helper that leads its own group (`process_group(0)`) has its group
+/// killed, so a window or MIME probe it started dies with it: a leftover
+/// `wl-paste` window would keep grabbing the clipboard the next read is
+/// about to ask for. Where the child is no group leader this reaches no one,
+/// and the kill below still stops the child itself.
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
+fn stop_clipboard_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run `command` for its stdout, giving up — and killing it — after `limit`.
 ///
 /// Stdout is drained on its own thread so a large picture cannot fill the pipe
@@ -2202,8 +2219,7 @@ fn read_child_with_limit(
         return ChildRead::Failed;
     };
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_clipboard_child(&mut child);
         return ChildRead::Failed;
     };
     let (sent, received) = std::sync::mpsc::channel();
@@ -2212,16 +2228,14 @@ fn read_child_with_limit(
         let _ = sent.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
     });
     let give_up = |mut child: std::process::Child| {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_clipboard_child(&mut child);
         ChildRead::TimedOut
     };
     let left = deadline.saturating_duration_since(std::time::Instant::now());
     let bytes = match received.recv_timeout(left) {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_clipboard_child(&mut child);
             return ChildRead::Failed;
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return give_up(child),
@@ -4858,6 +4872,48 @@ mod tests {
             .unwrap();
         // Killed and reaped: the pid names no process any more.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    /// A helper that starts something of its own — a window, a MIME probe —
+    /// must not leave it behind when the read gives up.
+    ///
+    /// The child leads its own group here (`process_group(0)`), which is what
+    /// makes the group kill reach the grandchild: a kill aimed at the child
+    /// alone would leave the grandchild running, holding on to the clipboard
+    /// the next read is about to ask for.
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_read_that_gives_up_kills_the_grandchild_too() {
+        use super::{read_child_with_limit, ChildRead};
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = std::process::Command::new("sh");
+        // The grandchild is a sleep of its own, not the shell's `exec`, so it
+        // is a separate process in the same group.
+        command.args(["-c", "sleep 30 & echo $! > \"$1\"; exec sleep 30", "sh"]);
+        command.arg(&pid_file);
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let read = read_child_with_limit(command, std::time::Duration::from_secs(2));
+        assert_eq!(read, ChildRead::TimedOut);
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // The grandchild is gone as well: the group was killed, not just the
+        // child. A moment is given to the kernel to reap it.
+        let mut alive = true;
+        for _ in 0..50 {
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive, "the grandchild outlived the read that gave up");
     }
 
     #[cfg(unix)]
