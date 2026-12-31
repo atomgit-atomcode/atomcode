@@ -1067,6 +1067,43 @@ mod tests {
         assert_eq!(found, Found::Unreadable);
     }
 
+    /// One type failing does not end the asking.
+    ///
+    /// The clipboard says it has two picture types and hands over only the
+    /// second. A reader that stopped at the first failure would answer "could
+    /// not read" and lose the picture that was right there.
+    #[test]
+    fn a_type_that_fails_does_not_end_the_asking() {
+        use super::{wl_paste_bytes_with, Found};
+
+        let offered = vec!["image/png".to_string(), "image/bmp".to_string()];
+        // The asking is handed a plain `Fn`, so what it asked for is recorded
+        // through a cell rather than by mutating a captured variable.
+        let asked: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let found = wl_paste_bytes_with(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            |_| Some(offered.clone()),
+            |mime, _| {
+                asked.borrow_mut().push(mime.to_string());
+                if mime == "image/png" {
+                    // The first type does not come over.
+                    None
+                } else {
+                    // A BMP's magic, so it reads as a picture.
+                    Some(b"BM".to_vec())
+                }
+            },
+        );
+        assert_eq!(
+            *asked.borrow(),
+            vec!["image/png".to_string(), "image/bmp".to_string()]
+        );
+        assert!(
+            matches!(found, Found::Bytes(_)),
+            "the picture the second type held was found"
+        );
+    }
+
     /// The defect this criterion exists for, in the shape it actually had.
     ///
     /// A **look** that could not read, followed by an **explicit paste**. On
