@@ -1,5 +1,7 @@
 use atomcode_config::i18n::{t as pt, Msg as PMsg};
 use atomcode_config::schedule::{Schedule, ScheduleTask};
+#[cfg(any(test, target_os = "android"))]
+use std::borrow::Cow;
 #[cfg(any(test, not(target_os = "windows")))]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -604,13 +606,15 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
 /// only the OS registration is refused.
 #[cfg(any(test, target_os = "android"))]
 pub struct Unsupported {
-    reason: &'static str,
+    reason: Cow<'static, str>,
 }
 
 #[cfg(any(test, target_os = "android"))]
 impl Unsupported {
-    pub fn new(reason: &'static str) -> Self {
-        Self { reason }
+    pub fn new(reason: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
     }
 }
 
