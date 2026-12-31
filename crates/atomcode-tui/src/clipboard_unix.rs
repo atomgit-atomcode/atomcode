@@ -151,6 +151,9 @@ const PREFERRED_TYPES: &[&str] = &[
     "application/x-qt-image",
 ];
 
+/// The text flavours to ask for, best first.
+const TEXT_TYPES: &[&str] = &["text/plain;charset=utf-8", "text/plain"];
+
 /// The frame a child writes when it found the picture.
 const FRAME_IMAGE: &[u8; 6] = b"ATIMG1";
 
@@ -362,17 +365,22 @@ pub(super) fn serve(kind: &str) -> Served {
     if kind == KIND_TEXT {
         let mut out = std::io::stdout().lock();
         let text = match x11_text() {
-            TextLook::Text(text) => Some(text),
+            TextLook::Text(text) => TextLook::Text(text),
             // The X11 bridge is not there (a Wayland session without
             // XWayland): the core protocol needs a window to take focus, and
             // `wl-paste` is what raises one. That is allowed here and only
             // here — this is an explicit paste, never the background look, so
             // the window cannot start the focus loop.
             TextLook::Failed | TextLook::Unavailable => wl_paste_text(),
-            TextLook::Empty => None,
+            TextLook::Empty => TextLook::Empty,
         };
-        let Some(text) = text else {
-            return Served::Empty;
+        let TextLook::Text(text) = text else {
+            // "The clipboard holds no text" is an answer; "the clipboard did
+            // not answer" is a failure, and the parent must hear which.
+            return match text {
+                TextLook::Failed | TextLook::Unavailable => Served::Unreadable,
+                _ => Served::Empty,
+            };
         };
         if out.write_all(FRAME_TEXT).is_err() || out.write_all(text.as_bytes()).is_err() {
             return Served::Empty;
@@ -467,21 +475,16 @@ fn find_bytes(explicit_paste: bool) -> Found {
         // and treating it as such would forget a picture already seen.
         // An explicit paste may still try the other road; a background look
         // must not (it would raise a window).
-        X11Look::Failed if explicit_paste => match wl_paste_bytes(deadline) {
-            Some(bytes) => Found::Bytes(bytes),
-            None => Found::Unreadable,
-        },
+        X11Look::Failed if explicit_paste => wl_paste_bytes(deadline),
         X11Look::Failed => Found::Unreadable,
         // No X11 bridge at all (no display to connect to).
-        X11Look::Unavailable if explicit_paste => match wl_paste_bytes(deadline) {
-            Some(bytes) => Found::Bytes(bytes),
-            None => Found::Unreadable,
-        },
+        X11Look::Unavailable if explicit_paste => wl_paste_bytes(deadline),
         X11Look::Unavailable => Found::Unreadable,
     }
 }
 
 /// What looking for the picture found.
+#[derive(Debug, PartialEq, Eq)]
 enum Found {
     /// The clipboard's picture bytes.
     Bytes(Vec<u8>),
@@ -560,20 +563,96 @@ fn x11_bytes(deadline: Instant) -> X11Look {
 /// and `wl-paste` is what bridges that: it takes focus, reads the selection
 /// and disappears. That window may flash, which is why this is only reached
 /// by an explicit paste and not by the background look.
-fn wl_paste_bytes(deadline: Instant) -> Option<Vec<u8>> {
+/// The picture, read through `wl-paste`.
+///
+/// The types are asked for **first**, and only a type the clipboard actually
+/// offers is asked for again as bytes. That ordering is the point: `wl-paste`
+/// waits for a type that is not there — it does not answer "no such type" —
+/// so asking for `image/png` on a clipboard that holds only text waits out
+/// the whole bound. And a clipboard that holds only text is the ordinary case,
+/// not a failure: treating it as one would close the shared gate and take the
+/// text of the same Ctrl+V with it.
+fn wl_paste_bytes(deadline: Instant) -> Found {
+    let ask = |mime: &str, limit: Duration| {
+        run_helper("wl-paste", &["--no-newline", "--type", mime], limit)
+    };
+    match wl_paste_types(deadline) {
+        Some(offered) => wl_paste_bytes_with(deadline, |_| Some(offered), ask),
+        // The types could not be read. Ask for the picture types directly —
+        // the road this machine took before — rather than giving up: a
+        // clipboard whose types cannot be listed may still hand one over.
+        // A clipboard that holds no picture then reads as a failure again,
+        // which is what it did before, and no worse.
+        None => wl_paste_bytes_with(
+            deadline,
+            |_| {
+                Some(
+                    PREFERRED_TYPES
+                        .iter()
+                        .map(|mime| (*mime).to_string())
+                        .collect(),
+                )
+            },
+            ask,
+        ),
+    }
+}
+
+/// The picture, over the types the clipboard offers.
+///
+/// The two steps are separate so that the distinction can be judged without
+/// a Wayland session: "the clipboard holds no picture" and "the clipboard
+/// could not be read" are different facts, and only the second one is a
+/// failure worth reporting.
+fn wl_paste_bytes_with(
+    deadline: Instant,
+    types: impl FnOnce(Instant) -> Option<Vec<String>>,
+    ask: impl Fn(&str, Duration) -> Option<Vec<u8>>,
+) -> Found {
+    let Some(offered) = types(deadline) else {
+        // The types could not be read: the clipboard is not answering.
+        return Found::Unreadable;
+    };
     for mime in PREFERRED_TYPES {
+        if !offered.iter().any(|offered| offered == mime) {
+            continue;
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left == Duration::ZERO {
             break;
         }
-        let Some(bytes) = run_helper("wl-paste", &["--no-newline", "--type", mime], left) else {
-            continue;
+        let Some(bytes) = ask(mime, left) else {
+            // The clipboard said it has this type and then did not hand it
+            // over: that is a failure, not an absence.
+            return Found::Unreadable;
         };
         if atomcode_capabilities::image_normalize::looks_like_image(&bytes) {
-            return Some(bytes);
+            return Found::Bytes(bytes);
         }
     }
-    None
+    // The clipboard answered, and it holds no picture.
+    Found::Empty
+}
+
+/// The types the Wayland clipboard offers.
+///
+/// The list of names, never the contents: it says what the clipboard has
+/// without asking for it, so a clipboard that holds only text is answered at
+/// once instead of once per image type.
+fn wl_paste_types(deadline: Instant) -> Option<Vec<String>> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left == Duration::ZERO {
+        return None;
+    }
+    let bytes = run_helper("wl-paste", &["--list-types"], left)?;
+    let text = String::from_utf8(bytes).ok()?;
+    Some(
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// The clipboard's text, read through the X11 selection.
@@ -640,30 +719,42 @@ enum TextLook {
 
 /// The clipboard's text, read through `wl-paste`.
 ///
+/// The same shape as the picture's: the types are asked for first, and only
+/// a type the clipboard actually offers is asked for again as bytes.
+/// `wl-paste` waits for a type that is not there, so asking for text on a
+/// clipboard that holds only a picture would wait out the whole bound.
+///
 /// The fallback for a Wayland session with no X11 bridge at all: the core
 /// protocol is focus-bound, and `wl-paste` raises a window to take it. That
 /// window may flash, which is why only an explicit paste reaches this — the
 /// background look must never raise one.
-fn wl_paste_text() -> Option<String> {
+fn wl_paste_text() -> TextLook {
     let deadline = Instant::now() + fetch_limit();
-    for mime in ["text/plain;charset=utf-8", "text/plain"] {
+    let Some(offered) = wl_paste_types(deadline) else {
+        // The types could not be read: the clipboard is not answering.
+        return TextLook::Failed;
+    };
+    for mime in TEXT_TYPES {
+        if !offered.iter().any(|offered| offered == mime) {
+            continue;
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left == Duration::ZERO {
             break;
         }
         let Some(bytes) = run_helper("wl-paste", &["--no-newline", "--type", mime], left) else {
-            continue;
+            // The clipboard said it has this type and then did not hand it
+            // over: that is a failure, not an absence.
+            return TextLook::Failed;
         };
-        if bytes.is_empty() {
-            continue;
-        }
         if let Ok(text) = String::from_utf8(bytes) {
             if !text.is_empty() {
-                return Some(text);
+                return TextLook::Text(text);
             }
         }
     }
-    None
+    // The clipboard answered, and it holds no text.
+    TextLook::Empty
 }
 
 /// Run a helper for its standard output, giving up — and killing its group —
@@ -878,6 +969,73 @@ mod tests {
             forwarded_read <= std::time::Duration::from_secs(10),
             "the inner bound must fit inside the outer one"
         );
+    }
+
+    /// A clipboard that holds only text is not a clipboard that could not be
+    /// read.
+    ///
+    /// `wl-paste` waits for a type that is not there — it does not answer "no
+    /// such type" — so asking for `image/png` on a text-only clipboard waits
+    /// out the whole bound. Reading that as "the clipboard could not be read"
+    /// closes the shared gate, and the text of the same Ctrl+V is then refused
+    /// as well: the person pastes text and gets 「剪贴板无响应」.
+    ///
+    /// So the types are asked for first, and only a type the clipboard offers
+    /// is asked for as bytes. A text-only clipboard is answered at once, and
+    /// the answer is "no picture", not a failure.
+    #[test]
+    fn a_clipboard_that_holds_only_text_is_not_a_clipboard_that_could_not_be_read() {
+        use super::{wl_paste_bytes_with, Found};
+
+        let offered = vec!["text/plain;charset=utf-8".to_string()];
+        let found = wl_paste_bytes_with(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            |_| Some(offered.clone()),
+            |mime, _| panic!("no type was offered, yet {mime} was asked for as bytes"),
+        );
+        assert_eq!(
+            found,
+            Found::Empty,
+            "a text-only clipboard holds no picture — and it answered"
+        );
+    }
+
+    /// A clipboard that offers a picture type is asked for it as bytes, and
+    /// the picture comes back.
+    #[test]
+    fn a_picture_the_clipboard_offers_is_asked_for_and_read() {
+        use super::{wl_paste_bytes_with, Found};
+
+        let offered = vec!["image/png".to_string()];
+        let found = wl_paste_bytes_with(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            |_| Some(offered.clone()),
+            |mime, _| {
+                assert_eq!(mime, "image/png");
+                // A PNG's magic, so it reads as a picture.
+                Some(b"\x89PNG\r\n\x1a\n".to_vec())
+            },
+        );
+        match found {
+            Found::Bytes(bytes) => assert_eq!(bytes, b"\x89PNG\r\n\x1a\n".to_vec()),
+            _ => panic!("the picture was not read"),
+        }
+    }
+
+    /// A clipboard that says it has a picture type and then does not hand it
+    /// over is a failure, not an absence: the person is told the clipboard
+    /// did not answer rather than that there was no picture.
+    #[test]
+    fn a_clipboard_that_offers_a_picture_and_does_not_hand_it_over_is_a_failure() {
+        use super::{wl_paste_bytes_with, Found};
+
+        let offered = vec!["image/png".to_string()];
+        let found = wl_paste_bytes_with(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            |_| Some(offered.clone()),
+            |_, _| None,
+        );
+        assert_eq!(found, Found::Unreadable);
     }
 
     /// The defect this criterion exists for, in the shape it actually had.
