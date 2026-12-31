@@ -27,7 +27,7 @@ A 完整交付 4/4，B 为 3/4。第 1 题 B 首请求期间本机时钟跳变�
 
 ## Reviewer 对重复调用的提示
 
-**建议纠正错误的失败说明，保留禁止重复调用。** [本组候选](deepseek/2026-12-31/partial/review_repeat.json)还建议优先复用已有结果、必要时调整查询。两档均交付 4/4，均取得两条调用方断言，正确报告 2 个缺陷，另 2 个等价修改均未误报。两档都没有同名同参的重复调用，无法据此判断哪种写法更能防止重复。
+**已纠正错误的失败说明，保留禁止重复调用。** [本组候选](deepseek/2026-12-31/partial/review_repeat.json)还建议优先复用已有结果、必要时调整查询。两档均交付 4/4，均取得两条调用方断言，正确报告 2 个缺陷，另 2 个等价修改均未误报。两档都没有同名同参的重复调用，无法据此判断哪种写法更能防止重复。
 
 | 指标 | A 原版 | B 局部改写 |
 |---|---:|---:|
@@ -43,7 +43,7 @@ codex-team 和远程 Claude Code 对方案做了静态审查。Claude 的结论�
 
 ### 可独立纠正的一处事实
 
-[Reviewer 原文](../../crates/atomcode-review/src/persona.rs#L40)称重复一次相同调用会触发保护并导致整次审查失败。这与现有执行逻辑不符。最小修订可只删除 `— repeating an identical tool call trips the loop fuse and fails this entire review`，保留禁止重复执行的要求。该单独删句未做真实模型对比，本轮候选 B 还修改了其他措辞。
+试验原版 A 称重复一次相同调用会触发保护并导致整次审查失败。这与现有执行逻辑不符。[当前 Reviewer 提示词](../../crates/atomcode-review/src/persona.rs#L40)只删除了 `— repeating an identical tool call trips the loop fuse and fails this entire review`，保留禁止重复执行的要求。该单独删句未做真实模型对比，本轮候选 B 还修改了其他措辞。
 
 - [同一批次的去重](../../crates/atomcode-kernel/src/agent/engine.rs#L4039)为相同工具和参数、不同 ID 的重复调用返回占位结果，不会因这一项终止回合。
 - [Reviewer 配置](../../crates/atomcode-review/src/config.rs#L168)通过[装配](../../crates/atomcode-review/src/assemble.rs#L188)启用循环保护。对满足条件、结果稳定的连续重复轮次，[默认阈值](../../crates/atomcode-kernel/src/agent/engine.rs#L81)为第 3 轮提示模型、第 5 轮停止。阈值可配置，另有独立的轮数限制。提示词里无需写死数字。

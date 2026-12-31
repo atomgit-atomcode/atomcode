@@ -93,6 +93,11 @@ class DeepSeekResults(unittest.TestCase):
                 self.assertEqual(replacement["A"], _REMINDERS[key])
             elif key == "workflow_plan":
                 self.assertIn("SEARCH → PLAN", replacement["A"])
+            elif key == "review_repeat":
+                # The archived A predates the correction to the loop guard description.
+                removed = " — repeating an identical tool call trips the loop fuse and fails this entire review"
+                self.assertEqual(replacement["A"].count(removed), 1)
+                self.assertEqual(replacement["A"].replace(removed, ""), NATIVE[key][1])
             else:
                 self.assertEqual(replacement["A"], NATIVE[key][1])
             self.assertNotEqual(replacement["A"], replacement["B"])
