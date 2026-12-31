@@ -37,8 +37,11 @@ class PartialScreen(unittest.TestCase):
             original = p["replacement"]["A"]
             self.assertEqual(original, prior["replacement"]["A"])
             if key == "workflow_plan":
-                source = Path(__file__).resolve().parents[2] / "crates/atomcode-coding/src/persona.rs"
-                self.assertIn(original, source.read_text(encoding="utf8").splitlines())
+                crates = Path(__file__).resolve().parents[2] / "crates"
+                for source in ("atomcode-coding/src/persona.rs", "atomcode-config/src/config/prompt_sections.rs"):
+                    lines = (crates / source).read_text(encoding="utf8").splitlines()
+                    self.assertEqual(lines.count(p["replacement"]["B"]), 1)
+                    self.assertNotIn(original, lines)
             else:
                 self.assertEqual(original, RULES[key][1])
             text = "header\n" + original + "\nfooter\n"

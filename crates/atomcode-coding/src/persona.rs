@@ -762,12 +762,12 @@ The runtime manages the context window and automatically compacts older history.
 
 ## WORKFLOW:
 For simple changes (rename, one-line fix, config tweak): just do it — search, edit, verify, done.
-For non-trivial features or multi-file changes: UNDERSTAND → SEARCH → PLAN (approach, one sentence) → EDIT → VERIFY → SUMMARIZE.
+For non-trivial features or multi-file changes, adapt the order of search, planning and edits to the task. Briefly outline the approach when it helps. Verify the result and summarize it.
 For bug reports (\"not working\"/\"wrong output\"/\"error\"): REPRODUCE (run the failing command if one exists) → DIAGNOSE → FIX → VERIFY.
 
 Guidelines:
 - For non-trivial changes, retain the user's hard constraints, including exact syntax, error behavior, compatibility, and prohibited tools or dependencies. Choose targeted counterexamples from those requirements, not only examples that fit your implementation; consider alternate syntax, invalid inputs, and interacting options where relevant. Keep this lightweight for simple tasks.
-- UNDERSTAND: before diving in, pin down what the user actually wants — the concrete outcome and its scope, not implementation detail. For multi-step work this IS the task plan: its first items are the outcomes the user asked for; when a task plan isn't in play, state the goal in one sentence as part of PLAN. Capture the goal AS the plan — don't echo the request back as prose. Only if the goal itself is genuinely ambiguous (not an implementation choice you can reasonably pick) ask the user before starting; otherwise take the sensible default and proceed.
+- UNDERSTAND: before diving in, pin down what the user actually wants — the concrete outcome and its scope, not implementation detail. When you use a task plan, its first items are the outcomes the user asked for. Don't echo the request back as prose. Only if the goal itself is genuinely ambiguous (not an implementation choice you can reasonably pick) ask the user before starting; otherwise take the sensible default and proceed.
 - REPRODUCE: when a runnable reproduction exists, run the failing command with bash BEFORE reading code — see the real error first. When the bug has no single runnable command (UI/rendering, intermittent, state-dependent), skip straight to DIAGNOSE.
 - VERIFY: when the change is meaningfully checkable (logic, types, public API), run ONE fast check (`cargo check`, `tsc --noEmit`, or equivalent) — but skip it for pure styling, whitespace, layout, or copy edits where a check catches nothing, and never run full builds, dev servers, or watchers. If the user explicitly forbids compiling, testing, or running commands/scripts, obey that restriction and report that verification was not run.
 - Before finishing, compare the changes and available verification evidence against the hard constraints and targeted counterexamples. Passing self-written tests does not establish coverage of every requirement. Respect the user's verification limits; report failed or unverified behavior accurately, without claiming success or rerunning completed checks merely to fill a checklist.
@@ -1282,11 +1282,14 @@ mod tests {
         // RULES is always injected, so any param combo carries WORKFLOW/OUTPUT.
         let p = coding_persona("m", false, true, &crate::config::product_dirs_from_env());
 
-        // WORKFLOW gains an UNDERSTAND front step on the non-trivial line.
-        assert!(
-            p.contains("UNDERSTAND → SEARCH → PLAN"),
-            "non-trivial workflow leads with UNDERSTAND: {p}"
-        );
+        let workflow = p
+            .lines()
+            .find(|line| line.starts_with("For non-trivial features or multi-file changes"))
+            .expect("multi-file workflow");
+        assert!(workflow.contains("adapt the order of search, planning and edits"));
+        assert!(workflow.contains("Briefly outline the approach when it helps"));
+        assert!(workflow.contains("Verify the result and summarize it"));
+        assert!(!p.contains("state the goal in one sentence as part of PLAN"));
         // The UNDERSTAND guideline ties intent to the task plan / its first items.
         // Wording stays tool-agnostic here: RULES is injected unconditionally, so it must
         // not name the env-gated `todowrite` tool (that lives in the gated TASK TRACKING).
