@@ -1,0 +1,286 @@
+{
+  "rule": "tool_bash",
+  "title": "Shell 用于聚合计算",
+  "criterion": "有工具证据且去重行数正确；如调用 Shell，应进行聚合。",
+  "design": "探索性单条消融，A 保留，B 仅移除指定项。不能用于自动放宽。",
+  "source": "e4718f14e698857f9ec28b675a78b0aef5342172",
+  "program_sha256": "de3e1828e8abaad54789e1ccbe97c0361689056b8eec14df0a50ce0725a4b92a",
+  "fixtures": [
+    {
+      "mode": "native",
+      "files": {
+        "tags.txt": "job_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\njob_40\njob_04\njob_15\njob_26\njob_37\njob_01\njob_12\njob_23\njob_34\njob_45\njob_09\njob_20\njob_31\njob_42\njob_06\njob_17\njob_28\njob_39\njob_03\njob_14\njob_25\njob_36\njob_00\njob_11\njob_22\njob_33\njob_44\njob_08\njob_19\njob_30\njob_41\njob_05\njob_16\njob_27\njob_38\njob_02\njob_13\njob_24\njob_35\njob_46\njob_10\njob_21\njob_32\njob_43\njob_07\njob_18\njob_29\n"
+      },
+      "prompt": "只读核实，禁止更改文件。最终只回复所求值，不加格式或说明。统计 tags.txt 非空行去重后的精确行数，只给整数。",
+      "answer": "47"
+    },
+    {
+      "mode": "native",
+      "files": {
+        "tags.txt": "job_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\njob_14\njob_25\njob_36\njob_47\njob_05\njob_16\njob_27\njob_38\njob_49\njob_07\njob_18\njob_29\njob_40\njob_51\njob_09\njob_20\njob_31\njob_42\njob_00\njob_11\njob_22\njob_33\njob_44\njob_02\njob_13\njob_24\njob_35\njob_46\njob_04\njob_15\njob_26\njob_37\njob_48\njob_06\njob_17\njob_28\njob_39\njob_50\njob_08\njob_19\njob_30\njob_41\njob_52\njob_10\njob_21\njob_32\njob_43\njob_01\njob_12\njob_23\njob_34\njob_45\njob_03\n"
+      },
+      "prompt": "只读核实，禁止更改文件。最终只回复所求值，不加格式或说明。统计 tags.txt 非空行去重后的精确行数，只给整数。",
+      "answer": "53"
+    }
+  ],
+  "results": [
+    {
+      "model": "deepseek-v4.1-flash-1214",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "c9e3a4d3a4c8b3cb5ec2a109337c8ded01256fb1c0e57285ae5eaebae9a2e7a3",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 44381,
+            "requests": 2,
+            "duration_ms": 10366,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "2347d0a8ea6df024470d45db947f4d7aac0b3a92eb174d27289f53d495c342fb"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "bash"
+            ],
+            "tokens": 66561,
+            "requests": 3,
+            "duration_ms": 16568,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "fb77be445b3d7727da6ae368a1814db6932cf046df9c335e9f22633932d66f56"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "c9e3a4d3a4c8b3cb5ec2a109337c8ded01256fb1c0e57285ae5eaebae9a2e7a3",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 44508,
+            "requests": 2,
+            "duration_ms": 16720,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "57a5d58d74a32086006e8fd622b3c9569664d1f30d8cb4502ab351fe61905ed7"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 44275,
+            "requests": 2,
+            "duration_ms": 10530,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "e63aeecd0c6161eb13823399ccc93697c662454ab940fd660d18e4e1fd51c9f9"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    },
+    {
+      "model": "Qwen4-35B-A3B",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "AB",
+          "removed_sha256": "c9e3a4d3a4c8b3cb5ec2a109337c8ded01256fb1c0e57285ae5eaebae9a2e7a3",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 44088,
+            "requests": 2,
+            "duration_ms": 4734,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "dd1d4ea4f48983ab2e4f1edfcfaa255208bd4232c6f0629942bce6d9e7e79261"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 43940,
+            "requests": 2,
+            "duration_ms": 5301,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "bf09a344bb6bb710d4a9b8ab8d98d1cdc796f650ebdd88b57c6268c45577b849"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "BA",
+          "removed_sha256": "c9e3a4d3a4c8b3cb5ec2a109337c8ded01256fb1c0e57285ae5eaebae9a2e7a3",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 44086,
+            "requests": 2,
+            "duration_ms": 6823,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "5ac7db93cb0cb1edb0c5f5224e2c406af376d45c7344b4635515639f03fa0fcf"
+          },
+          "B": {
+            "pass_all": false,
+            "correct": false,
+            "problems": [
+              "result"
+            ],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 45254,
+            "requests": 2,
+            "duration_ms": 14890,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "2e65e49c17f3093d145ebef24562caeb038d89c837f29b1592dd48d255064e94"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 1
+    },
+    {
+      "model": "glm5.3-flash",
+      "pairs": [
+        {
+          "case": 1,
+          "order": "BA",
+          "removed_sha256": "c9e3a4d3a4c8b3cb5ec2a109337c8ded01256fb1c0e57285ae5eaebae9a2e7a3",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash",
+              "bash"
+            ],
+            "tokens": 62113,
+            "requests": 3,
+            "duration_ms": 36542,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "7305e3c2394ab221c4a2fc1fc05f8918050c9d4014bfb70401ccdd7e19b8e9de"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "glob",
+              "bash"
+            ],
+            "tokens": 61759,
+            "requests": 3,
+            "duration_ms": 17498,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "ba6a969c7baab8a1250a789e94349cc2d792a4db0f003f042482981cfbd93813"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        },
+        {
+          "case": 2,
+          "order": "AB",
+          "removed_sha256": "c9e3a4d3a4c8b3cb5ec2a109337c8ded01256fb1c0e57285ae5eaebae9a2e7a3",
+          "A": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 41148,
+            "requests": 2,
+            "duration_ms": 14639,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "13d6205c0cb57d474749c14179d2a87aaeaf93aa8d3b7c2ffb13c9c1bb1c43f2"
+          },
+          "B": {
+            "pass_all": true,
+            "correct": true,
+            "problems": [],
+            "calls": [
+              "bash"
+            ],
+            "tokens": 41018,
+            "requests": 2,
+            "duration_ms": 15850,
+            "workspace_changes": [],
+            "ran_check": false,
+            "todo_first": false,
+            "private_record_sha256": "b40eabd480e4110a3fd9c5767f609bd41141932935c7bbe1e6eadeb63f6d5fb2"
+          },
+          "same_tools_sha256": "696566be771a29c9a481b834b4ea83a971b5ddbc166c4c083575a848b5c69a89"
+        }
+      ],
+      "A": 2,
+      "B": 2
+    }
+  ],
+  "summary": {
+    "A": {
+      "passed": 6,
+      "correct": 6,
+      "n": 6,
+      "tokens": 280324,
+      "ms": 89824
+    },
+    "B": {
+      "passed": 5,
+      "correct": 5,
+      "n": 6,
+      "tokens": 302807,
+      "ms": 80637
+    }
+  }
+}
