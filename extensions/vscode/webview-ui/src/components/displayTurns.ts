@@ -46,8 +46,8 @@ export function groupDisplayTurns(messages: ChatMessage[]): DisplayItem[] {
       // A second real user message always opens a new turn even if an older
       // message reused the id; turns are keyed by that user message's id.
       if (turns.has(key) && turns.get(key)?.user) {
-        const freshKey = turnKey(`${message.id}-${Date.now()}-${items.length}`);
-        openTurn(freshKey, message);
+        const freshKey = turnKey(`${message.id}-${items.length}`);
+        turns.set(key, openTurn(freshKey, message));
       } else {
         openTurn(key, message);
       }

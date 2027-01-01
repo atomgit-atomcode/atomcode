@@ -154,3 +154,36 @@ fn a_retry_notice_round_trips_with_its_numbers() {
     );
     assert_eq!(serde_json::from_str::<SessionEvent>(&json).unwrap(), notice);
 }
+
+#[test]
+fn a_budget_notice_inside_a_step_does_not_hide_the_closing_answer() {
+    use atomcode_kernel::session::{derive_messages_with_meta, LoggedEvent, SessionEvent};
+    let events: Vec<_> = [
+        SessionEvent::StepStart { turn: 1, step: 2 },
+        SessionEvent::Injected {
+            turn: 1,
+            origin: InjectionOrigin::InternalNudge,
+            text: "budget".into(),
+        },
+        SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 2,
+            text: "closing answer".into(),
+            reasoning: String::new(),
+            tool_calls: vec![],
+            reasoning_blocks: vec![],
+            meta: None,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, event)| LoggedEvent {
+        seq: i as u64 + 1,
+        at: 0,
+        event,
+    })
+    .collect();
+    let history = derive_messages_with_meta(&events);
+    assert_eq!(history[1].text, "closing answer");
+    assert!(history[1].internal_origin.is_none());
+}

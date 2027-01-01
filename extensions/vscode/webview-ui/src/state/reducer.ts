@@ -42,11 +42,10 @@ function providerSetupRequired(
     : current.requires_login && authUnavailable;
 }
 
-function lastAssistantIndex(messages: ChatMessage[]): number {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i].role === 'assistant') return i;
-  }
-  return -1;
+// A session has one streaming reply. Standalone notices may be appended
+// after it, but never own its deltas, requests or terminal event.
+function streamingAssistantIndex(messages: ChatMessage[]): number {
+  return messages.findLastIndex((message) => message.role === 'assistant' && message.streaming === true);
 }
 
 /** Turn a new assistant message belongs to: the preceding user turn, else its own. */
@@ -177,37 +176,42 @@ function currentBlocks(message: ChatMessage): MessageBlock[] {
   return message.blocks ? [...message.blocks] : blocksFromLegacyMessage(message);
 }
 
+function blockPosition(message: ChatMessage, blocks: MessageBlock[], kind: 'tool' | 'content' = 'content') {
+  const internal = message.openInternalOrigin;
+  return internal
+    ? { round: internal.round, internalOrigin: internal.origin }
+    : { round: openRound(blocks, kind) };
+}
+
 function appendTextBlock(message: ChatMessage, content: string): ChatMessage {
   if (!content) return message;
   const blocks = currentBlocks(message);
   const last = blocks[blocks.length - 1];
-  const nextBlocks = last?.type === 'text'
+  const nextBlocks = last?.type === 'text' && last.internalOrigin === message.openInternalOrigin?.origin
     ? [
         ...blocks.slice(0, -1),
         { ...last, content: last.content + content },
       ]
     : [
         ...blocks,
-        { id: `${message.id}-text-${blocks.length}`, round: openRound(blocks, 'content'), type: 'text' as const, content },
+        { id: `${message.id}-text-${blocks.length}`, ...blockPosition(message, blocks), type: 'text' as const, content },
       ];
-  return { ...message, text: message.text + content, blocks: nextBlocks, openInternalOrigin: undefined };
+  return { ...message, text: message.text + content, blocks: nextBlocks };
 }
 
 function appendReasoningBlock(message: ChatMessage, content: string): ChatMessage {
   if (!content) return message;
-  return { ...message, blocks: placeReasoningBlock(message, content), openInternalOrigin: undefined };
+  return { ...message, blocks: placeReasoningBlock(message, content) };
 }
 
 function upsertToolBlock(message: ChatMessage, tool: ToolCallData): ChatMessage {
   const blocks = currentBlocks(message);
   const existing = blocks.findIndex((block) => block.type === 'tool' && block.tool.id === tool.id);
-  const internal = message.openInternalOrigin;
   const nextBlocks = existing >= 0
     ? blocks.map((block, index) => index === existing && block.type === 'tool' ? { ...block, tool } : block)
     : [...blocks, {
         id: `${message.id}-tool-${tool.id}`,
-        round: internal ? internal.round : openRound(blocks, 'tool'),
-        ...(internal ? { internalOrigin: internal.origin } : {}),
+        ...blockPosition(message, blocks, 'tool'),
         type: 'tool' as const,
         tool,
       }];
@@ -235,8 +239,7 @@ function upsertArtifactMetadataBlock(message: ChatMessage, artifact: ArtifactDat
       )
     : [...blocks, {
         id: `${message.id}-artifact-${artifact.id}`,
-        round: message.openInternalOrigin ? message.openInternalOrigin.round : openRound(blocks, 'content'),
-        ...(message.openInternalOrigin ? { internalOrigin: message.openInternalOrigin.origin } : {}),
+        ...blockPosition(message, blocks),
         type: 'artifact' as const,
         artifact,
       }];
@@ -270,8 +273,7 @@ function appendArtifactContentBlock(message: ChatMessage, id: string, content: s
         ...blocks,
         {
           id: `${message.id}-artifact-${id}`,
-          round: message.openInternalOrigin ? message.openInternalOrigin.round : openRound(blocks, 'content'),
-          ...(message.openInternalOrigin ? { internalOrigin: message.openInternalOrigin.origin } : {}),
+          ...blockPosition(message, blocks),
           type: 'artifact' as const,
           artifact: {
             id,
@@ -308,7 +310,7 @@ function upsertQuestionBlock(message: ChatMessage, request: UserInputQuestionDat
   }
   const nextBlocks = existing >= 0
     ? blocks.map((block, index) => index === existing && block.type === 'question' ? { ...block, request } : block)
-    : [...blocks, { id: `${message.id}-question-${request.requestId}`, round: openRound(blocks, 'content'), type: 'question' as const, request }];
+    : [...blocks, { id: `${message.id}-question-${request.requestId}`, ...blockPosition(message, blocks), type: 'question' as const, request }];
   return { ...message, blocks: nextBlocks };
 }
 
@@ -349,7 +351,7 @@ function upsertPermissionBlock(message: ChatMessage, request: PermissionRequestD
   const existing = blocks.findIndex((block) => block.type === 'permission' && block.request.id === request.id);
   const nextBlocks = existing >= 0
     ? blocks.map((block, index) => index === existing && block.type === 'permission' ? { ...block, request } : block)
-    : [...blocks, { id: `${message.id}-permission-${request.id}`, round: openRound(blocks, 'content'), type: 'permission' as const, request }];
+    : [...blocks, { id: `${message.id}-permission-${request.id}`, ...blockPosition(message, blocks), type: 'permission' as const, request }];
   return { ...message, blocks: nextBlocks };
 }
 
@@ -359,7 +361,7 @@ function appendStatusBlock(message: ChatMessage, status: StatusData): ChatMessag
     ...message,
     blocks: [
       ...blocks,
-      { id: `${message.id}-status-${status.kind}-${blocks.length}`, round: openRound(blocks, 'content'), type: 'status' as const, status },
+      { id: `${message.id}-status-${status.kind}-${blocks.length}`, ...blockPosition(message, blocks), type: 'status' as const, status },
     ],
   };
 }
@@ -371,7 +373,7 @@ function upsertStatusBlock(message: ChatMessage, status: StatusData): ChatMessag
     ? blocks.map((block, index) => index === existing && block.type === 'status' ? { ...block, status } : block)
     : [
         ...blocks,
-        { id: `${message.id}-status-${status.kind}`, round: openRound(blocks, 'content'), type: 'status' as const, status },
+        { id: `${message.id}-status-${status.kind}`, ...blockPosition(message, blocks), type: 'status' as const, status },
       ];
   return { ...message, blocks: nextBlocks };
 }
@@ -399,6 +401,7 @@ function settleOpenTools(
   status: 'incomplete' | 'error',
   output?: string,
 ): ChatMessage {
+  if (message.openInternalOrigin) message = { ...message, openInternalOrigin: undefined };
   const openStatuses = new Set<ToolCallData['status']>(['queued', 'running', 'waiting_approval']);
   const tools = message.toolCalls?.map((tool) =>
     openStatuses.has(tool.status)
@@ -432,7 +435,7 @@ function mergeTerminalIntoHistory(
 ): ChatMessage[] {
   if (!terminal) return messages;
   const next = [...messages];
-  const assistantIndex = lastAssistantIndex(next);
+  const assistantIndex = next.findLastIndex((message) => message.role === 'assistant');
   const assistant = assistantIndex >= 0 ? next[assistantIndex] : undefined;
 
   if (terminal.type === 'done') {
@@ -743,7 +746,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
     // START_GENERATION: create a fresh streaming assistant message that
     // subsequent text/toolStart events will append to.
     case 'RESUME_STREAMING': {
-      if (state.messages.some((message) => message.role === 'assistant' && message.streaming)) {
+      if (streamingAssistantIndex(state.messages) >= 0) {
         return state.isGenerating && !state.recoveryLocked
           ? state
           : { ...state, isGenerating: true, recoveryLocked: false };
@@ -768,7 +771,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'APPEND_TEXT': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         msgs[assistantIndex] = appendTextBlock(assistant, action.content);
@@ -778,7 +781,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'APPEND_REASONING': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         msgs[assistantIndex] = appendReasoningBlock(assistant, action.content);
@@ -788,7 +791,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'TOOL_BATCH_START': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         const existingIds = new Set((assistant.toolCalls ?? []).map((tool) => tool.id));
@@ -811,7 +814,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'TOOL_START': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       let shouldApplyTodo = false;
       if (assistant) {
@@ -855,7 +858,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'TOOL_PROGRESS': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant?.toolCalls) {
         const tools = assistant.toolCalls.map((tool) =>
@@ -870,34 +873,43 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
     }
 
     case 'TOOL_RESULT': {
+      const index = streamingAssistantIndex(state.messages);
+      const assistant = state.messages[index];
+      const toolCalls = assistant?.toolCalls;
+      if (!toolCalls) return state;
+      const target = action.id
+        ? toolCalls.find((tool) => tool.id === action.id)
+        : toolCalls.findLast((tool) => tool.status === 'running');
+      // A denial can settle the approval without ever starting the tool.
+      const id = target?.id ?? action.id;
+      if (!id) return state;
+      let updated = updatePermissionBlock(assistant, id, expirePendingPermission);
+      if (target) {
+        const status = action.success ? 'done'
+          : action.output.startsWith('Code review incomplete') ? 'incomplete' : 'error';
+        const result: ToolCallData = {
+          ...target, output: action.output, success: action.success, durationMs: action.durationMs, progress: undefined, status,
+        };
+        const tools = toolCalls.map((tool) => tool === target ? result : tool);
+        updated = upsertToolBlock({ ...updated, toolCalls: tools }, result);
+      }
+      // A verification may contain a batch. Only its last result releases
+      // the next round, which can start with reasoning or another tool.
+      const internal = updated.openInternalOrigin;
+      if (internal && !updated.blocks?.some((block) =>
+        block.type === 'tool' && block.round === internal.round
+        && block.internalOrigin === internal.origin && block.tool.output === undefined)) {
+        updated = { ...updated, openInternalOrigin: undefined };
+      }
+      if (updated === assistant) return state;
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
-      const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
-      if (assistant?.toolCalls) {
-        const status = action.success
-          ? 'done' as const
-          : action.output.startsWith('Code review incomplete')
-            ? 'incomplete' as const
-            : 'error' as const;
-        const tools = assistant.toolCalls.map((t) =>
-          t.id === action.id
-            ? { ...t, output: action.output, success: action.success, durationMs: action.durationMs, progress: undefined, status }
-            : t,
-        );
-        const updatedTool = tools.find((tool) => tool.id === action.id);
-        msgs[assistantIndex] = updatedTool
-          ? upsertToolBlock({ ...assistant, toolCalls: tools }, updatedTool)
-          : { ...assistant, toolCalls: tools };
-      }
-      if (assistant) {
-        msgs[assistantIndex] = updatePermissionBlock(msgs[assistantIndex], action.id, expirePendingPermission);
-      }
+      msgs[index] = updated;
       return { ...state, messages: msgs };
     }
 
     case 'MARK_INTERNAL_ROUND': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         const blocks = currentBlocks(assistant);
@@ -914,7 +926,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'STREAM_WARNING': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         msgs[assistantIndex] = appendStatusBlock(assistant, {
@@ -930,7 +942,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'STREAM_RATE_LIMITED': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         msgs[assistantIndex] = upsertStatusBlock(assistant, {
@@ -944,7 +956,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'STREAM_IDLE_NOTICE': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         msgs[assistantIndex] = upsertStatusBlock(assistant, {
@@ -957,7 +969,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'ARTIFACT_START': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         const artifact: ArtifactData = {
@@ -990,7 +1002,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
     case 'ARTIFACT_CONTENT': {
       if (!action.content) return state;
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         const artifacts = assistant.artifacts ?? [];
@@ -1012,7 +1024,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'ARTIFACT_END': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant?.artifacts) {
         msgs[assistantIndex] = {
@@ -1034,10 +1046,10 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'GENERATION_DONE': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
-        msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false, openInternalOrigin: undefined }, 'incomplete');
+        msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false }, 'incomplete');
       }
       // A finished turn can no longer be answered by the daemon: settle any
       // question card still pending in ANY message, not just the last one.
@@ -1057,7 +1069,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'GENERATION_STOPPED': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false }, 'incomplete');
@@ -1067,7 +1079,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'GENERATION_ERROR': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false }, 'error', action.message);
@@ -1077,7 +1089,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       const settled = settleOpenQuestionBlocks(msgs);
       const errMsg: ChatMessage = {
         id: nextId(),
-        turnId: currentTurnId(settled),
+        turnId: assistant?.turnId ?? currentTurnId(settled),
         role: 'error',
         text: action.message,
         timestamp: Date.now(),
@@ -1377,13 +1389,13 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           timestamp: Date.now(),
         };
         const built = { ...message, blocks: role === 'assistant' ? blocksFromLegacyMessage(message) : undefined };
-        if (built.blocks && internalOrigin === 'verify_cadence') {
-          built.blocks = built.blocks.map((block) => ({ ...block, internalOrigin }));
-        }
         if (restoredReasoningContent && built.blocks) {
           built.blocks.unshift({
             id: `${built.id}-restored-reasoning`, round: 0, type: 'reasoning', content: restoredReasoningContent,
           });
+        }
+        if (built.blocks && internalOrigin === 'verify_cadence') {
+          built.blocks = built.blocks.map((block) => ({ ...block, internalOrigin }));
         }
         messages.push(built);
       }
@@ -1441,7 +1453,8 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'PERMISSION_REQUEST': {
       const msgs = [...state.messages];
-      const last = msgs[msgs.length - 1];
+      const index = streamingAssistantIndex(msgs);
+      const last = msgs[index];
       if (last?.role === 'assistant') {
         const toolCalls = last.toolCalls?.map((tool) =>
           tool.id === action.id ? { ...tool, status: 'waiting_approval' as const } : tool,
@@ -1465,16 +1478,17 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         for (const tool of toolCalls ?? []) {
           nextMessage = upsertToolBlock(nextMessage, tool);
         }
-        msgs[msgs.length - 1] = nextMessage;
+        msgs[index] = nextMessage;
       }
       return { ...state, messages: msgs };
     }
 
     case 'PERMISSION_RESPOND': {
       const msgs = [...state.messages];
-      const last = msgs[msgs.length - 1];
+      const index = streamingAssistantIndex(msgs);
+      const last = msgs[index];
       if (last?.role === 'assistant') {
-        msgs[msgs.length - 1] = updatePermissionBlock(last, action.id, (request) => request.approvalId !== action.approvalId ? request : ({
+        msgs[index] = updatePermissionBlock(last, action.id, (request) => request.approvalId !== action.approvalId ? request : ({
           ...request,
           status: 'submitting',
           decision: action.decision,
@@ -1486,7 +1500,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'PERMISSION_RESOLVED': {
       const msgs = [...state.messages];
-      const index = lastAssistantIndex(msgs);
+      const index = streamingAssistantIndex(msgs);
       if (index >= 0) {
         msgs[index] = updatePermissionBlock(msgs[index], action.id, (request) =>
           request.approvalId === action.approvalId && (request.status === 'pending' || request.status === 'submitting')
@@ -1498,9 +1512,10 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'PERMISSION_RESPONSE_RESULT': {
       const msgs = [...state.messages];
-      const last = msgs[msgs.length - 1];
+      const index = streamingAssistantIndex(msgs);
+      const last = msgs[index];
       if (last?.role === 'assistant') {
-        msgs[msgs.length - 1] = updatePermissionBlock(last, action.id, (request) => {
+        msgs[index] = updatePermissionBlock(last, action.id, (request) => {
           if (request.approvalId !== action.approvalId || request.status === 'allowed' || request.status === 'denied') {
             return request;
           }
@@ -1521,7 +1536,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
 
     case 'USER_INPUT_REQUEST': {
       const msgs = [...state.messages];
-      const assistantIndex = lastAssistantIndex(msgs);
+      const assistantIndex = streamingAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
         msgs[assistantIndex] = upsertQuestionBlock(assistant, action.request);

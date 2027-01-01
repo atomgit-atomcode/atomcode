@@ -149,24 +149,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           break;
         case 'toolResult':
           markStreamActivity();
-          // Match tool by ID if provided, otherwise find the latest running tool
-          {
-            const msgs = stateRef.current.messages;
-            const last = msgs[msgs.length - 1];
-            const targetTool = msg.id
-              ? last?.toolCalls?.find((t) => t.id === msg.id)
-              : last?.toolCalls?.findLast((t) => t.status === 'running');
-            if (targetTool) {
-              dispatch({
-                type: 'TOOL_RESULT',
-                id: targetTool.id,
-                name: msg.name,
-                output: msg.output,
-                success: msg.success,
-                durationMs: msg.durationMs,
-              });
-            }
-          }
+          // Resolve against the reducer's current stream, including starts
+          // queued in this same React batch during reconnect replay.
+          dispatch({ ...msg, type: 'TOOL_RESULT' });
           break;
         case 'warning':
           markStreamActivity();

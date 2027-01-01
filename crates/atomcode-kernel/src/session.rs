@@ -1426,6 +1426,47 @@ impl Projection {
     }
 }
 
+/// Display provenance shared by the live driver and the history reader.
+/// A verification wake is committed BEFORE StepStart. A budget notice uses
+/// the same injection kind AFTER StepStart and must not label the closing
+/// answer as verification. No prompt matching or new on-disk facts needed.
+#[derive(Default)]
+pub struct InternalRound {
+    nudge_turn: Option<u64>,
+    verification_step: Option<u32>,
+}
+
+impl InternalRound {
+    pub fn observe(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::Injected {
+                turn,
+                origin: InjectionOrigin::InternalNudge,
+                ..
+            } => {
+                self.nudge_turn = Some(*turn);
+            }
+            SessionEvent::StepStart { turn, step } => {
+                if self.nudge_turn == Some(*turn) && self.verification_step.is_none() {
+                    self.verification_step = Some(*step);
+                } else {
+                    *self = Self::default();
+                }
+            }
+            SessionEvent::TurnStart { .. }
+            | SessionEvent::StepEnd { .. }
+            | SessionEvent::TurnEnd { .. }
+            | SessionEvent::UserMessage { .. } => *self = Self::default(),
+            _ => {}
+        }
+    }
+
+    pub fn origin(&self, turn: u64, round: u32) -> Option<&'static str> {
+        (self.nudge_turn == Some(turn) && self.verification_step == Some(round))
+            .then_some("verify_cadence")
+    }
+}
+
 fn project(events: &[LoggedEvent], with_meta: bool) -> CuttableProjection {
     let taken_back = taken_back(events);
 
@@ -1484,6 +1525,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> CuttableProjection {
     let retained_sources = retention::active_sources(events);
     let mut projection = Projection::new();
     let mut last_assistant_turn = None;
+    let mut internal = InternalRound::default();
     if let Some((seq, summary)) = summary {
         let mut message = Message::system(summary);
         message.synthetic = true;
@@ -1553,6 +1595,9 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> CuttableProjection {
         );
         if !stands_for_the_session && taken_back(logged.seq) {
             continue;
+        }
+        if with_meta {
+            internal.observe(&logged.event);
         }
         match &logged.event {
             SessionEvent::Interrupted { turn, undone } => {
@@ -1686,6 +1731,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> CuttableProjection {
             }
             SessionEvent::AssistantMessage {
                 turn,
+                round,
                 text,
                 reasoning,
                 tool_calls,
@@ -1710,6 +1756,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> CuttableProjection {
                 message.reasoning_blocks = reasoning_blocks.clone();
                 if with_meta {
                     message.meta = meta.clone();
+                    message.internal_origin = internal.origin(*turn, *round).map(str::to_owned);
                 }
                 projection.push(message, Provenance::Event(seq));
                 last_assistant_turn = Some(*turn);

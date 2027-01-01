@@ -283,7 +283,7 @@ export type ChatAction =
   | { type: 'TOOL_BATCH_START'; calls: Array<{ id: string; name: string; args: string }> }
   | { type: 'TOOL_START'; id: string; name: string; args: string }
   | { type: 'TOOL_PROGRESS'; id: string; progress: string }
-  | { type: 'TOOL_RESULT'; id: string; name: string; output: string; success: boolean; durationMs: number }
+  | { type: 'TOOL_RESULT'; id?: string; name: string; output: string; success: boolean; durationMs: number }
   | { type: 'MARK_INTERNAL_ROUND'; origin: string }
   | { type: 'STREAM_WARNING'; message: string }
   | { type: 'SET_PERSISTENCE_WARNING'; message?: string }

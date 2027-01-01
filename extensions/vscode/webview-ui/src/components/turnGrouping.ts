@@ -99,11 +99,12 @@ function answerBlocks(messages: ChatMessage[], blocks: MessageBlock[][]): Set<Me
 
   // Find where the answer round starts, then cross runtime-marked internal
   // rounds only. Anything else ends the rescue.
-  let firstAnchor = entries.findIndex((entry) =>
+  const firstAnchor = entries.findIndex((entry) =>
     entry.messageIndex === anchorMessage && entry.round === anchorRound);
-  let checks: TurnEntry[] = [];
+  const checks: TurnEntry[] = [];
   for (let index = firstAnchor - 1; index >= 0; index--) {
     const entry = entries[index];
+    if (entry.block.type === 'status' || entry.block.type === 'reasoning') continue;
     if (entry.internal) {
       if (entry.block.type === 'tool') checks.push(entry);
       continue;

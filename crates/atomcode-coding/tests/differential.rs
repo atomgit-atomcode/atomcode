@@ -2984,6 +2984,56 @@ async fn an_edit_that_was_never_verified_is_asked_about_on_both_engines() {
 }
 
 #[tokio::test]
+async fn verification_tools_have_the_same_origin_live_and_in_history() {
+    use atomcode_harness::agent::OnlySession;
+    use atomcode_kernel::session::{derive_messages, derive_messages_with_meta};
+
+    let dir = scratch("verify-cadence-origin");
+    seed(&dir);
+    let script = Script::new(&[
+        Reply::call(
+            "c1",
+            "write_file",
+            r#"{"file_path":"a.rs","content":"fn main() {}"}"#,
+        ),
+        Reply::Text("summary"),
+        Reply::call("c2", "bash", r#"{"command":"test -f a.rs"}"#),
+        Reply::Text("verified"),
+    ]);
+    let (mut handle, mut app) = on_harness_headless(script, &dir).await;
+    for cmd in say("fix a.rs") {
+        handle.commands.send(cmd).unwrap();
+    }
+    let mut seen = Vec::new();
+    loop {
+        match handle.events.recv().await.expect("turn must complete") {
+            AgentEvent::Request { id, .. } => handle
+                .commands
+                .send(AgentCommand::Respond { id, value: allow() })
+                .unwrap(),
+            AgentEvent::InternalContinuation { origin } => seen.push(origin),
+            AgentEvent::ToolStarted { call } => seen.push(call.id),
+            AgentEvent::TurnComplete { .. } => break,
+            AgentEvent::Error { .. } => panic!("verification failed"),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, ["c1", "verify_cadence", "c2"]);
+    let events = app.context().only_session().unwrap().events();
+    let history = derive_messages_with_meta(&events);
+    let marked: Vec<_> = history
+        .iter()
+        .filter(|m| m.internal_origin.as_deref() == Some("verify_cadence"))
+        .collect();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0].tool_calls[0].id, "c2");
+    assert!(derive_messages(&events)
+        .iter()
+        .all(|m| m.internal_origin.is_none()));
+    app.stop();
+}
+
+#[tokio::test]
 async fn an_attended_run_does_not_force_the_check() {
     // The negative control, and the half that makes it a rule rather than a
     // behaviour. `Attended` agreeing with an armed chain would also be true of

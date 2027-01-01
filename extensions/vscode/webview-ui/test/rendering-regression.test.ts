@@ -1657,16 +1657,21 @@ testLiveWithoutInternalMarkerFallsBackToLastRound();
 
 function testHistoryVerifyRoundBlocksCarryInternalOrigin() {
   const state = chatReducer(initialState, { type: 'LOAD_SESSION_MESSAGES', messages: [
+    { role: 'user', content: '请检查' },
     { role: 'assistant', content: '总结：已提交。' },
-    { role: 'assistant', content: '', internal_origin: 'verify_cadence',
+    { role: 'assistant', content: '', reasoning: 'checking', internal_origin: 'verify_cadence',
       tool_calls: [{ id: 'v1', name: 'bash', arguments: '{}' }] },
     { role: 'tool', content: 'ok', tool_result: { call_id: 'v1', success: true, summary: 'ok', line_count: 1 } },
     { role: 'assistant', content: '验证通过。' },
   ] });
-  const verification = state.messages[1];
+  const items = groupDisplayTurns(state.messages);
+  assert.equal(items.length, 1);
+  const item = items[0];
+  assert.ok(item.kind === 'turn');
+  const verification = item.turn.assistants[1];
   assert.equal(verification.verificationRound, true);
   assert.equal(verification.blocks?.every((block) => block.internalOrigin === 'verify_cadence'), true);
-  assert.deepEqual(groupTurnBlocks(state.messages).answerTextParts, ['总结：已提交。', '验证通过。']);
+  assert.deepEqual(groupTurnBlocks(item.turn.assistants).answerTextParts, ['总结：已提交。', '验证通过。']);
 }
 testHistoryVerifyRoundBlocksCarryInternalOrigin();
 
@@ -1765,3 +1770,83 @@ function testHistoryLoadScopesTurnsByUserMessage() {
   assert.deepEqual(groupTurnBlocks(second.turn.assistants).answerTextParts, ['第二轮答案。']);
 }
 testHistoryLoadScopesTurnsByUserMessage();
+
+function testNoticeDuringStreamingDoesNotOwnTheRestOfTheTurn() {
+  for (const terminal of ['GENERATION_DONE', 'GENERATION_STOPPED', 'GENERATION_ERROR'] as const) {
+    let state = startAssistantState();
+    state = chatReducer(state, { type: 'APPEND_TEXT', content: 'summary' });
+    state = chatReducer(state, { type: 'ADD_ASSISTANT_MESSAGE', text: 'notice' });
+    state = chatReducer(state, { type: 'RESUME_STREAMING' });
+    state = chatReducer(state, { type: 'TOOL_START', id: 'cmd', name: 'bash', args: '{}' });
+    state = chatReducer(state, {
+      type: 'PERMISSION_REQUEST', id: 'cmd', sessionId: 's', toolName: 'bash',
+      reason: 'check', args: '{}', isDestructive: false, approvalId: 'approval',
+    });
+    assert.equal(state.messages[0].permissionRequest?.status, 'pending');
+    state = chatReducer(state, { type: 'TOOL_RESULT', id: 'cmd', name: 'bash', output: 'ok', success: true, durationMs: 1 });
+    state = chatReducer(state, { type: 'APPEND_TEXT', content: '-final' });
+    state = chatReducer(state, terminal === 'GENERATION_ERROR'
+      ? { type: terminal, message: 'failed' } : { type: terminal });
+    const [reply, notice, error] = state.messages;
+    assert.equal(reply.text, 'summary-final');
+    assert.equal(reply.toolCalls?.[0].output, 'ok');
+    assert.equal(reply.streaming, false);
+    assert.equal(notice.text, 'notice');
+    assert.equal(notice.blocks?.length, 1);
+    assert.notEqual(reply.turnId, notice.turnId);
+    if (terminal === 'GENERATION_ERROR') assert.equal(error.turnId, reply.turnId);
+    const late = chatReducer(state, { type: 'APPEND_TEXT', content: 'late' });
+    assert.deepEqual(late.messages, state.messages);
+  }
+}
+testNoticeDuringStreamingDoesNotOwnTheRestOfTheTurn();
+
+function testVerificationBatchWithReasoningAndStatus() {
+  for (const success of [true, false]) {
+    let state = startAssistantState();
+    state = chatReducer(state, { type: 'APPEND_TEXT', content: 'summary' });
+    state = chatReducer(state, { type: 'MARK_INTERNAL_ROUND', origin: 'verify_cadence' });
+    state = chatReducer(state, { type: 'APPEND_REASONING', content: 'checking' });
+    state = chatReducer(state, { type: 'APPEND_TEXT', content: 'running checks' });
+    state = chatReducer(state, { type: 'TOOL_BATCH_START', calls: ['a', 'b'].map(id => ({ id, name: 'bash', args: '{}' })) });
+    state = chatReducer(state, { type: 'TOOL_RESULT', id: 'b', name: 'bash', output: 'ok', success: true, durationMs: 1 });
+    assert.equal(state.messages[0].openInternalOrigin?.round, 1);
+    state = chatReducer(state, { type: 'STREAM_WARNING', message: 'slow' });
+    state = chatReducer(state, { type: 'TOOL_RESULT', id: 'a', name: 'bash', output: success ? '' : 'failed', success, durationMs: 1 });
+    assert.equal(state.messages[0].openInternalOrigin, undefined);
+    state = chatReducer(state, { type: 'APPEND_REASONING', content: 'conclusion' });
+    state = chatReducer(state, { type: 'APPEND_TEXT', content: 'result' });
+    state = chatReducer(state, { type: 'GENERATION_DONE' });
+    const blocks = state.messages[0].blocks!;
+    assert.deepEqual(blocks.filter(b => b.internalOrigin === 'verify_cadence').map(b => b.type),
+      ['reasoning', 'text', 'tool', 'tool', 'status']);
+    assert.deepEqual(groupTurnBlocks(state.messages).answerTextParts, success ? ['summary', 'result'] : ['result']);
+  }
+}
+testVerificationBatchWithReasoningAndStatus();
+
+function testRejectedCheckWithoutToolStartKeepsCorrection() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: 'summary' });
+  state = chatReducer(state, { type: 'MARK_INTERNAL_ROUND', origin: 'verify_cadence' });
+  state = chatReducer(state, {
+    type: 'PERMISSION_REQUEST', id: 'cmd', sessionId: 's', toolName: 'bash',
+    reason: 'check', args: '{}', isDestructive: false, approvalId: 'approval',
+  });
+  state = chatReducer(state, { type: 'TOOL_RESULT', id: 'cmd', name: 'tool', output: 'denied', success: false, durationMs: 0 });
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: 'not verified' });
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+  assert.equal(state.messages[0].permissionRequest?.status, 'expired');
+  assert.deepEqual(groupTurnBlocks(state.messages).answerTextParts, ['not verified']);
+}
+testRejectedCheckWithoutToolStartKeepsCorrection();
+
+function testRepeatedTurnIdKeepsTheNextReplyWithTheNewUserMessage() {
+  const messages = ['user', 'assistant', 'user', 'assistant'].map((role, index) => ({
+    role: role as 'user' | 'assistant', id: String(index), turnId: 'repeat', text: String(index), timestamp: index,
+  }));
+  const items = groupDisplayTurns(messages);
+  assert.deepEqual(items, groupDisplayTurns(messages));
+  assert.deepEqual(items.map(item => item.kind === 'turn' && item.turn.assistants.map(msg => msg.id)), [['1'], ['3']]);
+}
+testRepeatedTurnIdKeepsTheNextReplyWithTheNewUserMessage();

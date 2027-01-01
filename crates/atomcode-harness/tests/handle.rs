@@ -2986,3 +2986,44 @@ async fn live_tool_observations_belong_only_to_the_driven_session() {
     handle.commands.send(AgentCommand::Shutdown).unwrap();
     handle.task.await.unwrap();
 }
+
+#[test]
+fn only_the_verification_step_hides_its_streamed_reply() {
+    use atomcode_harness::session::{InjectionOrigin, SessionEvent};
+    let nudge = || SessionEvent::Injected {
+        turn: 1,
+        origin: InjectionOrigin::InternalNudge,
+        text: "internal".into(),
+    };
+    let chunk = |round, text: &str| SessionEvent::AssistantChunk {
+        turn: 1,
+        round,
+        delta: text.into(),
+        reasoning: false,
+    };
+    let events = plugins::handle::replay(
+        &[
+            nudge(),
+            SessionEvent::StepStart { turn: 1, step: 2 },
+            chunk(2, "verification"),
+            SessionEvent::StepEnd {
+                turn: 1,
+                step: 2,
+                tool_calls: 1,
+            },
+            SessionEvent::StepStart { turn: 1, step: 3 },
+            nudge(),
+            chunk(3, "closing answer"),
+        ],
+        128_000,
+    );
+    let visible: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::InternalContinuation { origin } => Some(origin),
+            AgentEvent::TextDelta(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(visible, ["verify_cadence", "closing answer"]);
+}

@@ -44,6 +44,7 @@ export function openRound(blocks: MessageBlock[], kind: 'tool' | 'content'): num
   const rounds = blockRounds(blocks);
   const last = blocks[blocks.length - 1];
   const lastRound = rounds[rounds.length - 1];
+  if (last.internalOrigin) return lastRound + 1;
   if (kind === 'tool') return lastRound;
   return last.type === 'tool' ? lastRound + 1 : lastRound;
 }
@@ -89,12 +90,26 @@ export function normalizeReasoningOrder(blocks: MessageBlock[], messageId: strin
 export function placeReasoningBlock(message: ChatMessage, content: string): MessageBlock[] {
   if (!content) return message.blocks ? [...message.blocks] : blocksFromLegacyMessage(message);
   let blocks = message.blocks ? [...message.blocks] : blocksFromLegacyMessage(message);
+  const internal = message.openInternalOrigin;
+  if (internal) {
+    const index = blocks.findIndex((block) => block.round === internal.round);
+    const first = blocks[index];
+    if (first?.type === 'reasoning') {
+      blocks[index] = { ...first, content: first.content + content };
+    } else {
+      blocks.splice(index < 0 ? blocks.length : index, 0, {
+        id: `${message.id}-reasoning-${blocks.length}`, type: 'reasoning', content,
+        round: internal.round, internalOrigin: internal.origin,
+      });
+    }
+    return blocks;
+  }
   let mergedContent = content;
 
   // Fold a trailing reasoning block back into its round's reasoning box. If a
   // stale state left it after visible content, remove it and re-place below.
   const trailing = blocks[blocks.length - 1];
-  if (trailing?.type === 'reasoning') {
+  if (trailing?.type === 'reasoning' && !trailing.internalOrigin) {
     const rounds = blockRounds(blocks);
     const trailingRound = rounds[rounds.length - 1];
     let visibleBeforeInRound = false;
@@ -132,8 +147,7 @@ export function placeReasoningBlock(message: ChatMessage, content: string): Mess
 
   // Streaming: reasoning belongs to the currently open round.
   const rounds = blockRounds(blocks);
-  const last = blocks[blocks.length - 1];
-  const open = last ? (last.type === 'tool' ? rounds[rounds.length - 1] + 1 : rounds[rounds.length - 1]) : 0;
+  const open = openRound(blocks, 'content');
   let firstVisibleInRound = -1;
   let existingReasoningInRound = -1;
   for (let i = 0; i < blocks.length; i += 1) {
