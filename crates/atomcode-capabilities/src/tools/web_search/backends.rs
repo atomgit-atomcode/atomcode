@@ -238,9 +238,23 @@ impl WebSearchTool {
             SearchProvider::Tavily => "https://api.tavily.com/search",
             SearchProvider::Firecrawl => "https://mcp.firecrawl.dev/v2/mcp",
             SearchProvider::TinyFish => "https://agent.tinyfish.ai/mcp",
+            SearchProvider::Keenable => "https://api.keenable.ai/v1/search",
             _ => return Err(SearchError::protocol("unsupported hosted search provider")),
         });
         let key = self.key(provider);
+        if provider == SearchProvider::Keenable {
+            let api_key = key.ok_or_else(|| {
+                SearchError::protocol("KEENABLE_API_KEY is required for keenable search")
+            })?;
+            let builder = client
+                .post(endpoint)
+                .bearer_auth(api_key)
+                .json(&json!({"query": query, "max_results": max}));
+            let (body, _) = request(builder).await?;
+            let value: Value = serde_json::from_str(&body)
+                .map_err(|_| SearchError::protocol("invalid Keenable JSON"))?;
+            return render_results(&value, "/results", max);
+        }
         if provider == SearchProvider::Tavily {
             let builder = client.post(endpoint).header("X-Client-Name", "atomcode")
                 .json(&json!({"query":query,"search_depth":"basic","chunks_per_source":3,"max_results":max}));
@@ -580,5 +594,51 @@ mod tests {
             "No search results found."
         );
         assert!(render_results(&json!({"results":[{}]}), "/results", 8).is_err());
+    }
+
+    #[test]
+    fn keenable_provider_parses_and_stays_opt_in() {
+        assert_eq!(SearchProvider::from_str("keenable"), SearchProvider::Keenable);
+        assert_eq!(SearchProvider::Keenable.name(), "keenable");
+    }
+
+    #[tokio::test]
+    async fn keenable_requires_api_key() {
+        let mut tool = WebSearchTool::with_provider("keenable");
+        tool.keys.remove(&SearchProvider::Keenable);
+        let err = tool
+            .search_with_client(&client(), SearchProvider::Keenable, "q", 1, Some("http://127.0.0.1:9"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("KEENABLE_API_KEY"));
+    }
+
+    #[tokio::test]
+    async fn keyed_keenable_sends_bearer_and_renders_snippet() {
+        let body = serde_json::json!({
+            "query": "rust",
+            "mode": "pro",
+            "results": [{
+                "title": "Rust Book",
+                "url": "https://doc.rust-lang.org/book/",
+                "snippet": "The Rust Programming Language."
+            }]
+        })
+        .to_string();
+        let (url, server) = fixture(vec![(200, "", body)]).await;
+        let mut tool = WebSearchTool::with_provider("keenable");
+        tool.keys
+            .insert(SearchProvider::Keenable, "kn-fixture-key".into());
+        let rendered = tool
+            .search_with_client(&client(), SearchProvider::Keenable, "rust", 3, Some(&url))
+            .await
+            .unwrap();
+        assert!(rendered.contains("Title: Rust Book"));
+        assert!(rendered.contains("https://doc.rust-lang.org/book/"));
+        assert!(rendered.contains("The Rust Programming Language."));
+        let reqs = server.await.unwrap();
+        assert!(reqs[0].0.to_ascii_lowercase().contains("authorization: bearer kn-fixture-key"));
+        assert_eq!(reqs[0].1["query"], "rust");
+        assert_eq!(reqs[0].1["max_results"], 3);
     }
 }
