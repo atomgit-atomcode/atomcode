@@ -4,10 +4,17 @@ from pathlib import Path
 
 
 def _block(crate, name, prefix, anchors):
-    # These three Rust literals use only escapes shared with Python.
-    source = Path(__file__).resolve().parents[2] / "crates" / f"atomcode-{crate}" / "src/persona.rs"
-    _, body = source.read_text(encoding="utf-8").split(f"const FIRM_{name}_DISCIPLINE: &str = ")
-    heading, *rows = ast.literal_eval(body.split(";\n", 1)[0]).strip().splitlines()
+    if crate == "coding":
+        # Tool-gated paragraphs are composed by coding_persona_rows at runtime.
+        fixture = Path(__file__).parent / "fixtures/mandatory.txt"
+        text = fixture.read_text(encoding="utf-8")
+        heading = f"## {name} DISCIPLINE (MANDATORY):"
+        _, body = text.split(heading + "\n")
+        rows = body.split("\n## ", 1)[0].splitlines()
+    else:
+        source = Path(__file__).resolve().parents[2] / "crates/atomcode-review/src/persona.rs"
+        _, body = source.read_text(encoding="utf-8").split("const FIRM_REVIEW_DISCIPLINE: &str = ")
+        heading, *rows = ast.literal_eval(body.split(";\n", 1)[0]).strip().splitlines()
     rules = {}
     for key, anchor in anchors.items():
         row, = (line for line in rows if line.startswith(anchor))

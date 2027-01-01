@@ -13,10 +13,15 @@ def cases():
         ("exec", "EXECUTION", "skill fix verify finish retry past report"),
         ("review", "REVIEW", "signpost report repeat stop empty"),
     ):
-        crate = "atomcode-review" if group == "review" else "atomcode-coding"
-        source = (crates / crate / "src/persona.rs").read_text(encoding="utf-8")
-        raw, = re.findall(rf'^const FIRM_{name}_DISCIPLINE: &str = "(.*?)";$', source, re.M | re.S)
-        block = raw.replace("\\\n", "").replace(r'\"', '"').replace(r"\n", "\n")
+        if group == "review":
+            source = (crates / "atomcode-review/src/persona.rs").read_text(encoding="utf-8")
+            raw, = re.findall(r'^const FIRM_REVIEW_DISCIPLINE: &str = "(.*?)";$', source, re.M | re.S)
+            block = raw.replace("\\\n", "").replace(r'\"', '"').replace(r"\n", "\n")
+        else:
+            sections = (Path(__file__).parent / "fixtures/mandatory.txt").read_text(encoding="utf-8")
+            tool, execution = sections.split("## EXECUTION DISCIPLINE (MANDATORY):")
+            block = tool.rstrip() if group == "tool" else "## EXECUTION DISCIPLINE (MANDATORY):" + execution
+            block = "\n\n" + block
         heading, *rows = block.strip().splitlines()
         if group == "tool":
             rows.pop(0)  # Introduction

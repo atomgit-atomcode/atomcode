@@ -1,7 +1,7 @@
 """Offline only. The CLI used here is a local deterministic event emitter."""
+import ast
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -18,32 +18,16 @@ MODEL = "DeepSeek-v4-test"
 
 
 def persona_fixture(model=MODEL, offline=False):
-    """Reproduce the frozen POSIX read-only row from public persona.rs literals."""
-    source = (HERE.parents[1] / "crates/atomcode-coding/src/persona.rs").read_text("utf-8")
-
-    def literal(prefix):
-        start = source.index(prefix) + len(prefix)
-        raw = re.match(r'"(?:[^"\\]|\\.)*"', source[start:], re.S).group()
-        return json.loads(re.sub(r'\\\n\s*', '', raw), strict=False)
-
-    def block(key):
-        return literal("const " + key + ": &str = ")
-
-    header = literal('let mut p = format!(\n        ')
-    text = header.format(name="AtomCode", provider="AtomGit", model=model,
-                         CONTENT_SAFETY=block("CONTENT_SAFETY"), RULES=block("RULES"),
-                         COMMIT_LANGUAGE=block("COMMIT_LANGUAGE"))
-    for key in ("FIRM_TOOL_DISCIPLINE", "FIRM_EXECUTION_DISCIPLINE", "TODO_USAGE",
-                "USER_COMMUNICATION_AND_POLLING", "CODE_REVIEW_USAGE", "SKILLS_USAGE"):
-        text += block(key)
+    """Use the POSIX read-only row verified against the real Rust tool catalog."""
+    text = (HERE / "fixtures/read-only.txt").read_bytes()
+    if text.count(MODEL.encode()) != 3:
+        raise ValueError("unexpected model slots")
+    text = text.replace(MODEL.encode(), model.encode())
     if offline:
-        text += block("OFFLINE_ENVIRONMENT")
-    # remove_section retains just the LF immediately before the next heading.
-    for heading in ("TASK TRACKING", "CODE REVIEW"):
-        start = text.index("\n\n## " + heading + ":")
-        text = text[:start] + text[text.index("\n## ", start + 2):]
-    return (text.replace("{product}", "AtomCode").replace("{home_dir}", ".atomcode")
-            .replace("{project_dir}", ".atomcode").encode())
+        source = (HERE.parents[1] / "crates/atomcode-coding/src/persona.rs").read_text("utf-8")
+        _, body = source.split("pub const OFFLINE_ENVIRONMENT: &str = ")
+        text += ast.literal_eval(body.split(";\n", 1)[0]).encode()
+    return text
 
 
 def delta(text):
@@ -121,6 +105,10 @@ class Rules(unittest.TestCase):
                 self.assertIn(b"Commit only with user authorization", b)
                 self.assertNotIn(b"## TASK TRACKING:", a)
                 self.assertNotIn(b"## CODE REVIEW:", a)
+                self.assertNotIn(b"## TOOL DISCIPLINE (MANDATORY):", a)
+                self.assertNotIn(b"- SKILL/PROCESS FIRST:", a)
+                self.assertIn(b"- REPRODUCE: when a runnable reproduction exists", a)
+                self.assertNotIn(b"with bash BEFORE reading code", a)
 
     def test_reject_drift_in_either_arm(self):
         a = persona_fixture()

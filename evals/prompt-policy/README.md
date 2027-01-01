@@ -1,5 +1,15 @@
 # 单条系统约束配对评测
 
+[项目规范按需补充](SELECTIVE-CONTEXT.md)的两版都完整交付 6/6。整句去重让 2 题避免重读，另 4 题加上“按需核对”后仍全部重读。总 Token 下降 4.73%，剔除差额最大的一题后上升 9.75%，保留默认值。
+
+[多文件项目规范摘录](MULTIFILE-CONTEXT.md)在 6 对首试中将完整交付从 3/6 提高到 6/6。收益集中在题面缺少业务边界的 3 题。双方都成功时多用 0.81% Token，另有 1 题未收到摘录，暂不开启。
+
+[自动补充项目规范](SPEC-CONTEXT.md)保持系统提示词不变，借助临时用户钩子附加短文档。同期新题代码正确从 1/4 提升到 4/4，严格交付从 1/4 提升到 3/4。共同成功仅 1 对，保留默认值。
+
+[业务规则发现试验](SPEC-DISCOVERY.md)测量公开检查通过后遗漏隐藏规则的比例。8 道新题中，原版漏掉 2 道，增加查文档建议后漏掉 4 道。完整交付从 6/8 降至 3/8，保留原版。
+
+[复现顺序配对试验](REPRODUCE-ORDER.md)放宽先复现再读代码的要求。DeepSeek 首试完整交付从 7/8 增至 8/8，单位成功交付 Token 下降 5.49%，共同成功的 7 对多用 6.06%。保留原版。
+
 [单条提示词局部改写](PARTIAL.md)分别衡量模型行为、实际交付和单位成本，保留每条规则的原文、候选和首试结果。
 
 [Recommended 交付前验证复测](VERIFICATION-HOLDOUT.md)在 12 道新题上区分主动验证、项目检查和阻断披露。原版与建议档分别完整交付 8 道和 7 道，建议档每次有效交付多用 9.75% Token。
@@ -20,11 +30,21 @@
 python3 -IBS -m unittest discover -s evals/prompt-policy -p 'test_*.py'
 ```
 
-## 从公开源码生成 A/B
+## 工具目录变更时怎样核对样本
 
-A 取当前默认 AtomCode/AtomGit、对应模型和只读工具集的 `coding_persona_rows`。`check` 可核对 f6975b76b 的固定流程版本，也可核对按需说明多文件方案的版本。两版按各自的提示摘要分开比较。B 仅删 `- SIGNPOST AS THE WORK MOVES:` 整行及其后 LF。两文件用 UTF-8 LF，不另补末尾换行。运行时追加的只读说明及其他组件的内容均不写入。
+工具开关会改变提示词正文。用真实的 Rust 装配函数分别生成只读模式的整段提示和全工具模式的 [强约束段落](fixtures/mandatory.txt)。只读模式不含 bash 和 use_skill 的专属指引。以下校验在 POSIX 系统运行，不访问模型。
 
-在仓库根执行。将示例模型改成实际的 DeepSeek 或 Qwen 模型名。普通环境用 `OFFLINE=0`，带内置离线段且无自定义附注时用 `OFFLINE=1`。下面复用自检的源码提取函数，新建仓库外私有目录，不启动 AtomCode。
+```sh
+cargo nextest run -p atomcode-coding --lib -E 'test(prompt_policy_fixtures_match_their_tool_catalogs)'
+```
+
+只有在接受了提示词或工具清单变更后，才用 `UPDATE_PROMPT_POLICY_FIXTURES=1` 作为上面命令的前缀重新生成两份样本。审查实际文本差异，核对 `policy.py` 的规范化摘要，保留历史记录所用的摘要，再去掉环境变量重新验证。不要把全工具样本当作只读实验输入。
+
+## 从只读工具目录的实测样本生成 A/B
+
+A 取默认 AtomCode/AtomGit 在 POSIX 只读工具集下由 `coding_persona_rows` 生成并经 Rust 测试校验的 [只读样本](fixtures/read-only.txt)。`check` 同时保留固定流程、按需说明方案和按可用工具装配三个版本的摘要，各版本分开比较。B 仅删 `- SIGNPOST AS THE WORK MOVES:` 整行及其后 LF。两文件用 UTF-8 LF，不另补末尾换行。运行时追加的只读说明及其他组件的内容均不写入。
+
+在仓库根执行。将示例模型改成实际的 DeepSeek 或 Qwen 模型名。普通环境用 `OFFLINE=0`，带内置离线段且无自定义附注时用 `OFFLINE=1`。下面复用自检的样本读取函数，新建仓库外私有目录，不启动 AtomCode。
 
 ```sh
 MODEL=DeepSeek-v4-test

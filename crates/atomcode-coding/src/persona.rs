@@ -2430,6 +2430,48 @@ mod tests {
         assert!(!persona.contains("`code_review` tool is available"));
     }
 
+    /// Exercise the real row builder for the offline Python evaluator. The read-only
+    /// catalog deliberately has no bash or use_skill. The removal trials use both.
+    #[cfg(not(windows))]
+    #[test]
+    #[serial_test::serial(offline_verdict)]
+    fn prompt_policy_fixtures_match_their_tool_catalogs() {
+        use atomcode_config::config::offline::{
+            reset_offline_verdict_for_test, seed_offline_verdict, OfflineMode,
+        };
+        reset_offline_verdict_for_test();
+        seed_offline_verdict(OfflineMode::Off, None);
+        let row = |has: &dyn Fn(&str) -> bool| {
+            coding_persona_rows(
+                "DeepSeek-v4-test",
+                &ProductIdentity::default(),
+                has,
+                &crate::config::product_dirs_from_env(),
+            )
+        };
+        let readonly = row(&|name| crate::read_only::READ_ONLY_TOOLS.contains(&name));
+        let full = row(&|_| true);
+        reset_offline_verdict_for_test();
+
+        let start = full.find("## TOOL DISCIPLINE (MANDATORY):").unwrap();
+        let end = full.find("## USER COMMUNICATION AND POLLING:").unwrap();
+        let mandatory = full[start..end].trim_end();
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evals/prompt-policy/fixtures");
+        for (name, body) in [
+            ("read-only.txt", readonly.as_str()),
+            ("mandatory.txt", mandatory),
+        ] {
+            let path = directory.join(name);
+            if std::env::var_os("UPDATE_PROMPT_POLICY_FIXTURES").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                std::fs::write(&path, body).unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "{name}");
+        }
+    }
+
     #[test]
     fn the_row_list_persona_leaves_the_rows_own_paragraphs_to_the_rows() {
         // The row-list entry point must not carry what a row contributes. Each of these is

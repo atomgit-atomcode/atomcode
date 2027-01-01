@@ -1,6 +1,6 @@
 # 单条强约束消融
 
-在本目录导入 `constraints`。主控先核对 CLI 捕获的原生完整英文 persona 与当前源码一致，每次从同一份原文调用 `variant("tool_list", original)`。工具只读仓库内两份公开 `persona.rs`，按唯一的 MANDATORY 标题和完整行删除一条及其尾换行，保留通用、安全规则和执行第八条 SIGNPOST。未知键、动态键、目标行或标题缺失、重复、错块均报错。
+在本目录导入 `constraints`。主控先核对 CLI 捕获的原生完整英文 persona 与当前源码一致，每次从同一份原文调用 `variant("tool_list", original)`。编码规则读取 [Rust 生成的全工具段落](fixtures/mandatory.txt)，Reviewer 规则读取对应的 `persona.rs`，按唯一的 MANDATORY 标题和完整行删除一条及其尾换行，保留通用、安全规则和执行第八条 SIGNPOST。未知键、动态键、目标行或标题缺失、重复、错块均报错。
 
 主控按模型选用 `RULES` 中的键。工具七条适用 GLM、DeepSeek、Qwen、LongCat，执行七条和 Reviewer 五条适用 DeepSeek、Qwen。离线运行 `python3 -B -m unittest test_constraints` 只验证文本差异。真实行为、评分和试跑由主控独立验证。
 

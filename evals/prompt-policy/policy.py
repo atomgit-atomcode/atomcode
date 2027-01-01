@@ -12,6 +12,9 @@ ROW_HASHES = {
     # Original f6975b76b row, still needed to replay archived trials.
     "48d390b01d9ab163a51718350a795458d660b4fad82ce16cbff7b2e8ae5e3c7e",
     "c7f82ce05816aefe264a59f10e2dd1cefc2cfa21bfc3f76e38cb518d359bc714",
+    # Read-only catalog after guidance became conditional on mounted tools.
+    "1e4fad60fc058db1b23ef8c1731e9d5cbb7c63cdf226835c95777be4517b7085",
+    "b96dd58a9c3adc73dca5541fb31b29e6f602f92d3200bf6f0e965e7261e478a6",
     # Adaptive multi-file workflow.
     "30e97f0278c3acbe1d8e33eec75a6bd184fddb08befd2dd5f46dc8927268b54c",
     "7c3bdf109da85263f92ed994b488e09a779830fb2194b5f59d550b960d337748",
