@@ -98,6 +98,8 @@ pub const MAX_REASONING_STOP_RETRIES: u32 = 3;
 pub struct CodingConfig {
     /// Opt-in read-only repository architecture evidence; scans only on tool use.
     pub architecture_topology: bool,
+    /// Offer a known project check on failure repairs in trusted projects. Default on.
+    pub project_check_hint: bool,
     /// Default pre-handoff code review guidance; explicit reviews remain available.
     pub auto_review: bool,
     pub max_rounds: u32,
@@ -459,6 +461,7 @@ impl Default for CodingConfig {
     fn default() -> Self {
         Self {
             architecture_topology: false,
+            project_check_hint: true,
             auto_review: true,
             max_rounds: 0,
             shell_guard_policy: ShellGuardPolicy::Prompt,

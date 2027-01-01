@@ -1,10 +1,11 @@
 //! Coding-specific *discipline*: the behaviours that make this a CODING agent
 //! rather than a generic tool-runner.
 //!
-//! One ships: edit-then-verify self-correction. The judgement lives here, apart
-//! from the shape it is delivered in — the `verify-cadence` row in
-//! [`crate::on_harness`] asks [`unverified_edit`] and sends [`NUDGE`].
+//! The opening request may carry a project check as context. Separately, the
+//! `verify-cadence` row in [`crate::on_harness`] asks [`unverified_edit`] and
+//! sends [`NUDGE`] when an edit still needs verification.
 
+pub(crate) mod project_check;
 mod verify;
 
 pub use verify::{unverified_edit, NudgedEdit, NUDGE};

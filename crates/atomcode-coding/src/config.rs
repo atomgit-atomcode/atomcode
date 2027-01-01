@@ -122,6 +122,8 @@ pub struct CodingAgentConfig {
     pub auto_review: bool,
     /// Mount the read-only repo_architecture tool. Default off.
     pub architecture_topology: bool,
+    /// Offer a known project check on failure repairs in trusted projects. Default on.
+    pub project_check_hint: bool,
     /// When the coarse repetition fuse (`repeat-fuse`) stops a turn: after this
     /// many rounds of the very same tool calls. `None` keeps the row's own (6);
     /// `Some(0)` removes the fuse. Rounds that waited a minute or more are not
@@ -417,6 +419,8 @@ pub struct CodingRuntimeConfig {
     pub auto_review: bool,
     /// Mount the read-only repo_architecture tool. Default off.
     pub architecture_topology: bool,
+    /// Offer a known project check on failure repairs in trusted projects. Default on.
+    pub project_check_hint: bool,
     /// `[coding] repeat_stop_rounds`; see [`CodingAgentConfig::repeat_stop_rounds`].
     pub repeat_stop_rounds: Option<u32>,
     /// See [`CodingAgentConfig::bash_timeout_action`].
@@ -639,6 +643,7 @@ pub fn describe_config_file_for(
          `mcp__<server>__<tool>`. `deny` wins, and `allow` never opens a sensitive path.\n\
          - `[dap]` `enabled` (default true): local DAP debugging with automatic Python/debugpy and LLDB discovery on launch. Optional `[dap.adapters.<id>]` `command` / `args` override built-ins; adapters are installed separately. Reload configuration after editing; never put credentials in adapter arguments. Debugging uses execution approval and is not restored with a session.\n\
          - `[coding]` `architecture_topology` (default false): opt in to read-only repository architecture evidence; use `/config` to toggle and reload capabilities, or reload/restart after editing the file. No scan until the tool is called.\n\
+         - `[coding]` `project_check_hint` (default true): offer a known check from a trusted project on a failed-test repair when the command is missing. Grants no permission to run it.\n\
          - `[quality]` `enabled` (default false), `[[quality.gates]]` with unique `name`, explicit shell `command`, and `timeout_secs` (1–300, default 60). Independent of approval mode; `/quality on|off|status|evidence|waive <reason>` controls ordinary-task checks. No automatic rollback or commit. Commands still obey tool approvals.\n\
          - `[coding]` `auto_review` (default true; false removes automatic pre-handoff review guidance while retaining explicit reviews; `ATOMCODE_AUTO_REVIEW` overrides), \
          `max_rounds` (per turn; 0 = no cap; `ATOMCODE_TURN_MAX_ROUNDS` wins), \
@@ -864,6 +869,7 @@ impl CodingRuntimeConfig {
                 std::env::var("ATOMCODE_TURN_MAX_ROUNDS").ok().as_deref(),
             ),
             architecture_topology: config.coding.architecture_topology,
+            project_check_hint: config.coding.project_check_hint,
             auto_review: resolve_auto_review(
                 config.coding.auto_review,
                 std::env::var("ATOMCODE_AUTO_REVIEW").ok().as_deref(),
@@ -945,6 +951,7 @@ impl CodingRuntimeConfig {
         config.max_rounds = self.turn_max_rounds;
         config.auto_review = self.auto_review;
         config.architecture_topology = self.architecture_topology;
+        config.project_check_hint = self.project_check_hint;
         config.repeat_stop_rounds = self.repeat_stop_rounds;
         config.bash_timeout_action = self.bash_timeout_action;
         config.max_reasoning_continuations = self.max_reasoning_continuations;
@@ -1433,6 +1440,7 @@ impl CodingAgentConfig {
             max_rounds: default_turn_max_rounds(),
             auto_review: true,
             architecture_topology: false,
+            project_check_hint: true,
             repeat_stop_rounds: None,
             bash_timeout_action: Default::default(),
             max_reasoning_continuations: None,

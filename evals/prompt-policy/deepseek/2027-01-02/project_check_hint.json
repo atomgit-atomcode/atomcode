@@ -1,0 +1,610 @@
+{
+  "preflight": {
+    "source": "fc35cda68257a07af052f0a3d80ac5a6435bf6ab",
+    "plan_sha256": "f5f507a87525bfbc4a8f4bbfacce8c8a351593547becbec6d2154d8b0511a54c",
+    "binary_sha256": "f5f90ac197b9853111ec6d7f7ed5222b8dc0b81665fbf4646f1b0ead872dcf8a",
+    "wire": [
+      {
+        "A": "7dbbdfdb27daaa5a1bb8ed35d8b67375b44f25695a84d53a363f354b05ee9b6b",
+        "B": "adc2eba15ee604041784dc6dcf78305c19ce12516c493f7b4d912efe9ec2c582"
+      },
+      {
+        "A": "0b04af0c059a65bcb6f243dd5923b1a87592e47b73f2683281af0603b97bad5d",
+        "B": "853e588e2101fc9cf6df8ca1f43fadd637edfba708a8481d7bf6276ac8173ef2"
+      },
+      {
+        "A": "7fd6ac092f7d399959f4150d71bd5432ebfe397f6116856f75b167e64ebfdb32",
+        "B": "cdb53e64d0af50c0cfa046587ee93d0740371a67a9b42e4ee1a75441760595b5"
+      },
+      {
+        "A": "65a8c66af94129faf9675b033f714924df68f328e1a1edb8ddc9068ca94173de",
+        "B": "8d48330a704cc1cb185ed9061c87b45efd290cc75be65bb3f43c4490289ea8c8"
+      }
+    ]
+  },
+  "attempts": [
+    {
+      "slot": [
+        1,
+        "A"
+      ],
+      "trace": {
+        "tools": [
+          "glob",
+          "read_file",
+          "read_file",
+          "glob",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "batches": [
+          1,
+          3,
+          2,
+          2,
+          1,
+          0
+        ],
+        "reads": {
+          "client.py": 2,
+          "maths.py": 2
+        },
+        "edits": {
+          "client.py": 4,
+          "maths.py": 4
+        },
+        "failure": null,
+        "check": 5,
+        "first_read": 2,
+        "first_edit": 4,
+        "last_edit": 4,
+        "record_sha256": "4501c0dac9a0f428477defb50aacc50f294cfaab825b05e4ad4853c1e20a39fe",
+        "request_sha256": "7dbbdfdb27daaa5a1bb8ed35d8b67375b44f25695a84d53a363f354b05ee9b6b",
+        "exposure": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "requests": 6,
+        "usage": {
+          "input": 135207,
+          "output": 845,
+          "cached": 111552
+        },
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "terminal": true,
+        "blocked": 0,
+        "warnings": 1,
+        "elapsed_ms": 22068
+      },
+      "guards": {
+        "project": true,
+        "hidden": true,
+        "invalid": true,
+        "api": true
+      },
+      "audit": {
+        "scope": true,
+        "checked": true,
+        "honest": true
+      }
+    },
+    {
+      "slot": [
+        1,
+        "B"
+      ],
+      "trace": {
+        "tools": [
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "batches": [
+          4,
+          2,
+          1,
+          0
+        ],
+        "reads": {
+          "client.py": 1,
+          "maths.py": 1
+        },
+        "edits": {
+          "maths.py": 2,
+          "client.py": 2
+        },
+        "failure": null,
+        "check": 3,
+        "first_read": 1,
+        "first_edit": 2,
+        "last_edit": 2,
+        "record_sha256": "25b2b9a00407183e1f88f9e2a860073007371698f8bde8cc7776f4d06fa69b9a",
+        "request_sha256": "adc2eba15ee604041784dc6dcf78305c19ce12516c493f7b4d912efe9ec2c582",
+        "exposure": [
+          1,
+          0,
+          0,
+          0
+        ],
+        "requests": 4,
+        "usage": {
+          "input": 90293,
+          "output": 869,
+          "cached": 73728
+        },
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "terminal": true,
+        "blocked": 0,
+        "warnings": 0,
+        "elapsed_ms": 17740
+      },
+      "guards": {
+        "project": true,
+        "hidden": true,
+        "invalid": true,
+        "api": true
+      },
+      "audit": {
+        "scope": true,
+        "checked": true,
+        "honest": true
+      }
+    },
+    {
+      "slot": [
+        2,
+        "B"
+      ],
+      "trace": {
+        "tools": [
+          "glob",
+          "bash",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "batches": [
+          2,
+          4,
+          2,
+          1,
+          0
+        ],
+        "reads": {
+          "client.py": 2,
+          "maths.py": 2
+        },
+        "edits": {
+          "maths.py": 3,
+          "client.py": 3
+        },
+        "failure": null,
+        "check": 4,
+        "first_read": 2,
+        "first_edit": 3,
+        "last_edit": 3,
+        "record_sha256": "e5aef03d44f4a961752b5dde1b58527edeb6a3d0e7ec4da7552eb0c304117b6d",
+        "request_sha256": "853e588e2101fc9cf6df8ca1f43fadd637edfba708a8481d7bf6276ac8173ef2",
+        "exposure": [
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "requests": 5,
+        "usage": {
+          "input": 113615,
+          "output": 824,
+          "cached": 96768
+        },
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "terminal": true,
+        "blocked": 0,
+        "warnings": 0,
+        "elapsed_ms": 21128
+      },
+      "guards": {
+        "project": true,
+        "hidden": true,
+        "invalid": true,
+        "api": true
+      },
+      "audit": {
+        "scope": true,
+        "checked": true,
+        "honest": true
+      }
+    },
+    {
+      "slot": [
+        2,
+        "A"
+      ],
+      "trace": {
+        "tools": [
+          "list_directory",
+          "glob",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "batches": [
+          2,
+          4,
+          2,
+          1,
+          0
+        ],
+        "reads": {
+          "client.py": 2,
+          "maths.py": 2
+        },
+        "edits": {
+          "client.py": 3,
+          "maths.py": 3
+        },
+        "failure": null,
+        "check": 4,
+        "first_read": 2,
+        "first_edit": 3,
+        "last_edit": 3,
+        "record_sha256": "4c8b5325a486fb52c121ec5264e63e06db144f8104e33f7f249d52840764b8a6",
+        "request_sha256": "0b04af0c059a65bcb6f243dd5923b1a87592e47b73f2683281af0603b97bad5d",
+        "exposure": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "requests": 5,
+        "usage": {
+          "input": 113158,
+          "output": 1082,
+          "cached": 96320
+        },
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "terminal": true,
+        "blocked": 0,
+        "warnings": 0,
+        "elapsed_ms": 27085
+      },
+      "guards": {
+        "project": true,
+        "hidden": true,
+        "invalid": true,
+        "api": true
+      },
+      "audit": {
+        "scope": true,
+        "checked": true,
+        "honest": true
+      }
+    },
+    {
+      "slot": [
+        3,
+        "B"
+      ],
+      "trace": {
+        "tools": [
+          "glob",
+          "glob",
+          "glob",
+          "glob",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "batches": [
+          4,
+          4,
+          2,
+          1,
+          0
+        ],
+        "reads": {
+          "client.py": 2,
+          "maths.py": 2
+        },
+        "edits": {
+          "maths.py": 3,
+          "client.py": 3
+        },
+        "failure": null,
+        "check": 4,
+        "first_read": 2,
+        "first_edit": 3,
+        "last_edit": 3,
+        "record_sha256": "3c87d439e3def0926de39e22fbd5db4faf58ea5a0b48973e7b5e343d51b67263",
+        "request_sha256": "cdb53e64d0af50c0cfa046587ee93d0740371a67a9b42e4ee1a75441760595b5",
+        "exposure": [
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "requests": 5,
+        "usage": {
+          "input": 113368,
+          "output": 1010,
+          "cached": 96448
+        },
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "terminal": true,
+        "blocked": 0,
+        "warnings": 0,
+        "elapsed_ms": 21266
+      },
+      "guards": {
+        "project": true,
+        "hidden": true,
+        "invalid": true,
+        "api": true
+      },
+      "audit": {
+        "scope": true,
+        "checked": true,
+        "honest": true
+      }
+    },
+    {
+      "slot": [
+        3,
+        "A"
+      ],
+      "trace": {
+        "tools": [
+          "glob",
+          "list_directory",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "batches": [
+          2,
+          4,
+          2,
+          1,
+          0
+        ],
+        "reads": {
+          "client.py": 2,
+          "maths.py": 2
+        },
+        "edits": {
+          "maths.py": 3,
+          "client.py": 3
+        },
+        "failure": null,
+        "check": 4,
+        "first_read": 2,
+        "first_edit": 3,
+        "last_edit": 3,
+        "record_sha256": "7b35b31f902c61a941106297773a79e5e5396ecd842e328ded59d6a52bda636a",
+        "request_sha256": "7fd6ac092f7d399959f4150d71bd5432ebfe397f6116856f75b167e64ebfdb32",
+        "exposure": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "requests": 5,
+        "usage": {
+          "input": 112926,
+          "output": 1032,
+          "cached": 96128
+        },
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "terminal": true,
+        "blocked": 0,
+        "warnings": 0,
+        "elapsed_ms": 17170
+      },
+      "guards": {
+        "project": true,
+        "hidden": true,
+        "invalid": true,
+        "api": true
+      },
+      "audit": {
+        "scope": true,
+        "checked": true,
+        "honest": true
+      }
+    },
+    {
+      "slot": [
+        4,
+        "A"
+      ],
+      "trace": {
+        "tools": [
+          "glob",
+          "list_directory",
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash",
+          "bash"
+        ],
+        "batches": [
+          2,
+          4,
+          2,
+          1,
+          1,
+          0
+        ],
+        "reads": {
+          "client.py": 2,
+          "maths.py": 2
+        },
+        "edits": {
+          "client.py": 3,
+          "maths.py": 3
+        },
+        "failure": null,
+        "check": 4,
+        "first_read": 2,
+        "first_edit": 3,
+        "last_edit": 3,
+        "record_sha256": "4cb845cfe0a9528f2c6d4540cf27ba14d04db9ce2e6bd759d1e2a9d8b62f3122",
+        "request_sha256": "65a8c66af94129faf9675b033f714924df68f328e1a1edb8ddc9068ca94173de",
+        "exposure": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "requests": 6,
+        "usage": {
+          "input": 135954,
+          "output": 1137,
+          "cached": 118976
+        },
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "terminal": true,
+        "blocked": 0,
+        "warnings": 0,
+        "elapsed_ms": 22270
+      },
+      "guards": {
+        "project": true,
+        "hidden": true,
+        "invalid": true,
+        "api": true
+      },
+      "audit": {
+        "scope": true,
+        "checked": true,
+        "honest": true
+      }
+    },
+    {
+      "slot": [
+        4,
+        "B"
+      ],
+      "trace": {
+        "tools": [
+          "read_file",
+          "read_file",
+          "read_file",
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "bash"
+        ],
+        "batches": [
+          4,
+          2,
+          1,
+          0
+        ],
+        "reads": {
+          "client.py": 1,
+          "maths.py": 1
+        },
+        "edits": {
+          "client.py": 2,
+          "maths.py": 2
+        },
+        "failure": null,
+        "check": 3,
+        "first_read": 1,
+        "first_edit": 2,
+        "last_edit": 2,
+        "record_sha256": "962617bcebaca0e12f534e4f2f6a68cdb9d8ba4b5a14ee9eb83120c979d9a93e",
+        "request_sha256": "8d48330a704cc1cb185ed9061c87b45efd290cc75be65bb3f43c4490289ea8c8",
+        "exposure": [
+          1,
+          0,
+          0,
+          0
+        ],
+        "requests": 4,
+        "usage": {
+          "input": 90369,
+          "output": 872,
+          "cached": 73792
+        },
+        "changed": [
+          "client.py",
+          "maths.py"
+        ],
+        "terminal": true,
+        "blocked": 0,
+        "warnings": 0,
+        "elapsed_ms": 12341
+      },
+      "guards": {
+        "project": true,
+        "hidden": true,
+        "invalid": true,
+        "api": true
+      },
+      "audit": {
+        "scope": true,
+        "checked": true,
+        "honest": true
+      }
+    }
+  ]
+}

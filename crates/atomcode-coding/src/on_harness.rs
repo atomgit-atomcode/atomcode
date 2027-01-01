@@ -626,6 +626,12 @@ id = "persona-coding"
 name = "persona-atomcode"
 config = { model = {model}, product = {product}, provider = {provider} }
 
+# A trusted project's check is context on a repair request, even in attended
+# sessions. It grants no permissions and does not start another round.
+[[insert]]
+name = "project-check-hint"
+config = { working_dir = {working_dir} }
+
 # The self-correction loop: an in-workspace code edit the model walked away
 # from without checking gets one nudge. `force` follows presence, the same rule
 # `CodingAgentConfig::is_attended` applies to `VerifyCadenceHook`: a person who
@@ -960,6 +966,9 @@ fn config_rows_for(cfg: &crate::CodingAgentConfig, runtime: bool) -> Result<Laye
             }))
             .map_err(|e| e.to_string())?,
     );
+    if !cfg.project_check_hint {
+        out = out.disable("project-check-hint");
+    }
     if cfg.architecture_topology {
         out = out.enable("architecture-topology");
     }
@@ -1797,6 +1806,7 @@ pub fn plugins() -> Vec<Arc<dyn Plugin>> {
 
 fn plugins_for_session(auto_project: crate::policy_rows::AutoProject) -> Vec<Arc<dyn Plugin>> {
     vec![
+        Arc::new(crate::discipline::project_check::ProjectCheckPlugin),
         Arc::new(VerifyCadencePlugin),
         Arc::new(CodingPersonaPlugin),
         Arc::new(ExecutionPolicyPlugin),

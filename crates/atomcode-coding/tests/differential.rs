@@ -3194,6 +3194,65 @@ fn seed_skill(dir: &std::path::Path) {
     .expect("skill");
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn project_check_is_request_local_even_with_an_attended_user() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join("README.md"), "Project check: python3 verify.py").unwrap();
+    std::fs::write(root.join("verify.py"), "pass").unwrap();
+    let dirs = atomcode_capabilities::ProductDirs::new(temp.path().join("home"), ".ours");
+    std::fs::create_dir_all(dirs.user()).unwrap();
+    directory::set(&dirs, &root, &root, Decision::Trusted).unwrap();
+    for (text, enabled) in [
+        ("", true),
+        ("[coding]\nproject_check_hint = true", true),
+        ("[coding]\nproject_check_hint = false", false),
+    ] {
+        let file: atomcode_config::Config = toml::from_str(text).unwrap();
+        let runtime = atomcode_coding::CodingRuntimeConfig::from_config(
+            &file,
+            &root,
+            dirs.clone(),
+            None,
+            None,
+            false,
+            true,
+        );
+        let cfg = runtime.agent_config();
+        assert_eq!(cfg.project_check_hint, enabled);
+        let settings = atomcode_coding::on_harness::config_rows(&cfg).unwrap();
+        let script = Script::new(&[
+            Reply::call("r1", "read_file", r#"{"file_path":"verify.py"}"#),
+            Reply::Text("done"),
+        ]);
+        let (handle, mut app) = atomcode_coding::on_harness::mount(
+            &root,
+            &dirs,
+            atomcode_coding::on_harness::Presence::Attended,
+            script.clone(),
+            &[settings, quiet_rows(&root)],
+        )
+        .await
+        .unwrap();
+        let _ = drive_answering(handle, say("Fix the failing tests"), &[], None, allow()).await;
+        app.stop();
+
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        let hint = "Project check from README.md: `python3 verify.py`";
+        let first: Vec<_> = requests[0]
+            .iter()
+            .filter(|m| m.text.contains(hint))
+            .collect();
+        assert_eq!(first.len(), usize::from(enabled));
+        assert!(first.iter().all(|m| m.synthetic));
+        assert!(!requests[1].iter().any(|m| m.text.contains(hint)));
+    }
+}
+
 #[tokio::test]
 async fn a_weak_model_is_told_to_check_the_skills_first_on_both_engines() {
     // DeepSeek and Qwen under-weight the soft `## SKILLS:` guidance and open by
