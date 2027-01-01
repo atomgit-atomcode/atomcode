@@ -112,7 +112,9 @@ impl View for Settings {
                     UsageLine::Gap => Line::empty(),
                 },
                 Row::Blank => Line::empty(),
-                Row::Scroll { above, below } => scroll_note(above, below, w, vp.moment.caps),
+                Row::Scroll { above, below } => {
+                    chrome::scroll_note(above, below, w, vp.moment.caps)
+                }
                 Row::Pages { at } => pages_line(at, w),
                 Row::BoxTop => box_edge(w, vp.moment.caps, true),
                 Row::Search { caret } => search_line(&panel.query, caret, w, vp.moment.caps),
@@ -488,35 +490,6 @@ fn rows_for(
 /// the same bargain the question panel strikes; what changed with the frame is
 /// which rows *are* furniture, so the search box and its two edges are never
 /// sacrificed: they are where the typing goes.
-/// What is out of sight, said in rows and pointed at.
-///
-/// Both directions on one line, because "there is more below" and "you are part
-/// way down" are the same question asked from two ends, and a reader who has
-/// scrolled needs to know they can go back.
-fn scroll_note(above: usize, below: usize, w: usize, caps: crate::caps::Caps) -> Line {
-    use crate::caps::Glyph;
-    let mut parts = Vec::new();
-    if above > 0 {
-        parts.push(t(Msg::SettingsAbove { above }).into_owned());
-    }
-    if below > 0 {
-        parts.push(
-            t(Msg::SettingsBelow {
-                below,
-                arrow: caps.g(Glyph::Down),
-            })
-            .into_owned(),
-        );
-    }
-    if parts.is_empty() {
-        return Line::empty();
-    }
-    Line::styled(
-        width::take_width(&format!("  {}", parts.join(" · ")), w),
-        theme::fg(Role::Muted),
-    )
-}
-
 /// Keep the tabs visible while scrolling the body. Keep the borders and
 /// scroll hint when the viewport has room for them.
 fn window(rows: Vec<Row>, scroll: usize, h: usize) -> Vec<Row> {

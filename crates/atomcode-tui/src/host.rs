@@ -1543,6 +1543,17 @@ pub enum ContextClick {
     Picked(crate::menu::Step),
 }
 
+/// What a hand picked out of the bottom sheet ([`Host::sheet_key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SheetPick {
+    /// Run this command; its answer brings the token back
+    /// ([`Host::settle_sheet_pick`]).
+    Run(String, u64),
+    /// Put this command on the input line for the person to run. The sheet is
+    /// already away.
+    Fill(String),
+}
+
 /// Everything the screen is composed from.
 pub struct Host {
     pub stream: RwLock<Stream>,
@@ -5517,7 +5528,7 @@ impl Host {
     /// A second Enter while a pick is still being answered picks nothing: the
     /// command is already on its way, and running it twice is two answers to
     /// one question.
-    pub fn sheet_key(&self, press: crate::surface::KeyPress) -> (bool, Option<(String, u64)>) {
+    pub fn sheet_key(&self, press: crate::surface::KeyPress) -> (bool, Option<SheetPick>) {
         let room = self.sheet_room();
         let width = self.sheet_width();
         let mut m = self.moment.write().expect("moment poisoned");
@@ -5540,7 +5551,11 @@ impl Host {
                     .sheet_picks
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 sheet.pending = Some(token);
-                (true, Some((value, token)))
+                (true, Some(SheetPick::Run(value, token)))
+            }
+            crate::sheet::Step::Fill(value) => {
+                m.sheet = None;
+                (true, Some(SheetPick::Fill(value)))
             }
         }
     }
@@ -5618,36 +5633,31 @@ impl Host {
         crate::modules::sheet::geometry(&m, &vp).listed_at((y - rect.y) as usize)
     }
 
-    /// Which page tab of a document sheet is under the pointer — the header
-    /// row, read off the same ranges the header was drawn from.
+    /// Which page tab of the sheet is under the pointer — the header row, read
+    /// off the same ranges the header was drawn from.
     pub fn sheet_tab_at(&self, x: u16, y: u16) -> Option<usize> {
         let rect = *self.hits.lock().expect("hits poisoned").sheet.as_ref()?;
         if !rect.contains(x, y) {
             return None;
         }
         let m = self.moment.read().expect("moment poisoned");
-        let crate::sheet::Page::Doc(doc) = &m.sheet.as_ref()?.page else {
-            return None;
-        };
-        crate::modules::sheet::doc_tab_at(doc, (y - rect.y) as usize, (x - rect.x) as usize)
+        let sheet = m.sheet.as_ref()?;
+        crate::modules::sheet::tab_at(sheet, (y - rect.y) as usize, (x - rect.x) as usize)
     }
 
-    /// Show a document sheet's page `tab`. True when it changed.
+    /// Show the sheet's page `tab`. True when it changed.
     pub fn show_sheet_tab(&self, tab: usize) -> bool {
         let mut m = self.moment.write().expect("moment poisoned");
-        match m.sheet.as_mut().map(|sheet| &mut sheet.page) {
-            Some(crate::sheet::Page::Doc(doc)) => doc.show(tab),
-            _ => false,
-        }
+        m.sheet.as_mut().is_some_and(|sheet| sheet.show(tab))
     }
 
     /// Point the sheet's list at a row. True when it moved.
     pub fn point_sheet_at(&self, row: usize) -> bool {
+        let room = self.sheet_room();
         let mut m = self.moment.write().expect("moment poisoned");
-        match m.sheet.as_mut().map(|sheet| &mut sheet.page) {
-            Some(crate::sheet::Page::List(list)) => list.point_at(row),
-            _ => false,
-        }
+        m.sheet
+            .as_mut()
+            .is_some_and(|sheet| crate::sheet::point(sheet, row, room))
     }
 
     /// Text pasted while the resume panel is up narrows its list, like typing it.
@@ -11629,7 +11639,9 @@ mod tests {
         let key = |k| crate::surface::KeyPress::plain(k);
         assert_eq!(h.sheet_key(key(crate::surface::Key::Down)), (true, None));
         let (_, picked) = h.sheet_key(key(crate::surface::Key::Enter));
-        let (value, token) = picked.expect("a pick");
+        let Some(SheetPick::Run(value, token)) = picked else {
+            panic!("a pick: {picked:?}");
+        };
         assert_eq!(value, "/look b");
         assert!(
             h.sheet_open(),
@@ -11661,7 +11673,9 @@ mod tests {
         // An answer for a pick the person walked away from lands nowhere: it
         // neither brings the sheet back nor closes what is up now.
         let (_, picked) = h.sheet_key(key(crate::surface::Key::Enter));
-        let (_, late) = picked.expect("a pick");
+        let Some(SheetPick::Run(_, late)) = picked else {
+            panic!("a pick: {picked:?}");
+        };
         assert_eq!(h.sheet_key(key(crate::surface::Key::Esc)), (true, None));
         assert!(!h.sheet_open());
         assert!(!h.settle_sheet_pick(late, None));

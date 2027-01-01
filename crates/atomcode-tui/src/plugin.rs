@@ -6761,12 +6761,25 @@ impl Tui {
     }
 
     /// One key against the bottom sheet. A pick is dispatched as the command the
-    /// row stands for ([`Self::pick_from_sheet`]).
+    /// row stands for ([`Self::pick_from_sheet`]); one out of `/help` only goes
+    /// on the input line.
     fn run_sheet_key(&self, press: crate::surface::KeyPress) -> bool {
         let (changed, picked) = self.host.sheet_key(press);
         match picked {
-            Some((value, token)) => {
+            Some(crate::host::SheetPick::Run(value, token)) => {
                 self.pick_from_sheet(value, token);
+                true
+            }
+            Some(crate::host::SheetPick::Fill(command)) => {
+                // Words that came back to the line while the sheet was up — a
+                // queued message, say — are the person's, and stay.
+                let free = {
+                    let m = self.host.moment.read().expect("moment poisoned");
+                    m.input.is_empty()
+                };
+                if free {
+                    self.complete_command(command.trim_start_matches('/'));
+                }
                 true
             }
             None => changed,
@@ -23390,6 +23403,36 @@ mod args_requirement_menu_tests {
                 "{requirement:?} → trailing space {expects_space}"
             );
         }
+    }
+
+    /// Enter in `/help` puts the command on the line and runs nothing — `/quit`
+    /// is in that list too. Words that came back to the line meanwhile stay.
+    #[tokio::test]
+    async fn a_command_picked_out_of_help_waits_on_the_line() {
+        use crate::surface::{Key, KeyPress};
+        let (host, tui) = screen_with(ArgsRequirement::Optional);
+        let _ = host.modules.add_view(Arc::new(crate::module::Mounted::<
+            crate::modules::sheet::SheetView,
+        >::new()));
+        let open = || {
+            let rows = vec![crate::sheet::Row::new("/cmd", "/cmd")];
+            let list = crate::sheet::List::new("help", "", rows).catalogue("");
+            let page = ("Commands".to_string(), list);
+            assert!(host.open_sheet(crate::sheet::Sheet::tabbed("Help", vec![page], 0)));
+        };
+        open();
+        assert!(tui.run_sheet_key(KeyPress::plain(Key::Enter)));
+        assert!(!host.sheet_open());
+        {
+            let m = host.moment.read().expect("moment poisoned");
+            assert_eq!((m.input.as_str(), m.caret), ("/cmd ", 5));
+            assert!(m.history.is_empty(), "nothing ran");
+        }
+        type_line(&host, "my own words");
+        open();
+        assert!(tui.run_sheet_key(KeyPress::plain(Key::Enter)));
+        let m = host.moment.read().expect("moment poisoned");
+        assert_eq!(m.input, "my own words");
     }
 
     #[tokio::test]

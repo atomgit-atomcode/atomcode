@@ -9134,9 +9134,8 @@ async fn the_screen_says_before_anyone_types_that_a_turn_would_not_be_taken() {
 
 /// And the command the host names for it actually runs.
 ///
-/// Separate from the half above because `/help` fills the screen and would push
-/// the notice off it — which is a real property of a 24-row terminal, not a
-/// test artefact. Each half is pinned where it can be seen.
+/// Separate from the half above because `/help` takes most of a 24-row terminal
+/// and would push the notice off it. Each half is pinned where it can be seen.
 #[tokio::test]
 async fn the_command_a_host_names_for_an_unready_session_is_the_one_that_runs() {
     let dir = scratch("readiness-fix");
@@ -9155,11 +9154,9 @@ async fn the_command_a_host_names_for_an_unready_session_is_the_one_that_runs() 
     s.quiet().await;
 
     let screen = s.screen();
-    // The end of the list rather than the start: `/help` is longer than 24
-    // rows, so what is on screen is its tail.
     assert!(
-        screen.contains("/toolbox"),
-        "the command the host named ran — this is `/help`'s output:\n{screen}"
+        screen.contains("自定义命令") && screen.contains("/btw (side)"),
+        "the command the host named ran — this is `/help`'s panel:\n{screen}"
     );
     task.abort();
 }

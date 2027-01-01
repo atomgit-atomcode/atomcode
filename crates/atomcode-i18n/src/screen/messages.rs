@@ -135,6 +135,16 @@ pub enum Msg<'a> {
         tabs: bool,
         links: bool,
     },
+    /// `/help`: the panel's name, the names of its pages, and the key legend
+    /// under them. `pick`: Enter on a row puts a command on the input line.
+    HelpTitle,
+    HelpTabCommands,
+    HelpTabKeys,
+    HelpLegend {
+        pick: bool,
+    },
+    /// What the page of a person's own commands says while there are none.
+    HelpNoCustomCommands,
     /// `/diff`'s list: what it lists, the agent's changes or the working tree's.
     DiffListTitle {
         workspace: bool,

@@ -2716,7 +2716,7 @@ fn ellipsized(line: &Line, w: usize) -> Line {
     out
 }
 
-fn clip(s: &str, cells: usize) -> String {
+pub(crate) fn clip(s: &str, cells: usize) -> String {
     let flat = flatten(s);
     if width::str_width(&flat) <= cells {
         return flat;
@@ -3797,7 +3797,7 @@ pub struct CommandSaid {
 /// to the width it becomes several rows that a selection copies with the breaks
 /// in them; as a link it opens with a click whatever the wrapping, because every
 /// piece of it carries the whole URL. An address runs to the next whitespace.
-fn with_links(line: &str, style: Style) -> Vec<Span> {
+pub(crate) fn with_links(line: &str, style: Style) -> Vec<Span> {
     let mut runs = Vec::new();
     let mut rest = line;
     while let Some(start) = ["https://", "http://"]
@@ -3835,11 +3835,11 @@ fn with_links(line: &str, style: Style) -> Vec<Span> {
 /// Where the description of a two-column row starts (a byte offset), or `None`
 /// for a line that is not one.
 ///
-/// The shape `/help` and `/keys` print: an indented name, a gap of two or more
+/// The shape `/keys` prints: an indented name, a gap of two or more
 /// spaces, then the description — `    Ctrl+R      搜索…`. Only an indented
 /// line counts, and the name itself holds no double space, so prose with a
 /// stray double space is left to the ordinary wrap.
-fn table_column(line: &str) -> Option<usize> {
+pub(crate) fn table_column(line: &str) -> Option<usize> {
     let name = line.len() - line.trim_start_matches(' ').len();
     if name == 0 || name == line.len() {
         return None;
@@ -5342,7 +5342,7 @@ mod tests {
             .all(|line| line.spans.iter().all(|span| span.link.is_none())));
     }
 
-    /// A two-column row (`/help`, `/keys`) too wide for the screen wraps under
+    /// A two-column row (`/keys`) too wide for the screen wraps under
     /// its own description column, not back at the left edge; the name stays on
     /// the first row with its description beside it.
     #[test]

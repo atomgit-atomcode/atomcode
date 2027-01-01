@@ -436,9 +436,7 @@ pub enum Msg<'a> {
     },
 
     // ── Help / commands ──
-    HelpAvailableCommands,
-    /// The headers of the groups in `/help`, brackets included: English and
-    /// Chinese bracket a title differently.
+    /// The names of the groups in `/help`.
     HelpGroupSession,
     HelpGroupTask,
     HelpGroupCode,
@@ -450,6 +448,8 @@ pub enum Msg<'a> {
     HelpGroupDevices,
     HelpGroupInfo,
     HelpGroupExtension,
+    /// The name of the page `/help` lists a person's own commands on.
+    HelpGroupCustom,
     HelpGroupOther,
     /// Full keyboard-shortcuts reference dumped to scrollback by the
     /// `/keys` slash command. Carries every line of the panel as a

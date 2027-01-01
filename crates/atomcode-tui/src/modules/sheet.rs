@@ -10,7 +10,7 @@ use crate::i18n::{t, Msg};
 use crate::module::{Height, View};
 use crate::modules::chrome::{self, box_edge, pad_to, panel_edge, search_line};
 use crate::moment::{Moment, Viewport};
-use crate::sheet::{doc_width, read_room, Doc, List, Mark, Page, Piece, Read, Sheet, Tone};
+use crate::sheet::{doc_width, read_room, Doc, Entry, List, Mark, Page, Piece, Read, Sheet, Tone};
 use crate::theme::{self, Role};
 use crate::width;
 
@@ -23,6 +23,8 @@ const MOST: usize = 12;
 /// 预览多一行面板上沿就抬一行,上下选的时候整张列表就在屏幕上跳(`/resume` 的
 /// `PREVIEW_ROWS` 是同一个理由)。
 const PREVIEW_MOST: usize = 6;
+/// 目录([`crate::sheet::Catalogue`])底下把光标那一行写全的那几行。
+const DETAIL_ROWS: usize = 2;
 
 #[derive(Default)]
 pub struct State;
@@ -102,6 +104,19 @@ enum Row {
         above: usize,
         below: usize,
     },
+    /// 目录里的一个组名,是第几行的那一组。
+    Group(usize),
+    /// 目录上下各还有几条没画;都画出来了就是一行空行。
+    More {
+        above: usize,
+        below: usize,
+    },
+    /// 目录一条都没有时,那句话折行后的第几行。
+    Empty(usize),
+    /// 光标那一行写全的第几行。
+    Detail(usize),
+    /// 目录最底下那行:去哪儿看更多。
+    Foot,
     /// 读的那页的第几行(原始下标)。
     Line(usize),
     /// 选中那行预览的第几行([`crate::sheet::Row::preview`])。
@@ -109,7 +124,92 @@ enum Row {
     Legend,
 }
 
+/// 目录的排版。高度只跟着屏幕和最长的那一页走,不跟着筛剩几行走,所以打字、换页签
+/// 时搜索框不动。
+fn catalogue_layout(list: &List, h: usize, w: usize) -> Vec<Row> {
+    let (body, full) = list.room(h);
+    let mut rows = vec![
+        Row::Rule,
+        Row::Header,
+        Row::BoxTop,
+        Row::Search,
+        Row::BoxBottom,
+    ];
+    let head = rows.len();
+    let entries = list.entries();
+    let (from, to) = list.view(&entries, body);
+    if entries.is_empty() {
+        rows.extend((0..empty_lines(list, w).len().min(body)).map(Row::Empty));
+    }
+    rows.extend(entries[from..to].iter().map(|entry| match *entry {
+        Entry::Group(row) => Row::Group(row),
+        Entry::Item { at, row } => Row::Item { at, row },
+    }));
+    rows.resize(head + body, Row::Blank);
+    rows.push(Row::More {
+        above: from,
+        below: entries.len() - to,
+    });
+    if full {
+        rows.push(Row::Blank);
+        rows.extend((0..DETAIL_ROWS).map(Row::Detail));
+        rows.push(Row::Blank);
+    }
+    rows.push(Row::Legend);
+    if full {
+        rows.push(Row::Foot);
+    }
+    rows
+}
+
+/// 目录里一条都没有时说的话,折成面板这么宽。
+fn empty_lines(list: &List, w: usize) -> Vec<String> {
+    let said = if list.rows.is_empty() && !list.empty.is_empty() {
+        list.empty.clone()
+    } else {
+        t(Msg::OverlayNoMatch).trim().to_string()
+    };
+    folded(&said, doc_width(w))
+}
+
+/// 折成几行。中文的字与字之间就能断([`width::words`]),不必等到一个空格。
+fn folded(said: &str, w: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    // 里头那层只对一行放不下的长串(路径、网址)起作用。
+    for piece in width::words(said)
+        .into_iter()
+        .flat_map(|word| width::wrap(word, w))
+    {
+        if !line.is_empty() && width::str_width(&line) + width::str_width(piece.trim_end()) > w {
+            lines.push(std::mem::take(&mut line));
+        }
+        line.push_str(&piece);
+    }
+    lines.push(line);
+    lines
+}
+
+/// 光标那一行写全了是什么,夹在 [`DETAIL_ROWS`] 行里。
+fn detail_lines(list: &List, w: usize) -> Vec<String> {
+    let Some(said) = list.selected().and_then(|row| row.preview.first()) else {
+        return Vec::new();
+    };
+    let said = crate::text::for_screen(said);
+    let mut lines = folded(&said, doc_width(w));
+    if lines.len() > DETAIL_ROWS {
+        let rest = lines.split_off(DETAIL_ROWS - 1).concat();
+        lines.push(crate::content::clip(&rest, doc_width(w)));
+    }
+    lines
+}
+
 fn layout(sheet: &Sheet, h: usize, w: usize) -> Vec<Row> {
+    if let Page::List(list) = &sheet.page {
+        if list.catalogue.is_some() {
+            return catalogue_layout(list, h, w);
+        }
+    }
     let mut rows = vec![Row::Rule, Row::Header];
     match &sheet.page {
         Page::List(list) => {
@@ -230,9 +330,16 @@ fn draw(sheet: &Sheet, row: Row, w: usize, caps: Caps, room: usize) -> Line {
             Line::styled(width::take_width(&format!("  ↑{above} ↓{below}"), w), muted)
         }
         Row::Item { at, row } => match &sheet.page {
+            Page::List(list) if list.catalogue.is_some() => catalogue_line(list, at, row, w, caps),
             Page::List(list) => item_line(list, at, row, w, caps),
             Page::Read(_) | Page::Doc(_) => Line::empty(),
         },
+        Row::Group(_) | Row::More { .. } | Row::Empty(_) | Row::Detail(_) | Row::Foot => {
+            match &sheet.page {
+                Page::List(list) => catalogue_chrome(list, row, w, caps),
+                Page::Read(_) | Page::Doc(_) => Line::empty(),
+            }
+        }
         Row::Line(at) => match &sheet.page {
             Page::Read(read) => read_line(read, at, w, caps),
             Page::List(_) | Page::Doc(_) => Line::empty(),
@@ -277,6 +384,9 @@ fn draw(sheet: &Sheet, row: Row, w: usize, caps: Caps, room: usize) -> Line {
 /// 表头:命令的名字(品牌色),后面是这一页自己的话。读的那页再加上看到了哪儿:
 /// `起-止/共几行`。
 fn header(sheet: &Sheet, w: usize, room: usize) -> Line {
+    if let Some((spans, _)) = tabs_header(sheet) {
+        return Line::from_spans(spans).truncate(w);
+    }
     let (mut spans, _) = chrome::header_parts(sheet.page.id(), &[], usize::MAX);
     match &sheet.page {
         Page::List(list) => spans.push(Span::styled(list.title.clone(), theme::fg(Role::Muted))),
@@ -294,6 +404,13 @@ fn header(sheet: &Sheet, w: usize, room: usize) -> Line {
         Page::Doc(doc) => return Line::from_spans(doc_header(doc).0).truncate(w),
     }
     Line::from_spans(spans).truncate(w)
+}
+
+/// 分了页的单子的表头:面板名和页签,画法同 `/config`;以及每个页签占哪几列。
+fn tabs_header(sheet: &Sheet) -> Option<(Vec<Span>, Vec<(usize, usize, usize)>)> {
+    let tabs = sheet.tabs.as_ref()?;
+    let labels: Vec<&str> = tabs.labels.iter().map(String::as_str).collect();
+    Some(chrome::header_parts(&tabs.name, &labels, tabs.at))
 }
 
 /// 文档页([`Doc`]):规则线、表头、空行、正文(按面板宽度渲染的 markdown)、空行、
@@ -374,13 +491,17 @@ fn doc_header(doc: &Doc) -> (Vec<Span>, Vec<(usize, usize, usize)>) {
     (spans, ranges)
 }
 
-/// 文档页第 `row` 行、第 `col` 列落在哪个页签上。表头是第二行(规则线之下)。
-pub fn doc_tab_at(doc: &Doc, row: usize, col: usize) -> Option<usize> {
+/// 第 `row` 行、第 `col` 列落在哪个页签上。表头是第二行(规则线之下)。
+pub fn tab_at(sheet: &Sheet, row: usize, col: usize) -> Option<usize> {
     if row != 1 {
         return None;
     }
-    doc_header(doc)
-        .1
+    let ranges = match (tabs_header(sheet), &sheet.page) {
+        (Some((_, ranges)), _) => ranges,
+        (None, Page::Doc(doc)) => doc_header(doc).1,
+        (None, Page::List(_) | Page::Read(_)) => return None,
+    };
+    ranges
         .into_iter()
         .find(|&(_, from, to)| col >= from && col < to)
         .map(|(tab, _, _)| tab)
@@ -404,6 +525,76 @@ fn pieces_line(lead: &str, pieces: &[Piece], w: usize) -> Line {
     let mut spans = vec![Span::styled(lead.to_string(), Style::new())];
     spans.extend(pieces.iter().map(piece_span));
     Line::from_spans(spans).truncate(w)
+}
+
+/// 目录里不是条目的那几样。
+fn catalogue_chrome(list: &List, row: Row, w: usize, caps: Caps) -> Line {
+    let muted = theme::fg(Role::Muted);
+    match row {
+        Row::Group(at) => {
+            let name = list.rows.get(at).and_then(|row| row.group.as_deref());
+            // 和 `/config` 用量页的小标题同一个样子。
+            Line::styled(
+                format!("  {}", name.unwrap_or_default()),
+                theme::fg(Role::Brand).bold(),
+            )
+            .truncate(w)
+        }
+        Row::More { above, below } => chrome::scroll_note(above, below, w, caps),
+        Row::Empty(at) => match empty_lines(list, w).get(at) {
+            Some(said) => Line::styled(format!("  {said}"), muted).truncate(w),
+            None => Line::empty(),
+        },
+        Row::Detail(at) => match detail_lines(list, w).get(at) {
+            Some(said) => Line::styled(format!("  {said}"), muted).truncate(w),
+            None => Line::empty(),
+        },
+        Row::Foot => {
+            let foot = list.catalogue.as_ref().map_or("", |c| c.foot.as_str());
+            let mut spans = vec![Span::styled("  ".to_string(), muted)];
+            spans.extend(crate::content::with_links(foot, muted));
+            Line::from_spans(spans).truncate(w)
+        }
+        _ => Line::empty(),
+    }
+}
+
+/// 目录里的一行:标签占一列、整张目录对齐,说明跟在后面,放不下的以 `…` 收尾。
+fn catalogue_line(list: &List, at: usize, index: usize, w: usize, caps: Caps) -> Line {
+    let Some(row) = list.rows.get(index) else {
+        return Line::empty();
+    };
+    let here = at == list.cursor;
+    let (pointer, base) = if here {
+        (
+            format!("{} ", caps.g(Glyph::Pointer)),
+            theme::bg(Role::PanelSelBg).under(theme::fg(Role::PanelFg)),
+        )
+    } else {
+        ("  ".to_string(), Style::new())
+    };
+    // 按整张目录里最宽的标签定,不按筛剩的定:打字时说明那一列不左右跳。
+    let column = list
+        .rows
+        .iter()
+        .map(|row| width::str_width(&row.label))
+        .max()
+        .unwrap_or(0)
+        .clamp(chrome::LABEL_MIN, chrome::LABEL_MAX)
+        .min(w / 2);
+    let label = crate::content::clip(&row.label, column);
+    let gap = column.saturating_sub(width::str_width(&label)) + 2;
+    let room = w.saturating_sub(chrome::LEAD + column + 2);
+    let spans = vec![
+        Span::styled(pointer, base),
+        Span::styled(label, base.under(theme::fg(Role::PanelFg))),
+        Span::styled(" ".repeat(gap), base),
+        Span::styled(
+            crate::content::clip(&crate::text::for_screen(&row.about), room),
+            base.under(theme::fg(Role::Muted)),
+        ),
+    ];
+    pad_to(Line::from_spans(spans).truncate(w), w, base)
 }
 
 /// 单子上一行:指针、记号、标签、灰字,靠右是那几个数。光标所在的行铺一层选中底色。
@@ -614,6 +805,170 @@ mod tests {
         assert!(!rows.iter().any(|row| matches!(row, Row::Preview(_))));
     }
 
+    /// 一份三页的目录:第一页两组、比屏幕长,第二页空的,第三页两行。
+    fn catalogue() -> Sheet {
+        let long = (0..40)
+            .map(|n| {
+                Item::new(format!("/c{n:02}"), format!("/c{n:02}"))
+                    .about(format!("about {n} {}", "说明".repeat(60)))
+                    .preview(vec![format!("/c{n:02} [arg] · whole {n}")])
+                    .group(if n < 5 { "first" } else { "second" })
+            })
+            .collect();
+        let list = |rows| List::new("help", "", rows).catalogue("docs https://example.com/d");
+        Sheet::tabbed(
+            "Help",
+            vec![
+                ("Commands".into(), list(long)),
+                ("Mine".into(), list(Vec::new()).empty("none yet")),
+                (
+                    "Keys".into(),
+                    list(vec![
+                        Item::new("", "Enter").about("send"),
+                        Item::new("", "Esc").about("stop"),
+                    ]),
+                ),
+            ],
+            0,
+        )
+    }
+
+    fn shown(sheet: &Sheet, h: usize, w: usize) -> Vec<String> {
+        layout(sheet, h, w)
+            .into_iter()
+            .map(|row| draw(sheet, row, w, Caps::default(), 0).plain())
+            .collect()
+    }
+
+    /// 搜索框和页签不跳:哪一页、筛剩几行、光标在哪,面板都一样高,而且正好是给它的
+    /// 那么高。
+    #[test]
+    fn a_catalogue_keeps_its_height_whatever_it_shows() {
+        let _locale = crate::i18n::test_lock();
+        for h in [9, 14, 18, 24, 40] {
+            let mut sheet = catalogue();
+            let room = crate::sheet::room_for(&sheet, h);
+            let press = |sheet: &mut Sheet, key| {
+                crate::sheet::key(sheet, crate::surface::KeyPress::plain(key), room)
+            };
+            assert_eq!(layout(&sheet, h, 80).len(), h);
+            press(&mut sheet, crate::surface::Key::End);
+            assert_eq!(layout(&sheet, h, 80).len(), h, "at the end");
+            press(&mut sheet, crate::surface::Key::Char('3'));
+            press(&mut sheet, crate::surface::Key::Char('9'));
+            assert_eq!(layout(&sheet, h, 80).len(), h, "one row left");
+            for tab in [1, 2] {
+                assert!(sheet.show(tab));
+                assert_eq!(layout(&sheet, h, 80).len(), h, "page {tab}");
+            }
+        }
+        // 屏幕够高时只要内容那么高,不撑满:两个组名加四十行。
+        let want = layout(&catalogue(), usize::MAX, 80).len();
+        assert_eq!(layout(&catalogue(), 200, 80).len(), want);
+        assert_eq!(crate::sheet::room_for(&catalogue(), want), 42);
+        // 只有几条的目录也一样:要多高就画多高,不留一截空白。
+        let few = List::new(
+            "help",
+            "",
+            vec![Item::new("", "Enter"), Item::new("", "Esc")],
+        );
+        let few = Sheet::list(few.catalogue("docs"));
+        let want = layout(&few, usize::MAX, 80).len();
+        assert_eq!(layout(&few, want, 80).len(), want);
+    }
+
+    /// 说明对齐成一列,放不下的以省略号收尾,光标那一行在底下写全;还有多少没画写明。
+    #[test]
+    fn a_catalogue_aligns_its_rows_and_writes_the_selected_one_out() {
+        let _locale = crate::i18n::test_lock();
+        let sheet = catalogue();
+        let lines = shown(&sheet, 24, 70);
+        assert!(
+            lines[1].starts_with("  Help    Commands    Mine    Keys"),
+            "{lines:#?}"
+        );
+        assert_eq!(lines[5].trim_end(), "  first", "{lines:#?}");
+        let first = &lines[6];
+        assert_eq!(width::str_width(first), 70);
+        assert!(first.trim_end().ends_with('…'), "{first:?}");
+        let column = |line: &str| width::str_width(line.split("about").next().unwrap());
+        assert_eq!(column(&lines[6]), column(&lines[7]));
+        // 42 条里画得下 12 条。
+        assert!(
+            lines.iter().any(|line| line.contains("30")),
+            "how many are out of sight: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "  /c00 [arg] · whole 0"),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            lines.last().unwrap().trim_end(),
+            "  docs https://example.com/d"
+        );
+        // 矮的时候让出说明那几行,条目还在。
+        let tight = shown(&sheet, 12, 70);
+        assert!(
+            !tight.iter().any(|line| line.contains("whole")),
+            "{tight:#?}"
+        );
+        assert!(tight.iter().filter(|line| line.contains("about")).count() >= 4);
+        for w in [1, 3, 10, 24] {
+            assert!(shown(&sheet, 24, w)
+                .iter()
+                .all(|l| width::str_width(l) <= w));
+        }
+    }
+
+    /// 写全的那几行按字断行:中文句子里没有空格,等空格的话第一行空着半截,后半句就
+    /// 被截掉了。英文单词不拆开。
+    #[test]
+    fn a_chinese_description_fills_its_lines() {
+        let said = "/mode [plan|ask] · 改要不要问:plan 只看不动、ask 敏感文件和有风险的命令先问";
+        let lines = folded(said, 40);
+        assert_eq!(lines.concat(), said);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(width::str_width(&lines[0]) > 34, "{lines:?}");
+        assert!(lines
+            .iter()
+            .all(|line| width::str_width(line.trim_end()) <= 40));
+        assert_eq!(
+            folded("put the words back", 9),
+            ["put the ", "words ", "back"]
+        );
+        assert_eq!(folded("/a/very/long/path", 8).concat(), "/a/very/long/path");
+    }
+
+    /// 空的那一页说自己为什么空;筛不出东西是另一句。
+    #[test]
+    fn an_empty_catalogue_page_says_why() {
+        let _locale = crate::i18n::test_lock();
+        let mut sheet = catalogue();
+        sheet.show(1);
+        assert!(shown(&sheet, 24, 70).iter().any(|l| l == "  none yet"));
+        sheet.show(0);
+        crate::sheet::key(&mut sheet, crate::surface::KeyPress::ch('%'), 12);
+        let lines = shown(&sheet, 24, 70);
+        assert!(
+            lines.iter().any(|l| *l == *t(Msg::OverlayNoMatch)),
+            "{lines:#?}"
+        );
+    }
+
+    /// 点页签换页,点的是画在那儿的那一个;点不到组名和空行。
+    #[test]
+    fn a_click_on_a_catalogue_lands_on_what_is_drawn_there() {
+        let sheet = catalogue();
+        let header = shown(&sheet, 24, 70)[1].clone();
+        let col = |label: &str| width::str_width(header.split(label).next().unwrap());
+        assert_eq!(tab_at(&sheet, 1, col("Mine")), Some(1));
+        assert_eq!(tab_at(&sheet, 1, col("Keys")), Some(2));
+        assert_eq!(tab_at(&sheet, 1, col("Help")), None);
+        let rows = layout(&sheet, 24, 70);
+        assert!(matches!(rows[5], Row::Group(_)));
+        assert_eq!(rows[6], Row::Item { at: 0, row: 0 });
+    }
+
     fn release() -> Doc {
         Doc::new(
             "changelog",
@@ -713,15 +1068,16 @@ mod tests {
         let doc = release();
         let header = doc_text(&Sheet::doc(doc.clone()), 80)[1].clone();
         let col = |label: &str| width::str_width(header.split(label).next().unwrap_or_default());
-        assert_eq!(doc_tab_at(&doc, 1, col("概览")), Some(0));
-        assert_eq!(doc_tab_at(&doc, 1, col("Issues")), Some(1));
+        let sheet = Sheet::doc(doc);
+        assert_eq!(tab_at(&sheet, 1, col("概览")), Some(0));
+        assert_eq!(tab_at(&sheet, 1, col("Issues")), Some(1));
         assert_eq!(
-            doc_tab_at(&doc, 1, col("v5.2.2")),
+            tab_at(&sheet, 1, col("v5.2.2")),
             None,
             "the title is no tab"
         );
         assert_eq!(
-            doc_tab_at(&doc, 2, col("Issues")),
+            tab_at(&sheet, 2, col("Issues")),
             None,
             "only the header row"
         );
@@ -845,6 +1201,7 @@ mod tests {
         let diff = "@@ -1,2 +1,2 @@\n a\n-b\n+c\n@@ -9,1 +9,1 @@\n z\n";
         let sheet = Sheet {
             page: Page::Read(Read::diff("diff", "x.rs", diff)),
+            tabs: None,
             back: Some(Box::new(Page::List(List::new("diff", "t", Vec::new())))),
             pending: None,
         };

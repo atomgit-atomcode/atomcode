@@ -309,20 +309,19 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("    × {scope}: {path} — not found\n").into(),
 
         // ── Help ──
-        Msg::HelpAvailableCommands =>
-            "  Available commands:\n".into(),
-        Msg::HelpGroupSession => "[Session]".into(),
-        Msg::HelpGroupTask => "[Tasks]".into(),
-        Msg::HelpGroupCode => "[Code]".into(),
-        Msg::HelpGroupMode => "[Mode]".into(),
-        Msg::HelpGroupMemory => "[Memory]".into(),
-        Msg::HelpGroupConfig => "[Config]".into(),
-        Msg::HelpGroupScreen => "[Screen]".into(),
-        Msg::HelpGroupContent => "[Content]".into(),
-        Msg::HelpGroupDevices => "[Devices]".into(),
-        Msg::HelpGroupInfo => "[Info]".into(),
-        Msg::HelpGroupExtension => "[Extensions]".into(),
-        Msg::HelpGroupOther => "[Other]".into(),
+        Msg::HelpGroupSession => "Session and context".into(),
+        Msg::HelpGroupTask => "Tasks".into(),
+        Msg::HelpGroupCode => "Code".into(),
+        Msg::HelpGroupMode => "Mode".into(),
+        Msg::HelpGroupMemory => "Long-term memory".into(),
+        Msg::HelpGroupConfig => "Config".into(),
+        Msg::HelpGroupScreen => "Screen".into(),
+        Msg::HelpGroupContent => "Content".into(),
+        Msg::HelpGroupDevices => "Devices".into(),
+        Msg::HelpGroupInfo => "Info".into(),
+        Msg::HelpGroupExtension => "Extensions".into(),
+        Msg::HelpGroupCustom => "Custom commands".into(),
+        Msg::HelpGroupOther => "Other".into(),
         Msg::KeybindingsHelp => r#"  Keyboard shortcuts
 
   ── Input ──

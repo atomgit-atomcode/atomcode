@@ -113,6 +113,12 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             if back { "回到列表" } else { "关闭" },
         )
         .into(),
+        Msg::HelpTitle => "帮助".into(),
+        Msg::HelpTabCommands => "命令".into(),
+        Msg::HelpTabKeys => "快捷键".into(),
+        Msg::HelpLegend { pick: true } => "tab 切换 · ↑↓ 选 · enter 填入输入框 · 打字搜索 · esc 关闭".into(),
+        Msg::HelpLegend { pick: false } => "tab 切换 · ↑↓ 选 · 打字搜索 · esc 关闭".into(),
+        Msg::HelpNoCustomCommands => "还没有自定义命令。把 <名称>.md 放进 {user_dir}/commands/（所有项目）或 {project_dir}/commands/（当前项目），就会列在这里。".into(),
         Msg::DiffListTitle { workspace: false } => "这个会话改过的文件".into(),
         Msg::DiffListTitle { workspace: true } => "工作区里还没提交的改动(git)".into(),
         Msg::DiffFilesChanged { count } => format!("{count} 个文件有改动  ").into(),
@@ -480,7 +486,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutWhoami => "现在是谁登录着".into(),
         Msg::CmdAboutThink => "要不要思考（与 /effort「思考多狠」是两个旋钮）；不带参数则说现在是哪个".into(),
         Msg::CmdAboutLook => "把屏幕切到那个 agent".into(),
-        Msg::CmdAboutHelp => "列出所有命令".into(),
+        Msg::CmdAboutHelp => "查看命令、自定义命令和快捷键".into(),
 
         // ── what a command takes, as it is shown after the name (`commands.rs`) ──
         Msg::CmdTakesPath => "[路径]".into(),
@@ -569,6 +575,12 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::KeysHelpWithNewline { keys } => zh_cn(Msg::KeysHelp).replace("Shift+Enter / Ctrl+J", keys).into(),
         Msg::KeysHelp => r#"
   键盘快捷键
+
+  ── 前缀 ──
+    /                               选一条命令
+    @                               引用文件、目录或以前的会话，可以写在句中
+    $                               选一个技能
+    !                               直接在本机运行一条 shell 命令
 
   ── 输入 ──
     Enter                           发送消息

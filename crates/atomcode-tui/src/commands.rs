@@ -187,18 +187,7 @@ impl CommandSet for ScreenCommands {
             "config" => Outcome::Do(Action::ToggleSettings),
             "theme" => Outcome::Do(Action::OpenSetting("ui.theme")),
             "provider" => Outcome::Do(Action::ToggleProviders),
-            "keys" => {
-                let names = ctx
-                    .service::<crate::plugin::KeysSvc>()
-                    .map(|keys| keys.newline_names())
-                    .unwrap_or_else(crate::keymap::default_newline_names);
-                let names = if names.is_empty() {
-                    "∅".into()
-                } else {
-                    names.join(" / ")
-                };
-                Outcome::Said(t(Msg::KeysHelpWithNewline { keys: &names }).into_owned())
-            }
+            "keys" => Outcome::Said(keys_help(ctx)),
             _ => Outcome::Quiet,
         }
     }
@@ -3918,30 +3907,122 @@ impl CommandSet for HelpCommands {
     fn commands(&self) -> Vec<Command> {
         help_catalogue()
     }
-    async fn run(&self, _name: &str, _args: &str, _ctx: &Context) -> Outcome {
-        // 按用途分组（`Category` 的声明顺序），组内按名字排；命令名列在所有组里
-        // 对齐到同一列，描述跟在后面。参数占位不进这一列——那是斜杠菜单的活；
-        // 别名括号保留，`/help` 与斜杠菜单仍以同一方式称呼一条命令
-        // （`/session (new)`）。
-        let mut listed = self.all.help_listed();
-        listed.sort_by_key(|c| c.category);
-        let width = listed
-            .iter()
-            .map(|c| c.display_name().len())
-            .max()
-            .unwrap_or(8);
-        // 表头是经典界面已说过的一句话：读 product 的词表，不写第二份。
-        let mut out = pt(PMsg::HelpAvailableCommands).into_owned();
-        for group in listed.chunk_by(|a, b| a.category == b.category) {
-            out.push_str(&format!("\n  {}\n", group[0].category.title()));
-            for c in group {
-                out.push_str(&format!("    /{:<width$}  {}\n", c.display_name(), c.about));
-            }
-        }
-        out.truncate(out.trim_end().len());
-        Outcome::Said(out)
+    async fn run(&self, _name: &str, args: &str, ctx: &Context) -> Outcome {
+        let page = match args.trim() {
+            "commands" => HelpPage::Custom,
+            "keys" => HelpPage::Keys,
+            _ => HelpPage::Commands,
+        };
+        let sheet = help_sheet(self.all.help_listed(), &keys_help(ctx), page);
+        Outcome::Do(Action::OpenSheet(sheet))
     }
 }
+
+/// The pages of `/help`, in the order their tabs stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpPage {
+    Commands,
+    Custom,
+    Keys,
+}
+
+/// `/help`: what this build offers, what the person installed, and the keys,
+/// each on a page of one panel. The shape is the shared sheet's
+/// ([`crate::sheet::Catalogue`]); this says only what is on it.
+fn help_sheet(mut listed: Vec<Command>, keys: &str, page: HelpPage) -> crate::sheet::Sheet {
+    use crate::sheet::{List, Row, Sheet};
+    let foot = pt(PMsg::GuideMenuDocUrl).trim().to_string();
+    // By group, by name within one: `help_listed` sorts by name and this keeps it.
+    listed.sort_by_key(|c| c.category);
+    let (own, shipped): (Vec<Command>, Vec<Command>) = listed
+        .into_iter()
+        .partition(|c| c.category == Category::Custom);
+    let row = |c: &Command| {
+        let usage = match c.takes.as_deref() {
+            Some(takes) => format!("/{} {takes}", c.name),
+            None => format!("/{}", c.name),
+        };
+        // A command file's description may run over several lines.
+        let about = crate::text::one_line(&c.about);
+        Row::new(format!("/{}", c.name), format!("/{}", c.display_name()))
+            .preview(vec![format!("{usage} · {about}")])
+            .about(about)
+    };
+    let commands = shipped
+        .iter()
+        .map(|c| row(c).group(c.category.title()))
+        .collect();
+    let list = |rows| List::new("help", "", rows).catalogue(foot.clone());
+    Sheet::tabbed(
+        t(Msg::HelpTitle),
+        vec![
+            (
+                t(Msg::HelpTabCommands).into_owned(),
+                list(commands).legend(t(Msg::HelpLegend { pick: true })),
+            ),
+            (
+                Category::Custom.title().into_owned(),
+                list(own.iter().map(row).collect())
+                    .legend(t(Msg::HelpLegend {
+                        pick: !own.is_empty(),
+                    }))
+                    .empty(t(Msg::HelpNoCustomCommands)),
+            ),
+            (
+                t(Msg::HelpTabKeys).into_owned(),
+                list(key_rows(keys)).legend(t(Msg::HelpLegend { pick: false })),
+            ),
+        ],
+        page as usize,
+    )
+}
+
+/// The `/keys` table as rows: a section's ruled title becomes a group, a
+/// two-column line becomes a row that names no command. The heading above the
+/// table and the tip under it are neither, and stay with `/keys`.
+fn key_rows(table: &str) -> Vec<crate::sheet::Row> {
+    // A title stands between two copies of one mark.
+    fn section(line: &str) -> Option<&str> {
+        let (mark, rest) = line.trim().split_once(' ')?;
+        if mark.contains(char::is_alphanumeric) {
+            return None;
+        }
+        rest.strip_suffix(mark).map(str::trim)
+    }
+    let mut group = String::new();
+    let mut rows = Vec::new();
+    for line in table.lines() {
+        if let Some(title) = section(line) {
+            group = title.to_string();
+        } else if let Some((name, about)) =
+            crate::content::table_column(line).map(|at| line.split_at(at))
+        {
+            let name = name.trim();
+            rows.push(
+                crate::sheet::Row::new("", name)
+                    .about(about)
+                    .preview(vec![format!("{name} · {about}")])
+                    .group(group.clone()),
+            );
+        }
+    }
+    rows
+}
+
+/// The shortcut table, naming the newline keys this person bound.
+fn keys_help(ctx: &Context) -> String {
+    let names = ctx
+        .service::<crate::plugin::KeysSvc>()
+        .map(|keys| keys.newline_names())
+        .unwrap_or_else(crate::keymap::default_newline_names);
+    let names = if names.is_empty() {
+        "∅".into()
+    } else {
+        names.join(" / ")
+    };
+    t(Msg::KeysHelpWithNewline { keys: &names }).into_owned()
+}
+
 /// Local capability inspection and reviewed setup actions. The automation option
 /// retains seed bootstrap → reload → invoke, including seed-only embedders.
 pub struct SetupCommands;
@@ -4290,7 +4371,7 @@ fn agent_category(command: &atomcode_kernel::agent::CommandDescription) -> Categ
         _ if command.target == atomcode_kernel::agent::CommandTarget::Agent
             || has_usage(command, PMsg::CmdCatalogPromptCommandUsage) =>
         {
-            Category::Extension
+            Category::Custom
         }
         _ => Category::Other,
     }
@@ -5298,77 +5379,120 @@ mod tests {
         );
     }
 
-    /// `/help` opens with a header line, then lists every command under its own
-    /// group as a `    /name  about` row whose description starts at one shared
-    /// column. Takes placeholders stay in the slash menu; hidden commands stay
-    /// out. The wording is whichever locale the process runs under — the
-    /// assertion reads it back through the same `t`, so it holds under either.
-    #[tokio::test]
-    async fn help_reads_like_the_classic_list() {
-        let all = builtin_for_test();
-        let app = bare();
-        let width = all
-            .all()
-            .iter()
-            .map(|c| c.display_name().len())
-            .max()
-            .unwrap_or(8);
-        let said = match all.dispatch("/help", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
+    /// What `/help` put up, and the list on the page it is showing.
+    async fn help_opened(all: &Commands, line: &str) -> (crate::sheet::Sheet, crate::sheet::List) {
+        let sheet = sheet_of(all.dispatch(line, &bare().context()).await);
+        let crate::sheet::Page::List(list) = sheet.page.clone() else {
+            panic!("a list");
         };
-        let mut lines = said.lines();
-        let header = lines.next().expect("the header line");
-        assert_eq!(
-            header,
-            pt(PMsg::HelpAvailableCommands).trim_end(),
-            "the list opens with the header"
-        );
-        let rows: Vec<&str> = lines.filter(|l| l.starts_with("    /")).collect();
-        assert!(!rows.is_empty(), "commands follow the header");
-        for row in &rows {
-            assert!(
-                row.starts_with("    /"),
-                "rows are indented and slash-prefixed: {row:?}"
-            );
-            assert!(
-                row.is_char_boundary(width + 7),
-                "the name column ends inside a char: {row:?}"
-            );
-            assert!(
-                row.get(..width + 7).is_some_and(str::is_ascii),
-                "the name column is ASCII-aligned: {row:?}"
-            );
-            assert_eq!(
-                row.get(width + 5..width + 7),
-                Some("  "),
-                "the description starts two spaces right of the widest name: {row:?}"
-            );
-        }
-        // Each group once, in order, with its own commands under it.
+        (sheet, list)
+    }
+
+    /// `/help` is a panel: every command under its own group, name first and
+    /// what it does beside it. What a command takes is written out for the row
+    /// under the cursor only; hidden commands stay out.
+    #[tokio::test]
+    async fn help_lists_every_command_under_its_group() {
+        let all = builtin_for_test();
+        let (sheet, list) = help_opened(&all, "/help").await;
         let mut listed = all.all();
         listed.sort_by_key(|c| c.category);
-        let expected: Vec<String> = listed
-            .chunk_by(|a, b| a.category == b.category)
-            .flat_map(|group| {
-                std::iter::once(group[0].category.title().into_owned())
-                    .chain(group.iter().map(|c| format!("/{}", c.name)))
+        let expected: Vec<(Option<String>, String, String)> = listed
+            .iter()
+            .map(|c| {
+                (
+                    Some(c.category.title().into_owned()),
+                    format!("/{}", c.display_name()),
+                    c.about.to_string(),
+                )
             })
             .collect();
-        let shown: Vec<&str> = said
-            .lines()
-            .skip(1)
-            .filter_map(|l| l.split_whitespace().next())
+        let shown: Vec<(Option<String>, String, String)> = list
+            .rows
+            .iter()
+            .map(|r| (r.group.clone(), r.label.clone(), r.about.clone()))
             .collect();
         assert_eq!(shown, expected);
+        assert!(shown.iter().any(|(_, label, _)| label.starts_with("/help")));
         assert!(
-            rows.iter().all(|r| !r.starts_with("    /look")),
+            shown.iter().all(|(_, label, _)| label != "/look"),
             "hidden commands are not listed"
         );
-        assert!(
-            rows.iter().all(|r| !r.contains("[reload|tools")),
-            "takes placeholders stay in the slash menu, not here"
+        let groups = list
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, crate::sheet::Entry::Group(_)))
+            .count();
+        assert_eq!(
+            groups,
+            listed.chunk_by(|a, b| a.category == b.category).count(),
+            "each group once"
         );
+        let resume = list.rows.iter().find(|r| r.value == "/resume").unwrap();
+        assert!(
+            resume.preview[0].starts_with("/resume ["),
+            "what it takes: {:?}",
+            resume.preview
+        );
+        assert!(
+            sheet_text(&sheet).contains("https://"),
+            "where the docs are"
+        );
+    }
+
+    /// The commands a person installed are on a page of their own, which says
+    /// how to make one while there are none. `/help commands` opens it.
+    #[tokio::test]
+    async fn help_keeps_a_persons_own_commands_on_their_own_page() {
+        struct Own;
+        #[async_trait]
+        impl CommandSet for Own {
+            fn id(&self) -> &'static str {
+                "cmd-own"
+            }
+            fn commands(&self) -> Vec<Command> {
+                vec![Command::said("ship-check", "before\n  a release".into())
+                    .with_category(Category::Custom)]
+            }
+            async fn run(&self, _name: &str, _args: &str, _ctx: &Context) -> Outcome {
+                Outcome::Quiet
+            }
+        }
+        let all = builtin_for_test();
+        let (_, none) = help_opened(&all, "/help commands").await;
+        assert!(none.rows.is_empty());
+        assert!(none.empty.contains("commands/"), "{}", none.empty);
+
+        all.add(Arc::new(Own)).unwrap();
+        let (_, own) = help_opened(&all, "/help commands").await;
+        let names: Vec<&str> = own.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(names, ["/ship-check"]);
+        assert_eq!(own.rows[0].about, "before a release", "one row, one line");
+        let (_, shipped) = help_opened(&all, "/help").await;
+        assert!(shipped.rows.iter().all(|r| r.label != "/ship-check"));
+    }
+
+    /// The shortcuts page is the `/keys` table, all of it, in both languages:
+    /// a line the page could not read would be a key nobody is told about.
+    #[tokio::test]
+    async fn help_lists_every_shortcut_the_keys_table_has() {
+        let (_, page) = help_opened(&builtin_for_test(), "/help keys").await;
+        assert!(page.rows.len() > 30);
+        assert!(
+            page.rows.iter().all(|r| r.value.is_empty()),
+            "a key is not a command to put on the line"
+        );
+        for locale in [crate::i18n::Locale::En, crate::i18n::Locale::ZhCn] {
+            let table = crate::i18n::t_with(locale, Msg::KeysHelp);
+            let rows = key_rows(&table);
+            let lines = table.lines().filter(|l| l.starts_with("    ")).count();
+            assert_eq!(rows.len(), lines);
+            assert!(rows.iter().all(|r| {
+                !r.about.is_empty() && r.group.as_deref().is_some_and(|g| !g.contains('─'))
+            }));
+            let quit = rows.iter().find(|r| r.label == "Ctrl+Z").unwrap();
+            assert!(quit.about.contains("fg"), "{quit:?}");
+        }
     }
 
     /// `/keys` speaks the classic two-column table — tuix's layout, with THIS
@@ -5448,11 +5572,16 @@ mod tests {
         c.add(Arc::new(ScreenCommands)).unwrap();
         c.add(Arc::new(Catalog)).unwrap();
         c.add(Arc::new(HelpCommands { all: c.clone() })).unwrap();
-        let app = bare();
-        let Outcome::Said(help) = c.dispatch("/help", &app.context()).await else {
-            panic!("no /help");
-        };
-        assert!(!help.contains("playwright-best-practices"), "{help}");
+        for line in ["/help", "/help commands"] {
+            let (_, list) = help_opened(&c, line).await;
+            assert!(
+                list.rows
+                    .iter()
+                    .all(|r| !r.label.contains("playwright-best-practices")),
+                "{line}: {:?}",
+                list.rows
+            );
+        }
         assert!(
             c.matching("play")
                 .iter()
@@ -9416,7 +9545,7 @@ mod tests {
         assert!(ungrouped.is_empty(), "{ungrouped:?}");
     }
 
-    /// A built-in is placed by name; what a person installed is an extension; a
+    /// A built-in is placed by name; what a person installed is their own; a
     /// built-in nobody placed is left where the launcher's test finds it.
     #[test]
     fn the_agents_commands_are_grouped_by_what_they_are() {
@@ -9435,9 +9564,9 @@ mod tests {
         assert_eq!(group("stop", None, agent), Category::Task);
         assert_eq!(
             group("tidy", Some(PMsg::CmdCatalogPromptCommandUsage), session),
-            Category::Extension
+            Category::Custom
         );
-        assert_eq!(group("from-a-plugin", None, agent), Category::Extension);
+        assert_eq!(group("from-a-plugin", None, agent), Category::Custom);
         assert_eq!(group("brand-new", None, session), Category::Other);
     }
 
@@ -10108,30 +10237,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn help_lists_everything_including_itself() {
-        let c = builtin_for_test();
-        let app = bare();
-        match c.dispatch("/help", &app.context()).await {
-            Outcome::Said(text) => {
-                assert!(text.contains("/help"));
-                // 参数占位留在斜杠菜单；/help 一行一条命令本身（`/resume`，
-                // 不带 `[会话 id]`）。分组标题行不算命令行。
-                assert!(
-                    text.contains("    /resume"),
-                    "command rows are listed:\n{text}"
-                );
-                let command_rows = text.lines().filter(|l| l.starts_with("    /")).count();
-                assert_eq!(
-                    command_rows,
-                    c.all().len(),
-                    "one row per command under its group header"
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn recent_places_skips_missing_paths_and_files_before_filling_the_list() {
         let root = tempfile::tempdir().unwrap();
         let removed = root.path().join("removed");
@@ -10291,11 +10396,8 @@ mod tests {
     #[tokio::test]
     async fn the_classic_name_for_help_reaches_it() {
         let c = builtin_for_test();
-        let app = bare();
-        match c.dispatch("/guide", &app.context()).await {
-            Outcome::Said(text) => assert!(text.contains("/help"), "{text}"),
-            other => panic!("{other:?}"),
-        }
+        let (_, list) = help_opened(&c, "/guide").await;
+        assert!(list.rows.iter().any(|r| r.value == "/help"));
         // One row in the menu, annotated — not a second entry competing with it.
         assert_eq!(c.all().iter().filter(|c| c.name == "help").count(), 1);
         assert_eq!(

@@ -22,6 +22,8 @@ use crate::surface::{Key, KeyPress, Mods};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sheet {
     pub page: Page,
+    /// 分了几页的单子(`/help`)有哪几页。`None` 是只有一页,大多数单子都是。
+    pub tabs: Option<Tabs>,
     pub back: Option<Box<Page>>,
     /// 挑中了一行、那条命令还没回话:回话时认的就是这个号(`Host::settle_sheet_pick`)。
     ///
@@ -35,6 +37,7 @@ impl Sheet {
     pub fn list(list: List) -> Self {
         Self {
             page: Page::List(list),
+            tabs: None,
             back: None,
             pending: None,
         }
@@ -43,6 +46,7 @@ impl Sheet {
     pub fn doc(doc: Doc) -> Self {
         Self {
             page: Page::Doc(doc),
+            tabs: None,
             back: None,
             pending: None,
         }
@@ -51,8 +55,87 @@ impl Sheet {
     pub fn read(read: Read) -> Self {
         Self {
             page: Page::Read(read),
+            tabs: None,
             back: None,
             pending: None,
+        }
+    }
+}
+
+/// 一张单子的几个页签。正在看的那一页就是 [`Sheet::page`],别的页收在这里,各自记着
+/// 打的字、光标和滚到了哪儿 —— 换过去再换回来,还在原来的地方。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tabs {
+    /// 表头里的名字:这是哪个面板。
+    pub name: String,
+    pub labels: Vec<String>,
+    /// 正在看第几页。
+    pub at: usize,
+    /// 每页一格;正在看的那一格是空的,它在 [`Sheet::page`]。
+    parked: Vec<Option<Page>>,
+}
+
+impl Sheet {
+    /// 几页合成的一张单子,先看第 `at` 页。
+    ///
+    /// 目录页([`Catalogue`])都按最长的那页要高度:面板贴底往上长,高度跟着页走的话,
+    /// 换一页、多打一个字,页签和搜索框就在屏幕上跳。
+    pub fn tabbed(name: impl Into<String>, pages: Vec<(String, List)>, at: usize) -> Self {
+        let tallest = pages
+            .iter()
+            .map(|(_, list)| list.entries().len())
+            .max()
+            .unwrap_or(0);
+        let mut labels = Vec::new();
+        let mut parked = Vec::new();
+        for (label, mut list) in pages {
+            if let Some(catalogue) = &mut list.catalogue {
+                catalogue.body = tallest;
+            }
+            labels.push(label);
+            parked.push(Some(Page::List(list)));
+        }
+        let at = at.min(parked.len().saturating_sub(1));
+        let page = parked
+            .get_mut(at)
+            .and_then(Option::take)
+            .unwrap_or_else(|| Page::List(List::new("", "", Vec::new())));
+        Self {
+            page,
+            tabs: Some(Tabs {
+                name: name.into(),
+                labels,
+                at,
+                parked,
+            }),
+            back: None,
+            pending: None,
+        }
+    }
+
+    /// 换到第 `tab` 页。动了返回 `true`。文档自己也分页([`Doc::show`]),没有页签的
+    /// 单子就问它。
+    pub fn show(&mut self, tab: usize) -> bool {
+        let Some(tabs) = &mut self.tabs else {
+            return match &mut self.page {
+                Page::Doc(doc) => doc.show(tab),
+                Page::List(_) | Page::Read(_) => false,
+            };
+        };
+        let Some(next) = tabs.parked.get_mut(tab).and_then(Option::take) else {
+            return false;
+        };
+        tabs.parked[tabs.at] = Some(std::mem::replace(&mut self.page, next));
+        tabs.at = tab;
+        true
+    }
+
+    /// 往后 / 往前换一页,绕回。
+    fn turn_tab(&mut self, by: isize) {
+        if let Some(tabs) = &self.tabs {
+            let n = tabs.labels.len().max(1) as isize;
+            let next = (tabs.at as isize + by).rem_euclid(n) as usize;
+            self.show(next);
         }
     }
 }
@@ -119,6 +202,8 @@ pub struct Row {
     /// `/resume` 选中会话时底下那几句是同一件事:列表说得出「是哪个」,说不出「里面
     /// 是什么」,而后者才是人决定要不要打开它的依据。
     pub preview: Vec<String>,
+    /// 这一行归在哪一组下面。只有目录([`Catalogue`])画组名。
+    pub group: Option<String>,
 }
 
 impl Row {
@@ -131,7 +216,13 @@ impl Row {
             figures: Vec::new(),
             on: None,
             preview: Vec::new(),
+            group: None,
         }
+    }
+
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
     }
 
     pub fn marked(mut self, on: bool) -> Self {
@@ -160,6 +251,41 @@ impl Row {
     }
 }
 
+/// 翻查用的目录:`/help`。和挑一行的单子(`/cd`、`/diff`)差在这几处:
+///
+/// - 占满屏幕能给的高度,标签对齐成一列,说明跟在同一列后面;
+/// - 没打字时按组分段,打了字就不分组,名字对上的排在说明对上的前面;
+/// - 光标那一行的说明在底下写全,因为一行放不下的会截断;
+/// - 回车把那条命令**填进输入框**([`Step::Fill`]),不替人执行:翻目录是在找,
+///   而 `/quit`、`/logout` 也在这张目录里。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Catalogue {
+    /// 最底下那行:去哪儿看更多。
+    pub foot: String,
+    /// 视野从第几条([`List::entries`])开始。记下来而不是每次按光标居中:鼠标指到
+    /// 哪一行光标就到哪一行,居中的话指一下整张单子就滚走半屏。
+    top: usize,
+    /// 正文要几行([`Sheet::tabbed`] 定)。
+    body: usize,
+}
+
+/// 目录里的一条:组名,或者一行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// 第 `row` 行所在那一组的组名。
+    Group(usize),
+    /// `at`、`row` 同画那一层的说法:在筛出行里的位置、在整张单子里的下标。
+    Item { at: usize, row: usize },
+}
+
+/// 目录里除了条目的行数:规则线、表头、搜索框三行、「还有几行」、空行、两行说明、
+/// 空行、按键提示、去哪儿看更多。
+const CATALOGUE_CHROME: usize = 12;
+/// 屏幕矮的时候只留这些:规则线、表头、搜索框三行、「还有几行」、按键提示。
+const CATALOGUE_TIGHT: usize = 7;
+/// 留给条目的不到这么多行,就把说明那几行让出来。
+const CATALOGUE_LEAST: usize = 6;
+
 /// 挑一行的单子。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct List {
@@ -179,6 +305,8 @@ pub struct List {
     /// 底下那行按键提示换成这一句。`None` 是「enter 打开」那句 —— 回车不是打开什么
     /// 的单子(`/copy` 是复制)自己说。
     pub legend: Option<String>,
+    /// 这是一份翻查用的目录。`None` 是普通的挑一行。
+    pub catalogue: Option<Catalogue>,
     pub cursor: usize,
     pub query: String,
 }
@@ -193,9 +321,20 @@ impl List {
             empty: String::new(),
             typed: None,
             legend: None,
+            catalogue: None,
             cursor: 0,
             query: String::new(),
         }
+    }
+
+    /// 当成目录来画和翻([`Catalogue`]),最底下一行是 `foot`。
+    pub fn catalogue(mut self, foot: impl Into<String>) -> Self {
+        self.catalogue = Some(Catalogue {
+            foot: foot.into(),
+            top: 0,
+            body: self.entries().len(),
+        });
+        self
     }
 
     pub fn summary(mut self, summary: Vec<Piece>) -> Self {
@@ -221,8 +360,9 @@ impl List {
     /// 按搜索框筛出的行,每个是在 [`rows`](Self::rows) 里的下标。标签或灰字任一处
     /// 含有打的字(不分大小写)就留下。
     pub fn listed(&self) -> Vec<usize> {
-        let needle = self.query.trim().to_lowercase();
-        self.rows
+        let needle = self.needle();
+        let mut listed: Vec<usize> = self
+            .rows
             .iter()
             .enumerate()
             .filter(|(_, row)| {
@@ -231,7 +371,113 @@ impl List {
                     || row.about.to_lowercase().contains(&needle)
             })
             .map(|(at, _)| at)
-            .collect()
+            .collect();
+        if self.catalogue.is_some() && !needle.is_empty() {
+            listed.sort_by_cached_key(|&at| {
+                let label = self.rows[at].label.to_lowercase();
+                let name = label.trim_start_matches('/');
+                (!name.starts_with(&needle), !label.contains(&needle))
+            });
+        }
+        listed
+    }
+
+    /// 拿去筛的那个词。目录里的命令名带着 `/`,打不打这个斜杠是一回事。
+    fn needle(&self) -> String {
+        let typed = self.query.trim().to_lowercase();
+        match self.catalogue {
+            Some(_) => typed.trim_start_matches('/').to_string(),
+            None => typed,
+        }
+    }
+
+    /// 目录此刻的每一条,组名算在内。打了字就没有组名:筛剩几行再分组,组名比内容还多。
+    pub fn entries(&self) -> Vec<Entry> {
+        let grouped = self.needle().is_empty();
+        let mut out = Vec::new();
+        let mut last: Option<&str> = None;
+        for (at, row) in self.listed().into_iter().enumerate() {
+            let group = self.rows[row].group.as_deref();
+            if grouped && group != last {
+                if group.is_some() {
+                    out.push(Entry::Group(row));
+                }
+                last = group;
+            }
+            out.push(Entry::Item { at, row });
+        }
+        out
+    }
+
+    /// 光标在第几条([`entries`](Self::entries))。
+    fn here(&self, entries: &[Entry]) -> usize {
+        entries
+            .iter()
+            .position(|entry| matches!(entry, Entry::Item { at, .. } if *at == self.cursor))
+            .unwrap_or(0)
+    }
+
+    /// 高 `room` 行的视野里是哪几条:从上次停的地方起,光标出了视野才跟着动。
+    pub fn view(&self, entries: &[Entry], room: usize) -> (usize, usize) {
+        let here = self.here(entries);
+        let top = self.catalogue.as_ref().map_or(0, |c| c.top);
+        let top = top
+            .min(here)
+            .max((here + 1).saturating_sub(room))
+            .min(entries.len().saturating_sub(room));
+        (top, (top + room).min(entries.len()))
+    }
+
+    /// 按过键之后记下视野,下一次从这儿接着算。光标停在一组的头一行、又正好顶着
+    /// 视野的上沿时,把组名也露出来 —— 只在按键时做:滚轮一格一格往下滚,每一格都
+    /// 被组名拉回去的话就滚不动了。普通单子没有视野这回事。
+    fn settle(&mut self, room: usize) {
+        let entries = self.entries();
+        let (mut top, _) = self.view(&entries, room);
+        let above = top.checked_sub(1).and_then(|at| entries.get(at));
+        if room > 1 && top == self.here(&entries) && matches!(above, Some(Entry::Group(_))) {
+            top -= 1;
+        }
+        self.look_from(top);
+    }
+
+    fn look_from(&mut self, top: usize) {
+        if let Some(catalogue) = &mut self.catalogue {
+            catalogue.top = top;
+        }
+    }
+
+    /// 高 `h` 行的目录正文占几行,以及底下那几行说明画不画。画的那一层和按键这一层
+    /// 用的是这同一个数。条目本来就少的,不因为少就把说明让掉。
+    pub fn room(&self, h: usize) -> (usize, bool) {
+        let wanted = self.catalogue.as_ref().map_or(0, |c| c.body).max(1);
+        let room = h.saturating_sub(CATALOGUE_CHROME);
+        if room >= CATALOGUE_LEAST.min(wanted) {
+            (room.min(wanted), true)
+        } else {
+            let room = h.saturating_sub(CATALOGUE_TIGHT).max(1);
+            (room.min(wanted), false)
+        }
+    }
+
+    /// 滚轮滚目录:视野走,光标留在视野里。
+    fn roll(&mut self, by: isize, room: usize) {
+        let entries = self.entries();
+        let (top, _) = self.view(&entries, room);
+        let top = top
+            .saturating_add_signed(by)
+            .min(entries.len().saturating_sub(room));
+        let shown = entries.iter().skip(top).take(room);
+        let items: Vec<usize> = shown
+            .filter_map(|entry| match entry {
+                Entry::Item { at, .. } => Some(*at),
+                Entry::Group(_) => None,
+            })
+            .collect();
+        if let (Some(&first), Some(&last)) = (items.first(), items.last()) {
+            self.cursor = self.cursor.clamp(first, last);
+        }
+        self.look_from(top);
     }
 
     pub fn selected(&self) -> Option<&Row> {
@@ -669,6 +915,11 @@ pub const READ_CHROME: usize = 5;
 /// 高 `h` 行的一块里,正文能画几行。画的那一层(`crate::modules::sheet`)和按键
 /// 这一层用的是这同一个数 —— 两边各算各的,一矮就对不上。
 pub fn room_for(sheet: &Sheet, h: usize) -> usize {
+    if let Page::List(list) = &sheet.page {
+        if list.catalogue.is_some() {
+            return list.room(h).0;
+        }
+    }
     if sheet.page.id() == "read" {
         h.saturating_sub(READ_CHROME).max(1)
     } else {
@@ -783,6 +1034,8 @@ pub enum Step {
     Close,
     /// 挑中了:派发这条命令。
     Chose(String),
+    /// 挑中了:收起来,把这条命令放到输入框里等人按回车([`Catalogue`])。
+    Fill(String),
 }
 
 /// 列表每次翻一页走几行。
@@ -804,8 +1057,26 @@ pub fn key_in(sheet: &mut Sheet, press: KeyPress, room: usize, width: usize) -> 
     if matches!((press.key, press.mods), (Key::Char('c'), Mods::CTRL)) {
         return Step::Close;
     }
+    // 分了页的单子:这几个键是换页,搜索框里没有可以左右移的光标。
+    if sheet.tabs.is_some() {
+        match press.key {
+            Key::Tab | Key::Right => {
+                sheet.turn_tab(1);
+                return Step::Stay;
+            }
+            Key::BackTab | Key::Left => {
+                sheet.turn_tab(-1);
+                return Step::Stay;
+            }
+            _ => {}
+        }
+    }
     match &mut sheet.page {
-        Page::List(list) => list_key(list, press),
+        Page::List(list) => {
+            let step = list_key(list, press, room);
+            list.settle(room);
+            step
+        }
         Page::Read(read) => {
             if press.key == Key::Enter && sheet.pending.is_none() {
                 if let Some((_, command)) = &read.action {
@@ -872,8 +1143,12 @@ fn doc_key(doc: &mut Doc, press: KeyPress, room: usize, width: usize) {
     }
 }
 
-fn list_key(list: &mut List, press: KeyPress) -> Step {
+fn list_key(list: &mut List, press: KeyPress, room: usize) -> Step {
     let rows = list.listed().len();
+    let page = match list.catalogue {
+        Some(_) => room.saturating_sub(1).max(1),
+        None => LIST_PAGE,
+    };
     match (press.key, press.mods) {
         (Key::Esc, _) => Step::Close,
         (Key::Up, _) | (Key::Char('p'), Mods::CTRL) => {
@@ -887,11 +1162,11 @@ fn list_key(list: &mut List, press: KeyPress) -> Step {
             Step::Stay
         }
         (Key::PageUp, _) => {
-            list.cursor = list.cursor.saturating_sub(LIST_PAGE);
+            list.cursor = list.cursor.saturating_sub(page);
             Step::Stay
         }
         (Key::PageDown, _) => {
-            list.cursor = (list.cursor + LIST_PAGE).min(rows.saturating_sub(1));
+            list.cursor = (list.cursor + page).min(rows.saturating_sub(1));
             Step::Stay
         }
         (Key::Home, _) => {
@@ -904,6 +1179,7 @@ fn list_key(list: &mut List, press: KeyPress) -> Step {
         }
         (Key::Enter, _) => match list.selected() {
             Some(row) if row.value.is_empty() => Step::Stay,
+            Some(row) if list.catalogue.is_some() => Step::Fill(row.value.clone()),
             Some(row) => Step::Chose(row.value.clone()),
             // 一条都没筛出来,而这张单子认打的字:打的就是答案。
             None => match (&list.typed, list.query.trim()) {
@@ -952,7 +1228,20 @@ fn read_key(read: &mut Read, press: KeyPress, room: usize, width: usize) {
     }
 }
 
-/// 滚轮:列表挪光标,读的那页挪视野。
+/// 指到(点到)单子上筛出行的第 `row` 行。动了返回 `true`。
+pub fn point(sheet: &mut Sheet, row: usize, room: usize) -> bool {
+    match &mut sheet.page {
+        Page::List(list) => {
+            // 先认下屏幕上此刻的视野:指到的是看得见的一行,不该让单子滚动。
+            let (top, _) = list.view(&list.entries(), room);
+            list.look_from(top);
+            list.point_at(row)
+        }
+        Page::Read(_) | Page::Doc(_) => false,
+    }
+}
+
+/// 滚轮:列表挪光标,目录和读的那页挪视野。
 pub fn wheel(sheet: &mut Sheet, by: i32, room: usize) {
     wheel_in(sheet, by, room, DOC_WIDTH)
 }
@@ -960,6 +1249,7 @@ pub fn wheel(sheet: &mut Sheet, by: i32, room: usize) {
 /// [`wheel`],知道面板有多宽(理由同 [`key_in`])。
 pub fn wheel_in(sheet: &mut Sheet, by: i32, room: usize, width: usize) {
     match &mut sheet.page {
+        Page::List(list) if list.catalogue.is_some() => list.roll(by as isize, room),
         Page::List(list) => {
             let rows = list.listed().len();
             list.cursor =
@@ -1119,6 +1409,136 @@ mod tests {
         );
     }
 
+    fn catalogue() -> Sheet {
+        let row = |name: &str, about: &str, group: &str| {
+            Row::new(format!("/{name}"), format!("/{name}"))
+                .about(about)
+                .group(group)
+        };
+        let mut rows = vec![
+            row("auto", "same as /mode auto", "mode"),
+            row("mode", "ask or not", "mode"),
+            row("remodel", "", "mode"),
+        ];
+        rows.extend((0..30).map(|n| row(&format!("x{n:02}"), "", "more")));
+        Sheet::tabbed(
+            "Help",
+            vec![
+                (
+                    "Commands".into(),
+                    List::new("help", "", rows).catalogue("docs"),
+                ),
+                (
+                    "Keys".into(),
+                    List::new("help", "", vec![Row::new("", "Enter").about("send")])
+                        .catalogue("docs"),
+                ),
+            ],
+            0,
+        )
+    }
+
+    fn page(sheet: &Sheet) -> &List {
+        match &sheet.page {
+            Page::List(list) => list,
+            _ => panic!("a list"),
+        }
+    }
+
+    fn top(sheet: &Sheet, room: usize) -> usize {
+        let list = page(sheet);
+        list.view(&list.entries(), room).0
+    }
+
+    /// Tab 和左右键换页,绕回;每页记着自己打的字和光标。
+    #[test]
+    fn a_tabbed_sheet_keeps_each_page_as_it_was_left() {
+        let mut sheet = catalogue();
+        typed(&mut sheet, "x1");
+        key(&mut sheet, press(Key::Down), 10);
+        for next in [Key::Tab, Key::Right, Key::BackTab, Key::Left] {
+            let before = sheet.tabs.as_ref().unwrap().at;
+            key(&mut sheet, press(next), 10);
+            assert_ne!(sheet.tabs.as_ref().unwrap().at, before, "{next:?}");
+        }
+        assert_eq!(sheet.tabs.as_ref().unwrap().at, 0);
+        assert_eq!((page(&sheet).query.as_str(), cursor(&sheet)), ("x1", 1));
+        assert!(!sheet.show(0), "the page on screen");
+        assert!(!sheet.show(9), "no such page");
+        assert_eq!(key(&mut sheet, press(Key::Esc), 10), Step::Close);
+    }
+
+    /// 没打字时按组分段;打了字不分组,名字对上的在前,打不打斜杠一样。
+    #[test]
+    fn a_catalogue_ranks_names_over_descriptions() {
+        let mut sheet = catalogue();
+        let groups = |sheet: &Sheet| {
+            let entries = page(sheet).entries();
+            entries
+                .iter()
+                .filter(|e| matches!(e, Entry::Group(_)))
+                .count()
+        };
+        assert_eq!(groups(&sheet), 2);
+        typed(&mut sheet, "/mod");
+        assert_eq!(groups(&sheet), 0);
+        let list = page(&sheet);
+        let found: Vec<&str> = list
+            .listed()
+            .into_iter()
+            .map(|at| list.rows[at].label.as_str())
+            .collect();
+        assert_eq!(found, ["/mode", "/remodel", "/auto"]);
+        assert_eq!(
+            key(&mut sheet, press(Key::Enter), 10),
+            Step::Fill("/mode".into()),
+            "put on the line, not run"
+        );
+        sheet.show(1);
+        assert_eq!(
+            key(&mut sheet, press(Key::Enter), 10),
+            Step::Stay,
+            "a key is no command"
+        );
+    }
+
+    /// 视野只在光标走出去时才动:鼠标指到看得见的一行,单子不滚。滚轮滚视野,光标
+    /// 留在看得见的地方;滚回顶上时组名也回来。
+    #[test]
+    fn a_catalogue_scrolls_only_when_it_has_to() {
+        let room = 10;
+        let mut sheet = catalogue();
+        // 头十条:两个组名、八行。
+        for _ in 0..7 {
+            key(&mut sheet, press(Key::Down), room);
+            assert_eq!(top(&sheet, room), 0);
+        }
+        key(&mut sheet, press(Key::Down), room);
+        assert_eq!((cursor(&sheet), top(&sheet, room)), (8, 1));
+        assert!(point(&mut sheet, 2, room));
+        assert_eq!((cursor(&sheet), top(&sheet, room)), (2, 1));
+        assert!(!point(&mut sheet, 2, room));
+        // 一格一格地滚,过组名时不卡住;光标停在视野最上面那一行也一样。
+        key(&mut sheet, press(Key::Home), room);
+        for notch in 1..=7 {
+            wheel(&mut sheet, 1, room);
+            assert_eq!(top(&sheet, room), notch);
+        }
+        let (from, to) = page(&sheet).view(&page(&sheet).entries(), room);
+        assert!(page(&sheet).entries()[from..to]
+            .iter()
+            .any(|e| matches!(e, Entry::Item { at, .. } if *at == cursor(&sheet))));
+        wheel(&mut sheet, 1000, room);
+        assert_eq!(top(&sheet, room), 35 - room, "the last screen is full");
+        key(&mut sheet, press(Key::PageUp), room);
+        wheel(&mut sheet, -1000, room);
+        assert_eq!(top(&sheet, room), 0);
+        key(&mut sheet, press(Key::End), room);
+        assert_eq!(cursor(&sheet), 32);
+        key(&mut sheet, press(Key::Home), room);
+        assert_eq!(top(&sheet, room), 0, "the first group's name is back");
+    }
+
     /// 读的那页:上下、翻页、首尾都在界内;别的键不关;esc 回到背后那张单子,
     /// 光标还在原来那一行,没有背后那张就收起。
     #[test]
@@ -1157,6 +1577,7 @@ mod tests {
         key(&mut behind, press(Key::Down), READ_ROWS);
         let mut sheet = Sheet {
             page: Page::Read(Read::diff("diff", "b.rs", "")),
+            tabs: None,
             back: Some(Box::new(behind.page)),
             pending: None,
         };

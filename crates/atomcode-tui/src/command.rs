@@ -88,14 +88,17 @@ pub enum Category {
     /// The same conversation from a browser, a phone or the desktop app.
     Devices,
     Info,
-    /// Plugins, skills, tools, and the commands a person installed.
+    /// Plugins, skills and tools.
     Extension,
+    /// What a person installed: a command file, or a plugin's own command.
+    /// `/help` gives these a page of their own.
+    Custom,
     /// A command nobody placed. No shipped command belongs here.
     Other,
 }
 
 impl Category {
-    /// The group's header, brackets included, in the locale in force.
+    /// The group's name, in the locale in force.
     pub fn title(self) -> std::borrow::Cow<'static, str> {
         pt(match self {
             Self::Session => PMsg::HelpGroupSession,
@@ -109,6 +112,7 @@ impl Category {
             Self::Devices => PMsg::HelpGroupDevices,
             Self::Info => PMsg::HelpGroupInfo,
             Self::Extension => PMsg::HelpGroupExtension,
+            Self::Custom => PMsg::HelpGroupCustom,
             Self::Other => PMsg::HelpGroupOther,
         })
     }

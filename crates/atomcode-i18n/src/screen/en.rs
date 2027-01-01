@@ -129,6 +129,12 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             if back { "back to the list" } else { "closes" },
         )
         .into(),
+        Msg::HelpTitle => "Help".into(),
+        Msg::HelpTabCommands => "Commands".into(),
+        Msg::HelpTabKeys => "Shortcuts".into(),
+        Msg::HelpLegend { pick: true } => "tab switches · ↑↓ select · enter puts it on the input line · type to search · esc closes".into(),
+        Msg::HelpLegend { pick: false } => "tab switches · ↑↓ select · type to search · esc closes".into(),
+        Msg::HelpNoCustomCommands => "No custom commands yet. Put <name>.md in {user_dir}/commands/ (every project) or {project_dir}/commands/ (this project) and it is listed here.".into(),
         Msg::DiffListTitle { workspace: false } => "files this session changed".into(),
         Msg::DiffListTitle { workspace: true } => "uncommitted changes in the working tree (git)".into(),
         Msg::DiffFilesChanged { count } => match count {
@@ -528,7 +534,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutWhoami => "who is signed in".into(),
         Msg::CmdAboutThink => "whether to think at all (a different knob from /effort, which is how hard); with no argument it says which one is set".into(),
         Msg::CmdAboutLook => "put the screen on that agent".into(),
-        Msg::CmdAboutHelp => "list every command".into(),
+        Msg::CmdAboutHelp => "browse commands, custom commands and shortcuts".into(),
 
         // ── what a command takes, as it is shown after the name (`commands.rs`) ──
         Msg::CmdTakesPath => "[path]".into(),
@@ -617,6 +623,12 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::KeysHelpWithNewline { keys } => en(Msg::KeysHelp).replace("Shift+Enter / Ctrl+J", keys).into(),
         Msg::KeysHelp => r#"
   Keyboard shortcuts
+
+  ── Prefixes ──
+    /                               pick a command
+    @                               mention a file, a folder or an earlier session, anywhere in the message
+    $                               pick a skill
+    !                               run a shell command here, yourself
 
   ── Input ──
     Enter                           send the message

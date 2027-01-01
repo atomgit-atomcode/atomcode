@@ -11,6 +11,7 @@
 //! rows it has; this decides what a row looks like once it has been decided.
 
 use crate::frame::{Line, Span, Style};
+use crate::i18n::{t, Msg};
 use crate::theme::{self, Role};
 use crate::width;
 
@@ -218,6 +219,35 @@ pub fn pad_to(line: Line, w: usize, style: Style) -> Line {
     let mut spans = line.spans;
     spans.push(Span::styled(" ".repeat(w - used), style));
     Line::from_spans(spans).truncate(w)
+}
+
+/// What is out of sight, said in rows and pointed at.
+///
+/// Both directions on one line, because "there is more below" and "you are part
+/// way down" are the same question asked from two ends, and a reader who has
+/// scrolled needs to know they can go back.
+pub fn scroll_note(above: usize, below: usize, w: usize, caps: crate::caps::Caps) -> Line {
+    use crate::caps::Glyph;
+    let mut parts = Vec::new();
+    if above > 0 {
+        parts.push(t(Msg::SettingsAbove { above }).into_owned());
+    }
+    if below > 0 {
+        parts.push(
+            t(Msg::SettingsBelow {
+                below,
+                arrow: caps.g(Glyph::Down),
+            })
+            .into_owned(),
+        );
+    }
+    if parts.is_empty() {
+        return Line::empty();
+    }
+    Line::styled(
+        width::take_width(&format!("  {}", parts.join(" · ")), w),
+        theme::fg(Role::Muted),
+    )
 }
 
 /// A panel's header: its name, then its pages, on one row.
