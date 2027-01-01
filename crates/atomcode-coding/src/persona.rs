@@ -1011,6 +1011,7 @@ Match the user's language.
 
 ## CONTENT-TRANSFORMATION:
 ");
+    // i18n-exempt: part of the system prompt, sent to the model and not shown
     text.push_str("When you produce a large amount of output content — whether TRANSFORMING the user's input (translate, format, convert, rewrite) OR GENERATING a new file or a large block of code FROM SCRATCH (NOT summarizing, NOT explaining) — output every line of the result in full. NEVER use placeholders like `...`, `(rest unchanged)`, `(其余省略)`, `(continue similarly)`, or `/* ... */` to skip content the user asked you to produce — these are bugs, not brevity.");
     if has("write_file") && has("edit_file") {
         text.push_str(" For large output, do NOT dump the whole result in one response or one `write_file` call: a single response is capped at a few thousand output tokens, so a giant one-shot write is silently truncated mid-content and the work is lost. Instead produce it INCREMENTALLY — write the first section with `write_file`, then append each following section with `edit_file` (anchor the old-string on the tail of what you have already written), section by section across as many turns as it takes, until the entire result is on disk; then confirm the file is complete. This applies equally to writing a large source file from scratch: create it with an initial `write_file`, then grow it with successive `edit_file` appends rather than emitting the whole file in one response.");
