@@ -352,9 +352,9 @@ impl Plugin for SelfKnowledgePlugin {
 This agent is assembled at runtime from plugin rows on the plexus kernel. There \
 is no fixed feature set — only the rows the running tree happens to have \
 mounted, which is why you cannot know what you are made of from anything you \
-were trained on.
-
-So when a question is about the running agent — what you are or are made of, \
+were trained on.";
+        const HOW_TO_ASK: &str =
+            "\n\nSo when a question is about the running agent — what you are or are made of, \
 what you can do, which tools, models, skills, or MCP servers you have, how to \
 change or extend any of that, which session this is, or where your own state is \
 kept — call `describe_self` FIRST and answer from its report. Use the default \
@@ -368,7 +368,13 @@ from the project's own files, not from `describe_self`.";
 
         // Rank 3: after the persona, before per-tool guidance. What the agent
         // *is* should be established before what any one tool wants.
-        super::tools::contribute_prompt(ctx, "self-knowledge", 3, INVARIANT);
+        super::tools::contribute_catalog_prompt(ctx, "self-knowledge", 3, |has| {
+            let mut text = INVARIANT.to_string();
+            if has("describe_self") {
+                text.push_str(HOW_TO_ASK);
+            }
+            Some(text)
+        });
 
         describes(
             ctx,

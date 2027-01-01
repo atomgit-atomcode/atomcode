@@ -36,7 +36,7 @@ use crate::seams::{
     SystemPromptSvc, ToolBox, ToolsSvc,
 };
 
-use super::tools::{contribute_prompt, contribute_tool_prompt, mount};
+use super::tools::{contribute_catalog_prompt, contribute_tool_prompt, mount};
 
 /// Ends a delegated turn after its own budget, independent of the parent's.
 pub(crate) struct ChildRoundCap {
@@ -754,22 +754,34 @@ impl Plugin for SubagentPlugin {
         // colliding. It used to sit in the coding persona, which described the chain assembly's
         // `task` (`subagent_type`/`difficulty`) in the same breath, so the model was told about
         // a tool with different parameters than the one it actually had.
-        contribute_tool_prompt(
-            ctx,
-            "subagent",
-            57,
-            &format!(
-                "`task` delegates a self-contained job to a subagent with a reduced tool set \
-                 (the ones this tree actually mounts, out of: {}). Use it for work whose \
+        contribute_catalog_prompt(ctx, "subagent", 57, move |has| {
+            if !has("task") {
+                return None;
+            }
+            let available = row
+                .allowed_tools
+                .iter()
+                .map(String::as_str)
+                .filter(|name| has(name))
+                .collect::<Vec<_>>();
+            let scope = if available.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (the ones this tree actually mounts, out of: {})",
+                    available.join(", ")
+                )
+            };
+            Some(format!(
+                "`task` delegates a self-contained job to a subagent with a reduced tool set{scope}. Use it for work whose \
                  intermediate output you do not need to see — a broad read-only sweep, or \
                  several independent subtasks at once. Not for a single read or grep you can do \
                  here in one call: a lone subagent costs a slow extra model round for no gain. \
                  State each task completely, and when several run at once give them \
                  non-overlapping scopes — two of them editing one file collide. What comes back \
                  is a claim: weigh it, verify what matters.",
-                row.allowed_tools.join(", ")
-            ),
-        );
+            ))
+        });
         Ok(())
     }
 }
@@ -906,7 +918,7 @@ impl Plugin for ModelCatalogPlugin {
         if crate::seams::delegatable(models.as_ref()).len() < 2 {
             return Ok(());
         }
-        contribute_prompt(ctx, "model-catalog", 56, CATALOG_POINTER);
+        contribute_tool_prompt(ctx, "model-catalog", 56, "describe_self", CATALOG_POINTER);
         Ok(())
     }
 }

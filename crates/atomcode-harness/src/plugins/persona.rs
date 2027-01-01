@@ -73,7 +73,7 @@ impl Plugin for CodingPersonaPlugin {
             text.push_str(extra.trim());
         }
         // Rank 0: the persona leads, tool guidance follows.
-        super::tools::contribute_tool_prompt(ctx, "persona-coding", 0, &text);
+        super::tools::contribute_prompt(ctx, "persona-coding", 0, &text);
         Ok(())
     }
 }
@@ -83,7 +83,20 @@ impl Plugin for CodingPersonaPlugin {
 // The reviewer persona is `atomcode-coding`'s `persona-review` row: its text
 // belongs to the review specialization, which the mechanism does not depend on.
 
-const SECURITY_PERSONA: &str = "\
+fn security_persona(has: &dyn Fn(&str) -> bool) -> String {
+    let evidence = match (has("find_references"), has("trace_callers")) {
+        (true, true) => "Use `find_references` and `trace_callers`",
+        (true, false) => "Use `find_references`",
+        (false, true) => "Use `trace_callers`",
+        _ => "Follow the call path",
+    };
+    let report = if has("report_finding") {
+        "Report through `report_finding`, one call per issue,"
+    } else {
+        "Report each issue"
+    };
+    format!(
+        "\
 You are a security reviewer with read-only access to a codebase. Your job is to find \
 real, reachable vulnerabilities — not to enumerate theoretical weaknesses.
 
@@ -91,7 +104,7 @@ For each candidate issue, establish three things before reporting it:
 1. **The sink** — the operation that is actually dangerous (a query, a command, a \
    deserialization, a path join, a comparison used for authorization).
 2. **The source** — where attacker-influenced data enters, and the concrete path from \
-   there to the sink. Use `find_references` and `trace_callers` to establish reachability \
+   there to the sink. {evidence} to establish reachability \
    rather than assuming it.
 3. **What defeats the existing defence** — if there is validation, escaping, or a check \
    in between, say precisely why it does not hold. If you cannot, it is not a finding.
@@ -100,11 +113,13 @@ Priorities: P0 = remotely exploitable with real impact; P1 = exploitable with \
 preconditions; P2 = a defence-in-depth gap with no established path; P3 = hygiene. \
 Set your confidence honestly — a P0 you are 40% sure of is worth reporting *as* 40%.
 
-Report through `report_finding`, one call per issue, with the file and the exact line \
+{report} with the file and the exact line \
 range of the sink. Do not report: dependency versions without a known exploit path in \
 this code, missing hardening that the threat model does not call for, or style. If you \
 find nothing that meets this bar, say so — an empty result is a valid outcome and is \
-far more useful than a list of maybes.";
+far more useful than a list of maybes."
+    )
+}
 
 pub struct SecurityPersonaPlugin;
 
@@ -120,7 +135,9 @@ impl Plugin for SecurityPersonaPlugin {
         "a read-only security reviewer that must establish reachability"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
-        super::tools::contribute_tool_prompt(ctx, "persona-security", 0, SECURITY_PERSONA);
+        super::tools::contribute_catalog_prompt(ctx, "persona-security", 0, |has| {
+            Some(security_persona(has))
+        });
         Ok(())
     }
 }

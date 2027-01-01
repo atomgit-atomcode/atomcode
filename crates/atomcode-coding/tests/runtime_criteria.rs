@@ -7856,6 +7856,53 @@ async fn a_requested_compaction_is_summarized_by_the_model_about_the_focus() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// /context prompt and the next provider request must both follow /toolbox
+/// without rebuilding the runtime or changing sessions.
+async fn toolbox_switch_updates_context_and_model_together() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(production_start(env.project.path(), &recorder, |_| {}))
+        .await
+        .unwrap();
+    for on in [true, false, true] {
+        runtime
+            .handle
+            .switch_tool("ast_grep".into(), on)
+            .await
+            .unwrap();
+        let prompt = runtime
+            .handle
+            .context_stats_with(true)
+            .await
+            .unwrap()
+            .system_prompt
+            .unwrap();
+        assert_eq!(prompt.contains("`ast_grep`"), on, "context prompt");
+        turn(&mut runtime, "hello").await;
+        let request = recorder.last_turn_request();
+        assert_eq!(
+            request
+                .iter()
+                .any(|m| m.role == Role::System && !m.synthetic && m.text.contains("`ast_grep`")),
+            on,
+            "provider prompt"
+        );
+        assert_eq!(
+            recorder
+                .tools
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .iter()
+                .any(|name| name == "ast_grep"),
+            on,
+            "provider catalog"
+        );
+    }
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// The product's guidance for the tools the host mounts is in the system prompt,
 /// once each, whatever order the tree happens to mount things in.
 async fn the_prompt_teaches_each_product_tool_once() {
@@ -9760,6 +9807,7 @@ mod criteria {
         a_request_refused_as_too_long_is_folded_and_tried_again,
         a_session_resumed_under_pressure_is_folded_before_its_first_request,
         the_prompt_teaches_each_product_tool_once,
+        toolbox_switch_updates_context_and_model_together,
         a_picture_read_reaches_a_model_that_can_see_it,
         every_model_round_is_reported_even_without_usage,
         the_agent_is_told_where_its_session_really_is,

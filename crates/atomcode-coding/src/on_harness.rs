@@ -3728,8 +3728,6 @@ impl Plugin for CodingPersonaPlugin {
     }
     async fn apply(&self, ctx: &Context, config: &serde_json::Value) -> Result<(), String> {
         let row = crate::host::PersonaConfig::from_config(config)?;
-        let tools = ctx.service::<atomcode_harness::seams::ToolsSvc>();
-        let has = |name: &str| tools.as_ref().is_some_and(|t| t.get(name).is_some());
         // Empty means "ask the running tree". A host whose provider is built by
         // a config row rather than by the host itself (`llm-atomcode-config`)
         // cannot know the model name before the tree is up, which is when the
@@ -3744,34 +3742,27 @@ impl Plugin for CodingPersonaPlugin {
         } else {
             row.model.clone()
         };
-        // Three kinds of thing used to be decided here and are not any more: the two delegation
-        // paragraphs (`team-in-process`, `subagent-in-process`), `## TASK TRACKING` (`tool-todo`)
-        // and `## CODE REVIEW` (`tool-code-review`) are each contributed by the row that mounts
-        // the tool and leave with it. What stays in the persona is asked of the running tree
-        // rather than of the `ATOMCODE_MEMORY_TOOL` / `ATOMCODE_REQUEST_USER_INPUT` envs the
-        // chain reads, which cannot see a tree that failed to mount the tool. See
-        // `coding_persona_rows`.
-        let default_text = crate::persona::coding_persona_rows(
-            &model,
-            &row.identity(),
-            &has,
-            &*atomcode_harness::product_dirs(ctx)?,
+        // The host owns replacement and appended instructions verbatim. Only
+        // built-in guidance follows the catalog, including after a live switch.
+        let dirs = atomcode_harness::product_dirs(ctx)?;
+        let identity = row.identity();
+        let replacement = row.prompt_overrides.replace.or(row.system_prompt);
+        let append = row.prompt_overrides.append;
+        atomcode_harness::plugins::tools::contribute_catalog_prompt(
+            ctx,
+            "persona-atomcode",
+            0,
+            move |has| {
+                let mut text = replacement.clone().unwrap_or_else(|| {
+                    crate::persona::coding_persona_rows(&model, &identity, has, &dirs)
+                });
+                if let Some(extra) = &append {
+                    text.push_str("\n\n");
+                    text.push_str(extra);
+                }
+                Some(text)
+            },
         );
-        let mut text = row
-            .prompt_overrides
-            .replace
-            .as_ref()
-            .or(row.system_prompt.as_ref())
-            .cloned()
-            .unwrap_or(default_text);
-        if let Some(append) = &row.prompt_overrides.append {
-            text.push_str("\n\n");
-            text.push_str(append);
-        }
-        // Rank 0, and an id of this row's own: the identity line goes first,
-        // and the generic row it replaces is removed by `CODING_ROWS` rather
-        // than overwritten here.
-        atomcode_harness::plugins::tools::contribute_tool_prompt(ctx, "persona-atomcode", 0, &text);
         Ok(())
     }
 }

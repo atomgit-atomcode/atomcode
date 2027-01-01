@@ -127,7 +127,7 @@ impl Plugin for ReviewToolPlugin {
              may report findings you did not find; weigh them. Do not claim it fixed files or \
              posted comments — it does neither."
         );
-        contribute_tool_prompt(ctx, "tool-code-review", 58, &guidance);
+        contribute_tool_prompt(ctx, "tool-code-review", 58, "code_review", &guidance);
         Ok(())
     }
 }

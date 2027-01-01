@@ -212,6 +212,7 @@ impl Plugin for AskPlugin {
             ctx,
             "tool-ask",
             54,
+            "ask_user",
             "When a decision is the person's rather than yours — which of two designs, whether \
              to touch something they did not ask about, which of several things they meant — \
              use `ask_user` rather than picking for them. Anything the repository can answer, \

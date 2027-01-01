@@ -2916,6 +2916,7 @@ impl Plugin for TeamPlugin {
             ctx,
             "team",
             57,
+            "team",
             &format!(
                 "`team` runs named child agents that stay around: delegate with a role ({role_list}), \
                  tell them more, stop them. Each report reaches you as a \

@@ -20,7 +20,7 @@ use crate::seams::{
     Decision, SessionSvc, StopReason, ToolsSvc, TurnOutcome, UserQuestions, UserQuestionsSvc,
 };
 
-use super::tools::{contribute_prompt, contribute_tool_prompt, mount};
+use super::tools::{contribute_catalog_prompt, contribute_prompt, mount};
 
 fn parse<T: for<'de> Deserialize<'de> + Default>(config: &Value) -> Result<T, String> {
     if config.is_null() {
@@ -104,14 +104,18 @@ impl Plugin for TodoPlugin {
         // cannot carry. It lived in the coding persona as `## TASK TRACKING`, which meant it
         // described `todowrite` on BOTH assemblies and could not leave with this row when the
         // tool was patched out.
-        contribute_tool_prompt(
-            ctx,
-            "tool-todo",
-            53,
-            "Use `todowrite` to plan multi-step work: add one todo per concrete step before you \
-             start, and mark each completed as soon as it is done. For detailed user guidance, \
-             first use `todo_sources` to identify its original message sequences, then attach \
-             `source_seqs` to the initial plan. Otherwise call todowrite FIRST when a task is \
+        contribute_catalog_prompt(ctx, "tool-todo", 53, |has| {
+            if !has("todowrite") {
+                return None;
+            }
+            let sources = if has("todo_sources") {
+                "For detailed user guidance, first use `todo_sources` to identify its original message sequences, then attach \
+                 `source_seqs` to the initial plan. Otherwise call"
+            } else {
+                "Call"
+            };
+            Some("Use `todowrite` to plan multi-step work: add one todo per concrete step before you \
+             start, and mark each completed as soon as it is done. ".to_owned() + sources + " todowrite FIRST when a task is \
              genuinely multi-step — several distinct requests or phases that will take many \
              rounds, or an investigation whose outcome decides the changes — and make the \
              initial list cover the WHOLE request — \
@@ -132,8 +136,8 @@ impl Plugin for TodoPlugin {
              the old one instead of carrying stale items forward. Not for work you can finish in \
              a few rounds — a single quick edit, the same change across a few files, a rename, \
              one bug fix with its check, a one-off command, or a purely informational reply: \
-             just do it.",
-        );
+             just do it.")
+        });
         Ok(())
     }
 }

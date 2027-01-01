@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use atomcode_harness::plugins;
-use atomcode_harness::seams::ToolsSvc;
+use atomcode_harness::seams::{SystemPromptSvc, ToolsSvc};
 use atomcode_plexus::{App, ConfigTree, Layer};
 
 #[ctor::ctor]
@@ -190,7 +190,6 @@ async fn a_tool_turned_off_stays_off_when_the_tree_is_rebuilt() {
 /// guidance for the tools that stayed.
 #[tokio::test]
 async fn a_switched_off_tool_leaves_the_system_prompt_and_comes_back() {
-    use atomcode_harness::seams::SystemPromptSvc;
     let dir = scratch("prompt-switch");
     let app = mounted(&dir, "").await;
     let tools = app.context().service::<ToolsSvc>().unwrap();
@@ -230,7 +229,6 @@ async fn a_switched_off_tool_leaves_the_system_prompt_and_comes_back() {
 /// one: the row stayed mounted, but the tool never entered the catalog.
 #[tokio::test]
 async fn an_excluded_tool_leaves_the_system_prompt_too() {
-    use atomcode_harness::seams::SystemPromptSvc;
     let dir = scratch("prompt-exclude");
     let app = mounted(
         &dir,
@@ -249,54 +247,118 @@ async fn an_excluded_tool_leaves_the_system_prompt_too() {
 /// prompt follows: gone while off, and byte-identical to before once back.
 #[tokio::test]
 async fn every_builtin_tool_follows_its_switch_in_the_prompt() {
-    use atomcode_harness::seams::SystemPromptSvc;
     let dir = scratch("prompt-every");
     let app = mounted(&dir, "").await;
     let tools = app.context().service::<ToolsSvc>().unwrap();
     let render = || app.context().service::<SystemPromptSvc>().unwrap().render();
     let before = render();
-    for name in [
-        "ast_grep",
-        "write_file",
-        "read_file",
-        "edit_file",
-        "list_directory",
-        "grep",
-        "glob",
-        "bash",
-        "bash_start",
-        "bash_poll",
-        "bash_kill",
-        "todowrite",
-        "memory",
-        "task",
-        "team",
-        "recall",
-        "list_sessions",
-        "web_search",
-        "web_fetch",
-        "code_review",
-        "ask_user",
-        "use_skill",
-        "list_skills",
-        "list_symbols",
-        "read_symbol",
-        "find_references",
-        "trace_callers",
-        "blast_radius",
-    ] {
-        if !tools.names().contains(&name.to_string()) {
-            continue;
-        }
+    for required in ["ast_grep", "write_file", "task", "bash", "grep", "memory"] {
+        assert!(tools.get(required).is_some(), "missing control: {required}");
+    }
+    for name in tools.names() {
+        let name = name.as_str();
         tools.turn_off(name);
         let off = render();
+        // A common noun or a shell command is not an instruction to call a tool.
         assert!(
-            !mentions_identifier(&off, name),
-            "`{name}` is off but the prompt still names it:\n{off}"
+            !off.contains(&format!("`{name}`")),
+            "still recommends {name}"
         );
+        if name.contains('_') {
+            assert!(!mentions_identifier(&off, name), "still names {name}");
+        }
         tools.turn_on(name);
+        assert_eq!(render(), before, "restoring {name} restores the prompt");
     }
-    assert_eq!(render(), before, "restoring every tool restores the prompt");
+}
+
+#[tokio::test]
+async fn turning_off_delegation_preserves_unrelated_task_rules() {
+    let app = mounted(
+        &scratch("ordinary-task"),
+        r#"[[patch]]
+id = "persona-atomcode"
+config = { model = "deepseek-v4-flash" }
+"#,
+    )
+    .await;
+    let prompts = app.context().service::<SystemPromptSvc>().unwrap();
+    let tools = app.context().service::<ToolsSvc>().unwrap();
+    let before = prompts.fragment("persona-atomcode").unwrap();
+    assert!(before.contains("Continue the user's current task after compaction"));
+    assert!(before.contains("If it does not compile, the task is NOT done."));
+    assert!(prompts.fragment("subagent").is_some());
+    tools.turn_off("task");
+    assert!(prompts.fragment("subagent").is_none());
+    assert_eq!(prompts.fragment("persona-atomcode").unwrap(), before);
+    assert!(prompts
+        .fragment("tool-todo")
+        .unwrap()
+        .contains("genuinely multi-step"));
+}
+
+#[tokio::test]
+async fn tool_switches_never_rewrite_host_instructions() {
+    for field in ["system_prompt", "prompt_overrides.replace"] {
+        let config = format!(
+            r#"[[patch]]
+id = "persona-atomcode"
+[patch.config]
+{field} = "Do not use ast_grep here."
+prompt_overrides.append = "Never call ast_grep."
+"#
+        );
+        let app = mounted(&scratch("host"), &config).await;
+        let prompts = app.context().service::<SystemPromptSvc>().unwrap();
+        let tools = app.context().service::<ToolsSvc>().unwrap();
+        tools.turn_off("ast_grep");
+        assert!(prompts.fragment("tool-ast-grep").is_none());
+        assert_eq!(
+            prompts.fragment("persona-atomcode").as_deref(),
+            Some("Do not use ast_grep here.\n\nNever call ast_grep.")
+        );
+    }
+}
+
+#[tokio::test]
+async fn switching_off_one_tool_keeps_its_neighbors() {
+    let app = mounted(&scratch("neighbors"), "").await;
+    let prompts = app.context().service::<SystemPromptSvc>().unwrap();
+    let tools = app.context().service::<ToolsSvc>().unwrap();
+    let subagent = || prompts.fragment("subagent").unwrap();
+    assert!(subagent().contains(", grep,"));
+    tools.turn_off("grep");
+    assert!(subagent().contains("`task` delegates a self-contained job"));
+    assert!(!subagent().contains(", grep,"));
+    assert!(prompts
+        .fragment("tool-search-world")
+        .unwrap()
+        .contains("`glob`"));
+    tools.turn_off("trace_callers");
+    let graph = prompts.fragment("code-graph").unwrap();
+    assert!(!graph.contains("trace_callers"));
+    assert!(graph.contains("`blast_radius`"));
+    tools.turn_off("blast_radius");
+    assert!(prompts.fragment("code-graph").is_none());
+}
+
+#[tokio::test]
+async fn an_exclusion_does_not_change_the_hosts_read_only_note() {
+    let app = mounted(&scratch("exclude-task"), r#"[[patch]]
+id = "tools"
+config = { exclude = ["task", "grep", "use_skill"] }
+[[patch]]
+id = "persona-atomcode"
+config = { model = "deepseek-v4-flash", prompt_overrides = { append = "When the task needs a change, give it as text." } }
+"#).await;
+    let prompts = app.context().service::<SystemPromptSvc>().unwrap();
+    let text = prompts.fragment("persona-atomcode").unwrap();
+    assert!(text.ends_with("When the task needs a change, give it as text."));
+    assert!(text.contains("If it does not compile, the task is NOT done."));
+    assert!(text.contains("Find files by name → glob"));
+    assert!(!text.contains("Search file contents → grep"));
+    assert!(!text.contains("`use_skill`"));
+    assert!(prompts.fragment("subagent").is_none());
 }
 
 fn mentions_identifier(text: &str, name: &str) -> bool {

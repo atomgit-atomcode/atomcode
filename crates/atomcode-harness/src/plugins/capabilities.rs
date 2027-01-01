@@ -30,7 +30,7 @@ use crate::events::{TurnStart, TurnStarted};
 use crate::seams::{CodeIndexSvc, McpSvc, SessionSvc, SkillsSvc};
 use crate::session::{retained_events, InjectionOrigin, LoggedEvent, SessionEvent};
 
-use super::tools::{contribute_prompt, contribute_tool_prompt, mount};
+use super::tools::{contribute_catalog_prompt, contribute_prompt, contribute_tool_prompt, mount};
 
 fn parse<T: for<'de> Deserialize<'de> + Default>(config: &Value) -> Result<T, String> {
     if config.is_null() {
@@ -103,15 +103,15 @@ impl Plugin for SkillsAdvertPlugin {
         // capabilities that resolve to nothing is worse than no line.
         let count = skills.len();
         if count > 0 {
-            contribute_tool_prompt(
-                ctx,
-                "skills-advert",
-                60,
-                &format!(
-                    "{count} skill(s) are available. Call `list_skills` to see them and \
-                     `use_skill` to load one before doing work it covers."
-                ),
-            );
+            contribute_catalog_prompt(ctx, "skills-advert", 60, move |has| {
+                let action = match (has("list_skills"),has("use_skill")) {
+                    (true,true) => "Call `list_skills` to see them and `use_skill` to load one before doing work it covers.",
+                    (true,false) => "Call `list_skills` to see them.",
+                    (false,true) => "Call `use_skill` to load one before doing work it covers.",
+                    _ => return None,
+                };
+                Some(format!("{count} skill(s) are available. {action}"))
+            });
         }
         Ok(())
     }
@@ -239,13 +239,25 @@ impl Plugin for CodeIntelPlugin {
                 Arc::new(FindReferencesTool),
             ],
         )?;
-        contribute_tool_prompt(
-            ctx,
-            "codeintel",
-            55,
-            "Use `list_symbols` / `read_symbol` to read code by symbol instead of by line range, \
-             and `find_references` before changing something shared.",
-        );
+        contribute_catalog_prompt(ctx, "codeintel", 55, |has| {
+            let read = match (has("list_symbols"), has("read_symbol")) {
+                (true, true) => "`list_symbols` / `read_symbol`",
+                (true, false) => "`list_symbols`",
+                (false, true) => "`read_symbol`",
+                _ if has("find_references") => {
+                    return Some("Use `find_references` before changing something shared.".into())
+                }
+                _ => return None,
+            };
+            let check = if has("find_references") {
+                ", and `find_references` before changing something shared"
+            } else {
+                ""
+            };
+            Some(format!(
+                "Use {read} to read code by symbol instead of by line range{check}."
+            ))
+        });
         Ok(())
     }
 }
@@ -290,13 +302,17 @@ impl Plugin for CodeGraphPlugin {
                 Arc::new(FileDependenciesTool::new(index)),
             ],
         )?;
-        contribute_tool_prompt(
-            ctx,
-            "code-graph",
-            56,
-            "Before changing a shared function, use `trace_callers` or `blast_radius` to see \
-             what depends on it.",
-        );
+        contribute_catalog_prompt(ctx, "code-graph", 56, |has| {
+            let inspect = match (has("trace_callers"), has("blast_radius")) {
+                (true, true) => "`trace_callers` or `blast_radius`",
+                (true, false) => "`trace_callers`",
+                (false, true) => "`blast_radius`",
+                _ => return None,
+            };
+            Some(format!(
+                "Before changing a shared function, use {inspect} to see what depends on it."
+            ))
+        });
         Ok(())
     }
 }
@@ -330,7 +346,7 @@ impl Plugin for ArchitectureTopologyPlugin {
                 ),
             )],
         )?;
-        contribute_tool_prompt(ctx,"architecture-topology",57,
+        contribute_tool_prompt(ctx,"architecture-topology",57,"repo_architecture",
             "For architectural planning or choosing a new file location, use `repo_architecture` for bounded evidence. Treat candidate rankings as retrieval hints, check applicable instructions and cited files, and report uncertainty rather than inventing module ownership.");
         Ok(())
     }
@@ -412,13 +428,19 @@ impl Plugin for WebPlugin {
             ctx,
             vec![Arc::new(search) as Arc<dyn Tool>, Arc::new(WebFetchTool)],
         )?;
-        contribute_tool_prompt(
-            ctx,
-            "tool-web",
-            61,
-            "`web_search` and `web_fetch` reach the public internet. Prefer them over guessing \
-             at an API you cannot read locally.",
-        );
+        contribute_catalog_prompt(ctx, "tool-web", 61, |has| {
+            let advice = match (has("web_search"), has("web_fetch")) {
+                (true, true) => {
+                    "`web_search` and `web_fetch` reach the public internet. Prefer them"
+                }
+                (true, false) => "`web_search` reaches the public internet. Prefer it",
+                (false, true) => "`web_fetch` reaches the public internet. Prefer it",
+                _ => return None,
+            };
+            Some(format!(
+                "{advice} over guessing at an API you cannot read locally."
+            ))
+        });
         crate::plugins::self_knowledge::describes(
             ctx,
             "web",

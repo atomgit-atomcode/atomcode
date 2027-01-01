@@ -89,16 +89,15 @@ impl Plugin for FsWorldToolsPlugin {
         // The model is told which world it is in, because "the file is not
         // there" and "the file is not there *in this world*" are different
         // problems and only one of them is the model's to solve.
-        super::tools::contribute_tool_prompt(
-            ctx,
-            "tool-fs-world",
-            50,
-            &format!(
-                "Files you read and write live in this execution world: {}. Read a file before \
-                 editing it, and prefer `edit_file` over rewriting a whole file.",
-                fs.describe()
-            ),
-        );
+        let world = fs.describe().to_string();
+        super::tools::contribute_catalog_prompt(ctx, "tool-fs-world", 50, move |has| {
+            let mut text =
+                format!("Files you read and write live in this execution world: {world}.");
+            if has("edit_file") {
+                text.push_str(" Read a file before editing it, and prefer `edit_file` over rewriting a whole file.");
+            }
+            Some(text)
+        });
         Ok(())
     }
 }
@@ -140,13 +139,10 @@ impl Plugin for SearchWorldToolsPlugin {
                 Arc::new(GlobTool::with_world(fs.clone(), dirs).with_options(options)),
             ],
         )?;
-        super::tools::contribute_tool_prompt(
-            ctx,
-            "tool-search-world",
-            52,
-            "Prefer `grep`/`glob` over listing directories by hand when you are looking for \
-             something by name or content.",
-        );
+        super::tools::contribute_catalog_prompt(ctx, "tool-search-world", 52, |has| {
+            let search = super::tools::search_tools(has)?;
+            Some(format!("Prefer {search} over listing directories by hand when you are looking for something by name or content."))
+        });
         Ok(())
     }
 }
@@ -215,20 +211,11 @@ impl Plugin for BashWorldToolPlugin {
                 Arc::new(atomcode_capabilities::tools::bash::BashKillTool),
             ],
         )?;
-        super::tools::contribute_tool_prompt(
+        super::tools::contribute_shell_prompt(
             ctx,
             "tool-bash-world",
-            51,
-            &format!(
-                "Shell commands run through: {}. Quote paths that contain spaces. \
-                 Anything meant to keep running — a dev server, a watcher, `npm run dev` — goes through \
-                 `bash_start`: read its output with `bash_poll` and stop it with `bash_kill`. \
-                 Long builds/tests also use `bash_start`, waited for as the background \
-                 completion policy says (unless the host says it resumes you, with `bash_poll` \
-                 until the job ends), instead of shell sleep or duplicate builds. Do not \
-                 background it inside `bash` (`&`, `nohup`, `start`); a `bash` call is for a command that \
-                 finishes. Preserve the original build/test exit status; output-filtering or \
-                 status-printing wrappers can hide failures.",
+            format!(
+                "Shell commands run through: {}. Quote paths that contain spaces.",
                 shell.describe()
             ),
         );

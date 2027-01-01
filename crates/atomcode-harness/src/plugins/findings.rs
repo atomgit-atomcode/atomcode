@@ -70,6 +70,7 @@ impl Plugin for FindingsPlugin {
             ctx,
             "findings",
             58,
+            "report_finding",
             "Report every issue through `report_finding` — one call per issue, with the file \
              and line range, a priority, and your confidence. Prose in your reply is not a \
              finding and will not be collected.",

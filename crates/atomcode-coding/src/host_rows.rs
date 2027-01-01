@@ -1252,27 +1252,42 @@ impl Plugin for HostToolsPlugin {
                 review.clone(),
             )?;
         }
-        let mut guided = std::collections::BTreeSet::new();
+        // A group such as external subagents has several owners. Keep the
+        // section while any one of those tools is available.
+        let mut groups = std::collections::BTreeMap::new();
         for tool in &self.0 {
             if let Some((key, text)) = crate::persona::host_tool_guidance(tool.name()) {
-                if guided.insert(key) {
-                    let id = format!("host-tool-{key}");
-                    // Beside the rows that describe their own tools.
-                    let rank = match key {
-                        "ask" => 56,
-                        "code-review" => 58,
-                        _ => 57,
-                    };
-                    let guidance = if key == "code-review" && row.auto_review == Some(false) {
-                        format!("{text}\n{}", crate::review_rows::MANUAL_REVIEW_POLICY)
-                    } else {
-                        text.to_string()
-                    };
-                    atomcode_harness::plugins::tools::contribute_tool_prompt(
-                        ctx, &id, rank, &guidance,
-                    );
-                }
+                groups
+                    .entry(key)
+                    .or_insert_with(|| (text, Vec::new()))
+                    .1
+                    .push(tool.name().to_owned());
             }
+        }
+        for (key, (text, owners)) in groups {
+            let id = format!("host-tool-{key}");
+            let rank = match key {
+                "ask" => 56,
+                "code-review" => 58,
+                _ => 57,
+            };
+            let manual_review = key == "code-review" && row.auto_review == Some(false);
+            atomcode_harness::plugins::tools::contribute_catalog_prompt(
+                ctx,
+                &id,
+                rank,
+                move |has| {
+                    if !owners.iter().any(|name| has(name)) {
+                        return None;
+                    }
+                    let mut guidance = crate::persona::render_host_guidance(key, text, has);
+                    if manual_review {
+                        guidance.push('\n');
+                        guidance.push_str(crate::review_rows::MANUAL_REVIEW_POLICY);
+                    }
+                    Some(guidance)
+                },
+            );
         }
         Ok(())
     }
@@ -3036,24 +3051,34 @@ impl Plugin for CapabilityCommandsPlugin {
                 "This host does not resume the session when a background job finishes; the run ends with the model's response. Use bash_poll to wait for required results before answering.",
             )
         };
-        atomcode_harness::plugins::tools::contribute_tool_prompt(
+        atomcode_harness::plugins::tools::contribute_catalog_prompt(
             ctx,
             "background-completion-policy",
             52,
-            &format!(
-                "When the user asks for the progress or output of a background shell job \
+            move |has| {
+                if !has("bash_poll") {
+                    return None;
+                }
+                let policy = if has("bash_start") && has("bash_kill") {
+                    policy
+                } else {
+                    "Use bash_poll to collect the result of a tracked job. A file existing or a process disappearing does not prove success."
+                };
+                Some(format!(
+                    "When the user asks for the progress or output of a background shell job \
                  with a known job ID, call bash_poll once with wait_ms=0 and report immediately. \
                  It returns only output since the last poll: combine it with what earlier polls \
                  returned, and do not report an empty result as a job without output. \
                  Only wait for completion when the task requires it. {policy}{}",
-                if keeps_timed_out {
-                    " A foreground command still running at its timeout is not stopped: its \
+                    if keeps_timed_out && has("bash") && has("bash_kill") {
+                        " A foreground command still running at its timeout is not stopped: its \
                      result names a background job, and that job is the same command. It has \
                      not finished or passed yet. Never start the command again; follow the job."
-                } else {
-                    ""
-                }
-            ),
+                    } else {
+                        ""
+                    }
+                ))
+            },
         );
         atomcode_harness::plugins::self_knowledge::describes(
             ctx,
