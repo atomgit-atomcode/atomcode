@@ -160,7 +160,12 @@ fn legend(sheet: &Sheet, arrows_used_for_scrolling: bool) -> Vec<(String, String
     if sheet.editing() {
         keys.push(("←→".into(), t(Msg::AskLegendCaret).into_owned()));
     }
-    keys.push(("⏎".into(), t(Msg::AskLegendConfirm).into_owned()));
+    let confirm = if sheet.is_tool_approval() && sheet.editing() {
+        Msg::AskLegendReviewCommand
+    } else {
+        Msg::AskLegendConfirm
+    };
+    keys.push(("⏎".into(), t(confirm).into_owned()));
     if sheet.is_batch() {
         let turn = match sheet.editing() {
             true => "tab",

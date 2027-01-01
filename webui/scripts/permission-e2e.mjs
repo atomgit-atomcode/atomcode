@@ -14,6 +14,10 @@ try {
   const submitted = [];
   let accepted;
   page.on('pageerror', (error) => errors.push(error.message));
+  await page.route('**/live/permission', async (route) => {
+    submitted.push(route.request().postDataJSON());
+    await route.fulfill({ json: { accepted: true } });
+  });
   await page.route('**/chat/permission', async (route) => {
     submitted.push(route.request().postDataJSON());
     await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ success: accepted }) });
@@ -21,12 +25,15 @@ try {
   await page.route('**/__permission-test', async (route) => route.fulfill({ contentType: 'text/html', body: await server.transformIndexHtml('/__permission-test', `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root" style="max-width:760px;margin:24px auto;padding:12px"></div><script type="module">
     import { h, render } from 'preact';
     import { SettingsProvider } from '/src/settings.tsx';
+    import { postLivePermission } from '/src/api.ts';
     import { PermissionCard } from '/src/components/PermissionCard.tsx';
     import { resolvePendingAfterDecision } from '/src/lib/pendingPermission.ts';
     import '/src/styles/theme.css';import '/src/styles/app.css';
     localStorage.setItem('atomcode.lang', 'en');
     window.resolved=[];
-    const draw = () => { const req=window.current; render(h(SettingsProvider, null, req && h(PermissionCard, { key:req.call_id, req, onDone:()=>{window.resolved.push(req.call_id);window.current=resolvePendingAfterDecision(window.current,req.call_id);draw();} })),document.getElementById('root')); };
+    const draw = () => { const req=window.current; render(h(SettingsProvider, null, req && h(PermissionCard, { key:req.approval_id ?? req.call_id, req,
+      onDecide:req.live ? async (decision, tool, command) => (await postLivePermission(decision, tool, req.call_id, req.approval_id, req.session_id, command)).accepted : undefined,
+      onDone:()=>{window.resolved.push(req.call_id);window.current=resolvePendingAfterDecision(window.current,req.call_id,req.approval_id);draw();} })),document.getElementById('root')); };
     window.mountPermission=(req)=>{window.current=req;draw();};
   </script></body></html>`) }));
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__permission-test`);
@@ -58,6 +65,35 @@ try {
   await page.waitForFunction(() => window.resolved.includes('fresh'));
   await page.evaluate((req) => window.mountPermission({ ...req, call_id: 'call-2', project_rule: undefined }), request);
   assert.equal(await page.getByRole('button', { name: 'Approve and save exact project rule', exact: true }).count(), 0, 'unoffered persistence is hidden');
+  const edit = page.getByRole('button', { name: 'Edit command', exact: true });
+  assert.equal(await edit.count(), 0, 'an older host never offers an edit');
+  for (const live of [false, true]) {
+    const id = live ? 'live-edit' : 'chat-edit';
+    const proposed = { ...request, call_id: id, approval_id: 'token-' + id, can_edit_command: true, live,
+      arguments: JSON.stringify({ command: 'echo first', timeout: 3 }) };
+    await page.evaluate(req => window.mountPermission(req), proposed);
+    await edit.click();
+    const editor = page.getByRole('textbox', { name: 'Edit command' });
+    const review = page.getByRole('button', { name: 'Review command' });
+    assert.equal(await editor.inputValue(), 'echo first');
+    assert.equal(await page.getByText(request.reason, { exact: true }).count(), 0);
+    assert.equal(await review.isEnabled(), false);
+    await editor.fill('echo a\necho b');
+    assert.equal(await review.isEnabled(), false);
+    await editor.press('Escape');
+    await edit.click();
+    assert.equal(await editor.inputValue(), 'echo first');
+    await editor.fill('echo 修改');
+    await review.click();
+    await page.waitForFunction(id => window.resolved.includes(id), id);
+    assert.deepEqual(submitted.at(-1), { session_id:'session', decision:'edit_command', tool_name:'bash', call_id:id,
+      approval_id:proposed.approval_id, command:'echo 修改' });
+    await page.evaluate(req => window.mountPermission(req), { ...proposed, approval_id:'review-' + id, once:true,
+      arguments:{ command:'echo 修改' }, reason:'Review the edited command.', can_edit_command:false, project_rule:undefined });
+    assert.equal(await edit.count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Always allow' }).count(), 0);
+    await page.getByText('echo 修改', { exact: true }).waitFor();
+  }
   assert.deepEqual(errors, []);
   console.log('Approval browser checks passed (reason, rule preview, exact call correlation, expiry and fresh approval).');
 } finally {

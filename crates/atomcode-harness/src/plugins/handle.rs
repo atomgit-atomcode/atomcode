@@ -116,7 +116,7 @@ struct Projector {
     /// or the tool reads it. The transcript a person reads is built from
     /// `AssistantMessage.tool_calls`, so a live row and a reloaded one must draw
     /// the same call: the projection restores the model's own bytes onto the
-    /// driver-facing `ToolStarted` (the session log keeps its stripped fact).
+    /// driver-facing `ToolStarted` unless the actual Bash command changed.
     asked_arguments: HashMap<String, String>,
 }
 
@@ -302,12 +302,11 @@ impl Projector {
             }
 
             SessionEvent::ToolStarted { call, .. } => {
-                // The call the screen shows is the one the model asked for: the
-                // log's fact stays stripped for gates and the tool, while the
-                // driver gets the bytes whose history a reload draws from.
                 let mut call = call.clone();
                 if let Some(arguments) = self.asked_arguments.remove(&call.id) {
-                    call.arguments = arguments;
+                    if !crate::exec::bash_command_changed(&arguments, &call) {
+                        call.arguments = arguments;
+                    }
                 }
                 vec![AgentEvent::ToolStarted { call }]
             }
@@ -788,6 +787,12 @@ impl Asker {
             .lock()
             .expect("pending poisoned")
             .insert(id, (asker, tx));
+        let editor = (kind == APPROVAL_KIND)
+            .then(|| crate::exec::command_editor(&payload))
+            .flatten();
+        if editor.is_some() {
+            payload["can_edit_command"] = true.into();
+        }
         let includes_review = kind == APPROVAL_KIND && crate::exec::add_review_reason(&mut payload);
         let one_time_review = includes_review && payload["requires_explicit_approval"] == true;
         let announced = (kind == APPROVAL_KIND && !self.settled_by_mode(&payload))
@@ -857,6 +862,19 @@ impl Asker {
         };
         match answered {
             Some(mut value) => {
+                if kind == APPROVAL_KIND && value["decision"] == "edit_command" {
+                    if let (Some(editor), Some(command)) = (editor, value["command"].as_str()) {
+                        if atomcode_capabilities::tools::approval::editable_command(command) {
+                            if editor.set(command.to_owned()).is_ok() {
+                                // PermissionDecision treats this as a refusal. Preserve
+                                // the distinction from a denial in the question log.
+                                return Some(serde_json::json!({"decision":"edit_command"}));
+                            }
+                        }
+                    }
+                    // Never forward a grant along with an edit.
+                    return Some(serde_json::json!({"decision":"deny"}));
+                }
                 if one_time_review {
                     use atomcode_capabilities::tools::PermissionDecision;
                     value = match PermissionDecision::from_value(&value) {
@@ -1034,6 +1052,7 @@ impl ApprovalPolicy for Asker {
             _ => None,
         };
         let value = match decision {
+            PermissionDecision::Deny if answer["decision"] == "edit_command" => "edit_command",
             PermissionDecision::AllowOnce => crate::seams::ANSWER_ALLOW,
             PermissionDecision::AllowAlwaysAll if blanket.is_some() => {
                 crate::seams::ANSWER_ALWAYS_ALL

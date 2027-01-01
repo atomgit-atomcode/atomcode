@@ -222,6 +222,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the ask panel ──
         Msg::AskLegendChoose => "select".into(),
+        Msg::AskLegendReviewCommand => "review command".into(),
         Msg::AskLegendConfirm => "confirm".into(),
         Msg::AskLegendPanelFirst => "close the open panel with esc first, then choose here".into(),
         Msg::AskFromMember { who } => format!("from member {who}").into(),

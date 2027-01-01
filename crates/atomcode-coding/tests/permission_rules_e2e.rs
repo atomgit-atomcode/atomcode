@@ -80,6 +80,7 @@ fn bash_provider_for(command: &str, turns: usize) -> Arc<RecordingProvider> {
 /// Outcome of one turn: whether the driver was asked to approve, and whether the tool
 /// result came back blocked.
 struct Outcome {
+    started: Vec<ToolCall>,
     prompted: bool,
     denied: bool,
 }
@@ -123,6 +124,7 @@ async fn run_answered_turn(
         })
         .unwrap();
 
+    let mut started = Vec::new();
     let (mut prompted, mut denied) = (false, false);
     while let Some(ev) = h.events.recv().await {
         match ev {
@@ -137,13 +139,18 @@ async fn run_answered_turn(
                     })
                     .unwrap();
             }
+            AgentEvent::ToolStarted { call } => started.push(call),
             AgentEvent::ToolResult { result } if result.is_error => denied = true,
             AgentEvent::TurnComplete { .. } => break,
             _ => {}
         }
     }
     h.commands.send(AgentCommand::Shutdown).unwrap();
-    Outcome { prompted, denied }
+    Outcome {
+        prompted,
+        denied,
+        started,
+    }
 }
 
 fn write_project_permissions(project: &std::path::Path, value: serde_json::Value) {
@@ -693,4 +700,99 @@ async fn a_project_made_in_the_opened_folder_does_not_start_asking() {
     let root = project.path().canonicalize().unwrap();
     std::fs::write(root.join("package.json"), "{}").unwrap();
     assert_eq!(asked(root, "pwd").await, [1, 1], "it was a project");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn bash_edit_replaces_the_command_only_after_fresh_confirmation() {
+    for allow in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let original = project.path().join("original");
+        std::fs::create_dir(&original).unwrap();
+        let mut prompts = 0;
+        let edited = "echo edited > updated";
+        let outcome = run_answered_turn(project.path(), "rm -rf original", PermissionRules::default(), |request| {
+            prompts += 1;
+            assert_eq!(request["tool"], "bash");
+            let args: serde_json::Value = serde_json::from_str(request["args"].as_str().unwrap()).unwrap();
+            if prompts == 1 {
+                assert_eq!(request["can_edit_command"], true);
+                assert_eq!(args["command"], "rm -rf original");
+                serde_json::json!({"decision":"edit_command", "command":edited, "remember":true})
+            } else {
+                assert_eq!(prompts, 2);
+                assert_eq!(request["requires_explicit_approval"], true);
+                assert_ne!(request["can_edit_command"], true);
+                assert_ne!(request["allow_all_bash"], true);
+                assert!(request.get("project_rule").is_none());
+                assert_eq!(args["command"], edited);
+                serde_json::json!({"decision": if allow {"allow"} else {"deny"}})
+            }
+        }).await;
+        assert_eq!(prompts, 2);
+        assert_eq!(outcome.denied, !allow);
+        assert_eq!(outcome.started.len(), usize::from(allow));
+        if allow {
+            let started: serde_json::Value =
+                serde_json::from_str(&outcome.started[0].arguments).unwrap();
+            assert_eq!(started["command"], edited);
+        }
+        assert!(original.exists());
+        assert_eq!(project.path().join("updated").exists(), allow);
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn bash_edit_obeys_deny_rules_and_invalid_edits_never_run_the_original() {
+    for command in ["echo blocked > updated", "  ", "echo a\necho b", "echo\0"] {
+        let project = tempfile::tempdir().unwrap();
+        let original = project.path().join("original");
+        std::fs::create_dir(&original).unwrap();
+        let mut prompts = 0;
+        let outcome = run_answered_turn(
+            project.path(),
+            "rm -rf original",
+            rules(&[], &["Bash(echo *)"]),
+            |request| {
+                prompts += 1;
+                assert_eq!(request["can_edit_command"], true);
+                serde_json::json!({"decision":"edit_command", "command":command})
+            },
+        )
+        .await;
+        assert_eq!(prompts, 1);
+        assert!(outcome.denied);
+        assert!(outcome.started.is_empty());
+        assert!(original.exists());
+        assert!(!project.path().join("updated").exists());
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn bash_edit_in_restricted_auto_needs_a_new_answer_even_for_a_safe_replacement() {
+    use atomcode_capabilities::project_trust::directory::{self, Decision};
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join("kept"), "still here").unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    directory::set(&dirs, &root, &root, Decision::Restricted).unwrap();
+    let cfg = CodingAgentConfig::new("k", "http://unused", "test-model", &root, dirs);
+    let opts = prepare_options();
+    let parts = prepare(&cfg, opts.clone()).await.unwrap();
+    parts
+        .bypass_mode
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut mounted = mount_parts(&parts, &cfg, &opts, bash_provider("rm -rf kept")).await;
+    // A duplicate edit instead of a fresh yes must fail closed.
+    let edit = serde_json::json!({"decision":"edit_command","command":"echo reviewed"});
+    let turn = support::turn(&mut mounted.handle, "run it", Some(edit)).await;
+    assert_eq!(turn.asked.len(), 2);
+    assert_eq!(turn.asked[0].1["can_edit_command"], true);
+    assert_eq!(turn.asked[1].1["requires_explicit_approval"], true);
+    assert_ne!(turn.asked[1].1["can_edit_command"], true);
+    assert_eq!(turn.tool_results.len(), 1);
+    assert!(turn.tool_results[0].is_error);
+    assert!(root.join("kept").exists());
+    mounted.shutdown().await;
 }

@@ -351,6 +351,7 @@ interface PermissionRequestEvent {
   approval_id?: string;
   arguments: unknown;
   allow_all_bash?: boolean;
+  can_edit_command?: boolean;
   once?: boolean;
   project_rule?: { rule: string; file: string };
 }
@@ -6056,9 +6057,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const livePermissionCard = livePending && (
     <PermissionCard
       key={`live:${livePending.approval_id}`}
-      req={{ session_id: '', tool_name: livePending.tool_name, reason: livePending.reason, call_id: livePending.call_id, arguments: livePending.arguments, allow_all_bash: livePending.allow_all_bash, once: livePending.once, project_rule: livePending.project_rule }}
+      req={{ session_id: '', tool_name: livePending.tool_name, reason: livePending.reason, call_id: livePending.call_id, arguments: livePending.arguments, allow_all_bash: livePending.allow_all_bash, once: livePending.once, can_edit_command: livePending.can_edit_command, project_rule: livePending.project_rule }}
       onDone={() => setLiveApprovals((pending) => pending.filter((request) => request.approval_id !== livePending.approval_id))}
-      onDecide={async (decision, toolName) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id, liveSessionIdRef.current); return result.accepted; }}
+      onDecide={async (decision, toolName, command) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id, liveSessionIdRef.current, command); return result.accepted; }}
     />
   );
 

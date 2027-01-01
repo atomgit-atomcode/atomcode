@@ -195,6 +195,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── 提问面板 ──
         Msg::AskLegendChoose => "选择".into(),
+        Msg::AskLegendReviewCommand => "复核新命令".into(),
         Msg::AskLegendConfirm => "确认".into(),
         Msg::AskLegendPanelFirst => "先按 esc 关闭打开着的面板，再回到这里选择".into(),
         Msg::AskFromMember { who } => format!("来自成员 {who}").into(),

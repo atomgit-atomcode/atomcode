@@ -95,7 +95,7 @@ impl Waterfall<ToolsExecuteBatch> for Parallel {
                 working_dir: working_dir.clone(),
             };
             let resolved = ResolvedCall::new(&ctx, exec);
-            let parallel_safe = resolved.parallel_safe();
+            let parallel_safe = batch.calls.len() > 1 && resolved.parallel_safe();
             ordered.push_back(Box::pin(async move {
                 let _permit = permits.acquire().await.expect("semaphore open");
                 let _barrier = if parallel_safe {
@@ -109,7 +109,9 @@ impl Waterfall<ToolsExecuteBatch> for Parallel {
                 if cancel.is_cancelled() {
                     return crate::exec::error_result(&id, "(cancelled before it started)");
                 }
-                resolved.run(&ctx, cancel, working_dir).await
+                resolved
+                    .run_scheduled(&ctx, cancel, working_dir, !parallel_safe)
+                    .await
             }));
         }
 

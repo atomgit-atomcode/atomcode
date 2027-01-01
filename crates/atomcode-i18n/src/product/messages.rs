@@ -669,6 +669,9 @@ pub enum Msg<'a> {
     ApprovalAlwaysAllowCommand,
     /// Danger option shown ONLY for Bash: allow ALL Bash commands for this session,
     /// including destructive ones. Emits `{"decision":"allow","remember":true,"grant_scope":"all"}`.
+    ApprovalEditCommand,
+    ApprovalReviewCommand,
+    ApprovalCommandReplaced,
     ApprovalAllowAllBash,
     ApprovalDeny,
     ApprovalHint,

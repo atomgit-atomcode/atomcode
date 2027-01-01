@@ -25,6 +25,35 @@ use std::sync::{Arc, Mutex};
 /// [`ApprovalMiddleware::with_kind`]).
 pub const APPROVAL_KIND: &str = "approval";
 
+pub const MAX_COMMAND_EDIT_BYTES: usize = 16 * 1024;
+
+/// Same invisible characters the browser spells out in its approval preview.
+/// Never prefill an editor with escaped text in place of the real command.
+pub fn valid_command_fragment(text: &str) -> bool {
+    !text.chars().any(|c| {
+        c.is_control()
+            || matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' |
+        '\u{180b}'..='\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
+        '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e007f}')
+    })
+}
+
+pub fn editable_command(command: &str) -> bool {
+    !command.trim().is_empty()
+        && command.len() <= MAX_COMMAND_EDIT_BYTES
+        && valid_command_fragment(command)
+}
+
+/// An edit withdraws the original proposal. It is never an allow decision.
+pub fn command_edit_response(command: &str) -> serde_json::Value {
+    if editable_command(command) {
+        serde_json::json!({"decision":"edit_command", "command":command})
+    } else {
+        serde_json::json!({"decision":"deny"})
+    }
+}
+
 /// The TYPED wire contract of the approval round-trip, so a driver never hand-rolls
 /// the JSON shapes. Byte-compatible with what the middleware sends/parses:
 /// the `Request.payload` deserializes into [`ApprovalRequest`]; the driver answers

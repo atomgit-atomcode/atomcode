@@ -22,7 +22,9 @@ use crate::i18n::{t, Msg};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use atomcode_capabilities::tools::approval::{ApprovalRequest, APPROVAL_KIND};
+use atomcode_capabilities::tools::approval::{
+    command_edit_response, editable_command, ApprovalRequest, APPROVAL_KIND,
+};
 use atomcode_capabilities::tools::request_user_input::{
     UserInputMode, UserInputRequest, UserInputResponse, REQUEST_USER_INPUT_KIND,
 };
@@ -32,6 +34,8 @@ use atomcode_kernel::session::{
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
+
+const EDIT_COMMAND: &str = "edit_command";
 
 /// One question as this screen puts it.
 ///
@@ -717,7 +721,28 @@ pub fn question_for(kind: &str, payload: &Value, events: &[LoggedEvent]) -> Opti
         }
         asked.review_reason = payload["reason"].as_str().map(str::to_owned);
     }
+    if kind == APPROVAL_KIND
+        && payload["can_edit_command"] == true
+        && payload["tool"] == "bash"
+        && approval_command(&asked).is_some()
+    {
+        let options = &mut asked.question.options;
+        let index = options
+            .iter()
+            .position(|o| o.value == ANSWER_ALLOW)
+            .map_or(options.len(), |i| i + 1);
+        options.insert(
+            index,
+            Answer::labelled(EDIT_COMMAND, pt(PMsg::ApprovalEditCommand).into_owned()),
+        );
+    }
     Some(asked)
+}
+
+fn approval_command(asked: &Asked) -> Option<String> {
+    let args: Value = serde_json::from_str(&asked.question.about.as_ref()?.arguments).ok()?;
+    let command = args["command"].as_str()?;
+    editable_command(command).then(|| command.to_owned())
 }
 
 /// Every kind but `request_user_input`: a choice between named answers.
@@ -965,6 +990,13 @@ pub fn response_for(kind: &str, reply: Option<Reply>) -> Value {
             None => UserInputResponse::declined(),
         };
         return serde_json::to_value(response).unwrap_or(Value::Null);
+    }
+    if kind == APPROVAL_KIND {
+        if let Some(reply) = &reply {
+            if reply.selected == [EDIT_COMMAND] {
+                return command_edit_response(reply.text.as_deref().unwrap_or_default());
+            }
+        }
     }
     let answer = reply.and_then(Reply::into_value);
     match kind {
@@ -1329,6 +1361,17 @@ impl Sheet {
         let Some(edit) = self.option_edit() else {
             return Step::Stay;
         };
+        if self.is_tool_approval() {
+            if !editable_command(&edit.text)
+                || self.page().and_then(approval_command).as_deref() == Some(&edit.text)
+            {
+                return Step::Stay;
+            }
+            return self.commit(Reply {
+                selected: vec![EDIT_COMMAND.into()],
+                text: Some(edit.text.clone()),
+            });
+        }
         let text = edit.text.trim().to_string();
         if text.is_empty() {
             return Step::Stay;
@@ -1378,6 +1421,18 @@ impl Sheet {
     /// Type into the lit row at its caret, when it takes words. One line: a
     /// pasted line break becomes a space.
     pub fn type_text(&mut self, text: &str) -> bool {
+        if self.is_tool_approval() {
+            let Some(edit) = self.option_edit() else {
+                return false;
+            };
+            // Never silently turn pasted line breaks into command separators.
+            if edit.text.len().saturating_add(text.len())
+                > atomcode_capabilities::tools::approval::MAX_COMMAND_EDIT_BYTES
+                || !atomcode_capabilities::tools::approval::valid_command_fragment(text)
+            {
+                return false;
+            }
+        }
         self.change_field(|typed, caret| {
             for c in text.chars() {
                 let c = if c.is_control() { ' ' } else { c };
@@ -1407,7 +1462,7 @@ impl Sheet {
             // answer; it is never consent, and it is always one keystroke away.
             (Key::Esc, _) | (Key::Char('c'), Mods::CTRL) => return self.decline(),
             (Key::Up | Key::Down, Mods::NONE) | (Key::Char('n' | 'p'), Mods::CTRL)
-                if self.is_tool_approval() =>
+                if self.is_tool_approval() && !self.editing() =>
             {
                 let down = matches!(press.key, Key::Down | Key::Char('n'));
                 if self.approval_selected {
@@ -1424,7 +1479,15 @@ impl Sheet {
             (Key::Enter, Mods::NONE) if self.is_tool_approval() && self.approval_selected => {
                 return self.enter();
             }
-            _ if self.is_tool_approval() => {}
+            _ if self.is_tool_approval() && !self.editing() => {}
+            (Key::Char('u'), Mods::CTRL) if self.is_tool_approval() => {
+                self.change_field(|text, caret| {
+                    text.drain(..*caret);
+                    *caret = 0;
+                });
+            }
+            (Key::Up | Key::Down | Key::Tab | Key::BackTab | Key::Enter, _)
+                if self.is_tool_approval() => {}
             (Key::Up, _) | (Key::Char('k'), Mods::CTRL) => {
                 self.move_by(-1);
             }
@@ -1548,6 +1611,17 @@ impl Sheet {
                     .and_then(|a| a.question.options.get(i))
                     .map(|a| a.value.clone());
                 match value {
+                    Some(value) if value == EDIT_COMMAND && self.is_tool_approval() => {
+                        if let Some(text) = self.page().and_then(approval_command) {
+                            self.approval_selected = true;
+                            self.drafts[self.tab].option_edit = Some(OptionEdit {
+                                option: i,
+                                caret: text.len(),
+                                text,
+                            });
+                        }
+                        Step::Stay
+                    }
                     Some(value) => self.commit(Reply::from(value)),
                     None => Step::Stay,
                 }
@@ -1712,6 +1786,7 @@ pub fn answer_label(value: &str, fallback: &str) -> String {
     // it covers, and this row has the scope on a line of its own.
     match value {
         ANSWER_ALLOW => pt(PMsg::ApprovalAllowOnce).into_owned(),
+        EDIT_COMMAND => pt(PMsg::ApprovalEditCommand).into_owned(),
         "allow_project" => pt(PMsg::ApprovalSaveProject).into_owned(),
         ANSWER_ALWAYS => t(Msg::AskAlwaysAllow).into_owned(),
         // The session-wide blanket — the same product words the old front end offered.
@@ -2328,6 +2403,39 @@ mod tests {
         assert_eq!(value["decision"], "allow");
         assert_eq!(value["remember"], true);
         assert_eq!(value["grant_scope"], "all");
+    }
+
+    #[test]
+    fn bash_edit_uses_the_real_command_and_never_sends_an_allow() {
+        use crate::surface::Key::*;
+        let mut payload = serde_json::json!({"tool":"bash", "args":r#"{"command":"echo 原始","timeout":3}"#, "call_id":"call", "requires_explicit_approval":true});
+        let sheet =
+            |payload: &Value| Sheet::one(question_for(APPROVAL_KIND, payload, &[]).unwrap());
+        assert_eq!(
+            sheet(&payload).page().unwrap().question.values(),
+            ["allow", "deny"]
+        );
+        payload["can_edit_command"] = true.into();
+        let mut s = sheet(&payload);
+        assert_eq!(
+            s.page().unwrap().question.values(),
+            ["allow", EDIT_COMMAND, "deny"]
+        );
+        assert_eq!(keys(&mut s, &[Down, Down, Enter]), Step::Stay);
+        assert_eq!(s.option_edit().unwrap().text, "echo 原始");
+        assert_eq!(keys(&mut s, &[Enter]), Step::Stay);
+        assert!(!s.type_text("a\nb"));
+        assert_eq!(keys(&mut s, &[Backspace, Esc]), Step::Stay);
+        assert!(s.option_edit().is_none());
+        assert_eq!(keys(&mut s, &[Enter, Backspace, Backspace]), Step::Stay);
+        assert!(s.type_text("新的"));
+        let Step::Deliver(mut replies) = keys(&mut s, &[Enter]) else {
+            panic!("no edit")
+        };
+        assert_eq!(
+            response_for(APPROVAL_KIND, replies.remove(0)),
+            serde_json::json!({"decision":"edit_command","command":"echo 新的"})
+        );
     }
 
     #[test]

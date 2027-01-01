@@ -2626,6 +2626,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 }
 /* What the call would do. It wraps rather than scrolls sideways: nothing may
    be off to the right of what is being approved. */
+.approval-editor { width: 100%; box-sizing: border-box; resize: vertical; border: 1px solid var(--app-input-border); }
 .approval-code { margin: 0; padding: 10px 12px; border-radius: var(--corner-radius-medium); background: var(--app-tool-background); color: var(--app-primary-foreground); font-family: var(--app-monospace-font-family); font-size: 0.8125rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-line { display: block; margin: 0 -12px; padding: 0 12px; }
 .approval-line.added { background: rgba(40, 140, 80, 0.16); }

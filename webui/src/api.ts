@@ -109,7 +109,7 @@ export type SSEEvent =
   | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[]; diff_stats?: DiffStats }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
   | { type: 'permission_resolved'; call_id: string; approval_id: string }
-  | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: unknown; allow_all_bash?: boolean; once?: boolean; project_rule?: { rule: string; file: string } }
+  | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: unknown; allow_all_bash?: boolean; once?: boolean; can_edit_command?: boolean; project_rule?: { rule: string; file: string } }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
   | { type: 'done'; tokens: unknown; tool_calls: unknown; session_id: string; stats?: TurnStats; stop_reason?: string; message?: string }
@@ -407,12 +407,15 @@ export async function streamChat(
   }
 }
 
+export type PermissionDecision = 'allow' | 'deny' | 'always_allow' | 'allow_persist' | 'allow_all_bash' | 'allow_project' | 'edit_command';
+
 export async function respondPermission(
   sessionId: string,
-  decision: 'allow' | 'deny' | 'always_allow' | 'allow_persist' | 'allow_all_bash' | 'allow_project',
+  decision: PermissionDecision,
   toolName?: string,
   callId?: string,
   approvalId?: string,
+  command?: string,
 ): Promise<{ success: boolean }> {
   const resp = await apiFetch('/chat/permission', {
     method: 'POST',
@@ -420,7 +423,7 @@ export async function respondPermission(
       'Content-Type': 'application/json',
       ...authHeaders(),
     },
-    body: JSON.stringify({ session_id: sessionId, decision, tool_name: toolName, call_id: callId, approval_id: approvalId }),
+    body: JSON.stringify({ session_id: sessionId, decision, command, tool_name: toolName, call_id: callId, approval_id: approvalId }),
   });
   // A request that did not land throws: the card must stay up to be answered
   // again, or the person thinks it was approved while the turn waits on an
@@ -1503,7 +1506,7 @@ export type LiveWireEvent =
   | { type: 'persistence_warning'; message: string }
   | { type: 'rate_limited'; reset_at_display: string; reset_label: string; secs_until_reset: number | null; auto_resuming: boolean; server_message?: string | null }
   | { type: 'permission_resolved'; request_id: number }
-  | { type: 'permission_request'; request_id?: number; session_scoped?: boolean; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: string; allow_all_bash?: boolean; once?: boolean; project_rule?: { rule: string; file: string } }
+  | { type: 'permission_request'; request_id?: number; session_scoped?: boolean; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: string; allow_all_bash?: boolean; once?: boolean; can_edit_command?: boolean; project_rule?: { rule: string; file: string } }
   | { type: 'user_input_request'; request_id: number; header: string; question: string; mode: 'single' | 'multiple' | 'text'; options: { label: string; description?: string }[] }
   | { type: 'user_input_resolved'; request_id: number }
   | PolicyInterventionEvent
@@ -1904,17 +1907,19 @@ export async function postLiveReasoningEffort(
 }
 
 export async function postLivePermission(
-  decision: 'allow' | 'deny' | 'always_allow' | 'allow_persist' | 'allow_all_bash' | 'allow_project',
+  decision: PermissionDecision,
   toolName?: string,
   callId?: string,
   approvalId?: string,
   sessionId?: string | null,
+  command?: string,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/permission', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({
       decision,
+      command,
       tool_name: toolName,
       call_id: callId,
       approval_id: approvalId,

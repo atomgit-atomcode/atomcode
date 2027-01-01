@@ -663,6 +663,17 @@ impl Producer for Transcript {
                 open.finish_text(at, text, false, out);
             }
 
+            // A reviewed replacement may differ from the proposal. Render the
+            // command that actually started, including when replaying history.
+            SessionEvent::ToolStarted { call, .. } if call.name == "bash" => {
+                if let Some((id, block)) = open.calls.get_mut(&call.id) {
+                    if atomcode_harness::exec::bash_command_changed(&block.args, call) {
+                        block.args.clone_from(&call.arguments);
+                        out.amend(*id, Arc::new(block.clone()));
+                    }
+                }
+            }
+
             SessionEvent::ToolExecutionFinished {
                 call_id, is_error, ..
             } => {
@@ -1381,6 +1392,39 @@ mod tests {
             .iter()
             .any(|span| span.link.as_deref() == Some("https://example.org/read")));
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn a_bash_edit_shows_the_command_that_started_in_history() {
+        let mut call = atomcode_kernel::tool::ToolCall {
+            id: "cmd".into(),
+            name: "bash".into(),
+            arguments: r#"{"intent":"old","command":"echo old"}"#.into(),
+        };
+        let proposal = SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 1,
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![call.clone()],
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        };
+        call.arguments = r#"{"command":"echo updated"}"#.into();
+        let transcript = fold(&[
+            proposal,
+            SessionEvent::ToolStarted {
+                turn: 1,
+                round: 1,
+                call: call.clone(),
+            },
+        ]);
+        let tool = transcript
+            .slots()
+            .iter()
+            .find_map(|slot| slot.block().content.as_tool_call())
+            .unwrap();
+        assert_eq!(tool.args, call.arguments);
     }
 
     #[test]

@@ -983,7 +983,9 @@ pub(crate) async fn run_chat_turn_v2(
                     PermissionDecision::Deny => ApprovalResponse::deny(),
                 };
                 let mut value = serde_json::to_value(response).unwrap_or(serde_json::Value::Null);
-                if answer.persist_project_rule {
+                if let Some(command) = answer.edited_command.filter(|_| request.payload["can_edit_command"] == true) {
+                    value = atomcode_capabilities::tools::approval::command_edit_response(&command);
+                } else if answer.persist_project_rule {
                     value = if answer.call_id.as_deref() == Some(approval.call_id.as_str()) {
                         serde_json::json!({"decision":"allow", "save_project_rule":true})
                     } else { serde_json::json!({"decision":"deny"}) };
@@ -1269,6 +1271,8 @@ pub(crate) enum LiveWireEvent {
         /// so the client must not offer one. Omitted when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         once: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_edit_command: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_rule: Option<atomcode_capabilities::tools::approval::ProjectRuleProposal>,
     },
@@ -1692,6 +1696,7 @@ impl NativeLiveWireProjector {
                         &request.payload,
                     );
                     let once = request.payload["requires_explicit_approval"] == true;
+                    let can_edit_command = request.payload["can_edit_command"] == true;
                     let approval: ApprovalRequest = serde_json::from_value(request.payload).ok()?;
                     LiveWireEvent::PermissionRequest {
                         request_id: request.id,
@@ -1704,6 +1709,7 @@ impl NativeLiveWireProjector {
                         call_id: approval.call_id,
                         arguments: approval.args,
                         allow_all_bash: approval.allow_all_bash,
+                        can_edit_command,
                         once,
                         project_rule,
                     }
@@ -3981,7 +3987,8 @@ pub(crate) async fn live_reasoning_effort(
 pub(crate) struct LivePermissionReq {
     #[serde(default)]
     pub approval_id: Option<String>,
-    pub decision: String, // "allow" | "deny" | "always_allow" | "allow_persist"
+    pub decision: String,
+    pub command: Option<String>,
     /// Full MCP tool name (`mcp__{server}__{tool}`) the client believes it is
     /// answering. Informational only: `allow_persist` grants the tool named by
     /// the pending approval itself, never this field.
@@ -4090,7 +4097,11 @@ pub(crate) async fn live_permission(Json(req): Json<LivePermissionReq>) -> impl 
         PermissionDecision::Deny => atomcode_capabilities::tools::ApprovalResponse::deny(),
     };
     let mut value = serde_json::to_value(response).unwrap_or(serde_json::Value::Null);
-    if req.decision == "allow_project" {
+    if req.decision == "edit_command" && payload["can_edit_command"] == true {
+        value = atomcode_capabilities::tools::approval::command_edit_response(
+            req.command.as_deref().unwrap_or_default(),
+        );
+    } else if req.decision == "allow_project" {
         value = serde_json::json!({"decision":"allow", "save_project_rule":true});
     }
     let ok = match session.as_deref() {
@@ -4785,10 +4796,11 @@ mod tests {
         let mut projector = super::NativeLiveWireProjector::default();
         let wire = projector.project(crate::live_hub::LiveViewEvent::Runtime(atomcode_coding::CodingRuntimeEvent::Request(atomcode_coding::RuntimeRequest {
             id:42, kind:atomcode_capabilities::tools::APPROVAL_KIND.into(),
-            payload:serde_json::json!({"approval_id":"approval-42","call_id":"call-42","tool":"bash","args":"{}","reason":"specific safety reason","project_rule":{"rule":"Bash(rm -rf scratch)","file":"/project/settings.local.json"}}),
+            payload:serde_json::json!({"approval_id":"approval-42","call_id":"call-42","tool":"bash","can_edit_command":true,"args":"{}","reason":"specific safety reason","project_rule":{"rule":"Bash(rm -rf scratch)","file":"/project/settings.local.json"}}),
         }))).unwrap();
         let value = serde_json::to_value(wire).unwrap();
         assert_eq!(value["approval_id"], "approval-42");
+        assert_eq!(value["can_edit_command"], true);
         assert_eq!(value["reason"], "specific safety reason");
         assert_eq!(value["project_rule"]["rule"], "Bash(rm -rf scratch)");
     }

@@ -5540,6 +5540,8 @@ pub enum ChatEvent {
         /// so the client must not offer one. Omitted when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         once: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_edit_command: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_rule: Option<atomcode_capabilities::tools::approval::ProjectRuleProposal>,
     },
@@ -5935,6 +5937,7 @@ mod chat_event_type_tests {
                 "tool": "bash",
                 "args": "{}",
                 "requires_explicit_approval": true,
+                "can_edit_command": true,
             }),
         };
         let events = projector.project_runtime(
@@ -5942,6 +5945,10 @@ mod chat_event_type_tests {
             "session-1",
         );
         assert_eq!(serde_json::to_value(&events[0]).unwrap()["once"], true);
+        assert_eq!(
+            serde_json::to_value(&events[0]).unwrap()["can_edit_command"],
+            true
+        );
     }
 
     #[test]
@@ -6597,6 +6604,7 @@ impl ChatRuntimeProjector {
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok());
                 let once = request.payload["requires_explicit_approval"] == true;
+                let can_edit_command = request.payload["can_edit_command"] == true;
                 let Ok(approval) = serde_json::from_value::<ApprovalRequest>(request.payload)
                 else {
                     return Vec::new();
@@ -6618,6 +6626,7 @@ impl ChatRuntimeProjector {
                     call_id: approval.call_id,
                     arguments: approval.args,
                     allow_all_bash: approval.allow_all_bash,
+                    can_edit_command,
                     once,
                     project_rule,
                 }]
@@ -7765,6 +7774,7 @@ pub struct PermissionDecisionRequest {
     pub session_id: String,
     /// "allow" | "deny" | "always_allow" | "allow_persist"
     pub decision: String,
+    pub command: Option<String>,
     /// Full MCP tool name (`mcp__{server}__{tool}`). Accepted for compatibility and
     /// ignored here: `allow_persist` applies to the tool the pending request names,
     /// which the runtime that asked already knows.
@@ -7791,6 +7801,7 @@ async fn chat_permission(
                 decision: PermissionDecision::AllowOnce,
                 persist_mcp_tool: true,
                 persist_project_rule: false,
+                edited_command: None,
                 call_id: req.call_id,
                 approval_id: req.approval_id,
             },
@@ -7809,6 +7820,7 @@ async fn chat_permission(
     }
     let decision = parse_permission_decision(&req.decision);
     let answer = permission_bridge::ChatPermission {
+        edited_command: req.command.filter(|_| req.decision == "edit_command"),
         call_id: req.call_id,
         approval_id: req.approval_id,
         ..decision.into()

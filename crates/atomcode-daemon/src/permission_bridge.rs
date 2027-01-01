@@ -17,6 +17,7 @@ pub struct ChatPermission {
     pub decision: PermissionDecision,
     pub persist_mcp_tool: bool,
     pub persist_project_rule: bool,
+    pub edited_command: Option<String>,
     pub call_id: Option<String>,
     pub approval_id: Option<String>,
 }
@@ -27,6 +28,7 @@ impl From<PermissionDecision> for ChatPermission {
             decision,
             persist_mcp_tool: false,
             persist_project_rule: false,
+            edited_command: None,
             call_id: None,
             approval_id: None,
         }
@@ -122,6 +124,7 @@ impl PermissionResponders {
                 decision: PermissionDecision::AllowOnce,
                 persist_mcp_tool: false,
                 persist_project_rule: true,
+                edited_command: None,
                 call_id: Some(call_id.into()),
                 approval_id: approval_id.map(str::to_owned),
             },

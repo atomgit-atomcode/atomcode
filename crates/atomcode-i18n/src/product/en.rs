@@ -560,6 +560,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "Always allow writes to this folder (this session)".into()
         }
         Msg::ApprovalAlwaysAllowCommand => "Always allow this command (this session)".into(),
+        Msg::ApprovalEditCommand => "Edit command".into(),
+        Msg::ApprovalReviewCommand => "Review the edited command. Approval applies only to this run.".into(),
+        Msg::ApprovalCommandReplaced => "The user edited the command. The original did not run. This result is for the replacement.".into(),
         Msg::ApprovalAllowAllBash => "Allow ALL Bash this session (incl. destructive)".into(),
         Msg::ApprovalDeny => "Deny".into(),
         Msg::ApprovalHint => "↑↓ select · Enter confirm · Esc cancel".into(),

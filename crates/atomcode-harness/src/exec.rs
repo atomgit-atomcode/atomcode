@@ -28,6 +28,7 @@ struct Review {
     explicit: bool,
     nested: bool,
     answered: std::sync::atomic::AtomicBool,
+    edit: Option<Arc<std::sync::OnceLock<String>>>,
 }
 tokio::task_local! { static REVIEW: Review; }
 
@@ -78,6 +79,37 @@ pub(crate) fn requires_one_call_review(call: &atomcode_kernel::tool::ToolCall) -
                 && review.call.arguments == call.arguments
         })
         .unwrap_or(false)
+}
+
+/// Keep display-only arguments (notably intent) for unchanged commands, but
+/// never show the original proposal in place of a command the user changed.
+pub fn bash_command_changed(proposed: &str, started: &atomcode_kernel::tool::ToolCall) -> bool {
+    if started.name != "bash" || proposed == started.arguments {
+        return false;
+    }
+    let parse = |args: &str| serde_json::from_str::<serde_json::Value>(args).ok();
+    let (original, actual) = (parse(proposed), parse(&started.arguments));
+    actual.as_ref().is_some_and(|args| {
+        args["command"].is_string()
+            && original.as_ref().and_then(|a| a.get("command")) != Some(&args["command"])
+    })
+}
+
+/// Offer only on the original, pre-execution arguments. A nested operation or
+/// hook rewrite must not be able to edit its enclosing call.
+pub(crate) fn command_editor(
+    payload: &serde_json::Value,
+) -> Option<Arc<std::sync::OnceLock<String>>> {
+    REVIEW
+        .try_with(|r| {
+            (payload["call_id"] == r.call.id
+                && payload["tool"] == "bash"
+                && payload["args"] == r.call.arguments)
+                .then(|| r.edit.clone())
+                .flatten()
+        })
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn add_review_reason(payload: &mut serde_json::Value) -> bool {
@@ -190,7 +222,70 @@ impl ResolvedCall {
         cancel: CancellationToken,
         cwd: PathBuf,
     ) -> ToolResult {
-        execute(ctx, cancel, cwd, self, true, None).await
+        self.run_scheduled(ctx, cancel, cwd, true).await
+    }
+
+    pub(crate) async fn run_scheduled(
+        self,
+        ctx: &Context,
+        cancel: CancellationToken,
+        cwd: PathBuf,
+        exclusive: bool,
+    ) -> ToolResult {
+        use atomcode_capabilities::tools::approval::editable_command;
+        use atomcode_config::i18n::{t, Msg};
+
+        // An edited read could be a write. Never change the command under
+        // the parallel scheduler's shared read lock.
+        let args = (exclusive && self.exec.call.name == "bash")
+            .then(|| serde_json::from_str::<serde_json::Value>(&self.exec.call.arguments).ok())
+            .flatten()
+            .filter(|v| {
+                v.get("dsh_batch").is_none() && v["command"].as_str().is_some_and(editable_command)
+            });
+        let Some(mut args) = args else {
+            return execute(ctx, cancel, cwd, self, true, None, None).await;
+        };
+        let mut replacement = Self {
+            exec: self.exec.clone(),
+            tool: self.tool.clone(),
+        };
+        let edit = Arc::new(std::sync::OnceLock::new());
+        let result = execute(
+            ctx,
+            cancel.clone(),
+            cwd.clone(),
+            self,
+            true,
+            None,
+            Some(edit.clone()),
+        )
+        .await;
+        let Some(command) = edit.get() else {
+            return result;
+        };
+        // Re-enter the entire policy waterfall with no inherited authorization.
+        // Keep the same tool instance, cancellation token and call id. A fresh
+        // per-call confirmation is mandatory even for a benign replacement.
+        args["command"] = command.clone().into();
+        replacement.exec.call.arguments = args.to_string();
+        replacement.exec.authorization = crate::events::Authorization::No;
+        let mut result = execute(
+            ctx,
+            cancel,
+            cwd,
+            replacement,
+            true,
+            Some(&t(Msg::ApprovalReviewCommand)),
+            None,
+        )
+        .await;
+        // The model still sees its original tool call. Do not let it mistake
+        // replacement output for success of that call, or echo user input.
+        result
+            .content
+            .insert_str(0, &format!("[{}]\n", t(Msg::ApprovalCommandReplaced)));
+        result
     }
 }
 
@@ -243,6 +338,7 @@ pub async fn execute_nested(
         resolved,
         false,
         explicit_review,
+        None,
     )
     .await
 }
@@ -264,7 +360,8 @@ async fn execute(
     working_dir: PathBuf,
     resolved: ResolvedCall,
     model_call: bool,
-    explicit_review: Option<&'static str>,
+    explicit_review: Option<&str>,
+    edit: Option<Arc<std::sync::OnceLock<String>>>,
 ) -> ToolResult {
     let ResolvedCall {
         mut exec,
@@ -333,7 +430,8 @@ async fn execute(
         (Some(a), None) => Some(a.to_owned()),
         (None, b) => b,
     };
-    let review = if !model_call || prepared.is_some() || explicit_review.is_some() {
+    let review = if edit.is_some() || !model_call || prepared.is_some() || explicit_review.is_some()
+    {
         let reason = prepared.as_ref().and_then(|(p, _, _)| p.ask_reason.clone());
         let reason = match (reason, explicit_review.as_deref()) {
             (Some(reason), Some(required)) => Some(format!("{reason}\n{required}")),
@@ -344,6 +442,7 @@ async fn execute(
             reason,
             explicit: explicit_review.is_some(),
             nested: !model_call,
+            edit: edit.clone(),
             answered: false.into(),
         })
     } else {
@@ -376,6 +475,12 @@ async fn execute(
             let unwrapped = unwrapped.clone();
             let explicit_review = explicit_review.clone();
             Box::pin(async move {
+                if REVIEW
+                    .try_with(|r| r.edit.as_ref().is_some_and(|e| e.get().is_some()))
+                    .unwrap_or(false)
+                {
+                    return error_result(&call.id, "original command withdrawn");
+                }
                 let Some(toolbox) = ctx.service::<ToolsSvc>() else {
                     return error_result(&call.id, "no tool catalog is mounted");
                 };
@@ -545,6 +650,10 @@ async fn execute(
         Some(review) => REVIEW.scope(review, execute).await,
         None => execute.await,
     };
+    // Only the replacement owns the terminal event for this call.
+    if edit.is_some_and(|e| e.get().is_some()) {
+        return result;
+    }
     let policy_now_applies = expected_dispatch
         .as_ref()
         .zip(unwrapped_at_release)
