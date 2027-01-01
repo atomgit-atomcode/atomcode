@@ -30,7 +30,7 @@ use crate::events::{TurnStart, TurnStarted};
 use crate::seams::{CodeIndexSvc, McpSvc, SessionSvc, SkillsSvc};
 use crate::session::{retained_events, InjectionOrigin, LoggedEvent, SessionEvent};
 
-use super::tools::{contribute_prompt, mount};
+use super::tools::{contribute_prompt, contribute_tool_prompt, mount};
 
 fn parse<T: for<'de> Deserialize<'de> + Default>(config: &Value) -> Result<T, String> {
     if config.is_null() {
@@ -103,7 +103,7 @@ impl Plugin for SkillsAdvertPlugin {
         // capabilities that resolve to nothing is worse than no line.
         let count = skills.len();
         if count > 0 {
-            contribute_prompt(
+            contribute_tool_prompt(
                 ctx,
                 "skills-advert",
                 60,
@@ -239,7 +239,7 @@ impl Plugin for CodeIntelPlugin {
                 Arc::new(FindReferencesTool),
             ],
         )?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "codeintel",
             55,
@@ -290,7 +290,7 @@ impl Plugin for CodeGraphPlugin {
                 Arc::new(FileDependenciesTool::new(index)),
             ],
         )?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "code-graph",
             56,
@@ -330,7 +330,7 @@ impl Plugin for ArchitectureTopologyPlugin {
                 ),
             )],
         )?;
-        contribute_prompt(ctx,"architecture-topology",57,
+        contribute_tool_prompt(ctx,"architecture-topology",57,
             "For architectural planning or choosing a new file location, use `repo_architecture` for bounded evidence. Treat candidate rankings as retrieval hints, check applicable instructions and cited files, and report uncertainty rather than inventing module ownership.");
         Ok(())
     }
@@ -412,7 +412,7 @@ impl Plugin for WebPlugin {
             ctx,
             vec![Arc::new(search) as Arc<dyn Tool>, Arc::new(WebFetchTool)],
         )?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "tool-web",
             61,

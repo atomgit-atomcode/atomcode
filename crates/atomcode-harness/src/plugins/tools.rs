@@ -102,6 +102,136 @@ pub fn contribute_prompt(ctx: &Context, id: &str, rank: i32, text: &str) {
     let _ = ctx.effect(move || prompts.remove(&id));
 }
 
+/// [`contribute_prompt`] for text that teaches a tool.
+///
+/// The row stays mounted while the person turns one of its tools off (and while
+/// a config excludes it): the tool leaves the catalog but the row's words
+/// would otherwise stay in front of the model naming something it cannot call.
+/// So the text is rendered from the live catalog each request: the sentence
+/// naming a tool that is no longer offered is dropped, while the rest stays —
+/// and it comes back when the tool is put on again.
+pub fn contribute_tool_prompt(ctx: &Context, id: &str, rank: i32, text: &str) {
+    let Some(prompts) = ctx.service::<SystemPromptSvc>() else {
+        return;
+    };
+    let watched = ctx.clone();
+    let text = text.to_string();
+    prompts.contribute_live(
+        id,
+        rank,
+        Arc::new(move || {
+            let hidden = hidden_tool_names(&watched);
+            if hidden.is_empty() {
+                return Some(text.clone());
+            }
+            let kept = without_tool_mentions(&text, &hidden);
+            (!kept.trim().is_empty()).then_some(kept)
+        }),
+    );
+    let id = id.to_string();
+    let prompts = prompts.clone();
+    let _ = ctx.effect(move || prompts.remove(&id));
+}
+
+/// Tools this tree knows about but is not offering right now: held back by the
+/// person's `/toolbox` switch, or excluded by the config at registration.
+fn hidden_tool_names(ctx: &Context) -> std::collections::BTreeSet<String> {
+    let Some(tools) = ctx.service::<ToolsSvc>() else {
+        return Default::default();
+    };
+    let mut hidden: std::collections::BTreeSet<String> = tools.held_back().into_iter().collect();
+    for entry in tools.turned_away() {
+        let name = entry
+            .rsplit_once(':')
+            .map(|(_, name)| name)
+            .unwrap_or(&entry);
+        hidden.insert(name.to_string());
+    }
+    hidden
+}
+
+/// Drop the sentences that name a hidden tool, keeping every other sentence
+/// byte for byte. `hidden` is empty in the ordinary tree, where the caller
+/// returns the text untouched.
+fn without_tool_mentions(text: &str, hidden: &std::collections::BTreeSet<String>) -> String {
+    if hidden.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut segment_start = 0usize;
+    for (idx, (byte, ch)) in chars.iter().enumerate() {
+        let mut end = byte + ch.len_utf8();
+        let boundary = if *ch == '\n' {
+            true
+        } else if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？') {
+            let next = chars.get(idx + 1).map(|(_, c)| *c);
+            // An ASCII period ends a sentence only when whitespace or a closing
+            // mark follows, so `e.g.` and `1.0` stay in their sentence.
+            let ends = *ch as u32 > 127
+                || next
+                    .is_none_or(|c| c.is_whitespace() || matches!(c, '"' | ')' | ']' | '`' | '*'));
+            if ends {
+                let mut j = idx + 1;
+                while let Some((space_byte, space)) = chars.get(j) {
+                    if *space == ' ' || *space == '\t' {
+                        end = space_byte + space.len_utf8();
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            ends
+        } else {
+            false
+        };
+        if boundary {
+            let sentence = &text[segment_start..end];
+            if !names_tool(sentence, hidden) {
+                out.push_str(sentence);
+            }
+            segment_start = end;
+        }
+    }
+    if segment_start < text.len() {
+        let tail = &text[segment_start..];
+        if !names_tool(tail, hidden) {
+            out.push_str(tail);
+        }
+    }
+    out
+}
+
+/// Is `name` in `text` as a whole identifier? `bash` must not be found inside
+/// `bash_start`, nor `grep` inside `grep_notes`.
+fn names_tool(text: &str, hidden: &std::collections::BTreeSet<String>) -> bool {
+    hidden.iter().any(|name| {
+        if name.is_empty() {
+            return false;
+        }
+        let mut from = 0usize;
+        while let Some(found) = text[from..].find(name.as_str()) {
+            let start = from + found;
+            let end = start + name.len();
+            let before = text[..start].chars().next_back();
+            let after = text[end..].chars().next();
+            let boundary =
+                |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+            if boundary(before) && boundary(after) {
+                return true;
+            }
+            let next = text[start..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+            from = start + next;
+        }
+        false
+    })
+}
+
 /// What the person is told about the background jobs the shell row creates.
 ///
 /// **Shared by both rows that mount the trio** — the local `tool-bash` and the
@@ -168,7 +298,7 @@ impl Plugin for FsToolsPlugin {
                 Arc::new(ListDirTool::new((*dirs).clone())),
             ],
         )?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "tool-fs",
             50,
@@ -288,7 +418,7 @@ impl Plugin for BashToolPlugin {
                 Arc::new(atomcode_capabilities::tools::bash::BashKillTool),
             ],
         )?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "tool-bash",
             51,
@@ -379,7 +509,7 @@ impl Plugin for AstGrepPlugin {
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
         mount(ctx, vec![Arc::new(AstGrepTool) as Arc<dyn Tool>])?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "tool-ast-grep",
             54,
@@ -417,7 +547,7 @@ impl Plugin for SearchToolsPlugin {
                 Arc::new(GlobTool::new(dirs).with_options(options)),
             ]
         })?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "tool-search",
             52,
@@ -501,5 +631,37 @@ mod tests {
             without.contains("/work"),
             "and it still says how the person sees them: {without}"
         );
+    }
+
+    #[test]
+    fn a_sentence_naming_a_hidden_tool_drops_and_the_rest_stays() {
+        let hidden: std::collections::BTreeSet<String> =
+            ["ast_grep".to_string()].into_iter().collect();
+        let text = "Use `ast_grep` for shapes. Use `grep` for text.";
+        let kept = without_tool_mentions(text, &hidden);
+        assert_eq!(kept, "Use `grep` for text.");
+        assert_eq!(
+            without_tool_mentions("nothing hidden here", &Default::default()),
+            "nothing hidden here"
+        );
+    }
+
+    #[test]
+    fn a_whole_fragment_that_only_names_the_hidden_tool_is_empty() {
+        let hidden: std::collections::BTreeSet<String> =
+            ["ast_grep".to_string()].into_iter().collect();
+        let kept = without_tool_mentions(
+            "Use `ast_grep` when you are looking for a code shape.",
+            &hidden,
+        );
+        assert!(kept.trim().is_empty(), "{kept:?}");
+    }
+
+    #[test]
+    fn a_prefix_tool_name_does_not_hide_its_longer_sibling() {
+        let hidden: std::collections::BTreeSet<String> = ["bash".to_string()].into_iter().collect();
+        assert!(names_tool("Use `bash` here.", &hidden));
+        assert!(!names_tool("Use `bash_start` here.", &hidden));
+        assert!(!names_tool("This is unabashed prose.", &hidden));
     }
 }

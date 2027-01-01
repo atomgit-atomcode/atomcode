@@ -89,7 +89,7 @@ impl Plugin for FsWorldToolsPlugin {
         // The model is told which world it is in, because "the file is not
         // there" and "the file is not there *in this world*" are different
         // problems and only one of them is the model's to solve.
-        super::tools::contribute_prompt(
+        super::tools::contribute_tool_prompt(
             ctx,
             "tool-fs-world",
             50,
@@ -140,7 +140,7 @@ impl Plugin for SearchWorldToolsPlugin {
                 Arc::new(GlobTool::with_world(fs.clone(), dirs).with_options(options)),
             ],
         )?;
-        super::tools::contribute_prompt(
+        super::tools::contribute_tool_prompt(
             ctx,
             "tool-search-world",
             52,
@@ -215,7 +215,7 @@ impl Plugin for BashWorldToolPlugin {
                 Arc::new(atomcode_capabilities::tools::bash::BashKillTool),
             ],
         )?;
-        super::tools::contribute_prompt(
+        super::tools::contribute_tool_prompt(
             ctx,
             "tool-bash-world",
             51,

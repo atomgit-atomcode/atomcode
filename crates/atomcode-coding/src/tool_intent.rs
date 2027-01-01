@@ -101,7 +101,12 @@ impl Plugin for ToolIntentPlugin {
         let _ = ctx.on_waterfall::<ToolsExecuteBatch>(Arc::new(Strip), true);
         // Ranked just under the per-tool paragraphs (50–56): this is the rule
         // those paragraphs are instances of.
-        atomcode_harness::plugins::tools::contribute_prompt(ctx, "tool-intent", 45, INTENT_GUIDE);
+        atomcode_harness::plugins::tools::contribute_tool_prompt(
+            ctx,
+            "tool-intent",
+            45,
+            INTENT_GUIDE,
+        );
         Ok(())
     }
 }

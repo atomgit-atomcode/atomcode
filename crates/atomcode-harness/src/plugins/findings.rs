@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::seams::{Findings, FindingsSvc};
 
-use super::tools::{contribute_prompt, mount};
+use super::tools::{contribute_tool_prompt, mount};
 
 /// The shipped sink: the report tool's own accumulator.
 pub struct ToolBackedFindings {
@@ -66,7 +66,7 @@ impl Plugin for FindingsPlugin {
         let _ = ctx
             .provide::<FindingsSvc>(Arc::new(ToolBackedFindings { tool }))
             .map_err(|e| e.to_string())?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "findings",
             58,

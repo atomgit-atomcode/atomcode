@@ -20,7 +20,7 @@ use crate::seams::{
     Decision, SessionSvc, StopReason, ToolsSvc, TurnOutcome, UserQuestions, UserQuestionsSvc,
 };
 
-use super::tools::{contribute_prompt, mount};
+use super::tools::{contribute_prompt, contribute_tool_prompt, mount};
 
 fn parse<T: for<'de> Deserialize<'de> + Default>(config: &Value) -> Result<T, String> {
     if config.is_null() {
@@ -104,7 +104,7 @@ impl Plugin for TodoPlugin {
         // cannot carry. It lived in the coding persona as `## TASK TRACKING`, which meant it
         // described `todowrite` on BOTH assemblies and could not leave with this row when the
         // tool was patched out.
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "tool-todo",
             53,
