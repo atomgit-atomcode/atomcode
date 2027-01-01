@@ -702,7 +702,9 @@ async fn a_project_made_in_the_opened_folder_does_not_start_asking() {
     assert_eq!(asked(root, "pwd").await, [1, 1], "it was a project");
 }
 
-#[tokio::test(flavor = "current_thread", start_paused = true)]
+// On the real clock: the approved command really runs, and a paused one reaches the
+// tool's timeout before the child process is done.
+#[tokio::test(flavor = "current_thread")]
 async fn bash_edit_replaces_the_command_only_after_fresh_confirmation() {
     for allow in [false, true] {
         let project = tempfile::tempdir().unwrap();
