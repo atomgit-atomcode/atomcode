@@ -80,6 +80,9 @@ pub(crate) enum CommandResult {
     Compact {
         #[serde(skip_serializing_if = "Option::is_none")]
         diagnostic: Option<String>,
+        /// Said beside the result: which model wrote the summary instead, and why.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        notice: Option<String>,
         applied: bool,
         removed_messages: usize,
         before_tokens: usize,
@@ -355,28 +358,62 @@ async fn exec_native_compact(
         .compact_stub_recent_budget
         .map(|limit| limit as usize);
     // The summary is a paid call like any other, and `/cost` counts it.
+    let billed = Arc::new(NativeSessionManager::with_root(session.manager.root()));
     let usage = atomcode_capabilities::session::DetachedUsageRecorder::new(
-        Arc::new(NativeSessionManager::with_root(session.manager.root())),
+        billed.clone(),
         session.lease.id(),
         &coding_cfg.provider_name,
         &coding_cfg.model,
     );
+    // `[compaction].summary_model`, built and billed as the running session's is.
+    let named = coding_cfg
+        .compact_summary_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
     let factory = crate::runtime_host::coding_provider_factory();
-    let provider = tokio::task::spawn_blocking(move || factory.build(&coding_cfg, None))
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(pt(PMsg::WebProviderBuildTaskPanicked {
-                error: &e.to_string()
-            }))
-        })?
-        .map_err(|e| {
-            anyhow::anyhow!(pt(PMsg::WebProviderConstructionFailed {
-                error: &e.to_string()
-            }))
-        })?;
+    let (provider, named) = tokio::task::spawn_blocking(move || {
+        let named = named.map(|id| {
+            let build = atomcode_coding::provider_factory::resolve_subagent_model_thunk(
+                factory.clone(),
+                &coding_cfg,
+                &config,
+            );
+            let built = build(&id);
+            (id, built)
+        });
+        (factory.build(&coding_cfg, None), named)
+    })
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(pt(PMsg::WebProviderBuildTaskPanicked {
+            error: &e.to_string()
+        }))
+    })?;
+    let provider = provider.map_err(|e| {
+        anyhow::anyhow!(pt(PMsg::WebProviderConstructionFailed {
+            error: &e.to_string()
+        }))
+    })?;
     let provider = Arc::new(atomcode_capabilities::session::UsageRecordingProvider::new(
         provider, usage,
     ));
+    // `None` inside: the model named is the one the conversation runs on.
+    let summary_model = named.and_then(|(id, built)| {
+        let built = built.transpose()?.map(|named| {
+            let usage = atomcode_capabilities::session::DetachedUsageRecorder::new(
+                billed,
+                session.lease.id(),
+                &id,
+                named.model_name(),
+            );
+            Arc::new(atomcode_capabilities::session::UsageRecordingProvider::new(
+                named, usage,
+            )) as Arc<dyn atomcode_kernel::provider::LlmProvider>
+        });
+        Some((id, built))
+    });
 
     let events = session.manager.load_events(session.lease.id())?;
     let last = events.last().map(|logged| logged.seq);
@@ -386,6 +423,7 @@ async fn exec_native_compact(
         provider,
         (!arg.trim().is_empty()).then(|| arg.trim().to_string()),
         stub_recent_budget,
+        summary_model,
     )
     .await;
     if compacted.outcome.committed {
@@ -393,6 +431,7 @@ async fn exec_native_compact(
     }
     Ok(CommandResult::Compact {
         diagnostic: compacted.outcome.diagnostic_message(),
+        notice: compacted.notice,
         applied: compacted.outcome.committed,
         removed_messages: compacted.outcome.removed_messages,
         before_tokens: compacted.outcome.estimated_tokens_before,
@@ -683,6 +722,7 @@ async fn exec_compact(
         biased;
         _ = running.stop.cancelled() => Ok(CommandResult::Compact {
             diagnostic: None,
+            notice: None,
             applied: false,
             removed_messages: 0,
             before_tokens: 0,
@@ -1201,6 +1241,166 @@ mod tests {
         assert!(!other.stop.is_cancelled());
         drop(running);
         assert!(!compactions.stop("s1"), "gone once it ended");
+    }
+
+    /// A session no runtime holds is summarized by `[compaction].summary_model` and
+    /// billed to it, as a running one is — asked about what the person named. When
+    /// that model does not answer, the conversation's does and the reply says so.
+    #[tokio::test]
+    async fn a_stored_session_is_summarized_by_the_configured_model() {
+        let _home = crate::atomcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("ATOMCODE_HOME", value),
+                    None => std::env::remove_var("ATOMCODE_HOME"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("ATOMCODE_HOME"));
+        std::env::set_var("ATOMCODE_HOME", home.path());
+
+        // One gateway, two models; `refused-model` is not served.
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = asked.clone();
+        let gateway = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap_or_default().to_string();
+                    seen.lock().unwrap().push(body);
+                    if model == "refused-model" {
+                        return axum::http::StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let chunk = serde_json::json!({
+                        "id": "1", "object": "chat.completion.chunk", "model": model,
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                            "delta": {"role": "assistant", "content": format!("## Goal\n- written by {model}")}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+                    });
+                    (
+                        [("content-type", "text/event-stream")],
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, gateway).await });
+
+        let manager = NativeSessionManager::for_project(
+            project.path(),
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        let (telemetry, _) = atomcode_telemetry::Telemetry::in_memory("test".into());
+        for (id, summary_model, writes) in [
+            ("served", "cheap", "cheap-model"),
+            ("replaced", "refused", "own-model"),
+        ] {
+            let provider = |name: &str| {
+                format!(
+                    "[providers.{name}]\ntype = \"openai\"\nbase_url = \"http://{address}/v1\"\n\
+                     api_key = \"k\"\nmodel = \"{name}-model\"\ncontext_window = 128000\n"
+                )
+            };
+            std::fs::write(
+                home.path().join("config.toml"),
+                format!(
+                    "default_provider = \"own\"\n{}{}{}[compaction]\nsummary_model = \"{summary_model}\"\n",
+                    provider("own"),
+                    provider("cheap"),
+                    provider("refused"),
+                ),
+            )
+            .unwrap();
+            let mut messages = Vec::new();
+            for turn in 1..=3 {
+                messages.push(atomcode_kernel::message::Message::user(format!(
+                    "request {turn}"
+                )));
+                messages.push(atomcode_kernel::message::Message::assistant(
+                    "answer ".repeat(12_000),
+                    Vec::new(),
+                ));
+            }
+            let mut meta = NativeSessionMeta::new(id, project.path().to_string_lossy(), 1);
+            meta.owner = StorageOwner::Native;
+            meta.message_count = messages.len() as u32;
+            let lease = manager.acquire_lease(id).unwrap();
+            manager
+                .commit_native_import(
+                    &lease,
+                    Some(&atomcode_kernel::message::SessionSnapshot::new(messages)),
+                    Some(&PresentationFile::default()),
+                    &meta,
+                )
+                .unwrap();
+            manager.open_as_events(&lease).unwrap();
+            drop(lease);
+
+            asked.lock().unwrap().clear();
+            let result = exec_compact(
+                project.path(),
+                None,
+                Some(id),
+                Some("own"),
+                "the parser",
+                telemetry.clone(),
+                &RunningCompactions::default(),
+            )
+            .await
+            .unwrap();
+            let CommandResult::Compact {
+                applied,
+                diagnostic,
+                notice,
+                ..
+            } = result
+            else {
+                panic!("expected a compaction");
+            };
+            assert!(applied, "{id}: {diagnostic:?}");
+            let stored = manager.load_native_session(id).unwrap();
+            let written = format!("written by {writes}");
+            assert!(
+                stored
+                    .snapshot
+                    .messages
+                    .iter()
+                    .any(|message| message.text.contains(&written)),
+                "{id}"
+            );
+            let billed: Vec<_> = stored
+                .meta
+                .detached_model_usage
+                .iter()
+                .map(|usage| usage.model_id.as_str())
+                .collect();
+            assert_eq!(billed, [writes], "{id}");
+            let asked = asked.lock().unwrap();
+            assert!(
+                asked
+                    .iter()
+                    .all(|body| body.to_string().contains("the parser")),
+                "{id}"
+            );
+            match summary_model {
+                "cheap" => {
+                    assert_eq!(notice, None);
+                    assert!(asked.iter().all(|body| body["model"] == "cheap-model"));
+                }
+                _ => assert!(notice.unwrap().contains("refused")),
+            }
+        }
+        serving.abort();
     }
 
     #[tokio::test]

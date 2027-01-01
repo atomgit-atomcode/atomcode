@@ -2477,17 +2477,24 @@ pub struct LogCompaction {
     /// The facts to append to the log. Empty when nothing is to change.
     pub facts: Vec<atomcode_kernel::session::SessionEvent>,
     pub outcome: CompactionOutcome,
+    /// That the model named to write summaries did not write this one, and why.
+    pub notice: Option<String>,
 }
 
 /// Decide a manual compaction of a stored session's log, the way the running one's row
 /// does (`compaction-coding`), and as the same facts. Decided on the messages alone, it
 /// had to be written down as an undo of the whole session and a new one after it.
+///
+/// `summary_model` is what `[compaction].summary_model` names and what building it
+/// gave; `provider`, the conversation's own, writes the summary without one or when
+/// that one cannot.
 pub async fn compact_log(
     id: &str,
     events: Vec<atomcode_kernel::session::LoggedEvent>,
     provider: Arc<dyn LlmProvider>,
     focus: Option<String>,
     stub_recent_budget: Option<usize>,
+    summary_model: Option<(String, Result<Arc<dyn LlmProvider>, String>)>,
 ) -> LogCompaction {
     use atomcode_harness::session::{compaction_facts, derive_messages_with_meta, SessionLog};
     let measure = |events: &[atomcode_kernel::session::LoggedEvent]| {
@@ -2520,8 +2527,29 @@ pub async fn compact_log(
         None => atomcode_capabilities::compaction::StubCompaction::default(),
     };
     let strategy = atomcode_capabilities::compaction::OverflowCompaction::new(stub, Some(provider));
-    let attempt =
-        atomcode_harness::plugins::compaction::attempt_with_strategy(&strategy, &log, &ask).await;
+    let mut notice = None;
+    let named = crate::host_rows::attempt_with_named_model(
+        &strategy,
+        &log,
+        &ask,
+        || {
+            summary_model
+                .as_ref()
+                .map(|(model, built)| (model.as_str(), built.clone()))
+        },
+        |model, reason| {
+            use atomcode_config::i18n::{t, Msg};
+            notice = Some(t(Msg::CompactSummaryModelReplaced { model, reason }).into_owned());
+        },
+    )
+    .await;
+    let attempt = match named {
+        Some(attempt) => attempt,
+        None => {
+            atomcode_harness::plugins::compaction::attempt_with_strategy(&strategy, &log, &ask)
+                .await
+        }
+    };
     let facts = attempt
         .decision
         .map(|decision| compaction_facts(log.current_turn(), decision))
@@ -2541,7 +2569,11 @@ pub async fn compact_log(
     );
     outcome.diagnostic = attempt.diagnostic;
     outcome.measured(log.compaction_sizes());
-    LogCompaction { facts, outcome }
+    LogCompaction {
+        facts,
+        outcome,
+        notice,
+    }
 }
 
 impl CompactionOutcome {
@@ -28876,6 +28908,7 @@ type = "openai"
             summary("the first summary"),
             None,
             None,
+            None,
         )
         .await;
         assert!(first.outcome.committed);
@@ -28904,8 +28937,32 @@ type = "openai"
         assert_eq!(visible_turns(&events), [1, 3].into());
 
         // Nothing new to summarize: it stays as it is.
-        let again = compact_log("s", events, summary("the second summary"), None, None).await;
+        let second = summary("the second summary");
+        let again = compact_log("s", events.clone(), second, None, None, None).await;
         assert!(!again.outcome.committed && again.facts.is_empty());
+
+        // `[compaction].summary_model` writes it when it can; when it cannot, the
+        // conversation's model does and the person is told which one did not.
+        events.truncate(9);
+        for (built, writes, told) in [
+            (Ok(summary("by the named one")), "by the named one", false),
+            (Err("no such model".to_string()), "by its own", true),
+        ] {
+            let built = built.map(|named| named as Arc<dyn LlmProvider>);
+            let named = Some(("cheap".to_string(), built));
+            let own = summary("by its own");
+            let ran = compact_log("s", events.clone(), own, None, None, named).await;
+            let [SessionEvent::Compacted { summary, .. }] = &ran.facts[..] else {
+                panic!("{:?}", ran.facts);
+            };
+            assert!(summary.contains(writes), "{summary}");
+            let notice = ran.notice.unwrap_or_default();
+            assert_eq!(
+                notice.contains("cheap") && notice.contains("no such model"),
+                told,
+                "{notice}"
+            );
+        }
     }
 
     // After the evaluator returns Met, the runtime must keep the goal registered

@@ -10443,10 +10443,21 @@ impl Tui {
             // it, and the runtime's own event is this one.
             AgentEvent::CompactionFailed { error, .. } => {
                 let _ = self.host.stop_compacting();
-                self.set_activity(Activity::Idle);
-                self.say_refused(&t(Msg::CompactFailed {
-                    error: &error.to_string(),
-                }));
+                // One queued behind a turn goes with the stop while that turn is
+                // still winding down: whether it is over is its own end to say.
+                if !matches!(
+                    self.client.status_of(&self.client.session()),
+                    Some(AgentStatus::Working) | Some(AgentStatus::Stopping)
+                ) {
+                    self.set_activity(Activity::Idle);
+                }
+                if error.is_stopped() {
+                    self.say(&t(Msg::CompactStopped));
+                } else {
+                    self.say_refused(&t(Msg::CompactFailed {
+                        error: &error.to_string(),
+                    }));
+                }
                 true
             }
             AgentEvent::Error {

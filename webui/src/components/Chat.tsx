@@ -32,6 +32,7 @@ import { BrandMark } from './BrandMark';
 import { TodoGuidanceSources } from './TodoGuidanceSources';
 import type { ConversationInfo } from './SessionInfo';
 import { nextContextSummary } from '../lib/contextSummaries';
+import { commandCompactNotices, liveCompactNotices } from '../lib/compactNotices';
 import { groupedTimelinePage } from '../lib/groupedTimeline.ts';
 import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, rowsInView, segmentMessages, speaks, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
 import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/useTimelineMessages';
@@ -3652,7 +3653,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               }
               setCompactCommand(true);
               try {
-                const { accepted } = await postLiveCompact(target);
+                const { accepted } = await postLiveCompact(target, arg);
                 if (!accepted && commandGeneration === sessionGenerationRef.current) {
                   pushCommandNotice(t('cmd.compact.syncNoRuntime'));
                 }
@@ -3709,10 +3710,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             if (res.applied) {
               if (sessionId) await reloadSessionTranscript(sessionId);
               if (commandGeneration !== sessionGenerationRef.current) return;
-              pushCommandNotice(res.diagnostic ?? t('cmd.compact.done', { n: res.removed_messages, before: res.before_tokens, after: res.after_tokens }));
-            } else {
-              pushCommandNotice(res.diagnostic ?? t(res.stopped ? 'cmd.compact.stopped' : 'cmd.compact.none'));
             }
+            for (const notice of commandCompactNotices(res, t)) pushCommandNotice(notice);
             return;
           }
           if (res.kind === 'context') {
@@ -3828,8 +3827,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     switch (event.type) {
       case 'context_compacting':
         setCompacting(event.active, event.elapsed_ms, event.utilization);
-        if (event.stopped) pushCommandNotice(t('cmd.compact.stopped'));
-        if (event.diagnostic) pushCommandNotice(event.diagnostic);
+        for (const notice of liveCompactNotices(event, t)) pushCommandNotice(notice);
         break;
       case 'context_summary':
         setCompacting(false);

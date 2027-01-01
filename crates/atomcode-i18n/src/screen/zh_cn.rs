@@ -1143,6 +1143,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::NotDelivered { error } => format!("没有送达：{error}").into(),
         Msg::Compacted => "已压缩".into(),
         Msg::NothingWorthCompacting => "暂时没有值得压缩的".into(),
+        Msg::CompactStopped => "已停止压缩，对话没有改动".into(),
         Msg::CompactFailed { error } => format!("没压缩成：{error}").into(),
         Msg::ClipboardHasNoImage => "剪贴板里没有图片".into(),
         Msg::OpeningLink { url } => format!("正在浏览器中打开 {url}").into(),

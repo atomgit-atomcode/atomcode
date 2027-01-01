@@ -93,8 +93,15 @@ export async function failure(r: Response): Promise<ApiCallError> {
   return new ApiCallError(said || httpFailureText(r.status), r.status, code);
 }
 
+/** How a compaction ended, on the live stream. `result` is only for one someone asked for. */
+export interface CompactEnding {
+  stopped?: boolean;
+  diagnostic?: string;
+  result?: { kind: 'nothing' } | { kind: 'done'; removed: number; before: number; after: number } | { kind: 'interrupted' };
+}
+
 export type SSEEvent =
-  | { type: 'context_compacting'; active: boolean; stopped?: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
+  | { type: 'context_compacting'; active: boolean; elapsed_ms?: number; utilization?: number } & CompactEnding
   | { type: 'context_summary'; count: number; record: boolean }
   | { type: 'runtime_info'; provider: string; model: string }
   | { type: 'turn_started' }
@@ -1481,7 +1488,7 @@ export interface LiveLoopProgress {
 }
 
 export type LiveWireEvent =
-  | { type: 'context_compacting'; active: boolean; stopped?: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
+  | { type: 'context_compacting'; active: boolean; elapsed_ms?: number; utilization?: number } & CompactEnding
   | { type: 'context_summary'; count: number; record: boolean }
   | (TodoSnapshot & { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null; terminal?: 'here' | 'beside' })
   | ({ type: 'goal_changed' } & LiveGoalProgress)
@@ -1712,12 +1719,13 @@ export async function postLiveGoalAction(sessionId: string, controlId: string, a
 }
 
 /** Sync-mode manual compaction: dispatch a compaction against the shared live
- *  runtime. `accepted:false` means no live runtime is bound (nothing to compact). */
-export async function postLiveCompact(sessionId?: string): Promise<{ accepted: boolean }> {
+ *  runtime, its summary keeping to `focus` when one is given. `accepted:false`
+ *  means no live runtime is bound (nothing to compact). */
+export async function postLiveCompact(sessionId: string, focus = ''): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/compact', {
     method: 'POST',
     headers: authHeaders(),
-    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
+    body: JSON.stringify({ session_id: sessionId, focus: focus.trim() || undefined }),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   return { accepted: body.accepted === true };
@@ -1798,7 +1806,7 @@ export type CommandResult =
   | { kind: 'forget'; removed: string[]; text?: string }
   | { kind: 'memory'; global: string[]; project: string[]; local?: string[]; text?: string }
   | { kind: 'context'; used_tokens: number; total_messages: number; ctx_window: number; utilization: number; ctx_name: string }
-  | { kind: 'compact'; diagnostic?: string; applied: boolean; stopped?: boolean; removed_messages: number; before_tokens: number; after_tokens: number }
+  | { kind: 'compact'; diagnostic?: string; notice?: string; applied: boolean; stopped?: boolean; removed_messages: number; before_tokens: number; after_tokens: number }
   | { kind: 'whoami'; logged_in: boolean; username?: string; name?: string; email?: string }
   | { kind: 'status'; logged_in: boolean; username?: string; provider: string; model: string; working_dir: string; config_path: string; text: string }
   | { kind: 'config'; path: string; provider: string }

@@ -1204,6 +1204,55 @@ name = "test-never-summarises"
     );
 }
 
+/// A stop ends the compaction that runs and the one waiting behind it, and both are
+/// reported as stopped: neither failed.
+#[tokio::test]
+async fn a_compaction_still_waiting_its_turn_is_stopped_not_failed() {
+    let dir = scratch("compact-stop-queued");
+    let mut registry = plugins::catalog();
+    registry.register(std::sync::Arc::new(NeverSummarisesRow));
+    let tree = tree(
+        &dir,
+        &replay(r#"{ text = "unused" }"#),
+        &[r#"[[patch]]
+id = "compaction-tail"
+name = "test-never-summarises"
+"#],
+    );
+    let mut app = App::new(registry, tree);
+    app.start().await.expect("must mount");
+    let mut handle = handle_of(&app);
+    for focus in [None, Some("the second".to_string())] {
+        handle
+            .commands
+            .send(AgentCommand::Compact { focus })
+            .unwrap();
+    }
+    handle
+        .commands
+        .send(AgentCommand::Tagged {
+            id: "stop".into(),
+            command: Box::new(AgentCommand::Cancel),
+        })
+        .unwrap();
+
+    let mut said = Vec::new();
+    let mut ended = Vec::new();
+    let mut accepted = false;
+    while ended.len() < 2 || !accepted {
+        match tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await {
+            Ok(Some(AgentEvent::CompactionFailed { error, .. })) => ended.push(error),
+            Ok(Some(AgentEvent::Accepted { command, .. })) if command == "stop" => accepted = true,
+            Ok(Some(other)) => said.push(other),
+            _ => panic!(
+                "ended {ended:?}, stop accepted {accepted}: {:?}",
+                names(&said)
+            ),
+        }
+    }
+    assert!(ended.iter().all(|error| error.is_stopped()), "{ended:?}");
+}
+
 /// A turn that is being stopped does not get to ask.
 ///
 /// The stop refuses the questions already waiting. One asked *after* it — a

@@ -3203,6 +3203,10 @@ pub enum Msg<'a> {
     TeamMemberStillStopping {
         name: &'a str,
     },
+    /// `/compact` for a member in a turn, or being compacted already.
+    TeamMemberBusyToCompact {
+        name: &'a str,
+    },
     TeamMemberStopped {
         name: &'a str,
     },
@@ -8569,6 +8573,7 @@ pub enum Msg<'a> {
     AcpCompacting,
     AcpCompactNoChange,
     AcpCompactionFailed,
+    AcpCompactionStopped,
     AcpCompacted {
         removed: &'a str,
         before: &'a str,

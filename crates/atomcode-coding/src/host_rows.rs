@@ -2808,6 +2808,50 @@ impl CodingCompaction {
     }
 }
 
+/// A summary by the model `[compaction].summary_model` names, for the running
+/// session and for a stored one alike. `None` when the conversation's own model is
+/// the one to write it: none is named, nothing would be summarized, or the named one
+/// cannot answer — `replaced` is then told which model and why.
+///
+/// The named model is shown the part to summarize and not the request the
+/// conversation last sent: that one's cache is another model's.
+pub(crate) async fn attempt_with_named_model<'a>(
+    strategy: &atomcode_capabilities::compaction::OverflowCompaction,
+    log: &atomcode_harness::session::SessionLog,
+    ask: &atomcode_harness::seams::CompactionAsk,
+    named: impl FnOnce() -> Option<(
+            &'a str,
+            Result<Arc<dyn atomcode_kernel::provider::LlmProvider>, String>,
+        )> + Send,
+    replaced: impl FnOnce(&str, &str) + Send,
+) -> Option<atomcode_harness::seams::CompactionAttempt> {
+    use atomcode_harness::plugins::compaction::{attempt_with_strategy, strategy_would_summarize};
+    use atomcode_kernel::message::CompactionDiagnostic::NotSmaller;
+    if !strategy_would_summarize(strategy, log, ask) {
+        return None;
+    }
+    let (model, built) = named()?;
+    let provider = match built {
+        Ok(provider) => provider,
+        Err(reason) => {
+            replaced(model, &reason);
+            return None;
+        }
+    };
+    let strategy = strategy.clone().with_summary_provider(provider);
+    let attempt = attempt_with_strategy(&strategy, log, ask).await;
+    match attempt.diagnostic {
+        None | Some(NotSmaller) => Some(attempt),
+        Some(failed) => {
+            replaced(
+                model,
+                &atomcode_config::i18n::compaction_failure(failed.code()),
+            );
+            None
+        }
+    }
+}
+
 #[async_trait]
 impl atomcode_harness::seams::Compaction for CodingCompaction {
     fn describe(&self) -> String {
@@ -2862,32 +2906,18 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
                 provider.as_ref().is_none_or(|p| p.replays_reasoning()),
             )
             .with_held_summary(held_summary(log, ask));
-        // The named model first. It is shown the part to summarize and not the
-        // request the conversation last sent: that one's cache is another
-        // model's. When it cannot answer, the conversation's own does, as if
-        // none had been named.
-        if atomcode_harness::plugins::compaction::strategy_would_summarize(&strategy, log, ask) {
-            match self.summary_model() {
-                None => {}
-                Some((model, Err(reason))) => self.summary_model_replaced(log, model, &reason),
-                Some((model, Ok(named))) => {
-                    use atomcode_kernel::message::CompactionDiagnostic::NotSmaller;
-                    let attempt = atomcode_harness::plugins::compaction::attempt_with_strategy(
-                        &strategy.clone().with_summary_provider(named),
-                        log,
-                        ask,
-                    )
-                    .await;
-                    match attempt.diagnostic {
-                        None | Some(NotSmaller) => return attempt,
-                        Some(failed) => self.summary_model_replaced(
-                            log,
-                            model,
-                            &atomcode_config::i18n::compaction_failure(failed.code()),
-                        ),
-                    }
-                }
-            }
+        // The named model first. When it cannot answer, the conversation's own
+        // does, as if none had been named.
+        if let Some(attempt) = attempt_with_named_model(
+            &strategy,
+            log,
+            ask,
+            || self.summary_model(),
+            |model, reason| self.summary_model_replaced(log, model, reason),
+        )
+        .await
+        {
+            return attempt;
         }
         atomcode_harness::plugins::compaction::attempt_with_sent_prompt(
             &strategy,

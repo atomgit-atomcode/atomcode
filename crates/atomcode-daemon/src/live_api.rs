@@ -1100,6 +1100,24 @@ use serde::Serialize;
 // Wire DTO: LiveWireEvent + to_wire
 // ============================================================================
 
+/// How a compaction someone asked for ended, when nothing else on the wire says so:
+/// not a summary recorded, a diagnostic or a stop.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum CompactResult {
+    /// There was nothing worth compacting.
+    Nothing,
+    /// Applied without a new summary to record. Nothing `removed` means only older
+    /// tool output is shown shorter. Sizes in tokens.
+    Done {
+        removed: usize,
+        before: usize,
+        after: usize,
+    },
+    /// The runtime it ran in was replaced or stopped; the history is as it was.
+    Interrupted,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum LiveWireEvent {
@@ -1115,6 +1133,8 @@ pub(crate) enum LiveWireEvent {
         /// Someone stopped it: not a failure, and the history is as it was.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         stopped: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<CompactResult>,
     },
     #[serde(rename = "context_summary")]
     ContextSummary { count: u64, record: bool },
@@ -1440,6 +1460,7 @@ impl NativeLiveWireProjector {
                     },
                     diagnostic: None,
                     stopped: false,
+                    result: None,
                 })
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
@@ -1452,6 +1473,7 @@ impl NativeLiveWireProjector {
                         utilization: None,
                         diagnostic: Some(message),
                         stopped: false,
+                        result: None,
                     });
                 }
                 if outcome.committed {
@@ -1467,24 +1489,42 @@ impl NativeLiveWireProjector {
                         }
                     }
                 }
+                // An automatic one that changed nothing worth a word stays quiet.
+                let result = outcome.is_manual().then(|| {
+                    if outcome.committed {
+                        CompactResult::Done {
+                            removed: outcome.removed_messages,
+                            before: outcome.estimated_tokens_before,
+                            after: outcome.estimated_tokens_after,
+                        }
+                    } else {
+                        CompactResult::Nothing
+                    }
+                });
                 return Some(LiveWireEvent::ContextCompacting {
                     active: false,
                     elapsed_ms: None,
                     utilization: None,
                     diagnostic: None,
                     stopped: false,
+                    result,
                 });
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
-                completion: CompactionCompletion::Interrupted { .. },
+                completion: CompactionCompletion::Interrupted { trigger, .. },
             }) => {
+                let manual = matches!(
+                    trigger,
+                    atomcode_kernel::message::CompactTrigger::Manual { .. }
+                );
                 return Some(LiveWireEvent::ContextCompacting {
                     active: false,
                     elapsed_ms: None,
                     utilization: None,
                     diagnostic: None,
                     stopped: false,
-                })
+                    result: manual.then_some(CompactResult::Interrupted),
+                });
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
                 completion: CompactionCompletion::Failed { error, .. },
@@ -1495,6 +1535,7 @@ impl NativeLiveWireProjector {
                     utilization: None,
                     diagnostic: None,
                     stopped: true,
+                    result: None,
                 })
             }
             _ => {}
@@ -4368,8 +4409,9 @@ pub(crate) async fn live_goal_arm(State(_state): State<AppState>) -> impl IntoRe
 }
 
 /// POST /live/compact —— webui/手机端在 sync 模式请求对共享实时运行时执行一次
-/// 手动压缩。派发 `DriverCommand::Compact(None)` 到 live hub；压缩结果经既有的
-/// `NativeLiveWireProjector`（CompactionFinished → Warning）回流到各视图。
+/// 手动压缩，可带侧重点（`focus`）。派发 `DriverCommand::Compact` 到 live hub；压缩结果经
+/// `NativeLiveWireProjector`（CompactionFinished → `context_summary` / `context_compacting`）
+/// 回流到各视图。
 /// 返回 `{"accepted": bool}`：false 表示当前没有绑定的实时运行时（无可压缩对象）。
 pub(crate) async fn live_compact(
     State(_state): State<AppState>,
@@ -4386,10 +4428,17 @@ pub(crate) async fn live_compact(
     };
     let accepted = crate::native_live::dispatch_in_session(
         session.as_deref(),
-        atomcode_coding::DriverCommand::Compact(None),
+        atomcode_coding::DriverCommand::Compact(compact_focus(&body)),
     )
     .is_ok();
     Json(serde_json::json!({ "accepted": accepted }))
+}
+
+/// What a `/live/compact` request asks the summary to keep to, when it says.
+fn compact_focus(body: &[u8]) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let focus = body.get("focus")?.as_str()?.trim();
+    (!focus.is_empty()).then(|| focus.to_owned())
 }
 
 #[derive(serde::Deserialize)]
@@ -4752,6 +4801,86 @@ mod tests {
         assert_eq!(json["type"], "context_compacting");
         assert_eq!(json["active"], false);
         assert_eq!(json["diagnostic"], expected);
+    }
+
+    /// Every way a `/compact` can end leaves the page something to say; one the
+    /// runtime started itself stays quiet when it changed nothing worth a word.
+    #[test]
+    fn a_requested_compaction_says_how_it_ended() {
+        use atomcode_coding::runtime::{CompactionInterruption, CompactionOutcome};
+        use atomcode_kernel::{
+            checkpoint::CompactionCheckpointError, message::CompactTrigger,
+            message::CompactTrigger::*,
+        };
+        let completed = |trigger, removed, after, committed| {
+            CompactionCompletion::Completed(CompactionOutcome::from_kernel(
+                trigger,
+                1,
+                removed,
+                4_000,
+                after,
+                committed,
+                Some(1_000),
+            ))
+        };
+        let asked = || Manual { focus: None };
+        let pressure = || Auto { utilization: 0.9 };
+        let interrupted = |trigger: CompactTrigger| CompactionCompletion::Interrupted {
+            trigger,
+            reason: CompactionInterruption::RuntimeReconfigured,
+        };
+        let quiet = serde_json::json!({"type": "context_compacting", "active": false});
+        let with = |field: &str, value: serde_json::Value| {
+            let mut wire = quiet.clone();
+            wire[field] = value;
+            wire
+        };
+        for (completion, expected) in [
+            (
+                completed(asked(), 0, 4_000, false),
+                with("result", serde_json::json!({"kind": "nothing"})),
+            ),
+            (
+                completed(asked(), 0, 1_000, true),
+                with(
+                    "result",
+                    serde_json::json!({"kind": "done", "removed": 0, "before": 1_000, "after": 250}),
+                ),
+            ),
+            (
+                interrupted(asked()),
+                with("result", serde_json::json!({"kind": "interrupted"})),
+            ),
+            (
+                CompactionCompletion::Failed {
+                    trigger: asked(),
+                    error: CompactionCheckpointError::stopped(),
+                },
+                with("stopped", true.into()),
+            ),
+            (completed(pressure(), 0, 1_000, true), quiet.clone()),
+            (completed(pressure(), 0, 4_000, false), quiet.clone()),
+            (interrupted(pressure()), quiet.clone()),
+        ] {
+            let wire = super::NativeLiveWireProjector::default()
+                .project(crate::live_hub::LiveViewEvent::Runtime(
+                    CodingRuntimeEvent::CompactionFinished { completion },
+                ))
+                .unwrap();
+            assert_eq!(serde_json::to_value(wire).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_live_compaction_request_carries_its_focus() {
+        let focus = |body: &str| super::compact_focus(body.as_bytes());
+        assert_eq!(
+            focus(r#"{"session_id":"s","focus":" the parser "}"#).as_deref(),
+            Some("the parser")
+        );
+        for none in ["", "{}", r#"{"focus":"  "}"#, r#"{"focus":null}"#, "[]"] {
+            assert_eq!(focus(none), None, "{none}");
+        }
     }
 
     #[test]

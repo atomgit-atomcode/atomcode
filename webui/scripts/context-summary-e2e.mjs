@@ -161,7 +161,23 @@ try {
     const manual = page.waitForRequest(req => req.url().endsWith('/live/compact'));
     await draft.fill('/compact ');
     await draft.press('Enter');
-    assert.equal((await manual).postDataJSON().session_id, id);
+    assert.deepEqual((await manual).postDataJSON(), { session_id: id });
+    const focused = page.waitForRequest(req => req.url().endsWith('/live/compact'));
+    await draft.fill('/compact keep the parser');
+    await draft.press('Enter');
+    assert.deepEqual((await focused).postDataJSON(), { session_id: id, focus: 'keep the parser' });
+    // Each ending of a requested one is said; the progress alone just went away.
+    for (const [result, said] of [
+      [{ kind: 'nothing' }, 'Nothing to compact (no savings available)'],
+      [{ kind: 'done', removed: 0, before: 900, after: 200 }, 'Compacted: shortened older tool output, 900→200 tokens'],
+      [{ kind: 'interrupted' }, 'Compaction was interrupted; the history is unchanged'],
+    ]) {
+      emit({ type: 'context_compacting', active: true });
+      await activity.waitFor();
+      emit({ type: 'context_compacting', active: false, result });
+      await page.getByText(said, { exact: true }).waitFor();
+      await activity.waitFor({ state: 'detached' });
+    }
     // A late/older history response with no reading must not erase a known count.
     const unknownSnapshot = { ...snapshot() }; delete unknownSnapshot.summary_count;
     emit(unknownSnapshot);

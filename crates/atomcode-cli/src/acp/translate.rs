@@ -121,6 +121,11 @@ pub(super) fn compaction_notice(ev: &AgentEvent) -> Option<(String, Map<String, 
                 "bytesAfter": bytes_after,
             }),
         ),
+        AgentEvent::CompactionFailed { trigger, error } if error.is_stopped() => (
+            trigger,
+            t(Msg::AcpCompactionStopped).into_owned(),
+            json!({"phase": "failed", "committed": false, "stopped": true}),
+        ),
         AgentEvent::CompactionFailed { trigger, .. } => (
             trigger,
             t(Msg::AcpCompactionFailed).into_owned(),

@@ -1934,8 +1934,9 @@ impl CommandSet for SessionCommands {
                 // before it is true.
                 let focus = args.trim();
                 // Running, it waits for the turn: say so, or the command reads as
-                // ignored until the turn ends and the compaction appears.
-                let queued = !client.root_settled();
+                // ignored until the turn ends and the compaction appears. A team
+                // member's does not wait: a busy member refuses, in its own words.
+                let queued = client.session() == client.root() && !client.root_settled();
                 client.compact((!focus.is_empty()).then(|| focus.to_string()));
                 if queued {
                     Outcome::Said(t(Msg::CompactAfterTurn).into_owned())
@@ -6024,6 +6025,19 @@ mod tests {
             all.dispatch("/compact", &app.context()).await,
             Outcome::Said("这一轮结束后就压缩".into())
         );
+        // A member's does not wait for the lead's turn, so it must not say so.
+        let _ = client.look_at("lead/scout");
+        client.describe(&atomcode_kernel::agent::AgentDescription {
+            session: "lead/scout".into(),
+            parent: Some("lead".into()),
+            compaction: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            all.dispatch("/compact", &app.context()).await,
+            Outcome::Quiet
+        );
+        let _ = client.look_at("lead");
         client.status("lead", atomcode_kernel::agent::AgentStatus::Idle);
         assert_eq!(
             all.dispatch("/compact", &app.context()).await,

@@ -1244,6 +1244,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::NotDelivered { error } => format!("not delivered: {error}").into(),
         Msg::Compacted => "folded".into(),
         Msg::NothingWorthCompacting => "there is nothing worth folding yet".into(),
+        Msg::CompactStopped => "Folding stopped; the conversation is unchanged".into(),
         Msg::CompactFailed { error } => format!("folding did not work: {error}").into(),
         Msg::ClipboardHasNoImage => "there is no image on the clipboard".into(),
         Msg::OpeningLink { url } => format!("opening {url} in the browser").into(),

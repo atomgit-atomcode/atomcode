@@ -1797,6 +1797,197 @@ async fn a_person_cancels_and_compacts_a_member() {
     );
 }
 
+/// A compaction that waits to be let go, and then finds nothing to do.
+#[derive(Default)]
+struct Held {
+    started: std::sync::atomic::AtomicU32,
+    release: tokio::sync::Notify,
+}
+
+struct HeldCompaction(Arc<Held>);
+
+#[async_trait::async_trait]
+impl atomcode_harness::seams::Compaction for HeldCompaction {
+    fn describe(&self) -> String {
+        "waits to be let go".into()
+    }
+    async fn compact(
+        &self,
+        _: &atomcode_harness::session::SessionLog,
+        _: &atomcode_harness::seams::CompactionAsk,
+    ) -> Option<atomcode_harness::seams::CompactionDecision> {
+        self.0
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.release.notified().await;
+        None
+    }
+}
+
+struct HeldCompactionRow(Arc<Held>);
+
+#[async_trait::async_trait]
+impl atomcode_plexus::Plugin for HeldCompactionRow {
+    fn name(&self) -> &'static str {
+        "test-held-compaction"
+    }
+    fn provides(&self) -> &'static [&'static str] {
+        &["compaction"]
+    }
+    async fn apply(
+        &self,
+        ctx: &atomcode_plexus::Context,
+        _: &serde_json::Value,
+    ) -> Result<(), String> {
+        let _ = ctx
+            .provide::<atomcode_harness::seams::CompactionSvc>(Arc::new(HeldCompaction(
+                self.0.clone(),
+            )))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// A member's compaction is its work while it runs: a stop reaches it, a second one
+/// is refused, a message waits for it instead of opening a turn over it, and it does
+/// not outlive the member.
+#[tokio::test]
+async fn a_members_compaction_is_stoppable_and_runs_alone() {
+    use atomcode_kernel::event::{AgentCommand, AgentEvent, CommandError};
+
+    let dir = scratch("compact-member");
+    let held = Arc::new(Held::default());
+    let started = |count: u32| {
+        let held = held.clone();
+        async move {
+            for _ in 0..500 {
+                if held.started.load(std::sync::atomic::Ordering::SeqCst) == count {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("compaction {count} never ran");
+        }
+    };
+    let mut registry = atomcode_coding::on_harness::catalog();
+    registry.register(Arc::new(HeldCompactionRow(held.clone())));
+    let mut layers = layers_with(
+        &dir,
+        r#"{ text = "noted" }, { text = "noted" }, { text = "noted" }"#,
+        r#"{ text = "first" }, { text = "second" }"#,
+        "",
+    );
+    layers.push(
+        Layer::from_toml("[[patch]]\nid = \"compaction-tail\"\nname = \"test-held-compaction\"\n")
+            .unwrap(),
+    );
+    let mut app = App::new(registry, ConfigTree::from_layers(layers).unwrap());
+    app.start().await.expect("must mount");
+    let (lead, mut handle) = lead_on_a_pump(&app).await;
+    as_lead(
+        &app,
+        &lead,
+        r#"{"action":"delegate","name":"scout","role":"explorer","task":"look around"}"#,
+    )
+    .await;
+    let scout_session = format!("{}/scout", lead.session_id());
+    let scout = app
+        .context()
+        .service::<AgentsSvc>()
+        .unwrap()
+        .by_session(&scout_session)
+        .unwrap();
+    settled(&scout, 1).await;
+    settled(&lead, 1).await;
+    let compact = || AgentCommand::Compact { focus: None };
+    let message = || AgentCommand::SendMessage {
+        text: "go on".into(),
+        images: vec![],
+    };
+
+    // Stopped, with what was waiting behind it handed back.
+    let commands = handle.commands.clone();
+    let tell = |id: &str, command| commands.send(to(&scout_session, id, command)).unwrap();
+    tell("first", compact());
+    started(1).await;
+    tell("again", compact());
+    tell("waits", message());
+    tell("stop", AgentCommand::Cancel);
+    let mut seen = Vec::new();
+    while !seen
+        .iter()
+        .any(|e| matches!(e, AgentEvent::CompactionFailed { .. }))
+        || !seen
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Accepted { command, .. } if command == "stop"))
+    {
+        seen.extend(events_until(&mut handle, |_| true).await);
+    }
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            AgentEvent::Rejected { command, error: CommandError::Busy { reason } }
+                if command == "again" && reason.contains("scout") && !reason.contains('/')
+        )),
+        "{seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            AgentEvent::Rejected { command, error: CommandError::NotRunning } if command == "waits"
+        )),
+        "{seen:#?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, AgentEvent::CompactionFailed { error, .. } if error.is_stopped())),
+        "{seen:#?}"
+    );
+    assert_eq!(turns_ended(&scout), 1, "no turn opened over the compaction");
+
+    // Left to finish, the message behind it opens its turn then.
+    tell("second", compact());
+    started(2).await;
+    tell("after", message());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        (scout.status(), turns_ended(&scout)),
+        (AgentStatus::Idle, 1)
+    );
+    held.release.notify_one();
+    events_until(
+        &mut handle,
+        |e| matches!(e, AgentEvent::Accepted { command, .. } if command == "after"),
+    )
+    .await;
+    settled(&scout, 2).await;
+    settled(&lead, 1).await;
+
+    // Gone with the member.
+    tell("third", compact());
+    started(3).await;
+    handle
+        .commands
+        .send(AgentCommand::Invoke {
+            id: "dismiss".into(),
+            session: scout_session.clone(),
+            name: "stop".into(),
+            args: String::new(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    events_until(
+        &mut handle,
+        |e| matches!(e, AgentEvent::CompactionFailed { error, .. } if error.is_stopped()),
+    )
+    .await;
+    events_until(
+        &mut handle,
+        |e| matches!(e, AgentEvent::Invoked { failed, .. } if *failed != Some(true)),
+    )
+    .await;
+}
+
 /// A stop can overtake a queued delegation after an earlier turn has finished.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn stopping_unclaimed_work_does_not_bill_the_members_previous_turn() {

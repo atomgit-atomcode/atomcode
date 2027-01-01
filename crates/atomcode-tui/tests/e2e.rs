@@ -9274,6 +9274,29 @@ async fn a_compaction_that_could_not_be_written_says_so() {
     task.abort();
 }
 
+/// A compaction the person stopped did not fail, and is not reported as if it had.
+#[tokio::test]
+async fn a_stopped_compaction_is_said_to_be_stopped() {
+    let dir = scratch("compact-stopped");
+    let (s, agent) = start_with_agent_events(tree(&dir, &replay(r#"{ text = "ok" }"#), &[])).await;
+    let task = s.open().await;
+    s.quiet().await;
+
+    agent
+        .send(atomcode_kernel::event::AgentEvent::CompactionFailed {
+            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            error: atomcode_kernel::checkpoint::CompactionCheckpointError::stopped(),
+        })
+        .expect("the screen is listening");
+    until(&s, "已停止压缩，对话没有改动").await;
+    let screen = s.screen();
+    assert!(
+        !screen.contains("没压缩成") && !screen.contains("stopped"),
+        "{screen}"
+    );
+    task.abort();
+}
+
 /// A failed summary is not the same as a short conversation with nothing to fold.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_failed_summary_is_not_reported_as_nothing_to_compact() {

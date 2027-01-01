@@ -1036,7 +1036,16 @@ mod tests {
             trigger: CompactTrigger::Manual { focus: None },
             error: atomcode_kernel::checkpoint::CompactionCheckpointError::new("disk full"),
         };
+        let stopped = super::AgentEvent::CompactionFailed {
+            trigger: CompactTrigger::Manual { focus: None },
+            error: atomcode_kernel::checkpoint::CompactionCheckpointError::stopped(),
+        };
         for (event, text, facts) in [
+            (
+                stopped,
+                "已停止压缩，对话没有改动。",
+                json!({"phase": "failed", "trigger": "manual", "committed": false, "stopped": true}),
+            ),
             (
                 started,
                 "正在压缩对话上下文（手动请求）。",

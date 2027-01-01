@@ -911,6 +911,9 @@ pub struct Agent {
     /// [`begin_turn`](Agent::begin_turn) opens that turn already stopped; the
     /// driver clears it once that turn is over ([`Agent::settle_cancel`]).
     cancel_ahead: std::sync::atomic::AtomicBool,
+    /// The stop of a compaction running between turns on another's connection
+    /// ([`Agent::begin_compaction`]).
+    compaction: Mutex<Option<CancellationToken>>,
     /// The pump driving this agent, while one is (`docs/adr/0023` §6). Weak: the
     /// agent must not keep its own pump alive — the pump stops when whoever
     /// drives the agent lets go of it.
@@ -925,6 +928,30 @@ struct StatusOutbox {
 }
 
 struct PublishingEdit<'a>(&'a Cell<bool>);
+
+/// An agent's compaction under way ([`Agent::begin_compaction`]), over when this
+/// is dropped.
+pub struct Compacting {
+    agent: Arc<Agent>,
+    stop: CancellationToken,
+}
+
+impl Compacting {
+    /// Fired by whatever stops the agent ([`Agent::cancel`], [`Agent::interrupt`]).
+    pub fn stop(&self) -> &CancellationToken {
+        &self.stop
+    }
+}
+
+impl Drop for Compacting {
+    fn drop(&mut self) {
+        *self.agent.compaction.lock().expect("compaction poisoned") = None;
+        // What arrived meanwhile waited for this.
+        if self.agent.inbox.has_waking_input() {
+            self.agent.woke();
+        }
+    }
+}
 
 impl Drop for PublishingEdit<'_> {
     fn drop(&mut self) {
@@ -1232,12 +1259,14 @@ impl Agent {
     ///
     /// A no-op when nothing is running, which is what cancelling an idle agent
     /// means. It does not queue: a cancel that arrives before a turn opens is
-    /// not held against that turn.
+    /// not held against that turn. A compaction between turns is work too, and
+    /// stops with it ([`begin_compaction`](Self::begin_compaction)).
     pub fn cancel(&self) {
         self.stop_turn(false);
     }
 
     fn stop_turn(&self, person: bool) {
+        self.stop_compaction();
         // A synchronous persistence listener can cancel while holding the log's
         // publication lock. An idle agent has nothing to stop, and an idle edit
         // may be holding `moving` while waiting to publish to that same log.
@@ -1387,6 +1416,49 @@ impl Agent {
             |_| Some(AgentStatus::Idle),
             || *self.cancel.write().expect("cancel token poisoned") = CancellationToken::new(),
         );
+    }
+
+    /// Take the time between two turns for a compaction, or `None` when the agent
+    /// is busy: in a turn, about to open one, or being compacted already.
+    ///
+    /// The pump opens no turn until the returned guard is dropped. A turn it has
+    /// started and not opened yet still has its message waiting, so looking at the
+    /// inbox under the same hold as the status leaves no gap between the two.
+    pub fn begin_compaction(self: &Arc<Self>) -> Option<Compacting> {
+        let _still = self.moving.lock();
+        if self.status() != AgentStatus::Idle || self.inbox.has_waking_input() {
+            return None;
+        }
+        let mut running = self.compaction.lock().expect("compaction poisoned");
+        if running.is_some() {
+            return None;
+        }
+        let stop = CancellationToken::new();
+        *running = Some(stop.clone());
+        Some(Compacting {
+            agent: self.clone(),
+            stop,
+        })
+    }
+
+    /// Whether [`begin_compaction`](Self::begin_compaction) has one under way.
+    pub fn compacting(&self) -> bool {
+        self.compaction
+            .lock()
+            .expect("compaction poisoned")
+            .is_some()
+    }
+
+    /// Nothing of a stopped compaction is applied: the history stays as it was.
+    fn stop_compaction(&self) {
+        if let Some(stop) = self
+            .compaction
+            .lock()
+            .expect("compaction poisoned")
+            .as_ref()
+        {
+            stop.cancel();
+        }
     }
 
     /// Commit `events` to this agent's log between turns, or not at all.
@@ -1568,6 +1640,7 @@ impl Agents {
             cancel: RwLock::new(CancellationToken::new()),
             interrupted: std::sync::atomic::AtomicBool::new(false),
             cancel_ahead: std::sync::atomic::AtomicBool::new(false),
+            compaction: Mutex::new(None),
             commands: Mutex::new(None),
         });
         self.agents
@@ -1628,6 +1701,7 @@ impl Agents {
                 .remove(&id)
         });
         if let Some(agent) = &removed {
+            agent.stop_compaction();
             let world: Vec<Disposable> =
                 std::mem::take(&mut *agent.world.lock().expect("agent world poisoned"));
             for d in world {

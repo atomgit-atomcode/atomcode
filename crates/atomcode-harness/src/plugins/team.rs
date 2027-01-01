@@ -2187,7 +2187,7 @@ impl TeamTool {
             agent.stand_down();
             agent.cancel();
             for _ in 0..500 {
-                if agent.status() == crate::agent::AgentStatus::Idle {
+                if agent.status() == crate::agent::AgentStatus::Idle && !agent.compacting() {
                     break;
                 }
                 // A turn that had taken its message just before.

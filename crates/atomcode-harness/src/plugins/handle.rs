@@ -1322,6 +1322,7 @@ pub fn command_member(
         // as the lead's (`Agent::stand_down`).
         AgentCommand::Cancel => {
             let running = target.status() != crate::agent::AgentStatus::Idle;
+            let compacting = target.compacting();
             // Answered the way the lead's are: what this connection sent and
             // the stop withdrew is refused `NotRunning`, so the sender can hand
             // it back. Dropped in silence, a person who stopped a member lost
@@ -1337,6 +1338,8 @@ pub fn command_member(
             target.interrupt();
             if running {
                 Ok(Some(Some(target.session().current_turn())))
+            } else if compacting {
+                Ok(Some(None))
             } else {
                 Err(CommandError::NotRunning)
             }
@@ -1344,19 +1347,20 @@ pub fn command_member(
         // Between its turns, never under one; off the caller's loop, since a
         // summary is a model call.
         AgentCommand::Compact { focus } => {
-            if target.status() != crate::agent::AgentStatus::Idle {
+            let Some(compacting) = target.begin_compaction() else {
+                let name = session.rsplit('/').next().unwrap_or(session);
                 return Err(CommandError::Busy {
-                    reason: format!("{session} is working"),
+                    reason: atomcode_config::i18n::t(
+                        atomcode_config::i18n::Msg::TeamMemberBusyToCompact { name },
+                    )
+                    .into_owned(),
                 });
-            }
+            };
             let events = events.clone();
             let member = target.ctx().clone();
-            // Under the member's own stop: `command_member`'s cancel is how a
-            // person stops that member, and a summary it is writing is its work.
-            let stop = target.cancel_token();
             tokio::spawn(async move {
                 let reporting = std::sync::atomic::AtomicBool::new(false);
-                compact(&member, &events, focus, &reporting, &stop).await;
+                compact(&member, &events, focus, &reporting, compacting.stop()).await;
             });
             Ok(Some(None))
         }
@@ -1451,6 +1455,15 @@ async fn finished(turn: &mut Option<tokio::task::JoinHandle<()>>) {
         }
         None => std::future::pending::<()>().await,
     }
+}
+
+/// Whether a message waits for a turn, and no compaction on another connection
+/// ([`command_member`]) is in its way — the inbox wakes again when that ends.
+///
+/// The inbox first: such a compaction looks there before it starts
+/// ([`Agent::begin_compaction`]), so one of the two sees the other.
+fn may_open_turn(agent: &Agent) -> bool {
+    agent.inbox().has_waking_input() && !agent.compacting()
 }
 
 fn spawn_turn(
@@ -1622,7 +1635,7 @@ async fn pump(
                 }
                 // A message that arrived after the loop decided it was done
                 // starts the next turn rather than waiting for one.
-                if agent.inbox().has_waking_input() {
+                if may_open_turn(&agent) {
                     turn = Some(spawn_turn(driver.clone(), agent.clone()));
                 }
                 continue;
@@ -1647,7 +1660,7 @@ async fn pump(
                 for _ in 0..std::mem::take(&mut snapshots_waiting) {
                     send_snapshot(&ctx, &events);
                 }
-                if turn.is_none() && agent.inbox().has_waking_input() {
+                if turn.is_none() && may_open_turn(&agent) {
                     turn = Some(spawn_turn(driver.clone(), agent.clone()));
                 }
                 continue;
@@ -1656,7 +1669,7 @@ async fn pump(
             // injection alone waits for one. A command's own message arrives
             // here as well, harmlessly — the turn it started is already running.
             Woke::Inbox => {
-                if turn.is_none() && compacting.is_none() && agent.inbox().has_waking_input() {
+                if turn.is_none() && compacting.is_none() && may_open_turn(&agent) {
                     turn = Some(spawn_turn(driver.clone(), agent.clone()));
                 }
                 continue;
@@ -1773,7 +1786,7 @@ async fn pump(
                 }
                 if turn.is_some() {
                     accept(Some(agent.session().current_turn()));
-                } else if withdrawn.messages > 0 {
+                } else if withdrawn.messages > 0 || compaction_stop.is_some() {
                     accept(None);
                 } else {
                     reject(atomcode_kernel::event::CommandError::NotRunning);
@@ -1788,9 +1801,7 @@ async fn pump(
                 for focus in std::mem::take(&mut compactions_waiting) {
                     let _ = events.send(AgentEvent::CompactionFailed {
                         trigger: CompactTrigger::Manual { focus },
-                        error: atomcode_kernel::checkpoint::CompactionCheckpointError::new(
-                            "stopped before it started",
-                        ),
+                        error: atomcode_kernel::checkpoint::CompactionCheckpointError::stopped(),
                     });
                 }
                 // The driver's cancel is a person's: the turn's end records it.
@@ -1930,8 +1941,9 @@ async fn pump(
         // running claims it at its next step — that is what steering is — so a
         // second one must not be started; nor is one started over a compaction,
         // which is rewriting the history the turn would read. `CompactionDone`
-        // picks it up.
-        if turn.is_none() && compacting.is_none() {
+        // picks it up, and a compaction on another connection wakes the inbox when
+        // it ends.
+        if turn.is_none() && compacting.is_none() && !agent.compacting() {
             turn = Some(spawn_turn(driver.clone(), agent.clone()));
         }
     }

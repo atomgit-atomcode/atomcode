@@ -1821,6 +1821,8 @@ pub enum Msg<'a> {
     },
     Compacted,
     NothingWorthCompacting,
+    /// A compaction the person stopped: nothing was changed, and nothing failed.
+    CompactStopped,
     CompactFailed {
         error: &'a str,
     },
