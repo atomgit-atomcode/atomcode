@@ -652,6 +652,14 @@ pub enum AgentEvent {
         #[serde(default)]
         inputs: Vec<SteeredInput>,
     },
+    /// An internal, hidden continuation round is about to start (automatic
+    /// verification, for example). `origin` matches the persisted message's
+    /// `internal_origin`. Drivers use it to keep the round's visible events
+    /// (tool calls, etc.) out of the user-facing answer instead of guessing.
+    InternalContinuation {
+        /// Origin tag of the round, e.g. `"verify_cadence"`.
+        origin: String,
+    },
     /// A compaction is ABOUT TO RUN — emitted before the strategy plans/summarizes
     /// (a manual `/compact` may make a slow one-shot LLM summary call here). Lets a
     /// driver show a "compacting…" progress line before the possibly multi-second

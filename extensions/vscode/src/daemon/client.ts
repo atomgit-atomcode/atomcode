@@ -668,6 +668,9 @@ export class DaemonClient {
       case 'reasoning':
         callbacks.onReasoning?.(event.content);
         break;
+      case 'internal_round':
+        callbacks.onInternalRound?.(event.origin);
+        break;
       case 'tool_batch':
         callbacks.onToolBatch(
           event.calls.map((c) => ({ id: c.id, name: c.name, args: c.arguments })),

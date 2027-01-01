@@ -126,6 +126,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           markStreamActivity();
           dispatch({ type: 'APPEND_REASONING', content: msg.content });
           break;
+        case 'internalRound':
+          markStreamActivity();
+          dispatch({ type: 'MARK_INTERNAL_ROUND', origin: msg.origin });
+          break;
         case 'toolBatchStart':
           markStreamActivity();
           dispatch({ type: 'TOOL_BATCH_START', calls: msg.calls });

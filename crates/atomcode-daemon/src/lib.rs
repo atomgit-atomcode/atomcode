@@ -5455,6 +5455,11 @@ pub enum ChatEvent {
     /// LLM reasoning/thinking content
     #[serde(rename = "reasoning")]
     ReasoningDelta { content: String },
+    /// The next assistant round is an internal continuation (e.g. automatic
+    /// verification), not part of the user-facing answer. Additive: clients
+    /// that do not know this event ignore it.
+    #[serde(rename = "internal_round")]
+    InternalRound { origin: String },
     /// Tool call started
     #[serde(rename = "tool_start")]
     ToolCallStarted {
@@ -5774,6 +5779,25 @@ mod chat_event_type_tests {
             events.as_slice(),
             [ChatEvent::ToolBatchStarted { calls }] if calls[0].id == "call-1"
         ));
+    }
+
+    #[test]
+    fn internal_continuation_reaches_chat_as_internal_round() {
+        let mut projector = ChatRuntimeProjector::default();
+        let events = projector.project_agent(atomcode_kernel::event::AgentEvent::InternalContinuation {
+            origin: "verify_cadence".into(),
+        });
+
+        assert!(matches!(
+            events.as_slice(),
+            [ChatEvent::InternalRound { origin }] if origin == "verify_cadence"
+        ));
+        let json = serde_json::to_value(ChatEvent::InternalRound {
+            origin: "verify_cadence".into(),
+        })
+        .unwrap();
+        assert_eq!(json["type"], "internal_round");
+        assert_eq!(json["origin"], "verify_cadence");
     }
 
     #[test]
@@ -6892,6 +6916,7 @@ impl ChatRuntimeProjector {
                 server_message,
             }],
             Agent::TurnStarted { .. } => vec![ChatEvent::TurnStarted],
+            Agent::InternalContinuation { origin } => vec![ChatEvent::InternalRound { origin }],
             // One message per request, so there is no other it could be about.
             Agent::Rejected { .. } => vec![ChatEvent::InputWithdrawn],
             Agent::ToolCallStreaming { .. }

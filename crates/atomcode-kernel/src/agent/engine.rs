@@ -3790,6 +3790,13 @@ impl RunningAgent {
                         kind,
                         visibility,
                     } = continuation;
+                    // Name the internal round for drivers before its stream
+                    // starts so the UI never mistakes that round for the answer.
+                    if kind == ContinuationKind::VerifyCadence {
+                        self.rt.emit(AgentEvent::InternalContinuation {
+                            origin: "verify_cadence".to_string(),
+                        });
+                    }
                     active_internal_continuation = Some((kind, visibility));
                     convo.push(Message::synthetic_user(text));
                     continue;

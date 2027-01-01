@@ -409,6 +409,9 @@ fn normalise(event: &AgentEvent) -> Option<Step> {
         AgentEvent::OutputTruncationRecovery { .. } => step("TruncationRecovery", String::new()),
         AgentEvent::RateLimited { .. } => None,
         AgentEvent::Steered { .. } => step("Steered", String::new()),
+        // Display metadata: which round a driver should treat as internal
+        // (hidden verification etc.). Not a semantic turn step, like deltas.
+        AgentEvent::InternalContinuation { .. } => None,
         AgentEvent::CompactionStarted { .. } => step("CompactionStarted", String::new()),
         AgentEvent::Compacted { .. } => step("Compacted", String::new()),
         AgentEvent::CompactionFailed { .. } => step("CompactionFailed", String::new()),

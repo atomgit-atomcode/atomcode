@@ -16,7 +16,7 @@ import type {
   TodoItemData,
   TodoStatus,
 } from './types';
-import { blocksFromLegacyMessage, normalizeReasoningOrder, openRound, placeReasoningBlock } from './blocks';
+import { blockRounds, blocksFromLegacyMessage, normalizeReasoningOrder, openRound, placeReasoningBlock } from './blocks';
 import { applyTodoCall, reduceTodosFromMessages } from './todo';
 import { buildSearchMatches } from '../utils/search';
 import { createTranslator } from '../i18n';
@@ -47,6 +47,35 @@ function lastAssistantIndex(messages: ChatMessage[]): number {
     if (messages[i].role === 'assistant') return i;
   }
   return -1;
+}
+
+/** Turn a new assistant message belongs to: the preceding user turn, else its own. */
+function turnIdForNewAssistant(messages: ChatMessage[]): string {
+  const last = messages[messages.length - 1];
+  if (last?.role === 'user') return last.turnId ?? last.id;
+  return nextId();
+}
+
+/** Turn of the latest message (for inline error notices). */
+function currentTurnId(messages: ChatMessage[]): string {
+  const last = messages[messages.length - 1];
+  return last?.turnId ?? nextId();
+}
+
+/** History messages carry no turn id: assign one per real user message. */
+function assignTurnIds(messages: ChatMessage[]): ChatMessage[] {
+  let current: string | undefined;
+  return messages.map((message) => {
+    if (message.role === 'user') {
+      current = message.id;
+      return message.turnId === current ? message : { ...message, turnId: current };
+    }
+    if (message.role === 'assistant' || message.role === 'error') {
+      const turnId = current ?? message.turnId ?? message.id;
+      return message.turnId === turnId ? message : { ...message, turnId };
+    }
+    return message;
+  });
 }
 
 function artifactLanguage(artifactType: string, language?: string, title?: string): string {
@@ -161,20 +190,27 @@ function appendTextBlock(message: ChatMessage, content: string): ChatMessage {
         ...blocks,
         { id: `${message.id}-text-${blocks.length}`, round: openRound(blocks, 'content'), type: 'text' as const, content },
       ];
-  return { ...message, text: message.text + content, blocks: nextBlocks };
+  return { ...message, text: message.text + content, blocks: nextBlocks, openInternalOrigin: undefined };
 }
 
 function appendReasoningBlock(message: ChatMessage, content: string): ChatMessage {
   if (!content) return message;
-  return { ...message, blocks: placeReasoningBlock(message, content) };
+  return { ...message, blocks: placeReasoningBlock(message, content), openInternalOrigin: undefined };
 }
 
 function upsertToolBlock(message: ChatMessage, tool: ToolCallData): ChatMessage {
   const blocks = currentBlocks(message);
   const existing = blocks.findIndex((block) => block.type === 'tool' && block.tool.id === tool.id);
+  const internal = message.openInternalOrigin;
   const nextBlocks = existing >= 0
     ? blocks.map((block, index) => index === existing && block.type === 'tool' ? { ...block, tool } : block)
-    : [...blocks, { id: `${message.id}-tool-${tool.id}`, round: openRound(blocks, 'tool'), type: 'tool' as const, tool }];
+    : [...blocks, {
+        id: `${message.id}-tool-${tool.id}`,
+        round: internal ? internal.round : openRound(blocks, 'tool'),
+        ...(internal ? { internalOrigin: internal.origin } : {}),
+        type: 'tool' as const,
+        tool,
+      }];
   return { ...message, blocks: nextBlocks };
 }
 
@@ -197,7 +233,13 @@ function upsertArtifactMetadataBlock(message: ChatMessage, artifact: ArtifactDat
             }
           : block,
       )
-    : [...blocks, { id: `${message.id}-artifact-${artifact.id}`, round: openRound(blocks, 'content'), type: 'artifact' as const, artifact }];
+    : [...blocks, {
+        id: `${message.id}-artifact-${artifact.id}`,
+        round: message.openInternalOrigin ? message.openInternalOrigin.round : openRound(blocks, 'content'),
+        ...(message.openInternalOrigin ? { internalOrigin: message.openInternalOrigin.origin } : {}),
+        type: 'artifact' as const,
+        artifact,
+      }];
   return { ...message, blocks: nextBlocks };
 }
 
@@ -228,7 +270,8 @@ function appendArtifactContentBlock(message: ChatMessage, id: string, content: s
         ...blocks,
         {
           id: `${message.id}-artifact-${id}`,
-          round: openRound(blocks, 'content'),
+          round: message.openInternalOrigin ? message.openInternalOrigin.round : openRound(blocks, 'content'),
+          ...(message.openInternalOrigin ? { internalOrigin: message.openInternalOrigin.origin } : {}),
           type: 'artifact' as const,
           artifact: {
             id,
@@ -591,8 +634,10 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
   switch (action.type) {
     // ─── User sends a message ────────────────────────
     case 'ADD_USER_MESSAGE': {
+      const id = nextId();
       const msg: ChatMessage = {
-        id: nextId(),
+        id,
+        turnId: id,
         role: 'user',
         text: action.text,
         contextFiles: action.contextFiles,
@@ -627,7 +672,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       if (!queued) return state;
       return {
         ...state,
-        messages: [...state.messages, { ...queued, text: action.text, queued: false }],
+        messages: [...state.messages, { ...queued, text: action.text, queued: false, turnId: queued.id }],
         queuedMessages: state.queuedMessages.filter((msg) => msg.id !== action.id),
         activeTodos: [],
       };
@@ -658,6 +703,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       const id = nextId();
       const msg: ChatMessage = {
         id,
+        turnId: id,
         role: 'assistant',
         text: action.text,
         blocks: action.text ? [{ id: `${id}-text-0`, type: 'text', content: action.text }] : [],
@@ -672,6 +718,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
     case 'START_GENERATION': {
       const assistant: ChatMessage = {
         id: nextId(),
+        turnId: turnIdForNewAssistant(state.messages),
         role: 'assistant',
         text: '',
         blocks: [],
@@ -703,6 +750,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       }
       const assistant: ChatMessage = {
         id: nextId(),
+        turnId: turnIdForNewAssistant(state.messages),
         role: 'assistant',
         text: '',
         blocks: [],
@@ -847,6 +895,23 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       return { ...state, messages: msgs };
     }
 
+    case 'MARK_INTERNAL_ROUND': {
+      const msgs = [...state.messages];
+      const assistantIndex = lastAssistantIndex(msgs);
+      const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
+      if (assistant) {
+        const blocks = currentBlocks(assistant);
+        const rounds = blockRounds(blocks);
+        const lastRound = rounds.length ? rounds[rounds.length - 1] : -1;
+        msgs[assistantIndex] = {
+          ...assistant,
+          blocks,
+          openInternalOrigin: { origin: action.origin, round: lastRound + 1 },
+        };
+      }
+      return { ...state, messages: msgs };
+    }
+
     case 'STREAM_WARNING': {
       const msgs = [...state.messages];
       const assistantIndex = lastAssistantIndex(msgs);
@@ -972,7 +1037,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       const assistantIndex = lastAssistantIndex(msgs);
       const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
       if (assistant) {
-        msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false }, 'incomplete');
+        msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false, openInternalOrigin: undefined }, 'incomplete');
       }
       // A finished turn can no longer be answered by the daemon: settle any
       // question card still pending in ANY message, not just the last one.
@@ -1012,6 +1077,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       const settled = settleOpenQuestionBlocks(msgs);
       const errMsg: ChatMessage = {
         id: nextId(),
+        turnId: currentTurnId(settled),
         role: 'error',
         text: action.message,
         timestamp: Date.now(),
@@ -1311,6 +1377,9 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           timestamp: Date.now(),
         };
         const built = { ...message, blocks: role === 'assistant' ? blocksFromLegacyMessage(message) : undefined };
+        if (built.blocks && internalOrigin === 'verify_cadence') {
+          built.blocks = built.blocks.map((block) => ({ ...block, internalOrigin }));
+        }
         if (restoredReasoningContent && built.blocks) {
           built.blocks.unshift({
             id: `${built.id}-restored-reasoning`, round: 0, type: 'reasoning', content: restoredReasoningContent,
@@ -1318,7 +1387,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         }
         messages.push(built);
       }
-      const mergedMessages = mergeTerminalIntoHistory(messages, action.terminal, state.locale);
+      const mergedMessages = assignTurnIds(mergeTerminalIntoHistory(messages, action.terminal, state.locale));
       // Derive todos from the transcript FIRST (authoritative while the todowrite
       // calls are still present); fall back to the persisted sidecar list only
       // when the transcript yields none (a compaction drained the plan calls —

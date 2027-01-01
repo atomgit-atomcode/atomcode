@@ -215,3 +215,29 @@ test('derived rounds still choose the last text round when blocks lack round ids
   assert.deepEqual(grouped.answerTextParts, ['最终答案']);
   assert.deepEqual(grouped.processBlocks.map(item => item.block.id), ['r0', 't0', 'tool0', 'r1']);
 });
+
+test('runtime internal block markers keep the summary before a passed check', () => {
+  const message = assistant('live', '');
+  message.blocks = [
+    { id: 't0', round: 0, type: 'text', content: '总结：已提交。' },
+    { id: 'r1', round: 1, internalOrigin: 'verify_cadence', type: 'reasoning', content: '验证' },
+    { id: 'tool1', round: 1, internalOrigin: 'verify_cadence', type: 'tool',
+      tool: { ...tool('v1', 'bash'), success: true, output: 'ok' } },
+    { id: 't2', round: 2, type: 'text', content: '验证通过。' },
+  ];
+  const grouped = groupTurnBlocks([message]);
+  assert.deepEqual(grouped.answerTextParts, ['总结：已提交。', '验证通过。']);
+  assert.deepEqual(grouped.processBlocks.map(item => item.block.id), ['r1', 'tool1']);
+});
+
+test('runtime internal markers do not rescue a summary after a failed check', () => {
+  const message = assistant('live', '');
+  message.blocks = [
+    { id: 't0', round: 0, type: 'text', content: '总结：已提交。' },
+    { id: 'tool1', round: 1, internalOrigin: 'verify_cadence', type: 'tool',
+      tool: { ...tool('v1', 'bash'), success: false, output: 'exit 1' } },
+    { id: 't2', round: 2, type: 'text', content: '更正，验证失败。' },
+  ];
+  const grouped = groupTurnBlocks([message]);
+  assert.deepEqual(grouped.answerTextParts, ['更正，验证失败。']);
+});
