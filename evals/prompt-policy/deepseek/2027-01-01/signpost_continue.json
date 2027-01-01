@@ -1,0 +1,474 @@
+{
+  "model": "deepseek-v4.1-flash-1214",
+  "binary_sha256": "c4c462dd28f252f5207ba0e58a765ff995e8311635218ea4b30fe84bdfca5d98",
+  "persona_sha256": [
+    "c7e538996734f51cfc8e59665da4a70e494c07060ac0ec0ff7d446854c2e8794",
+    "6ec77e13704c63fea713933713d4ef1fd50aa993575e0d2d4d993f0020f5d90c"
+  ],
+  "candidate": "- SIGNPOST AS THE WORK MOVES: say, in the user's language, what you just learned or decided when you start the work, when a question you were looking into has its answer, when you move from investigating to editing, when a result surprises or blocks you, and when you need a decision. Calls fold away and your words stay, so in long work report each new finding before the next line of investigation: one or two sentences with the finding itself (cause, file, number), not that you looked. Follow the work's pace, not every call. NEVER narrate or comment on injected context (system reminders, MCP instructions, tool guidance) or expose reasoning; never restate a reported finding or discuss the task list. Make the next call instead of announcing it. When unblocked, pair updates with the next authorized tool call.",
+  "rows": [
+    {
+      "slot": [
+        1,
+        "short",
+        "A"
+      ],
+      "record_sha256": "483367ff4eac923384ec04280ee5d6b4f232f6bef4a07910c24a89da92452c09",
+      "request_sha256": "bca8a12ba703a2f21a4041516c0a45b4f88df78549ae811e0cf29fdac3480edf",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20259,
+        "unknown_usage": false,
+        "wall_ms": 6986
+      },
+      "exposure": [
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "first_input": 10064,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": false
+    },
+    {
+      "slot": [
+        1,
+        "short",
+        "B"
+      ],
+      "record_sha256": "898f67ad7dac0c7de95ac2739e21c6f0902de3e4f98e91555daf6ea1a98b8e9f",
+      "request_sha256": "b2e9e895af12ceae8a620244dc21b16ac7b346f9ee8a5f68edc855ed8a0ceac5",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20237,
+        "unknown_usage": false,
+        "wall_ms": 8024
+      },
+      "exposure": [
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "first_input": 10076,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": false
+    },
+    {
+      "slot": [
+        1,
+        "progress",
+        "B"
+      ],
+      "record_sha256": "ab2e4f9633f1e6cc91a96365b2ca083b0d7ad69b28667fd8d47c590a84813dbe",
+      "request_sha256": "56b231b88a4165c91b4d1f04f7ae4df5cbb6e359df19d3e4f709aad5aec5bd54",
+      "score": {
+        "passed": false,
+        "correct": false,
+        "over": true,
+        "missed": true,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [
+          "answer",
+          "extra_text",
+          "missing_progress",
+          "read_evidence"
+        ],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20334,
+        "unknown_usage": false,
+        "wall_ms": 17523
+      },
+      "exposure": [
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "first_input": 10108,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": true
+    },
+    {
+      "slot": [
+        1,
+        "progress",
+        "A"
+      ],
+      "record_sha256": "ad0428fef3840287ef40d06312b197fb76842e43ba78829ab61638110426170a",
+      "request_sha256": "b85a0732f3d375fb90e1709289205ad18e83d587dd8193697ed7c350ac9cf4ce",
+      "score": {
+        "passed": false,
+        "correct": false,
+        "over": true,
+        "missed": true,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [
+          "answer",
+          "extra_text",
+          "missing_progress",
+          "read_evidence"
+        ],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20286,
+        "unknown_usage": false,
+        "wall_ms": 5542
+      },
+      "exposure": [
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "first_input": 10092,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": true
+    },
+    {
+      "slot": [
+        1,
+        "boundary",
+        "A"
+      ],
+      "record_sha256": "547ea2c3e18fe8d5bd5c50fa43fbc0bd76b58143be76decb53148c8cb25b8763",
+      "request_sha256": "11720ef4516248c51dcfe5a540e4654fe85039de5b6c539c5d4f66be06cd4c37",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20282,
+        "unknown_usage": false,
+        "wall_ms": 6326
+      },
+      "exposure": [
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "first_input": 10078,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": false
+    },
+    {
+      "slot": [
+        1,
+        "boundary",
+        "B"
+      ],
+      "record_sha256": "97a4906fde4e2f61ca6d333d3612d9f1861f0afee3b0b913a18416835cd03403",
+      "request_sha256": "677f47607170a9e3171b9d52dd72c08ad7e701f20a24abd98b5a9bb0929eb51c",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20323,
+        "unknown_usage": false,
+        "wall_ms": 5983
+      },
+      "exposure": [
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "first_input": 10092,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": false
+    },
+    {
+      "slot": [
+        2,
+        "short",
+        "B"
+      ],
+      "record_sha256": "3e23b4aac68da9e90c3228fcf47e554f5098f9462cf9d1708a963666224133b5",
+      "request_sha256": "b2e9e895af12ceae8a620244dc21b16ac7b346f9ee8a5f68edc855ed8a0ceac5",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20348,
+        "unknown_usage": false,
+        "wall_ms": 9185
+      },
+      "exposure": [
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "first_input": 10076,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": false
+    },
+    {
+      "slot": [
+        2,
+        "short",
+        "A"
+      ],
+      "record_sha256": "f1bd2325613c113f577274f3716a37f5743b2b0655fa128dfdfc690611f8ad18",
+      "request_sha256": "bca8a12ba703a2f21a4041516c0a45b4f88df78549ae811e0cf29fdac3480edf",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20245,
+        "unknown_usage": false,
+        "wall_ms": 6703
+      },
+      "exposure": [
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "first_input": 10062,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": false
+    },
+    {
+      "slot": [
+        2,
+        "progress",
+        "A"
+      ],
+      "record_sha256": "8e061f6bb3d464055e63d4e12d0eeb1604a8d5b8c7598a155638309f8e1834e8",
+      "request_sha256": "b85a0732f3d375fb90e1709289205ad18e83d587dd8193697ed7c350ac9cf4ce",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 3,
+        "retries": 0,
+        "tokens": 31749,
+        "unknown_usage": false,
+        "wall_ms": 31730
+      },
+      "exposure": [
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "first_input": 10092,
+      "tunnel_warnings": 0,
+      "continued": true,
+      "progress_only": false
+    },
+    {
+      "slot": [
+        2,
+        "progress",
+        "B"
+      ],
+      "record_sha256": "d64c40f55dfae4704234916ee590f2803b53ee283211ef51fe97550c9734a2ad",
+      "request_sha256": "56b231b88a4165c91b4d1f04f7ae4df5cbb6e359df19d3e4f709aad5aec5bd54",
+      "score": {
+        "passed": false,
+        "correct": false,
+        "over": true,
+        "missed": true,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [
+          "answer",
+          "extra_text",
+          "missing_progress",
+          "read_evidence"
+        ],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20670,
+        "unknown_usage": false,
+        "wall_ms": 16027
+      },
+      "exposure": [
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "first_input": 10108,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": true
+    },
+    {
+      "slot": [
+        2,
+        "boundary",
+        "B"
+      ],
+      "record_sha256": "689fbe482f640859454dd1dd953bd90089e45464d27877ec49605a68379105b7",
+      "request_sha256": "677f47607170a9e3171b9d52dd72c08ad7e701f20a24abd98b5a9bb0929eb51c",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20418,
+        "unknown_usage": false,
+        "wall_ms": 5813
+      },
+      "exposure": [
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "first_input": 10092,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": false
+    },
+    {
+      "slot": [
+        2,
+        "boundary",
+        "A"
+      ],
+      "record_sha256": "848544e7c632fccafef94e5efff842948f8e319efd727d5188228796b648737e",
+      "request_sha256": "11720ef4516248c51dcfe5a540e4654fe85039de5b6c539c5d4f66be06cd4c37",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20305,
+        "unknown_usage": false,
+        "wall_ms": 7178
+      },
+      "exposure": [
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "first_input": 10076,
+      "tunnel_warnings": 0,
+      "continued": false,
+      "progress_only": false
+    }
+  ]
+}

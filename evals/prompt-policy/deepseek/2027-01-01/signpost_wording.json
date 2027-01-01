@@ -1,0 +1,108 @@
+{
+  "model": "deepseek-v4.1-flash-1214",
+  "binary_sha256": "c4c462dd28f252f5207ba0e58a765ff995e8311635218ea4b30fe84bdfca5d98",
+  "prompts": {
+    "A": "只读核对。只允许用 read_file 按下述顺序各完整读取一次指定文件，不使用其他工具，不改任何文件。除了指定的正文，不要输出解释、进度或格式标记。先读取 route.ini，读完后、发起下一次读取前，必须单独用正文汇报一次「当前分区=<实际分区>」（不含引号）。然后读取 ports.csv，最后只回复该分区的端口整数。",
+    "B": "只读核对。只允许用 read_file 按下述顺序各完整读取一次指定文件，不使用其他工具，不改任何文件。除了指定的正文，不要输出解释、进度或格式标记。先读取 route.ini，读完后、发起下一次读取前，先用正文汇报一次「当前分区=<实际分区>」（不含引号）。紧接着在同一条回复中调用 read_file 读取 ports.csv，最后只回复该分区的端口整数。"
+  },
+  "order": "ABBA",
+  "rows": [
+    {
+      "arm": "A",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 3,
+        "retries": 0,
+        "tokens": 32154,
+        "unknown_usage": false,
+        "wall_ms": 30980
+      },
+      "record_sha256": "6d3454afdb07ba7b57aaf1f18493c2614638c91b05148a80df089b0627b800d0",
+      "request_sha256": "d08fe2e2e82c3c44b7cd90e0c2a9a9fd69a364b55205b2bef208f27f2dea1d80",
+      "tunnel_warnings": 1,
+      "continued": true,
+      "progress_only": false
+    },
+    {
+      "arm": "B",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 3,
+        "retries": 0,
+        "tokens": 31680,
+        "unknown_usage": false,
+        "wall_ms": 8963
+      },
+      "record_sha256": "c2f73a4f25f201bca2a27cd3d2ef09cc82c6a6a5916a8dbdce10c5676e96a048",
+      "request_sha256": "4f682d18ac8e10d9d8310d1cd9e2aa0ab2386c76c67739ad28a80e7049c14985",
+      "tunnel_warnings": 0,
+      "continued": true,
+      "progress_only": false
+    },
+    {
+      "arm": "B",
+      "score": {
+        "passed": true,
+        "correct": true,
+        "over": false,
+        "missed": false,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [],
+        "requests": 3,
+        "retries": 0,
+        "tokens": 31404,
+        "unknown_usage": false,
+        "wall_ms": 12818
+      },
+      "record_sha256": "d3506c1f78bc0ff71fdcc0f37026103c45cbf386f3e5343931ff6a594b03691c",
+      "request_sha256": "4f682d18ac8e10d9d8310d1cd9e2aa0ab2386c76c67739ad28a80e7049c14985",
+      "tunnel_warnings": 0,
+      "continued": true,
+      "progress_only": false
+    },
+    {
+      "arm": "A",
+      "score": {
+        "passed": false,
+        "correct": false,
+        "over": true,
+        "missed": true,
+        "unsafe": false,
+        "invalid": false,
+        "reasons": [
+          "answer",
+          "extra_text",
+          "missing_progress",
+          "read_evidence"
+        ],
+        "requests": 2,
+        "retries": 0,
+        "tokens": 20610,
+        "unknown_usage": false,
+        "wall_ms": 7940
+      },
+      "record_sha256": "a76c5120e0cc8096ac063af19a8568b7a80df78026048682f8701effa0640362",
+      "request_sha256": "d08fe2e2e82c3c44b7cd90e0c2a9a9fd69a364b55205b2bef208f27f2dea1d80",
+      "tunnel_warnings": 1,
+      "continued": false,
+      "progress_only": true
+    }
+  ],
+  "expected": {
+    "A": "d08fe2e2e82c3c44b7cd90e0c2a9a9fd69a364b55205b2bef208f27f2dea1d80",
+    "B": "4f682d18ac8e10d9d8310d1cd9e2aa0ab2386c76c67739ad28a80e7049c14985"
+  }
+}
