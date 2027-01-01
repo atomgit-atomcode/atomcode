@@ -5784,9 +5784,10 @@ mod chat_event_type_tests {
     #[test]
     fn internal_continuation_reaches_chat_as_internal_round() {
         let mut projector = ChatRuntimeProjector::default();
-        let events = projector.project_agent(atomcode_kernel::event::AgentEvent::InternalContinuation {
-            origin: "verify_cadence".into(),
-        });
+        let events =
+            projector.project_agent(atomcode_kernel::event::AgentEvent::InternalContinuation {
+                origin: "verify_cadence".into(),
+            });
 
         assert!(matches!(
             events.as_slice(),
