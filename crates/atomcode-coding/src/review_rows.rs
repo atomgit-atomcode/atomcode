@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use atomcode_harness::plugins::capabilities::register_review_command_inline;
-use atomcode_harness::plugins::tools::{contribute_prompt, mount};
+use atomcode_harness::plugins::tools::{contribute_prompt, contribute_tool_prompt, mount};
 use atomcode_kernel::tool::Tool;
 use atomcode_plexus::{Context, Plugin};
 use atomcode_review::{ReviewTool, ReviewToolConfig, SharedReviewProvider};
@@ -127,7 +127,7 @@ impl Plugin for ReviewToolPlugin {
              may report findings you did not find; weigh them. Do not claim it fixed files or \
              posted comments — it does neither."
         );
-        contribute_prompt(ctx, "tool-code-review", 58, &guidance);
+        contribute_tool_prompt(ctx, "tool-code-review", 58, &guidance);
         Ok(())
     }
 }

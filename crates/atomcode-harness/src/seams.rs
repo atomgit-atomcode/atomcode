@@ -725,7 +725,18 @@ pub struct PromptRegistry {
 struct Fragment {
     id: String,
     rank: i32,
-    text: String,
+    text: FragmentText,
+}
+
+/// What a fragment says, or how to find out now.
+///
+/// A fixed fragment is the ordinary case. A live one is for guidance about
+/// tools that can leave the catalog while the tree stays up (`/toolbox`): the
+/// sentence naming a tool that is no longer offered must go with it, and come
+/// back when the tool does.
+enum FragmentText {
+    Fixed(String),
+    Live(Arc<dyn Fn() -> Option<String> + Send + Sync>),
 }
 
 impl PromptRegistry {
@@ -734,14 +745,24 @@ impl PromptRegistry {
     }
 
     pub fn contribute(&self, id: impl Into<String>, rank: i32, text: impl Into<String>) {
-        let id = id.into();
+        self.insert(id.into(), rank, FragmentText::Fixed(text.into()));
+    }
+
+    /// A fragment whose text is read at render time. Returning `None` withdraws
+    /// it for that render without removing its registration.
+    pub fn contribute_live(
+        &self,
+        id: impl Into<String>,
+        rank: i32,
+        render: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) {
+        self.insert(id.into(), rank, FragmentText::Live(render));
+    }
+
+    fn insert(&self, id: String, rank: i32, text: FragmentText) {
         let mut fragments = self.fragments.write().expect("prompt registry poisoned");
         fragments.retain(|f| f.id != id);
-        fragments.push(Fragment {
-            id,
-            rank,
-            text: text.into(),
-        });
+        fragments.push(Fragment { id, rank, text });
         fragments.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.id.cmp(&b.id)));
     }
 
@@ -753,11 +774,24 @@ impl PromptRegistry {
     }
 
     pub fn render(&self) -> String {
-        self.fragments
+        // Cloned out before evaluating: a live fragment reads the catalog, and
+        // must not do it while holding the prompt registry's lock.
+        let fragments: Vec<FragmentText> = self
+            .fragments
             .read()
             .expect("prompt registry poisoned")
             .iter()
-            .map(|f| f.text.as_str())
+            .map(|f| match &f.text {
+                FragmentText::Fixed(text) => FragmentText::Fixed(text.clone()),
+                FragmentText::Live(render) => FragmentText::Live(render.clone()),
+            })
+            .collect();
+        fragments
+            .into_iter()
+            .filter_map(|text| match text {
+                FragmentText::Fixed(text) => Some(text),
+                FragmentText::Live(render) => render(),
+            })
             .collect::<Vec<_>>()
             .join("\n\n")
     }
@@ -766,12 +800,21 @@ impl PromptRegistry {
     /// prompt or reloading its source. Removal/replacement has the same owner
     /// and visibility as `render()`.
     pub fn fragment(&self, id: &str) -> Option<String> {
-        self.fragments
+        let text = self
+            .fragments
             .read()
             .expect("prompt registry poisoned")
             .iter()
             .find(|fragment| fragment.id == id)
-            .map(|fragment| fragment.text.clone())
+            .map(|fragment| match &fragment.text {
+                FragmentText::Fixed(text) => Ok(text.clone()),
+                FragmentText::Live(render) => Err(render.clone()),
+            });
+        match text {
+            Some(Ok(text)) => Some(text),
+            Some(Err(render)) => render(),
+            None => None,
+        }
     }
 
     pub fn ids(&self) -> Vec<String> {

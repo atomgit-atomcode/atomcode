@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 use crate::seams::{Answer, Question, UserQuestionsSvc};
 
-use super::tools::{contribute_prompt, mount};
+use super::tools::{contribute_tool_prompt, mount};
 
 /// How many alternatives a question may offer.
 ///
@@ -208,7 +208,7 @@ impl Plugin for AskPlugin {
             ctx,
             vec![Arc::new(AskTool { ctx: ctx.clone() }) as Arc<dyn Tool>],
         )?;
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "tool-ask",
             54,

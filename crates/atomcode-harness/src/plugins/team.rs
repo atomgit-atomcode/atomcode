@@ -40,7 +40,7 @@ use crate::session::{Committed, SessionEvent};
 use crate::REASONING_EFFORT_LEVELS;
 
 use super::subagent::{ChildRoundCap, RoleEffort};
-use super::tools::{contribute_prompt, mount};
+use super::tools::{contribute_tool_prompt, mount};
 
 // ---- roles ----------------------------------------------------------------
 
@@ -2912,7 +2912,7 @@ impl Plugin for TeamPlugin {
         } else {
             "In an interactive session, a member's report wakes you when idle; do not poll `status` while it works."
         };
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "team",
             57,

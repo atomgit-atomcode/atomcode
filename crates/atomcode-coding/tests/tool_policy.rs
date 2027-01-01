@@ -184,3 +184,131 @@ async fn a_tool_turned_off_stays_off_when_the_tree_is_rebuilt() {
         "held, not gone — `/tools on` still brings it back"
     );
 }
+
+/// Turning a tool off takes the guidance that teaches it out of the prompt,
+/// and putting it back restores that guidance — without touching the
+/// guidance for the tools that stayed.
+#[tokio::test]
+async fn a_switched_off_tool_leaves_the_system_prompt_and_comes_back() {
+    use atomcode_harness::seams::SystemPromptSvc;
+    let dir = scratch("prompt-switch");
+    let app = mounted(&dir, "").await;
+    let tools = app.context().service::<ToolsSvc>().unwrap();
+    let prompt = || app.context().service::<SystemPromptSvc>().unwrap().render();
+
+    let before = prompt();
+    assert!(before.contains("`ast_grep`"), "control: {before}");
+    assert!(before.contains("`write_file`"), "control: {before}");
+    assert!(before.contains("`grep`"), "control: {before}");
+
+    tools.turn_off("ast_grep");
+    tools.turn_off("write_file");
+    let after = prompt();
+    assert!(
+        !after.contains("ast_grep"),
+        "disabled ast_grep must leave the prompt:\n{after}"
+    );
+    assert!(
+        !after.contains("`write_file`"),
+        "disabled write_file must leave the prompt:\n{after}"
+    );
+    assert!(
+        after.contains("`read_file`") && after.contains("`grep`"),
+        "tools left on keep their guidance:\n{after}"
+    );
+
+    tools.turn_on("ast_grep");
+    tools.turn_on("write_file");
+    let back = prompt();
+    assert!(
+        back.contains("`ast_grep`") && back.contains("`write_file`"),
+        "putting the tools back restores their guidance:\n{back}"
+    );
+}
+
+/// A config-excluded tool is just as absent from the prompt as a switched-off
+/// one: the row stayed mounted, but the tool never entered the catalog.
+#[tokio::test]
+async fn an_excluded_tool_leaves_the_system_prompt_too() {
+    use atomcode_harness::seams::SystemPromptSvc;
+    let dir = scratch("prompt-exclude");
+    let app = mounted(
+        &dir,
+        "[[patch]]\nid = \"tools\"\nconfig = { exclude = [\"ast_grep\"] }\n",
+    )
+    .await;
+    let prompt = app.context().service::<SystemPromptSvc>().unwrap().render();
+    assert!(
+        !prompt.contains("ast_grep"),
+        "excluded ast_grep must not be described:\n{prompt}"
+    );
+    assert!(prompt.contains("`grep`"), "{prompt}");
+}
+
+/// Every built-in tool the prompt mentions can be turned off and on, and the
+/// prompt follows: gone while off, and byte-identical to before once back.
+#[tokio::test]
+async fn every_builtin_tool_follows_its_switch_in_the_prompt() {
+    use atomcode_harness::seams::SystemPromptSvc;
+    let dir = scratch("prompt-every");
+    let app = mounted(&dir, "").await;
+    let tools = app.context().service::<ToolsSvc>().unwrap();
+    let render = || app.context().service::<SystemPromptSvc>().unwrap().render();
+    let before = render();
+    for name in [
+        "ast_grep",
+        "write_file",
+        "read_file",
+        "edit_file",
+        "list_directory",
+        "grep",
+        "glob",
+        "bash",
+        "bash_start",
+        "bash_poll",
+        "bash_kill",
+        "todowrite",
+        "memory",
+        "task",
+        "team",
+        "recall",
+        "list_sessions",
+        "web_search",
+        "web_fetch",
+        "code_review",
+        "ask_user",
+        "use_skill",
+        "list_skills",
+        "list_symbols",
+        "read_symbol",
+        "find_references",
+        "trace_callers",
+        "blast_radius",
+    ] {
+        if !tools.names().contains(&name.to_string()) {
+            continue;
+        }
+        tools.turn_off(name);
+        let off = render();
+        assert!(
+            !mentions_identifier(&off, name),
+            "`{name}` is off but the prompt still names it:\n{off}"
+        );
+        tools.turn_on(name);
+    }
+    assert_eq!(render(), before, "restoring every tool restores the prompt");
+}
+
+fn mentions_identifier(text: &str, name: &str) -> bool {
+    let mut from = 0;
+    while let Some(found) = text[from..].find(name) {
+        let start = from + found;
+        let end = start + name.len();
+        let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if boundary(text[..start].chars().next_back()) && boundary(text[end..].chars().next()) {
+            return true;
+        }
+        from = start + name.chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    false
+}

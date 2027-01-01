@@ -1268,7 +1268,9 @@ impl Plugin for HostToolsPlugin {
                     } else {
                         text.to_string()
                     };
-                    atomcode_harness::plugins::tools::contribute_prompt(ctx, &id, rank, &guidance);
+                    atomcode_harness::plugins::tools::contribute_tool_prompt(
+                        ctx, &id, rank, &guidance,
+                    );
                 }
             }
         }
@@ -3034,7 +3036,7 @@ impl Plugin for CapabilityCommandsPlugin {
                 "This host does not resume the session when a background job finishes; the run ends with the model's response. Use bash_poll to wait for required results before answering.",
             )
         };
-        atomcode_harness::plugins::tools::contribute_prompt(
+        atomcode_harness::plugins::tools::contribute_tool_prompt(
             ctx,
             "background-completion-policy",
             52,

@@ -3771,7 +3771,7 @@ impl Plugin for CodingPersonaPlugin {
         // Rank 0, and an id of this row's own: the identity line goes first,
         // and the generic row it replaces is removed by `CODING_ROWS` rather
         // than overwritten here.
-        atomcode_harness::plugins::tools::contribute_prompt(ctx, "persona-atomcode", 0, &text);
+        atomcode_harness::plugins::tools::contribute_tool_prompt(ctx, "persona-atomcode", 0, &text);
         Ok(())
     }
 }

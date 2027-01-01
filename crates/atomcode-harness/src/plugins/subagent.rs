@@ -36,7 +36,7 @@ use crate::seams::{
     SystemPromptSvc, ToolBox, ToolsSvc,
 };
 
-use super::tools::{contribute_prompt, mount};
+use super::tools::{contribute_prompt, contribute_tool_prompt, mount};
 
 /// Ends a delegated turn after its own budget, independent of the parent's.
 pub(crate) struct ChildRoundCap {
@@ -754,7 +754,7 @@ impl Plugin for SubagentPlugin {
         // colliding. It used to sit in the coding persona, which described the chain assembly's
         // `task` (`subagent_type`/`difficulty`) in the same breath, so the model was told about
         // a tool with different parameters than the one it actually had.
-        contribute_prompt(
+        contribute_tool_prompt(
             ctx,
             "subagent",
             57,

@@ -73,7 +73,7 @@ impl Plugin for CodingPersonaPlugin {
             text.push_str(extra.trim());
         }
         // Rank 0: the persona leads, tool guidance follows.
-        super::tools::contribute_prompt(ctx, "persona-coding", 0, &text);
+        super::tools::contribute_tool_prompt(ctx, "persona-coding", 0, &text);
         Ok(())
     }
 }
@@ -120,7 +120,7 @@ impl Plugin for SecurityPersonaPlugin {
         "a read-only security reviewer that must establish reachability"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
-        super::tools::contribute_prompt(ctx, "persona-security", 0, SECURITY_PERSONA);
+        super::tools::contribute_tool_prompt(ctx, "persona-security", 0, SECURITY_PERSONA);
         Ok(())
     }
 }
