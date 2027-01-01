@@ -168,6 +168,8 @@ interface BlockMeta {
   id: string;
   /** Tool round this block belongs to within an assistant message. */
   round?: number;
+  /** Runtime tagged this block as part of an internal round (e.g. verification). */
+  internalOrigin?: string;
 }
 
 export type MessageBlock =
@@ -181,8 +183,12 @@ export type MessageBlock =
 
 /** A single chat message (user or assistant) */
 export interface ChatMessage {
+  /** Turn this message belongs to; folding and grouping are scoped to one turn. */
+  turnId?: string;
   /** History explicitly identified this tool round as automatic verification. */
   verificationRound?: boolean;
+  /** Live internal round announced by the runtime for the next blocks. */
+  openInternalOrigin?: { origin: string; round: number };
   id: string;
   role: 'user' | 'assistant' | 'error';
   text: string;
@@ -278,6 +284,7 @@ export type ChatAction =
   | { type: 'TOOL_START'; id: string; name: string; args: string }
   | { type: 'TOOL_PROGRESS'; id: string; progress: string }
   | { type: 'TOOL_RESULT'; id: string; name: string; output: string; success: boolean; durationMs: number }
+  | { type: 'MARK_INTERNAL_ROUND'; origin: string }
   | { type: 'STREAM_WARNING'; message: string }
   | { type: 'SET_PERSISTENCE_WARNING'; message?: string }
   | { type: 'STREAM_RATE_LIMITED'; notice: RateLimitNotice }
@@ -340,6 +347,7 @@ export type ExtensionMessage =
   | { type: 'generationStarted' }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
+  | { type: 'internalRound'; origin: string }
   | { type: 'toolBatchStart'; calls: Array<{ id: string; name: string; args: string }> }
   | { type: 'toolStart'; id?: string; name: string; args: string }
   | { type: 'toolProgress'; id: string; progress: string }

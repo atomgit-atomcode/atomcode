@@ -25,45 +25,99 @@ export function filteredBlocks(message: ChatMessage): MessageBlock[] {
   return allBlocks(message).filter(visible);
 }
 
-// Keep one prior summary only across explicitly verified rounds. A normal
-// tool run, a failed check or an adjacent reply may instead be a correction.
-function verifiedSummary(messages: ChatMessage[], blocks: MessageBlock[][], anchor: number) {
-  if (blocks[anchor].some(block => block.type === 'tool')) return [];
-  let prior = anchor - 1;
-  while (messages[prior]?.verificationRound) {
-    const checks = blocks[prior].filter(block => block.type === 'tool');
-    if (!checks.length || checks.some(({ tool }) =>
-      tool.status !== 'done' || !tool.success || tool.output === undefined)) return [];
-    prior--;
-  }
-  if (prior < 0 || prior === anchor - 1 || blocks[prior].some(block => block.type === 'tool')) return [];
-  return blocks[prior].filter(block => block.type === 'text' && block.content.trim());
+interface TurnEntry {
+  block: MessageBlock;
+  messageIndex: number;
+  round: number;
+  /** Runtime marked this block/message as an internal round (e.g. verification). */
+  internal: boolean;
+}
+
+function turnEntries(messages: ChatMessage[], blocks: MessageBlock[][]): TurnEntry[] {
+  const entries: TurnEntry[] = [];
+  blocks.forEach((messageBlocks, messageIndex) => {
+    const message = messages[messageIndex];
+    const rounds = blockRounds(messageBlocks);
+    messageBlocks.forEach((block, index) => {
+      entries.push({
+        block,
+        messageIndex,
+        round: rounds[index],
+        internal: block.internalOrigin !== undefined || message.verificationRound === true,
+      });
+    });
+  });
+  return entries;
+}
+
+function isVisibleText(entry: TurnEntry): boolean {
+  return !entry.internal && entry.block.type === 'text' && entry.block.content.trim().length > 0;
+}
+
+function verifiedChecks(checks: TurnEntry[]): boolean {
+  return checks.length > 0 && checks.every(({ block }) =>
+    block.type === 'tool'
+    && block.tool.status === 'done'
+    && block.tool.success === true
+    && block.tool.output !== undefined);
 }
 
 // Live messages span tool rounds, while history has one message per round.
-// The final answer is the last round (within the last message that carries
-// text) holding a non-empty text block. Round membership comes from explicit
-// block.round when streaming set it, otherwise from tool boundaries; either
-// way a reasoning block cannot move an answer into the process fold.
+// The final answer is the last non-internal round (within the last message that
+// carries visible text) holding a non-empty text block. Round membership comes
+// from explicit block.round when streaming set it, otherwise from tool
+// boundaries; either way a reasoning block cannot move an answer into the
+// process fold.
+//
+// A summary written before runtime-marked internal rounds (automatic
+// verification) stays visible when every internal check succeeded and the only
+// thing between it and the final confirmation is those internal rounds. A
+// normal tool run, a failed check or an adjacent reply may instead be a
+// correction, so the walk stops there and keeps only the final round.
 function answerBlocks(messages: ChatMessage[], blocks: MessageBlock[][]): Set<MessageBlock> {
   const answer = new Set<MessageBlock>();
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const messageBlocks = blocks[i];
-    if (!messageBlocks.length) continue;
-    const rounds = blockRounds(messageBlocks);
-    let lastTextRound = -1;
-    for (let j = 0; j < messageBlocks.length; j++) {
-      const block = messageBlocks[j];
-      if (block.type === 'text' && block.content.trim()) lastTextRound = rounds[j];
+  const entries = turnEntries(messages, blocks);
+
+  let anchor = -1;
+  for (let index = entries.length - 1; index >= 0; index--) {
+    if (isVisibleText(entries[index])) {
+      anchor = index;
+      break;
     }
-    if (lastTextRound < 0) continue;
-    for (let j = 0; j < messageBlocks.length; j++) {
-      const block = messageBlocks[j];
-      if (rounds[j] !== lastTextRound) continue;
-      if (block.type === 'text' && block.content.trim()) answer.add(block);
+  }
+  if (anchor < 0) return answer;
+
+  const anchorMessage = entries[anchor].messageIndex;
+  const anchorRound = entries[anchor].round;
+  for (const entry of entries) {
+    if (entry.messageIndex === anchorMessage
+      && entry.round === anchorRound
+      && isVisibleText(entry)) {
+      answer.add(entry.block);
     }
-    for (const block of verifiedSummary(messages, blocks, i)) answer.add(block);
-    break;
+  }
+
+  // Find where the answer round starts, then cross runtime-marked internal
+  // rounds only. Anything else ends the rescue.
+  let firstAnchor = entries.findIndex((entry) =>
+    entry.messageIndex === anchorMessage && entry.round === anchorRound);
+  let checks: TurnEntry[] = [];
+  for (let index = firstAnchor - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (entry.internal) {
+      if (entry.block.type === 'tool') checks.push(entry);
+      continue;
+    }
+    if (!isVisibleText(entry) || checks.length === 0 || !verifiedChecks(checks)) return answer;
+    // The earlier summary must be a text-only round; a tool round is work or a
+    // correction, not a prior answer.
+    const sameRound = entries.filter((candidate) =>
+      candidate.messageIndex === entry.messageIndex && candidate.round === entry.round);
+    if (sameRound.some((candidate) => candidate.block.type === 'tool')) return answer;
+    for (const candidate of sameRound) {
+      if (isVisibleText(candidate)) answer.add(candidate.block);
+    }
+    return answer;
   }
   return answer;
 }

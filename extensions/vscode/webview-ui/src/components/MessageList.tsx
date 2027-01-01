@@ -2,6 +2,7 @@ import React, { useRef, useEffect, useCallback, useState, useMemo } from 'react'
 import { useChatContext } from '../state/ChatProvider';
 import { UserMessage } from './UserMessage';
 import { AssistantMessage, TurnAssistantGroup } from './AssistantMessage';
+import { groupDisplayTurns } from './displayTurns';
 import { SearchBar } from './SearchBar';
 import { useT } from '../i18n';
 import { highlightPlainText } from '../utils/search';
@@ -70,26 +71,7 @@ export function MessageList() {
         onScroll={handleScroll}
       >
         {(() => {
-          type DisplayTurn = { key: string; user?: typeof state.messages[number]; assistants: typeof state.messages; errors: typeof state.messages };
-          type DisplayItem = { kind: 'turn'; turn: DisplayTurn } | { kind: 'message'; message: typeof state.messages[number] };
-          const items: DisplayItem[] = [];
-          let currentTurn: DisplayTurn | null = null;
-          for (const msg of state.messages) {
-            if (msg.role === 'user') {
-              currentTurn = { key: `turn-${msg.id}`, user: msg, assistants: [], errors: [] };
-              items.push({ kind: 'turn', turn: currentTurn });
-            } else if (msg.role === 'assistant') {
-              if (!currentTurn) {
-                currentTurn = { key: `turn-${msg.id}`, assistants: [], errors: [] };
-                items.push({ kind: 'turn', turn: currentTurn });
-              }
-              currentTurn.assistants.push(msg);
-            } else if (currentTurn) {
-              currentTurn.errors.push(msg);
-            } else {
-              items.push({ kind: 'message', message: msg });
-            }
-          }
+          const items = groupDisplayTurns(state.messages);
 
           const decorate = (msg: typeof state.messages[number]) => {
             const isMatch = hasSearch && matchedIds.has(msg.id);

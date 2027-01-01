@@ -12,6 +12,7 @@ import {
 import { renderCodeBlockHtml } from '../src/components/codeBlockRendering';
 import { parseDiff } from '../src/components/DiffView';
 import { groupTurnBlocks } from '../src/components/turnGrouping';
+import { groupDisplayTurns } from '../src/components/displayTurns';
 import { markdownToHtml } from '../src/components/Markdown';
 import { prepareMarkdownForRender, repairStreamingMarkdown } from '../src/components/streamingMarkdown';
 import {
@@ -1600,3 +1601,167 @@ function testNativeReasoningWinsOverPartialStream() {
   assert.deepEqual(state.messages[1].blocks?.map(b => 'content' in b && b.content), ['early + late', 'answer']);
 }
 testNativeReasoningWinsOverPartialStream();
+
+function testLiveVerifyRoundKeepsSummaryVisible() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '总结：已提交，commit abc123。' });
+  state = chatReducer(state, { type: 'MARK_INTERNAL_ROUND', origin: 'verify_cadence' });
+  state = chatReducer(state, { type: 'TOOL_BATCH_START', calls: [{ id: 'v1', name: 'bash', args: '{}' }] });
+  state = chatReducer(state, { type: 'TOOL_RESULT', id: 'v1', name: 'bash', output: 'ok', success: true, durationMs: 1 });
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '验证通过，全部完成。' });
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+
+  const toolBlock = state.messages[0].blocks?.find((block) => block.type === 'tool');
+  assert.equal(toolBlock?.internalOrigin, 'verify_cadence');
+  // The internal round must not share the summary's round number.
+  const summaryBlock = state.messages[0].blocks?.find((block) => block.type === 'text');
+  assert.notEqual(toolBlock?.round, summaryBlock?.round);
+
+  const grouped = groupTurnBlocks(state.messages);
+  assert.deepEqual(grouped.answerTextParts, [
+    '总结：已提交，commit abc123。',
+    '验证通过，全部完成。',
+  ]);
+  assert.deepEqual(grouped.processBlocks.map((item) => item.block.type), ['tool']);
+}
+testLiveVerifyRoundKeepsSummaryVisible();
+
+function testLiveFailedVerifyRoundFoldsSummary() {
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '总结：已提交。' });
+  state = chatReducer(state, { type: 'MARK_INTERNAL_ROUND', origin: 'verify_cadence' });
+  state = chatReducer(state, { type: 'TOOL_START', id: 'v1', name: 'bash', args: '{}' });
+  state = chatReducer(state, { type: 'TOOL_RESULT', id: 'v1', name: 'bash', output: 'exit 1', success: false, durationMs: 1 });
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '更正，验证失败。' });
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+
+  const grouped = groupTurnBlocks(state.messages);
+  assert.deepEqual(grouped.answerTextParts, ['更正，验证失败。']);
+}
+testLiveFailedVerifyRoundFoldsSummary();
+
+function testLiveWithoutInternalMarkerFallsBackToLastRound() {
+  // Older daemon: no internal_round marker, so the heuristic keeps only the
+  // last text round. This documents the fallback, not the preferred path.
+  let state = startAssistantState();
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '总结：已提交。' });
+  state = chatReducer(state, { type: 'TOOL_START', id: 'v1', name: 'bash', args: '{}' });
+  state = chatReducer(state, { type: 'TOOL_RESULT', id: 'v1', name: 'bash', output: 'ok', success: true, durationMs: 1 });
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '验证通过。' });
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+
+  const grouped = groupTurnBlocks(state.messages);
+  assert.deepEqual(grouped.answerTextParts, ['验证通过。']);
+}
+testLiveWithoutInternalMarkerFallsBackToLastRound();
+
+function testHistoryVerifyRoundBlocksCarryInternalOrigin() {
+  const state = chatReducer(initialState, { type: 'LOAD_SESSION_MESSAGES', messages: [
+    { role: 'assistant', content: '总结：已提交。' },
+    { role: 'assistant', content: '', internal_origin: 'verify_cadence',
+      tool_calls: [{ id: 'v1', name: 'bash', arguments: '{}' }] },
+    { role: 'tool', content: 'ok', tool_result: { call_id: 'v1', success: true, summary: 'ok', line_count: 1 } },
+    { role: 'assistant', content: '验证通过。' },
+  ] });
+  const verification = state.messages[1];
+  assert.equal(verification.verificationRound, true);
+  assert.equal(verification.blocks?.every((block) => block.internalOrigin === 'verify_cadence'), true);
+  assert.deepEqual(groupTurnBlocks(state.messages).answerTextParts, ['总结：已提交。', '验证通过。']);
+}
+testHistoryVerifyRoundBlocksCarryInternalOrigin();
+
+function completedFirstTurnState() {
+  let state = chatReducer({ ...initialState, messages: [], queuedMessages: [] }, {
+    type: 'ADD_USER_MESSAGE', text: '第一轮问题',
+  });
+  state = chatReducer(state, { type: 'START_GENERATION' });
+  state = chatReducer(state, { type: 'TOOL_BATCH_START', calls: [{ id: 't1', name: 'read_file', args: '{}' }] });
+  state = chatReducer(state, { type: 'TOOL_RESULT', id: 't1', name: 'read_file', output: 'ok', success: true, durationMs: 1 });
+  state = chatReducer(state, { type: 'APPEND_TEXT', content: '第一轮最终答案。' });
+  state = chatReducer(state, { type: 'GENERATION_DONE' });
+  return state;
+}
+
+function testStandaloneAssistantNoticeDoesNotFoldPreviousTurn() {
+  let state = completedFirstTurnState();
+  const firstTurnId = state.messages[0].turnId;
+  assert.equal(state.messages[1].turnId, firstTurnId);
+
+  state = chatReducer(state, { type: 'ADD_ASSISTANT_MESSAGE', text: 'Signed in as AE.' });
+  const notice = state.messages[2];
+  assert.notEqual(notice.turnId, firstTurnId, 'standalone notice must own its own turn');
+
+  const turns = groupDisplayTurns(state.messages).filter((item) => item.kind === 'turn');
+  assert.equal(turns.length, 2);
+  const first = turns[0];
+  const second = turns[1];
+  assert.ok(first.kind === 'turn' && second.kind === 'turn');
+  // The earlier turn keeps its own answer; the notice cannot displace it.
+  assert.deepEqual(groupTurnBlocks(first.turn.assistants).answerTextParts, ['第一轮最终答案。']);
+  assert.deepEqual(groupTurnBlocks(second.turn.assistants).answerTextParts, ['Signed in as AE.']);
+}
+testStandaloneAssistantNoticeDoesNotFoldPreviousTurn();
+
+function testNextTurnAssistantNeverJoinsPreviousTurn() {
+  let state = completedFirstTurnState();
+  const firstTurnId = state.messages[0].turnId;
+  // A new generation without a preceding user message (e.g. resume) must not
+  // attach to the completed turn and fold its answer.
+  state = chatReducer(state, { type: 'RESUME_STREAMING' });
+  assert.notEqual(state.messages[2].turnId, firstTurnId);
+  const turns = groupDisplayTurns(state.messages).filter((item) => item.kind === 'turn');
+  assert.equal(turns.length, 2);
+
+  let next = chatReducer(completedFirstTurnState(), { type: 'ADD_USER_MESSAGE', text: '第二轮问题' });
+  const secondUser = next.messages[2];
+  next = chatReducer(next, { type: 'START_GENERATION' });
+  assert.equal(next.messages[3].turnId, secondUser.turnId);
+  assert.notEqual(next.messages[3].turnId, firstTurnId);
+
+  const grouped = groupDisplayTurns(next.messages).filter((item) => item.kind === 'turn');
+  assert.equal(grouped.length, 2);
+  const first = grouped[0];
+  assert.ok(first.kind === 'turn');
+  assert.deepEqual(groupTurnBlocks(first.turn.assistants).answerTextParts, ['第一轮最终答案。']);
+}
+testNextTurnAssistantNeverJoinsPreviousTurn();
+
+function testQueuedMessageStartsItsOwnTurn() {
+  let state = completedFirstTurnState();
+  const firstTurnId = state.messages[0].turnId;
+  state = chatReducer(state, { type: 'ADD_QUEUED_MESSAGE', id: 'q1', text: '排队问题' });
+  state = chatReducer(state, { type: 'queuedMessageSent', id: 'q1', text: '排队问题' });
+  state = chatReducer(state, { type: 'START_GENERATION' });
+  const user = state.messages[2];
+  const assistant = state.messages[3];
+  assert.equal(user.turnId, 'q1');
+  assert.equal(assistant.turnId, user.turnId);
+  assert.notEqual(assistant.turnId, firstTurnId);
+}
+testQueuedMessageStartsItsOwnTurn();
+
+function testHistoryLoadScopesTurnsByUserMessage() {
+  const state = chatReducer(initialState, { type: 'LOAD_SESSION_MESSAGES', messages: [
+    { role: 'user', content: '第一轮' },
+    { role: 'assistant', content: '第一轮答案。' },
+    { role: 'user', content: '第二轮' },
+    { role: 'assistant', content: '第二轮答案。' },
+  ] });
+  const [u1, a1, u2, a2] = state.messages;
+  assert.equal(a1.turnId, u1.turnId);
+  assert.equal(a2.turnId, u2.turnId);
+  assert.notEqual(u1.turnId, u2.turnId);
+
+  const turns = groupDisplayTurns(state.messages);
+  assert.equal(turns.length, 2);
+  for (const item of turns) {
+    assert.ok(item.kind === 'turn');
+    assert.equal(item.turn.assistants.length, 1);
+  }
+  const first = turns[0];
+  const second = turns[1];
+  assert.ok(first.kind === 'turn' && second.kind === 'turn');
+  assert.deepEqual(groupTurnBlocks(first.turn.assistants).answerTextParts, ['第一轮答案。']);
+  assert.deepEqual(groupTurnBlocks(second.turn.assistants).answerTextParts, ['第二轮答案。']);
+}
+testHistoryLoadScopesTurnsByUserMessage();

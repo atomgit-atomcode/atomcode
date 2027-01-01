@@ -149,7 +149,7 @@ interface SessionRuntime {
   /// attach an old reasoning block to a different assistant message.
   reasoningRestores?: Array<{ index: number; content: string; anchor: string }>;
   eventBuffer: Array<{
-    type: 'userMessage' | 'text' | 'reasoning' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'permissionResolved' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
+    type: 'userMessage' | 'text' | 'reasoning' | 'internalRound' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'permissionResolved' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
     data: any;
   }>;
 }
@@ -1573,6 +1573,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this._postStreamEventIfReady(streamSessionId, { type: 'reasoning', content });
         }
       },
+      onInternalRound: (origin) => {
+        const srt = runtimeForStream();
+        if (!srt) return;
+        record(srt, { type: 'internalRound', data: { origin } });
+        this._postStreamEventIfReady(streamSessionId, { type: 'internalRound', origin });
+      },
       onToolBatch: (calls) => {
         const srt = runtimeForStream();
         if (!srt) return;
@@ -2807,6 +2813,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           if (!lateReasoningEvent) {
             post({ type: 'reasoning', content: evt.data.content });
           }
+          break;
+        case 'internalRound':
+          post({ type: 'internalRound', origin: evt.data.origin });
           break;
         case 'toolBatchStart':
           post({ type: 'toolBatchStart', calls: evt.data.calls });

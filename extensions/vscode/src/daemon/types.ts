@@ -47,6 +47,7 @@ export type ChatEvent =
   | { type: 'mode'; mode: ApprovalMode }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
+  | { type: 'internal_round'; origin: string }
   | { type: 'tool_batch'; calls: Array<{ id: string; name: string; arguments: string }> }
   | { type: 'tool_start'; id?: string; name: string; arguments: string }
   | { type: 'tool_progress'; id: string; progress: string }
@@ -365,6 +366,7 @@ export interface ChatStreamCallbacks {
   onPermissionResolved?: (callId: string, approvalId: string) => void;
   onUserInputResolved?: (requestId: number) => void;
   onReasoning?: (content: string) => void;
+  onInternalRound?: (origin: string) => void;
   onToolBatch: (calls: Array<{ id: string; name: string; args: string }>) => void;
   onToolStart: (id: string | undefined, name: string, args: string) => void;
   onToolProgress: (id: string, progress: string) => void;
