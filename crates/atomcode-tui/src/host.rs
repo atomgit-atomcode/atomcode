@@ -7736,6 +7736,19 @@ impl Host {
         frame.place("attachment-preview", rect, lines);
     }
 
+    /// How many times a person has spoken in the conversation on screen, a
+    /// resumed one's history included. A command they typed is shown as their
+    /// words too, but belongs to no turn.
+    pub(crate) fn prompt_count(&self) -> usize {
+        let stream = self.stream.read().expect("stream poisoned");
+        let pres = self.presentation.read().expect("presentation poisoned");
+        let spoken = |slot: &&crate::block::Slot| {
+            let block = slot.block();
+            block.kind() == "user" && block.at.turn > 0 && !pres.is_rewound(block.at.turn)
+        };
+        stream.slots().iter().filter(spoken).count()
+    }
+
     /// Every prompt, oldest first, and which one the reader is in: the one whose
     /// turn the top row belongs to, or the newest when the view is at the bottom.
     ///

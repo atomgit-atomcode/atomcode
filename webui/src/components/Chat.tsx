@@ -38,6 +38,7 @@ import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTime
 import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/useTimelineMessages';
 import { loadAfterSessionSwitch, readHistoryPage, type InitialHistoryState } from '../lib/sessionSwitch';
 import { detectSlashMenuQuery, type SlashMenuItem } from '../lib/slashCommands';
+import { RECAP_PROMPTS, RecapWait } from '../lib/turnRecap';
 import { useSkills, refreshSkills, invalidateSkills } from '../skills';
 import type { LiveGoalProgress, LiveLoopProgress, SessionActivity, VoiceCapabilities } from '../api';
 // Task 13 — Chat view with streaming rendering
@@ -684,13 +685,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // 只有当前 tab 实际提交过回合，或从 /live 观察到 running=true，终态才有
   // 通知资格。初始/重连时重放的 idle state 不能伪装成一次新完成事件。
   const notificationTurnActiveRef = useRef(false);
-  const recapTurn = useRef({ away: false, autonomous: false });
+  const recapTurn = useRef({ autonomous: false });
+  const recapWait = useRef(new RecapWait(() => document.hidden));
   const recapAutonomy = useRef({ goal: false, loop: false });
 
   function observeTurnStart(autonomous = false) {
     notificationTurnActiveRef.current = true;
     turnStartedAtRef.current = Date.now();
-    recapTurn.current = { away: document.hidden, autonomous };
+    recapTurn.current = { autonomous };
+    recapWait.current.turnEnded();
   }
 
   function finishAssistantTurn(
@@ -703,24 +706,43 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       ? { session, generation: sessionGenerationRef.current, sync: syncRef.current }
       : null);
     const ts = Date.now();
-    const elapsed = stats?.duration_ms ?? ts - (turnStartedAtRef.current ?? ts);
     const turnId = stats?.turn_id;
     const recapKey = session && turnId && stopReason === 'stopped' && !autonomous
       && !recapTurn.current.autonomous && notificationTurnActiveRef.current
       // The last placeholder can belong to a steer that is about to become
       // the next turn. Wait for a terminal with an unambiguous assistant row.
       && (!syncRef.current || pendingSteersRef.current.length === 0)
-      && (elapsed >= 120_000 || recapTurn.current.away || document.hidden)
+      && messagesRef.current.filter(message => message.role === 'user').length >= RECAP_PROMPTS
       ? `${session}/${turnId}` : undefined;
     stampLastAssistantCompletion(ts, stopReason, session, recapKey, stats?.duration_ms);
-    if (!recapKey || !session || !turnId) return;
+    if (!recapKey || !session || !turnId) { recapWait.current.turnEnded(); return; }
     const generation = sessionGenerationRef.current;
-    void getTurnRecap(session, turnId).then(text => {
-      if (!text || activeIdRef.current !== session || generation !== sessionGenerationRef.current) return;
-      setMessages(current => current.map(message =>
-        message.recapKey === recapKey ? { ...message, recap: text } : message));
-    }).catch(() => {
-      // An unavailable auxiliary result leaves the completed turn usable.
+    const left = () => activeIdRef.current !== session || generation !== sessionGenerationRef.current;
+    recapWait.current.turnEnded(() => {
+      if (left()) return;
+      void getTurnRecap(session, turnId).then(text => {
+        if (!text || left()) return;
+        setMessages(current => current.map(message =>
+          message.recapKey === recapKey ? { ...message, recap: text } : message));
+      }).catch(() => {
+        // An unavailable auxiliary result leaves the completed turn usable.
+      });
+    });
+  }
+  /** `/recap`: the same line under the last reply, now, whoever is looking. */
+  async function recapNow() {
+    const session = activeIdRef.current;
+    const turnId = [...messagesRef.current].reverse().find(message => message.role === 'user' && message.turnId)?.turnId;
+    if (busyRef.current) { pushCommandNotice(t('cmd.recap.afterTurn')); return; }
+    if (!session || !turnId) { pushCommandNotice(t('cmd.recap.nothingYet')); return; }
+    recapWait.current.turnEnded();
+    const generation = sessionGenerationRef.current;
+    const text = await getTurnRecap(session, turnId).catch(() => null);
+    if (activeIdRef.current !== session || generation !== sessionGenerationRef.current || busyRef.current) return;
+    if (!text) { pushCommandNotice(t('cmd.recap.failed')); return; }
+    setMessages(current => {
+      const at = current.map(message => message.role).lastIndexOf('assistant');
+      return current.map((message, index) => index === at ? { ...message, recap: text } : message);
     });
   }
   function finishTurnNotification(info: {
@@ -1881,9 +1903,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     scrollRestorationRef.current = restore;
     const visibility = () => {
       if (document.hidden) {
-        if (notificationTurnActiveRef.current) recapTurn.current.away = true;
+        recapWait.current.left();
         restore.suspend();
-      } else restore.resume();
+      } else {
+        recapWait.current.back();
+        restore.resume();
+      }
     };
     const pagehide = () => restore.suspend();
     const pageshow = () => restore.resume();
@@ -1896,6 +1921,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     restore.layout();
     return () => {
       restore.dispose();
+      recapWait.current.back();
       scrollRestorationRef.current = null;
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('pagehide', pagehide);
@@ -3560,6 +3586,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       },
       openPage: onOpenPage,
       notice: (text) => pushCommandNotice(text),
+      recap: recapNow,
       submitPrompt: (text) => {
         if (busyRef.current && syncRef.current) { void queueLive(text, []); return; }
         if (busyRef.current) {

@@ -1289,8 +1289,8 @@ impl Moment {
             .is_none_or(|row| row.value == "true")
     }
 
-    /// Whether a turn the person was away from, or that ran long, is followed
-    /// by a `※ recap:` line (`ui.recap`). On for no row at all, on the terms
+    /// Whether a person who has been away for a while gets a `※ recap:` line
+    /// (`ui.recap`); `/recap` writes one either way. On for no row at all, on the terms
     /// [`Moment::status_dot_on`] keeps.
     pub fn recap_on(&self) -> bool {
         self.settings

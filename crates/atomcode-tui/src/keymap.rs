@@ -306,6 +306,10 @@ pub enum Action {
     /// a relative one under the session's working directory) — the handler
     /// holds only the session id, which is not a directory.
     PasteFrom(Option<String>),
+    /// `/recap`: a `※ recap:` of the conversation, asked for now rather than
+    /// waited for. The screen's to do: it draws the line and knows whether a
+    /// turn is running.
+    Recap,
     /// Pull the settings panel up over the composer, or put it away if it is
     /// already up.
     ///

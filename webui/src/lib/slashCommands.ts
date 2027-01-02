@@ -45,6 +45,7 @@ export interface SlashHandlers {
   openPage?(page: 'skills' | 'mcp'): void;
   notice(text: string): void;
   submitPrompt?(text: string): void | Promise<void>;
+  recap?(): void | Promise<void>;
   execServerCommand(command: string, arg: string): void | Promise<void>;
   t(key: string, params?: Record<string, string | number>): string;
 }
@@ -110,6 +111,7 @@ export const FRONTEND_COMMANDS: SlashCommandDef[] = [
   { name: 'quality', descKey: 'cmd.quality.desc', argHint: 'on|off|status|evidence|waive <reason>', run: (a, h) => h.execServerCommand('quality', a) },
   { name: 'context', descKey: 'cmd.context.desc', run: (a, h) => h.execServerCommand('context', a) },
   { name: 'compact', descKey: 'cmd.compact.desc', argHint: '[focus]', run: (a, h) => h.execServerCommand('compact', a) },
+  { name: 'recap', descKey: 'cmd.recap.desc', run: (_a, h) => h.recap?.() },
   { name: 'whoami', descKey: 'cmd.whoami.desc', run: (a, h) => h.execServerCommand('whoami', a) },
   { name: 'status', descKey: 'cmd.status.desc', run: (a, h) => h.execServerCommand('status', a) },
   { name: 'config', descKey: 'cmd.config.desc', run: (a, h) => h.execServerCommand('config', a) },

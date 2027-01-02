@@ -591,16 +591,16 @@ pub static SETTINGS: &[SettingSpec] = &[
     bool_setting(
         "ui.recap",
         &["ui", "recap"],
-        "Recap after a long or unwatched turn",
-        "回合结束后的进度回顾(recap)",
+        "Recap after a few minutes away",
+        "离开几分钟后自动写一句回顾(recap)",
         &["recap", "summary", "回顾", "总结"],
         ApplyPolicy::ImmediateUi,
     ),
     bool_setting(
         "ui.next_prompt_suggestions",
         &["ui", "next_prompt_suggestions"],
-        "Suggest what to say next",
-        "回合结束后建议下一句",
+        "Suggest an answer when a reply asks",
+        "回复向你提问时建议怎么回答",
         // i18n-exempt: a catalog row carries both languages, and what is typed to find it
         &["suggestion", "prompt", "建议", "提示"],
         ApplyPolicy::AgentReassemble,

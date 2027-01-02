@@ -64,6 +64,7 @@ fn screen_catalogue() -> Vec<Command> {
         .requiring()
         .with_category(Category::Task),
         Command::said("team", t(Msg::CmdAboutTeam)).with_category(Category::Task),
+        Command::said("recap", t(Msg::CmdAboutRecap)).with_category(Category::Session),
         Command::said_taking("paste", t(Msg::CmdTakesPath), t(Msg::CmdAboutPaste))
             .with_category(Category::Screen),
         Command::said("config", t(Msg::CmdAboutConfig)).with_category(Category::Config),
@@ -170,6 +171,7 @@ impl CommandSet for ScreenCommands {
             // between. A path, though, is placed here: which directory a
             // relative one is in is the host's answer, and the handler cannot
             // wait for it.
+            "recap" => Outcome::Do(Action::Recap),
             "paste" => match args.trim() {
                 "" => Outcome::Do(Action::PasteFrom(None)),
                 path => {

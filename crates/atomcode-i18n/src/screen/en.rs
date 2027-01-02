@@ -415,6 +415,11 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutShowInject => "injected context: folded, label only, in full — cycles; all of them with no name".into(),
         Msg::CmdAboutMouse => "hand the mouse back to the terminal, or take it back".into(),
         Msg::RecapLabel => "※ recap: ".into(),
+        Msg::RecapAsked => "writing the recap…".into(),
+        Msg::RecapLeadOnly => "return to the lead session to use /recap".into(),
+        Msg::RecapAfterTurn => "this turn is still running; use /recap once it ends".into(),
+        Msg::RecapNothingYet => "there is no conversation to recap yet".into(),
+        Msg::RecapFailed => "no recap came back; /recap tries again".into(),
         Msg::ProviderDiscoverUnsupported => {
             "This protocol has no model listing; type the model id by hand.".into()
         }
@@ -480,6 +485,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutSave => "save this conversation as markdown".into(),
         Msg::CmdAboutView => "read a file at the foot of the screen (no path: pick one); costs no turn and does not enter the conversation".into(),
         Msg::CmdAboutCompact => "fold the history to make room in the context".into(),
+        Msg::CmdAboutRecap => "say in a line where things stand and what is next".into(),
         Msg::CmdAboutCancelAll => "stop the turn running here and in every team member; the members stay on the team".into(),
         Msg::CmdAboutContext => {
             "how much this session has used; prompt shows the system prompt it runs on".into()

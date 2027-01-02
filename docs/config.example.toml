@@ -494,7 +494,7 @@ theme = "auto"
 # history_replay_max_rows = 5000
 # 会话标题由模型起（每个会话一次短请求）；false 时截取第一句话。
 # ai_session_naming = true
-# 回合结束后在空输入框里建议下一句（每回合一次短请求，走当前对话的模型，计入 /cost）；
+# 回复在向你提问时，在空输入框里建议怎么回答（一次短请求，走当前对话的模型，计入 /cost）；
 # false 时不再请求，也不提示清单里没做完的那一项。
 # next_prompt_suggestions = true
 

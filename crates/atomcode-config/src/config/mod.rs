@@ -1120,13 +1120,13 @@ pub struct UiConfig {
     /// its own dates only; off keeps the screen plain on those too. Default on.
     #[serde(default = "default_true")]
     pub festive: bool,
-    /// After a turn a person was away from, or that ran long, one dim line
-    /// under it saying where things stand and what is next (`※ recap:`).
-    /// Default on; off saves the side call it costs.
+    /// When a person has been away from the window for a few minutes, one dim
+    /// line saying where things stand and what is next (`※ recap:`). Default on;
+    /// off saves the side call it costs and leaves `/recap`.
     #[serde(default = "default_true")]
     pub recap: bool,
-    /// After each turn, suggest what to say next in the empty input box. Default
-    /// on; off saves the model request each one costs.
+    /// When a turn ends with a question to the person, suggest an answer in the empty
+    /// input box. Default on; off saves the model request each one costs.
     #[serde(default = "default_true")]
     pub next_prompt_suggestions: bool,
     /// Initial transcript layout budget in rows. Older history is measured

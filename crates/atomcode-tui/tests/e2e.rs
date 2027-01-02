@@ -12623,18 +12623,28 @@ impl atomcode_host_api::HostControl for RecapHost {
     }
 }
 
-/// A turn whose answer runs past a screenful ends with a `※ recap:` line —
-/// asked of the host after the turn and drawn under it. A short turn the
-/// person watched is not asked about at all.
-#[tokio::test]
-async fn a_long_answer_ends_with_a_recap_and_a_short_one_does_not() {
-    let dir = scratch("recap");
-    let long: Vec<String> = (1..=60).map(|n| format!("ROW-{n:02}")).collect();
-    let script = replay(&format!(
-        r#"{{ text = "short answer" }},
-           {{ text = "{}" }}"#,
-        long.join("\\n")
-    ));
+/// Let `secs` go by without waiting for them. The turns themselves run on the
+/// clock on the wall: opening the screen and a model's answer are waited for.
+async fn time_passes(secs: u64) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    tokio::time::resume();
+}
+
+/// A session whose host writes recaps, three turns in: as many as there have to
+/// be before one is written without being asked for.
+async fn three_turns_in(
+    name: &str,
+) -> (
+    Session,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let dir = scratch(name);
+    let script = replay(
+        r#"{ text = "REPLY-1" }, { text = "REPLY-2" }, { text = "REPLY-3" }, { text = "REPLY-4" }"#,
+    );
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let s = start_full(
         tree(&dir, &script, &[]),
@@ -12652,31 +12662,92 @@ async fn a_long_answer_ends_with_a_recap_and_a_short_one_does_not() {
     )
     .await;
     let task = s.open().await;
-
-    s.term.type_line("a quick one");
-    until(&s, "short answer").await;
-    s.quiet().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        asked.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "a short watched turn is not asked about"
-    );
-
-    s.term.type_line("a long one");
-    until(&s, "ROW-60").await;
-    for _ in 0..100 {
-        if s.term.text().contains("RECAP-") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for n in 1..=3 {
+        s.term.type_line(&format!("question {n}"));
+        until(&s, &format!("REPLY-{n}")).await;
+        s.quiet().await;
     }
-    let screen = s.term.text();
-    assert!(
-        screen.contains("※ 回顾：") && screen.contains("RECAP-在修端口绑定"),
-        "the long turn got its recap:\n{screen}"
-    );
-    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    (s, asked, task)
+}
+
+/// The conversation is recapped when the person has been away from the window
+/// for three minutes, once: not while they are looking, not when they are back
+/// sooner, and not a second time with nothing said in between.
+#[tokio::test]
+async fn a_recap_waits_until_the_person_has_been_away_for_a_while() {
+    let (s, asked, task) = three_turns_in("recap-away").await;
+    let asks = || asked.load(std::sync::atomic::Ordering::SeqCst);
+
+    time_passes(3600).await;
+    assert_eq!(asks(), 0, "the window was in front all along");
+
+    s.term.focus(false);
+    time_passes(170).await;
+    s.term.focus(true);
+    time_passes(600).await;
+    assert_eq!(asks(), 0, "back before the wait was over");
+
+    s.term.focus(false);
+    time_passes(190).await;
+    until(&s, "RECAP-在修端口绑定").await;
+    assert!(s.term.text().contains("※ 回顾："), "{}", s.term.text());
+    assert_eq!(asks(), 1);
+
+    s.term.focus(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s.term.focus(false);
+    time_passes(3600).await;
+    assert_eq!(asks(), 1, "nothing was said since");
+
+    // Left while it ran: the wait is from the end of the turn.
+    s.term.type_line("question 4");
+    until(&s, "REPLY-4").await;
+    time_passes(190).await;
+    assert_eq!(asks(), 2, "a new turn is a new recap");
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// What a short conversation is about is still on the screen; `/recap` writes
+/// the line all the same, for the person who asks.
+#[tokio::test]
+async fn a_short_conversation_is_recapped_only_when_asked_to() {
+    let dir = scratch("recap-asked");
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = start_full(
+        tree(&dir, &replay(r#"{ text = "REPLY-1" }"#), &[]),
+        {
+            let asked = asked.clone();
+            move |connection| atomcode_host_api::HostConnection {
+                control: Arc::new(RecapHost {
+                    inner: connection.control,
+                    asked,
+                }),
+                ..connection
+            }
+        },
+        Ports::default(),
+    )
+    .await;
+    let task = s.open().await;
+    let asks = || asked.load(std::sync::atomic::Ordering::SeqCst);
+
+    s.term.type_line("/recap");
+    until(&s, "还没有可以回顾的对话").await;
+    assert_eq!(asks(), 0);
+
+    s.term.type_line("question 1");
+    until(&s, "REPLY-1").await;
+    s.quiet().await;
+    s.term.focus(false);
+    time_passes(3600).await;
+    assert_eq!(asks(), 0, "one question in, there is no thread to lose");
+    s.term.focus(true);
+
+    s.term.type_line("/recap");
+    until(&s, "RECAP-在修端口绑定").await;
+    assert_eq!(asks(), 1);
 
     task.abort();
     let _ = task.await;

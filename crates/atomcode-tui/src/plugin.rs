@@ -1970,30 +1970,14 @@ fn opens_a_turn_on_screen(
     }
 }
 
-/// How long a turn has to run for its end to get a recap on that alone.
-const RECAP_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long the window has to have been left, with nothing running, before the
+/// conversation is recapped: counted from the later of the two, so a person who
+/// left during a turn is given this long after it ended.
+const RECAP_AWAY: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// Whether a turn that ended by itself gets a `※ recap:` line: the person
-/// looked away while it ran, or it ran two minutes or more, or what it said
-/// ran past a screenful — the turns a person comes back to rather than watched.
-/// Any other turn ends without one: a line under every answer would be noise.
-fn wants_recap(
-    ran: Option<std::time::Duration>,
-    away: bool,
-    reply_rows: usize,
-    screen: u16,
-) -> bool {
-    away || ran.is_some_and(|ran| ran >= RECAP_AFTER) || reply_rows > screen as usize
-}
-
-/// About how many rows `text` takes at a width of `w` — enough to tell "fits
-/// on a screen" from "does not".
-fn reply_rows(text: &str, w: u16) -> usize {
-    let room = (w as usize).saturating_sub(2).max(1);
-    text.lines()
-        .map(|line| crate::width::str_width(line).div_ceil(room).max(1))
-        .sum()
-}
+/// How many times a person has to have spoken before there is a thread to lose:
+/// what a shorter conversation is about is still on the screen.
+const RECAP_PROMPTS: usize = 3;
 
 /// A member of the session on screen, as its events have told it.
 #[derive(Clone)]
@@ -2343,19 +2327,17 @@ pub struct Tui {
     /// (`AgentEvent::Accepted`): a report folded into that turn is not what
     /// opened it — see [`opens_a_turn_on_screen`].
     person_turn: Mutex<Option<u64>>,
-    /// What a `※ recap:` is decided from ([`Tui::maybe_recap`]): when the
-    /// lead's turn on screen began, whether the window lost focus during it,
-    /// and the last thing it said. `recaps` is bumped by every new turn and
-    /// switch, so a recap that comes back after one is dropped.
-    turn_began: Mutex<Option<std::time::Instant>>,
-    away_this_turn: std::sync::atomic::AtomicBool,
-    last_reply: Mutex<String>,
+    /// The lead's last turn ended by itself and no `※ recap:` has been asked
+    /// for since ([`Tui::recap_when_left`]): one turn is never recapped twice.
+    recap_due: Arc<std::sync::atomic::AtomicBool>,
+    /// Bumped by every new turn and switch, so a recap that comes back after one
+    /// is dropped.
     recaps: Arc<std::sync::atomic::AtomicU64>,
-    /// The side call a recap is waiting on, aborted when it stops being wanted
-    /// so a dropped recap is not one still paid for.
+    /// The wait for a recap and then its side call, aborted when it stops being
+    /// wanted so a dropped recap is not one still paid for.
     recap_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Whether the window has focus, as the terminal last said — so a turn
-    /// that starts while the person is already elsewhere counts as unwatched.
+    /// Whether the window has focus, as the terminal last said. A terminal that
+    /// never says keeps it, and its conversations are recapped by `/recap` alone.
     focused: std::sync::atomic::AtomicBool,
     /// The conversation selection a plain press set aside while it waits to
     /// learn what it is (`Tui::click_extends`): released where it went down,
@@ -3413,9 +3395,7 @@ impl UserInterface for Tui {
                         // What a recap would be about is the conversation that
                         // just left the screen.
                         self.drop_recap();
-                        *self.turn_began.lock().expect("turn poisoned") = None;
-                        self.away_this_turn.store(false, Ordering::SeqCst);
-                        self.last_reply.lock().expect("reply poisoned").clear();
+                        self.recap_due.store(false, Ordering::SeqCst);
                         self.members.clear();
                         self.retire_usage_requests();
                         self.host.switch_session();
@@ -3741,12 +3721,14 @@ impl UserInterface for Tui {
                     self.surface.heal_mouse();
                 }
                 // Acted on above; a change of focus draws nothing by itself.
-                // Looking away during a turn is one of the reasons it gets a
-                // recap when it ends.
+                // Leaving starts the wait for a recap; coming back before it is
+                // over ends it, with nothing asked of the model.
                 Wake::Input(Input::Focus(gained)) => {
                     self.focused.store(gained, Ordering::SeqCst);
-                    if !gained && self.host.moment.read().expect("moment poisoned").turn_open {
-                        self.away_this_turn.store(true, Ordering::SeqCst);
+                    if gained {
+                        self.back_before_recap();
+                    } else {
+                        self.recap_when_left();
                     }
                 }
                 // The wheel, as the terminal's arrow keys (see `pump_input`).
@@ -9215,46 +9197,90 @@ impl Tui {
         });
     }
 
-    /// Ask for a `※ recap:` under the turn that just ended, when it is one a
-    /// person needs help coming back to — see [`wants_recap`]. In the
-    /// background: the side call takes seconds, and the screen paints on. What
-    /// comes back after a new turn or a switch is dropped (`recaps`), and a
-    /// recap that cannot be had is no line at all.
-    fn maybe_recap(&self) {
-        let began = self.turn_began.lock().expect("turn poisoned").take();
-        let away = self.away_this_turn.swap(false, Ordering::SeqCst);
-        let (w, h) = self.surface.size();
-        let rows = reply_rows(&self.last_reply.lock().expect("reply poisoned"), w);
-        let (on, autonomous) = {
+    /// Wait for the person to have been gone [`RECAP_AWAY`], then ask for a
+    /// `※ recap:` of a conversation long enough to lose the thread of. Called
+    /// when the window is left and when a turn ends, so the wait runs from the
+    /// later of the two. Nothing is asked for while the window is in front: what
+    /// was said is there to be read.
+    fn recap_when_left(&self) {
+        if self.focused.load(Ordering::SeqCst) || !self.recap_due.load(Ordering::SeqCst) {
+            return;
+        }
+        {
             let m = self.host.moment.read().expect("moment poisoned");
-            (m.recap_on(), m.autonomy.is_some())
+            // A goal or a loop runs turn after turn on its own: a recap of each
+            // would be a paid side call per round, nearly all of them never read.
+            if !m.recap_on() || m.autonomy.is_some() || m.turn_open {
+                return;
+            }
+        }
+        if self.client.session() != self.client.root() || self.host.prompt_count() < RECAP_PROMPTS {
+            return;
+        }
+        self.drop_recap();
+        self.ask_recap(RECAP_AWAY);
+    }
+
+    /// The person is back: a wait that is not over is called off. One that is
+    /// has sent its request, and a person gone that long is shown the answer.
+    fn back_before_recap(&self) {
+        if self.recap_due.load(Ordering::SeqCst) {
+            self.drop_recap();
+        }
+    }
+
+    /// `/recap`: the same line, now, whoever is looking and however short the
+    /// conversation. Asked for by a person, it says so when it cannot be had.
+    fn recap_now(&self) {
+        let running = self.host.moment.read().expect("moment poisoned").turn_open;
+        let refused = if self.client.session() != self.client.root() {
+            Some(Msg::RecapLeadOnly)
+        } else if running {
+            Some(Msg::RecapAfterTurn)
+        } else if self.host.prompt_count() == 0 {
+            Some(Msg::RecapNothingYet)
+        } else {
+            None
         };
-        // A goal or a loop runs turn after turn on its own: a recap of each
-        // would be a paid side call per round, nearly all of them never read.
-        if !on || autonomous || self.client.session() != self.client.root() {
+        if let Some(why) = refused {
+            self.say_refused(&t(why));
             return;
         }
-        if !wants_recap(began.map(|b| b.elapsed()), away, rows, h) {
-            return;
-        }
+        self.drop_recap();
+        self.host.say(t(Msg::RecapAsked).into_owned(), false);
+        self.ask_recap(std::time::Duration::ZERO);
+    }
+
+    /// Ask the host for a recap once `wait` is over and draw it. In the
+    /// background: the side call takes seconds, and the screen paints on. What
+    /// comes back after a new turn or a switch is dropped (`recaps`). One the
+    /// screen asked for by itself that cannot be had is no line at all.
+    fn ask_recap(&self, wait: std::time::Duration) {
         let Some(control) = self.client.control() else {
             return;
         };
+        let by_hand = wait.is_zero();
         let session = self.client.root();
         let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
         let recaps = self.recaps.clone();
+        let due = self.recap_due.clone();
         let ticket = recaps.load(Ordering::SeqCst);
         let task = tokio::spawn(async move {
-            let Ok(HostReply::Recap { text: Some(text) }) =
-                control.call(HostCommand::Recap { session }).await
-            else {
-                return;
+            tokio::time::sleep(wait).await;
+            due.store(false, Ordering::SeqCst);
+            let text = match control.call(HostCommand::Recap { session }).await {
+                Ok(HostReply::Recap { text }) => text.filter(|text| !text.trim().is_empty()),
+                _ => None,
             };
             if recaps.load(Ordering::SeqCst) != ticket {
                 return;
             }
-            host.show_recap(text);
+            match text {
+                Some(text) => host.show_recap(text),
+                None if by_hand => host.say(t(Msg::RecapFailed).into_owned(), true),
+                None => return,
+            }
             if let Some(keys) = keys {
                 let _ = keys.send(Wake::Fact);
             }
@@ -9698,15 +9724,6 @@ impl Tui {
                 }
                 if !self.client.keep(&committed) {
                     return false;
-                }
-                // The lead's latest words, for whether its turn ran past a
-                // screenful — one of the reasons for a recap.
-                if let atomcode_kernel::session::SessionEvent::AssistantMessage { text, .. } =
-                    &committed.event
-                {
-                    if !text.trim().is_empty() && committed.session == self.client.root() {
-                        *self.last_reply.lock().expect("reply poisoned") = text.clone();
-                    }
                 }
                 self.host
                     .absorb_logged(&atomcode_kernel::session::LoggedEvent {
@@ -10260,14 +10277,10 @@ impl Tui {
                 // wake-up — and the guess then outlived the turn it was about.
                 m.suggestion = None;
                 drop(m);
-                // A new turn: what decides its recap starts afresh, and one
-                // still on its way for the last turn is no longer wanted. A
-                // person already elsewhere when it starts has not watched it.
+                // A new turn: a recap waited for or still on its way is of the
+                // last one, and no longer wanted.
                 self.drop_recap();
-                *self.turn_began.lock().expect("turn poisoned") = Some(std::time::Instant::now());
-                self.away_this_turn
-                    .store(!self.focused.load(Ordering::SeqCst), Ordering::SeqCst);
-                self.last_reply.lock().expect("reply poisoned").clear();
+                self.recap_due.store(false, Ordering::SeqCst);
                 let cleared = self.host.arm_working();
                 // Unless that message is on screen already, as its echo: then
                 // the line has nothing to wait for, and what runs before the
@@ -10336,12 +10349,10 @@ impl Tui {
                         }
                     ) {
                         suggestion_changed = was_open && self.offer_current_todo();
-                        self.maybe_recap();
-                    } else {
-                        // Ended some other way: no recap, and its start must not
-                        // be read as the start of a later turn this screen did
-                        // not see begin.
-                        *self.turn_began.lock().expect("turn poisoned") = None;
+                        // Only here: a turn that ended some other way leaves no
+                        // recap due.
+                        self.recap_due.store(true, Ordering::SeqCst);
+                        self.recap_when_left();
                     }
                 }
                 // A turn just spent some of the allowance, so this is the
@@ -11577,6 +11588,11 @@ impl Tui {
                     return false;
                 };
                 self.attach_clipboard_image(image, client);
+                return false;
+            }
+            Action::Recap => {
+                drop(m);
+                self.recap_now();
                 return false;
             }
             // `/paste`, from the clipboard or from a named file. A picture
@@ -14888,9 +14904,7 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             rail_press: std::sync::atomic::AtomicBool::new(false),
             copy_worker: Mutex::new(None),
             person_turn: Mutex::new(None),
-            turn_began: Mutex::new(None),
-            away_this_turn: std::sync::atomic::AtomicBool::new(false),
-            last_reply: Mutex::new(String::new()),
+            recap_due: Arc::default(),
             recaps: Arc::default(),
             recap_task: Mutex::new(None),
             focused: std::sync::atomic::AtomicBool::new(true),
@@ -20681,32 +20695,6 @@ mod opening_line_tests {
         ));
         let step = SessionEvent::StepStart { turn: 3, step: 1 };
         assert!(!opens_a_turn_on_screen(&step, nobody));
-    }
-}
-
-#[cfg(test)]
-mod recap_tests {
-    use super::{reply_rows, wants_recap, RECAP_AFTER};
-    use std::time::Duration;
-
-    /// Only a turn a person comes back to gets one: looked away, ran long, or
-    /// said more than a screen holds. A short answer someone watched does not.
-    #[test]
-    fn a_recap_is_for_a_turn_a_person_comes_back_to() {
-        let short = Some(Duration::from_secs(5));
-        assert!(!wants_recap(short, false, 10, 24), "short, watched, fits");
-        assert!(wants_recap(short, true, 10, 24), "looked away");
-        assert!(wants_recap(Some(RECAP_AFTER), false, 10, 24), "ran long");
-        assert!(wants_recap(short, false, 25, 24), "past a screenful");
-        assert!(!wants_recap(None, false, 0, 24), "nothing known: none");
-    }
-
-    #[test]
-    fn rows_count_wrapping_at_the_width() {
-        assert_eq!(reply_rows("", 80), 0);
-        assert_eq!(reply_rows("a\nb", 80), 2);
-        assert_eq!(reply_rows(&"x".repeat(156), 80), 2, "78 cells a row");
-        assert_eq!(reply_rows("\n", 80), 1, "a blank line is a row");
     }
 }
 

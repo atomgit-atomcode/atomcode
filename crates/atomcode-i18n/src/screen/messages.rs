@@ -604,6 +604,14 @@ pub enum Msg<'a> {
     },
     /// The word a `※ recap:` line opens with.
     RecapLabel,
+    /// `/recap` was typed: the line is being written.
+    RecapAsked,
+    /// `/recap` on a member's screen, while a turn runs, before anything was
+    /// said, and when the model gave nothing to show.
+    RecapLeadOnly,
+    RecapAfterTurn,
+    RecapNothingYet,
+    RecapFailed,
     /// Ctrl+Z where it cannot stop: no job control (Windows), or started with
     /// suspending switched off.
     SuspendUnsupported,
@@ -639,6 +647,7 @@ pub enum Msg<'a> {
     CmdAboutSave,
     CmdAboutView,
     CmdAboutCompact,
+    CmdAboutRecap,
     CmdAboutCancelAll,
     CmdAboutContext,
     CmdAboutAgents,
