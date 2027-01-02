@@ -2564,8 +2564,31 @@ impl CommandSet for SessionCommands {
                 // `/provider` opens on its 账号 tab. It replaced a models-only
                 // popup so switching and editing a model are never two places.
                 if wanted.is_empty() {
-                    return Outcome::Do(Action::OpenModels);
+                    return Outcome::Do(Action::OpenModels {
+                        query: String::new(),
+                    });
                 }
+                // 名字不必打全:只有一个对得上就是它;不止一个就把这几个列出来挑。
+                // 一个都对不上,照原样交给宿主去说「没有配置」。
+                let resolved = ctx
+                    .service::<crate::plugin::ProvidersSvc>()
+                    .map(|port| match port.rows().named(wanted) {
+                        crate::providers::Named::One(row) if row.model != wanted => {
+                            Ok(row.id.clone())
+                        }
+                        crate::providers::Named::Several => Err(()),
+                        _ => Ok(wanted.to_string()),
+                    });
+                let wanted = match resolved {
+                    Some(Err(())) => {
+                        return Outcome::Do(Action::OpenModels {
+                            query: wanted.to_string(),
+                        })
+                    }
+                    Some(Ok(id)) => id,
+                    None => wanted.to_string(),
+                };
+                let wanted = wanted.as_str();
                 let control = match host(control) {
                     Ok(control) => control,
                     Err(refused) => return refused,
@@ -6760,6 +6783,32 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
+        // 打了一部分:只有一个对得上就换成它,报的是全名。
+        match all.dispatch("/model PLAI", &app.context()).await {
+            Outcome::Said(said) => assert!(said.contains("plain"), "{said}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            matches!(
+                host.asked.lock().unwrap().last(),
+                Some(HostCommand::SwitchModel { model, .. }) if model == "plain"
+            ),
+            "the host is asked for the whole name"
+        );
+        // 不止一个:一个都不换,把它们列出来挑。
+        let before = host.asked.lock().unwrap().len();
+        match all.dispatch("/model l", &app.context()).await {
+            Outcome::Do(Action::OpenModels { query }) => assert_eq!(query, "l"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(host.asked.lock().unwrap().len(), before);
+        // 一个都对不上:照旧由宿主说没有这个模型。
+        let _ = all.dispatch("/model qwen", &app.context()).await;
+        assert!(matches!(
+            host.asked.lock().unwrap().last(),
+            Some(HostCommand::SwitchModel { model, .. }) if model == "qwen"
+        ));
+
         // 换成了、但没存下来:挑强度那一层顶掉了「换成了」那句,宿主的
         // 「没存下来」得跟着带过去,不能丢。
         host.replies
@@ -7241,7 +7290,7 @@ mod tests {
         assert!(
             matches!(
                 all.dispatch("/model", &app.context()).await,
-                Outcome::Do(Action::OpenModels)
+                Outcome::Do(Action::OpenModels { query }) if query.is_empty()
             ),
             "/model with no arg routes to the providers model list"
         );

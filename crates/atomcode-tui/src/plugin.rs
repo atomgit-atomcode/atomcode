@@ -12019,9 +12019,9 @@ impl Tui {
             // `/model`: the same providers panel, opened straight onto its model
             // list. One surface for switching and editing models, not a second
             // popup — mirrors `Action::ToggleProviders`'s refusal and refresh.
-            Action::OpenModels => {
+            Action::OpenModels { query } => {
                 drop(m);
-                if !self.host.open_providers_on_models() {
+                if !self.host.open_providers_on_models(&query) {
                     self.say(&t(Msg::NoProviderPanel));
                     return false;
                 }

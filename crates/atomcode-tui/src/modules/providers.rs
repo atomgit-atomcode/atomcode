@@ -320,7 +320,13 @@ fn draw(view: &ProvidersView, panel: &Panel, row: Row, w: usize, caps: crate::ca
         Row::BoxBottom => box_edge(w, caps, false),
         Row::Blank => Line::empty(),
         Row::Nothing => Line::styled(
-            width::take_width(&t(Msg::ProvidersNoMatch), w),
+            width::take_width(
+                &match panel.screen {
+                    Screen::Providers => t(Msg::ProvidersNoMatch),
+                    Screen::Models | Screen::Detail(_) => t(Msg::ModelsNoMatch),
+                },
+                w,
+            ),
             theme::fg(Role::Muted),
         ),
         Row::Scroll { above, below } => Line::styled(
@@ -341,7 +347,7 @@ fn draw(view: &ProvidersView, panel: &Panel, row: Row, w: usize, caps: crate::ca
             )
         }
         Row::FormHead => Line::styled(
-            width::take_width(&format!("  {}", form_title(panel)), w),
+            width::take_width(&format!("  {}", form_title(view, panel)), w),
             theme::fg(Role::Brand),
         ),
         Row::Field(at) => field_line(view, panel, at, w, caps),
@@ -463,20 +469,23 @@ fn capability_text(
     }
 }
 
-fn form_title(panel: &Panel) -> String {
+fn form_title(view: &ProvidersView, panel: &Panel) -> String {
     match &panel.form {
         Some(Form::Account(form)) if form.preset.is_some() => t(Msg::ProviderConnectTitle {
-            id: form.preset.as_deref().unwrap_or_default(),
+            id: &view.account_name(form.preset.as_deref().unwrap_or_default()),
         })
         .into_owned(),
         Some(Form::Account(form)) => match &form.editing {
-            Some(id) => t(Msg::ProviderFormEdit { id }).into_owned(),
+            Some(id) => t(Msg::ProviderFormEdit {
+                id: &view.account_name(id),
+            })
+            .into_owned(),
             None => t(Msg::ProviderFormAddAccount).into_owned(),
         },
         Some(Form::Model(form)) => match &form.editing {
             Some(id) => t(Msg::ProviderFormEdit { id }).into_owned(),
             None => t(Msg::ProviderFormAddModelTo {
-                account: form.account_id(),
+                account: &view.account_name(form.account_id()),
             })
             .into_owned(),
         },
@@ -489,13 +498,7 @@ fn header_title(view: &ProvidersView, panel: &Panel) -> String {
     match &panel.screen {
         Screen::Models => "model".to_string(),
         Screen::Providers => NAME.to_string(),
-        Screen::Detail(account) => {
-            let label = view
-                .account(account)
-                .map(|row| row.label.as_str())
-                .unwrap_or(account.as_str());
-            format!("{NAME} › {label}")
-        }
+        Screen::Detail(account) => format!("{NAME} › {}", view.account_name(account)),
     }
 }
 
@@ -659,7 +662,12 @@ fn listed_parts(
     };
     Some(match what {
         // 一组的小标题:账号的名字——它不是一行可以做点什么的东西,是一条分界。
-        Listed::Group(first) => plain(view.models().get(first)?.account.clone(), vec![], true),
+        // 和 `/provider` 列表叫同一个名字。
+        Listed::Group(first) => plain(
+            view.account_name(&view.models().get(first)?.account),
+            vec![],
+            true,
+        ),
         Listed::Section(section) => plain(
             t(match section {
                 Section::Added => Msg::ProviderSectionAdded,
@@ -762,7 +770,7 @@ fn listed_parts(
                 .any(|m| m.current && m.account == row.id);
             Parts {
                 mark: mark_for(on, caps),
-                label: row.label.clone(),
+                label: view.account_name(&row.id),
                 about,
                 dim: !row.configured,
                 warn: false,
@@ -1316,6 +1324,7 @@ fn list_legend(view: &ProvidersView, panel: &Panel) -> Vec<Hint> {
         ];
     }
     let esc = match (&panel.screen, panel.from_models) {
+        _ if !panel.query.is_empty() => hint("esc", Msg::LegendClearSearch, 0),
         (Screen::Models, _) | (Screen::Providers, false) => hint("esc", Msg::LegendClose, 0),
         _ => hint("esc", Msg::LegendBack, 0),
     };

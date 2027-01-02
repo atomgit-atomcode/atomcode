@@ -103,15 +103,15 @@ try {
     fail = false;
     await mkdir('/tmp/atomcode-model-controls', { recursive: true });
     await page.screenshot({path: `/tmp/atomcode-model-controls/${mobile ? `mobile-${width}` : 'desktop'}.png`});
-    const box = await page.locator('.model-effort-panel').boundingBox();
-    assert.ok(box.height <= 210 && (mobile || box.width <= 280), 'effort card stays compact');
+    const box = await page.locator('.model-menu').boundingBox();
+    assert.ok((await page.locator('.model-effort-panel').boundingBox()).height <= 140, 'the effort section stays compact');
     assert.deepEqual(await page.locator('.model-effort-stops button').allTextContents(), [mobile ? '默认' : 'Default','Low','High']);
     const viewport = page.viewportSize();
     assert.ok(box.x >= 0 && box.x + box.width <= viewport.width && box.y >= 0 && box.y + box.height <= viewport.height, 'panel fits viewport');
     const anchor = await trigger.boundingBox();
     assert.ok(box.y + box.height <= anchor.y && anchor.y-box.y-box.height<=14, 'card sits directly above the entry');
     const aligned = Math.max(12,Math.min(anchor.x+anchor.width-box.width,viewport.width-box.width-12));
-    assert.ok(Math.abs(box.x-aligned)<2,'card ends with its trigger unless the viewport edge clamps it: '+JSON.stringify({box,anchor,aligned,style:await page.locator('.model-effort-panel').getAttribute('style'),wrapper:await page.locator('.unified-model-selector').boundingBox()}));
+    assert.ok(Math.abs(box.x-aligned)<2,'card ends with its trigger unless the viewport edge clamps it: '+JSON.stringify({box,anchor,aligned,style:await page.locator('.model-menu').getAttribute('style'),wrapper:await page.locator('.unified-model-selector').boundingBox()}));
     await page.locator('.model-effort-stops button').filter({hasText:'Low'}).click();
     await page.waitForFunction(()=>document.querySelector('.model-effort-summary')?.textContent==='Low');
     assert.equal(effortWrites.at(-1).reasoning_effort,'low','clicking a labeled stop changes effort');
@@ -126,27 +126,25 @@ try {
     assert.ok(await label.evaluate(el => el.scrollWidth > el.clientWidth), 'the long model name is truncated');
     assert.match(await trigger.getAttribute('title'), /glm-5.3-flash-provider-qualified-preview/);
     if (mobile) assert.ok((await trigger.boundingBox()).height >= 44, 'mobile touch target stays accessible');
-    assert.ok(await page.locator('.model-effort-name span').first().evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'full model name inside card');
+    assert.match(await page.locator('.model-item.active').textContent(), /glm-5.3-flash-provider-qualified-preview-2026-11-16/);
     await page.locator('.model-effort-stops button').filter({hasText:'Low'}).click();
     await page.waitForFunction(() => document.querySelector('.model-effort-summary')?.textContent === 'Low');
 
-    await page.locator('.model-effort-name').click();
-    assert.equal(await slider.count(), 0);
     await page.locator('.model-card-info').first().waitFor();
     assert.equal(await page.locator('.model-choice-check').count(), 1);
     await page.locator('.model-item').filter({hasText:'lumen-alpha'}).click();
-    await page.locator('.model-effort-panel').waitFor();
-    await page.waitForFunction(()=>document.querySelector('.model-effort-name')?.textContent.includes('lumen-alpha'));
+    await page.locator('.model-menu').waitFor({state:'detached'});
+    await page.waitForFunction(()=>document.querySelector('.unified-model-selector .model-selector-label')?.textContent==='lumen-alpha');
+    if (!await trigger.isVisible()) await page.locator('textarea.message-input').focus();
     const shortTrigger = await trigger.boundingBox();
     if (!mobile) assert.ok(shortTrigger.width + 1 < longTrigger.width, `a short model name shrinks the trigger at ${width}px (${shortTrigger.width}px vs ${longTrigger.width}px)`);
     assert.ok(await label.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'the short model name fits');
-    assert.equal(await slider.count(),0,'a model without adjustable effort still returns to its card');
-    assert.ok(await page.locator('.model-effort-hint').isVisible());
-    await page.locator('.model-effort-name').click();
+    await openSelector();
+    await page.locator('.model-choice-list').waitFor();
+    assert.equal(await slider.count(),0,'a model without adjustable effort has no effort section');
     await page.locator('.model-item').filter({hasText:'glm-5.3-flash'}).click();
     await slider.waitFor();
-    assert.equal(await page.locator('.model-choice-list').count(),0,'selecting another model returns to the effort card');
-    await page.locator('.model-effort-name').click();
+    assert.equal(await page.locator('.model-choice-list').count(),1,'the menu stays open to set the effort of the model just picked');
     await page.locator('.model-item').filter({hasText:'minimax-m3.1-flash'}).click();
     await slider.waitFor();
     assert.deepEqual(await page.locator('.model-effort-stops button').allTextContents(),[mobile?'默认':'Default','Low','Medium','High','xHigh','Max']);
@@ -158,18 +156,18 @@ try {
     if(mobile) {
       for(const size of [{width,height:440},{width:844,height:390}]) {
         await page.setViewportSize(size); await page.waitForTimeout(100);
-        const panel=await page.locator('.model-effort-panel').boundingBox();
+        const panel=await page.locator('.model-menu').boundingBox();
         assert.ok(panel.x>=0 && panel.x+panel.width<=size.width && panel.y>=0 && panel.y+panel.height<=size.height,'card stays visible after keyboard-sized shrink or landscape rotation');
       }
       await page.setViewportSize({width,height:844});
     }
-    await page.locator('.model-effort-name').click();
     await page.locator('.model-item').filter({hasText:'glm-5.3-flash'}).click();
     await slider.waitFor();
+    await page.waitForFunction(()=>document.querySelector('.unified-model-selector .model-selector-label')?.textContent.startsWith('glm-5.3-flash'));
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.model-choice-list').count(), 0);
     assert.ok(await trigger.evaluate(el => el === document.activeElement));
-    // Capability updates remove the slider and open the model list directly.
+    // Capability updates remove the slider.
     models[0].effort_applicable = false;
     await page.waitForFunction(() => !document.querySelector('.model-effort-summary'));
     await openSelector();
@@ -217,9 +215,9 @@ try {
   });
   await remote.goto(base + '/webui/?sync=1&session=' + session.id + '#relay=' + 'a'.repeat(32) + '&token=' + 'b'.repeat(32));
   await remote.waitForFunction(() => document.querySelector('.model-effort-summary')?.textContent === 'Low');
-  await remote.locator('.unified-model-selector .model-selector-trigger').click();
+  const remoteLabel = remote.locator('.unified-model-selector .model-selector-label');
   const choose = async text => {
-    await remote.locator('.model-effort-name').click();
+    if (!await remote.locator('.model-choice-list').count()) await remote.locator('.unified-model-selector .model-selector-trigger').click();
     await remote.locator('.model-item').filter({hasText:text}).click();
   };
   await Promise.all([remote.waitForResponse(r => r.url().endsWith('/live/provider') && r.ok()), choose('lumen-alpha')]);
@@ -229,7 +227,7 @@ try {
   await choose('glm-5.3-flash');
   await remote.getByText(/Relay unavailable. Model unchanged/).waitFor();
   assert.equal(attempts, 3);
-  assert.match(await remote.locator('.model-effort-name').innerText(), /lumen-alpha/);
+  assert.match(await remoteLabel.innerText(), /lumen-alpha/);
   assert.doesNotMatch(await remote.locator('body').innerText(), /Relay tunnel offline/);
   rejection = 'unknown';
   attempts = 0;
@@ -242,7 +240,7 @@ try {
   await Promise.all([remote.waitForResponse(r => r.url().endsWith('/live/provider')), choose('glm-5.3-flash')]);
   await choose('minimax-m3.1-flash');
   await remote.getByText(/Relay unavailable. Model unchanged/).waitFor();
-  assert.match(await remote.locator('.model-effort-name').innerText(), /lumen-alpha/);
+  assert.match(await remoteLabel.innerText(), /lumen-alpha/);
   await remote.close();
   assert.deepEqual(errors, []);
   console.log('Relay model selection: transient rejection, rollback and ambiguous failure passed');

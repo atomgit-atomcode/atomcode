@@ -5226,7 +5226,9 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::WebFailedRenameSession { error } => {
             format!("Failed to rename session: {error}").into()
         }
-        Msg::WebNoModelSelected => "no model selected".into(),
+        Msg::WebNoModelSelected => {
+            "No model is set up yet. Sign in or add a provider first.".into()
+        },
         Msg::WebProviderNotFound7 { selection } => {
             format!("Provider '{selection}' not found").into()
         }

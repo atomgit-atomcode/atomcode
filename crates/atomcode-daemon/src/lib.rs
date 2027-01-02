@@ -5295,6 +5295,13 @@ pub struct ModelInfo {
     pub supports_vision: Option<bool>,
     /// Provider name
     pub provider: String,
+    /// The account it hangs off, and what to call that account on screen — the
+    /// name the settings page and the terminal use too.
+    pub account: String,
+    pub account_label: String,
+    /// The name the person gave this model, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// Model identifier
     pub model: String,
     /// Provider type (claude, openai, ollama)
@@ -5320,12 +5327,21 @@ pub struct ModelInfo {
 /// body iterated only `config.providers` and so silently dropped them.
 fn models_from_config(config: &Config) -> Vec<ModelInfo> {
     let default_selection = config.effective_model_selection().unwrap_or_default();
-    let mut ids: Vec<String> = config.logical_models().into_keys().collect();
+    let logical = config.logical_models();
+    let mut ids: Vec<&String> = logical.keys().collect();
     ids.sort();
-    ids.iter()
+    ids.into_iter()
         .filter_map(|id| {
+            let account = &logical.get(id)?.account;
             config.provider_config_for_selection(id).map(|p| ModelInfo {
                 provider: id.clone(),
+                account: account.clone(),
+                account_label: atomcode_config::provider_book::account_label(config, account),
+                display_name: config
+                    .models
+                    .get(id)
+                    .and_then(|model| model.display_name.clone())
+                    .filter(|name| !name.trim().is_empty()),
                 model_card_status: atomcode_capabilities::model_cards::status(&p.model),
                 model_card_id: atomcode_capabilities::model_cards::resolve_id(&p.model)
                     .map(str::to_owned),
@@ -5360,8 +5376,9 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
 
 /// GET /models - List all selectable models from the unified catalog.
 async fn get_models() -> impl IntoResponse {
-    let config_path = Config::default_path();
-    let config = match Config::load(&config_path) {
+    // No file yet is a person who has set nothing up: an empty list, which the
+    // page answers with a way to add a model — not a failure.
+    let config = match api_config::load_config() {
         Ok(c) => c,
         Err(_e) => {
             return (
@@ -7421,7 +7438,7 @@ async fn process_chat_request(
 ) -> anyhow::Result<()> {
     let approval_mode = effective_chat_approval_mode(req.approval_mode);
     // Load config
-    let config = atomcode_config::ConfigStore::default_store().read()?.config;
+    let config = api_config::load_config().map_err(anyhow::Error::msg)?;
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
     atomcode_config::proxy::set_model_proxy(&config.network.model_proxy);
 
@@ -11890,6 +11907,56 @@ mod tests {
         );
         assert!(displayed[1].synthetic);
         assert!(displayed[1].content.is_empty());
+    }
+
+    /// The page groups models by account and names them as the settings do; a
+    /// blank display name is no name.
+    #[test]
+    fn models_from_config_names_each_models_account() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": {
+                "gateway": { "provider": "openai", "display_name": "公司网关", "base_url": "https://llm.example.com/v1" },
+                "deepseek": { "provider": "deepseek" }
+            },
+            "models": {
+                "gw-glm": { "account": "gateway", "model": "glm-5", "display_name": "日常用" },
+                "deepseek-v4-pro": { "account": "deepseek", "model": "deepseek-v4-pro", "display_name": " " }
+            }
+        }))
+        .unwrap();
+        let models = models_from_config(&config);
+        let of = |id: &str| models.iter().find(|m| m.provider == id).unwrap();
+        assert_eq!(of("gw-glm").account, "gateway");
+        assert_eq!(of("gw-glm").account_label, "公司网关");
+        assert_eq!(of("gw-glm").display_name.as_deref(), Some("日常用"));
+        assert_eq!(
+            of("deepseek-v4-pro").account_label,
+            atomcode_config::provider_book::account_label(&config, "deepseek")
+        );
+        assert_eq!(of("deepseek-v4-pro").display_name, None);
+    }
+
+    /// With no settings file the page must learn that nothing is set up, which
+    /// a 500 could not say.
+    #[tokio::test]
+    async fn no_settings_file_is_an_empty_model_list() {
+        let _home = atomcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ATOMCODE_HOME");
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let empty = get_models().await.into_response();
+        std::fs::write(Config::default_path(), "models = 3\n").unwrap();
+        let broken = get_models().await.into_response();
+        match previous {
+            Some(value) => std::env::set_var("ATOMCODE_HOME", value),
+            None => std::env::remove_var("ATOMCODE_HOME"),
+        }
+        assert_eq!(empty.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(empty.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"[]");
+        assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

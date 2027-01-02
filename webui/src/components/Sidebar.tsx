@@ -80,6 +80,8 @@ interface SidebarProps {
   onOpenCwd?: () => void;
   /** Open the git source-control panel for the current working directory. */
   onOpenSourceControl?: () => void;
+  /** Counts up each time another part of the page asks to sign in. */
+  signInRequest?: number;
 }
 
 type Translate = (key: MsgKey, params?: Record<string, string | number>) => string;
@@ -289,11 +291,20 @@ export function Sidebar({
   mcpCount = 0,
   onOpenCwd,
   onOpenSourceControl,
+  signInRequest = 0,
 }: SidebarProps) {
   const t = useT();
   const { lang } = useSettings();
   const auth = useAuth();
   const signedIn = auth.loggedIn && !auth.expired;
+  // Asked for elsewhere on the page. It runs here so that what the sign-in is
+  // waiting on, or why it failed, keeps its one place.
+  const signInHandled = useRef(signInRequest);
+  useEffect(() => {
+    if (signInHandled.current === signInRequest) return;
+    signInHandled.current = signInRequest;
+    void auth.startLogin();
+  }, [signInRequest]);
   const accountName = auth.user?.name || auth.user?.username || t('sidebar.settings');
   const quota = useQuota(signedIn ? auth.user?.username ?? '' : null, !!runningSessionId);
   const avatar = (

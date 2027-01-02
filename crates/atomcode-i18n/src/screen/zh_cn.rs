@@ -1421,6 +1421,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the provider panel (`modules/providers.rs`) ──
         Msg::ProvidersNoMatch => "  没有匹配的 provider".into(),
+        Msg::ModelsNoMatch => "  没有匹配的模型".into(),
         Msg::ProviderFormEdit { id } => format!("改 {id}").into(),
         Msg::ProviderFormAddAccount => "添加 provider".into(),
         Msg::ProviderFormAddModelTo { account } => format!("给 {account} 添加模型").into(),

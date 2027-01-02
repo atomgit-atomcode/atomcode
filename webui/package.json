@@ -39,6 +39,7 @@
     "test:turn-nav": "node scripts/turn-nav-e2e.mjs",
     "test:turn-anchor": "node scripts/turn-anchor-e2e.mjs",
     "test:model-controls": "node scripts/model-controls-e2e.mjs",
+    "test:model-menu": "node scripts/model-menu-e2e.mjs",
     "test:mobile-model-collapse": "node scripts/mobile-model-collapse-e2e.mjs",
     "test:provider-protocol": "node scripts/provider-protocol-e2e.mjs",
     "test:vision-preprocessor": "node scripts/vision-preprocessor-e2e.mjs",

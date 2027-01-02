@@ -2277,6 +2277,7 @@ pub enum Msg<'a> {
 
     // ── the provider panel (`modules/providers.rs`) ──
     ProvidersNoMatch,
+    ModelsNoMatch,
     ProviderFormEdit {
         id: &'a str,
     },

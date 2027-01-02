@@ -145,7 +145,7 @@ function modelsOf(config: ConfigInfo, account: ProviderAccountInfo): ProviderInf
   );
 }
 
-export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
+export function ModelConfigDialog({ onClose, adding = false }: { onClose: () => void; /** Open on the form that adds a provider. */ adding?: boolean }) {
   const [modeSettings, setModeSettings] = useState(false);
   // Typed into the open form since it was opened. The section list sits right
   // beside the form, so a stray click there must not throw the draft away.
@@ -155,7 +155,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   const [config, setConfig] = useState<ConfigInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [panel, setPanel] = useState<Panel | null>(null);
+  const [panel, setPanel] = useState<Panel | null>(adding ? { kind: 'add' } : null);
   const [probes, setProbes] = useState<Record<string, ProbeState>>({});
   const [confirm, setConfirm] = useState<
     { kind: 'account'; id: string; name: string; n: number } | { kind: 'model'; id: string; name: string } | null
@@ -416,13 +416,23 @@ function AccountCard({
   const ready = account.managed || account.has_api_key || (account.header_names?.length ?? 0) > 0 || local;
   // A custom endpoint may need no key at all; its missing one is not an error.
   const optionalKey = !ready && !!account.custom;
-  const health = local
-    ? t('providers.local')
-    : ready
-      ? t('providers.keyReady')
-      : optionalKey
-        ? t('providers.keyOptional')
-        : t('providers.keyMissing');
+  const checked = probe && probe !== 'checking' && probe.probed ? probe : null;
+  // Green is for an endpoint that answered (or an account the sign-in looks
+  // after). A key that is only filled in says nothing about whether it works.
+  const light = checked ? (checked.ok ? ' ready' : '')
+    : account.managed ? ' ready'
+      : ready || optionalKey ? ' neutral' : '';
+  const health = checked
+    ? (checked.ok ? t('providers.probeOk') : checked.message)
+    : local
+      ? t('providers.local')
+      : account.managed
+        ? t('providers.keyReady')
+        : ready
+          ? t('providers.keyUnchecked')
+          : optionalKey
+            ? t('providers.keyOptional')
+            : t('providers.keyMissing');
   const label = account.label ?? account.id;
   const editable = !account.managed;
   return (
@@ -431,7 +441,7 @@ function AccountCard({
         <div class="provider-identity">
           <span class="provider-name">{label}</span>
           <span
-            class={'provider-health' + (ready ? ' ready' : optionalKey ? ' neutral' : '')}
+            class={'provider-health' + light}
             role="img"
             aria-label={health}
             title={health}

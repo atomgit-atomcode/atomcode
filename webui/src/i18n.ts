@@ -559,6 +559,14 @@ const zh = {
 
   // Model selector
   'model.label': '模型',
+  'model.search': '搜索模型或服务商',
+  'model.noMatch': '没有匹配的模型',
+  'model.loadFailed': '读不到模型列表，正在重试',
+  'model.manage': '管理模型',
+  'model.none': '未配置模型',
+  'model.noneTitle': '还没有可用的模型',
+  'model.noneBody': '登录 AtomGit 使用官方模型，或添加自己的服务商。',
+  'model.signIn': '登录',
 
   // Approval mode selector (Build / Accept Edits / Auto / Plan)
   'mode.label': '模式',
@@ -573,7 +581,6 @@ const zh = {
 
   // Reasoning effort selector for endpoints that explicitly enable it.
   'effort.label': '强度',
-  'effort.unavailable': '此模型未提供可调强度',
   'effort.nextRequest': '思考强度 {previous} → {effort}，从下一次模型请求起生效',
   'effort.nextTurn': '思考强度 {previous} → {effort}，从下回合起生效',
   'effort.busy': '本轮结束后可修改思考强度',
@@ -1152,7 +1159,7 @@ const zh = {
   'cmd.review.desc': '使用只读 Agent 对当前改动进行代码审查',
   'cmd.help.title': '可用命令：',
   'cmd.mode.done': '已切换到 {mode} 模式',
-  'cmd.model.openHint': '请点击底部模型选择器以切换模型',
+  'cmd.model.unknown': '没有名为“{name}”的模型，输入 /model 可查看全部',
   'cmd.model.rejected': '中继暂不可用，模型未切换。请稍后重试。',
   'cmd.model.unconfirmed': '暂时无法确认模型，请在重连后核对。',
   'cmd.model.syncBusy': '请先停止当前任务，再切换模型',
@@ -1295,6 +1302,7 @@ const zh = {
   'providers.managedHint': '官方 CodingPlan 由登录状态管理，在终端用 /login 切换账号。',
   'providers.legacyHint': '旧格式配置，添加模型时会自动升级为服务商。',
   'providers.keyReady': '已配置密钥',
+  'providers.keyUnchecked': '已填密钥，尚未检测',
   'providers.keyMissing': '未配置密钥',
   'providers.keyOptional': '未配置密钥（可选）',
   'providers.local': '本地服务',
@@ -1910,6 +1918,14 @@ const en: Record<MsgKey, string> = {
   'time.otherYear': '{y}/{m}/{d} {hm}',
 
   'model.label': 'Model',
+  'model.search': 'Search models or providers',
+  'model.noMatch': 'No matching model',
+  'model.loadFailed': 'Could not load the model list. Retrying',
+  'model.manage': 'Manage models',
+  'model.none': 'No model',
+  'model.noneTitle': 'No model is set up yet',
+  'model.noneBody': 'Sign in to AtomGit for the official models, or add your own provider.',
+  'model.signIn': 'Sign in',
 
   // Approval mode selector (Build / Accept Edits / Auto / Plan)
   'mode.label': 'Mode',
@@ -1924,7 +1940,6 @@ const en: Record<MsgKey, string> = {
 
   // Reasoning effort selector for endpoints that explicitly enable it.
   'effort.label': 'Effort',
-  'effort.unavailable': 'Adjustable effort is not available for this model.',
   'effort.nextRequest': 'Reasoning effort {previous} → {effort} from the next model request',
   'effort.nextTurn': 'Reasoning effort {previous} → {effort} from the next turn',
   'effort.busy': 'Reasoning effort can be changed after this turn finishes',
@@ -2495,7 +2510,7 @@ const en: Record<MsgKey, string> = {
   'cmd.review.desc': 'Review changes with the read-only reviewer',
   'cmd.help.title': 'Available commands:',
   'cmd.mode.done': 'Switched to {mode} mode',
-  'cmd.model.openHint': 'Click the model selector below to switch models',
+  'cmd.model.unknown': 'No model is called "{name}". Type /model to see them all',
   'cmd.model.rejected': 'Relay unavailable. Model unchanged. Try again shortly.',
   'cmd.model.unconfirmed': 'Could not confirm the model. Check it after reconnecting.',
   'cmd.model.syncBusy': 'Stop the running task before switching the model',
@@ -2637,6 +2652,7 @@ const en: Record<MsgKey, string> = {
   'providers.managedHint': 'Official CodingPlan follows your login; switch accounts with /login in the terminal.',
   'providers.legacyHint': 'Legacy entry; it becomes a provider when you add a model to it.',
   'providers.keyReady': 'Key configured',
+  'providers.keyUnchecked': 'Key saved, not checked yet',
   'providers.keyMissing': 'No key',
   'providers.keyOptional': 'No key (optional)',
   'providers.local': 'Local service',

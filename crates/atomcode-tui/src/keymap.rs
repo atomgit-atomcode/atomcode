@@ -334,8 +334,11 @@ pub enum Action {
     /// it is not already up. What `/model` with no argument lands on: the model
     /// list is where a person switches models, and it is the same panel
     /// `/provider` opens (which starts on the 账号 tab) — one surface, not a
-    /// second popup that only lists models.
-    OpenModels,
+    /// second popup that only lists models. `query` is what its search box
+    /// starts with: empty, or a typed name several models answer to.
+    OpenModels {
+        query: String,
+    },
     /// Put a sheet up at the foot of the screen: a list to pick a row from, or
     /// text to read (`crate::sheet`). What `/agents`, `/cd`, `/diff` and `/view`
     /// answer with — the panel every other working surface already is, rather

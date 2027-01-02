@@ -170,6 +170,11 @@ export interface ModelInfo {
   context_window?: number;
   supports_vision?: boolean | null;
   provider: string;
+  /** The account it hangs off and what to call it. Absent from older daemons. */
+  account?: string;
+  account_label?: string;
+  /** The name the person gave it, when it has one. */
+  display_name?: string;
   model: string;
   provider_type: string;
   is_default: boolean;

@@ -220,6 +220,15 @@ pub struct ProvidersView {
     live: Option<usize>,
 }
 
+/// What a model name a person typed turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named<'a> {
+    One(&'a ModelRow),
+    /// More than one answers to it: theirs to pick from.
+    Several,
+    Nothing,
+}
+
 impl ProvidersView {
     pub fn new(
         accounts: Vec<AccountRow>,
@@ -373,8 +382,67 @@ impl ProvidersView {
         self.accounts.iter().find(|a| a.id == id)
     }
 
+    /// What to call an account wherever it is named: its label, with the id
+    /// beside it when another account goes by the same one. The id alone for
+    /// an account that is on no list (a flat legacy entry).
+    pub fn account_name(&self, id: &str) -> String {
+        let Some(row) = self.account(id) else {
+            return id.to_string();
+        };
+        let shared = self
+            .accounts
+            .iter()
+            .any(|other| other.configured && other.id != row.id && other.label == row.label);
+        match shared && row.label != row.id {
+            true => format!("{} ({})", row.label, row.id),
+            false => row.label.clone(),
+        }
+    }
+
     pub fn model(&self, id: &str) -> Option<&ModelRow> {
         self.models.iter().find(|m| m.id == id)
+    }
+
+    /// Whether `/model`'s filter keeps this model. `q` is trimmed and lowercase.
+    fn model_matches(&self, m: &ModelRow, q: &str) -> bool {
+        let account = self.account_name(&m.account);
+        [
+            m.id.as_str(),
+            &m.model,
+            &m.account,
+            &account,
+            m.localized_alias().unwrap_or_default(),
+        ]
+        .iter()
+        .any(|text| text.to_lowercase().contains(q))
+    }
+
+    /// What a typed name means: a whole id or wire name first, then any part
+    /// of a name, by the same rule the list filters with — so `Several` opens
+    /// a list holding exactly the models that made it several.
+    pub fn named(&self, typed: &str) -> Named<'_> {
+        if let Some(row) = self.model(typed) {
+            return Named::One(row);
+        }
+        let q = typed.trim().to_lowercase();
+        if q.is_empty() {
+            return Named::Nothing;
+        }
+        let pick = |whole: bool| {
+            let mut rows = self.models.iter().filter(|m| match whole {
+                true => m.model == typed,
+                false => self.model_matches(m, &q),
+            });
+            match (rows.next(), rows.next()) {
+                (None, _) => Named::Nothing,
+                (Some(row), None) => Named::One(row),
+                _ => Named::Several,
+            }
+        };
+        match pick(true) {
+            Named::Nothing => pick(false),
+            found => found,
+        }
     }
 
     /// The accounts a model may be added to: the ones this product does not own.
@@ -461,13 +529,7 @@ impl ProvidersView {
                         .copied()
                         .filter(|&i| {
                             let m = &self.models[i];
-                            m.account == account
-                                && hit(&[
-                                    &m.id,
-                                    &m.model,
-                                    &m.account,
-                                    m.localized_alias().unwrap_or_default(),
-                                ])
+                            m.account == account && (q.is_empty() || self.model_matches(m, &q))
                         })
                         .collect();
                     // 筛空了的组不留标题:一个空标题说的是「这里什么都没有」。
@@ -662,10 +724,23 @@ fn follow_panel(view: &ProvidersView, before: &Panel, panel: &mut Panel) {
 
 fn point_at_row(view: &ProvidersView, panel: &mut Panel, pointed: Option<RowId>) {
     let listed = view.listed(panel);
-    let found = pointed.and_then(|want| {
+    let place = |want: &RowId| {
         listed
             .iter()
-            .position(|row| row_id(view, panel, *row).as_ref() == Some(&want))
+            .position(|row| row_id(view, panel, *row).as_ref() == Some(want))
+    };
+    let found = pointed.and_then(|want| {
+        place(&want).or_else(|| {
+            // 服务端那一行没了,是因为它刚加好、挪到了「已添加」:还是同一个模型。
+            let (RowId::Available(model), Screen::Detail(account)) = (&want, &panel.screen) else {
+                return None;
+            };
+            let added = view
+                .models()
+                .iter()
+                .find(|m| m.account == *account && m.model == *model)?;
+            place(&RowId::Model(added.id.clone()))
+        })
     });
     panel.cursor = match found {
         Some(at) => at,
@@ -941,9 +1016,6 @@ impl AccountForm {
             AccountField::Endpoint
         };
         form.caret = 0;
-        if view.connections(&row.id).len() > 1 {
-            form.focus = AccountField::Protocol;
-        }
         form
     }
 
@@ -1663,6 +1735,9 @@ pub struct Panel {
     pub cursor: usize,
     /// What is typed in the search box.
     pub query: String,
+    /// What was searched for on `/model`'s list when its add row was taken: the
+    /// account page opened next starts on that search.
+    pub wanted: String,
     /// The row one more Ctrl+D would delete.
     ///
     /// Two presses, not one: this is the gesture that throws something away, and
@@ -1798,19 +1873,12 @@ impl Panel {
             };
         }
         follow_panel(view, &before, self);
-        // A fresh page — an account with nothing added yet, the cursor still
-        // where the page opened — rests on the first model to add: that is
-        // the one thing left to do on it.
-        let fresh = !view.models().iter().any(|m| m.account == account)
-            && view.listed(&before).get(before.cursor) == Some(&Listed::Connection);
-        if fresh && self.screen == Screen::Detail(account.to_string()) {
-            if let Some(at) = view
-                .listed(self)
-                .iter()
-                .position(|row| matches!(row, Listed::Available(_)))
-            {
-                self.cursor = at;
-            }
+        // Still where the page opened: the same landing as if the listing had
+        // been there then.
+        if self.screen == Screen::Detail(account.to_string())
+            && view.listed(&before).get(before.cursor) == Some(&Listed::Connection)
+        {
+            self.cursor = landing(view, self, account).unwrap_or(self.cursor);
         }
         true
     }
@@ -2020,6 +2088,18 @@ fn list_key(view: &ProvidersView, panel: &mut Panel, secret: &mut String, press:
             point_at_row(view, panel, chosen);
             Step::Stay
         }
+        // 有搜索词时,Esc 先把它清掉:人要的多半是回到整张列表,不是离开。
+        (Key::Esc, _) if !panel.query.is_empty() => {
+            let before = panel.clone();
+            panel.query.clear();
+            if at.is_some_and(|row| row.pinned()) {
+                // 停在末尾的添加行只是因为什么都没搜到,不跟它沉到最底。
+                panel.cursor = settle(&view.listed(panel), 0);
+            } else {
+                follow_panel(view, &before, panel);
+            }
+            Step::Stay
+        }
         (Key::Esc, _) => back(view, panel),
         (Key::Char('c'), Mods::CTRL) => Step::Close,
         (Key::Up, _) => {
@@ -2099,18 +2179,38 @@ fn back(view: &ProvidersView, panel: &mut Panel) -> Step {
     }
 }
 
-/// Walk into one account's page, asking its endpoint what it lists the first
-/// time this panel goes there.
+/// Walk into one account's page, asking its endpoint what it lists — unless
+/// this panel already has the listing. One that failed is no listing: coming
+/// back asks again.
 fn enter_detail(view: &ProvidersView, panel: &mut Panel, account: &str) -> Step {
     panel.show(Screen::Detail(account.to_string()));
+    panel.query = std::mem::take(&mut panel.wanted);
     view.settle_cursor(panel);
+    panel.cursor = landing(view, panel, account).unwrap_or(panel.cursor);
     let listable = view
         .account(account)
         .is_some_and(|row| row.configured && !row.managed);
-    if listable && !panel.discovery.contains_key(account) {
+    let have = panel
+        .discovery
+        .get(account)
+        .is_some_and(|d| !matches!(d.state, DiscoveryState::Failed(_)));
+    if listable && !have {
         return panel.start_discovery(account);
     }
     Step::Stay
+}
+
+/// The row an account's page opens on, when that is not its first: with nothing
+/// added yet the first model to add, and with a search the first model it
+/// found — what is left to do there, one Enter away.
+fn landing(view: &ProvidersView, panel: &Panel, account: &str) -> Option<usize> {
+    let searching = !panel.query.trim().is_empty();
+    let fresh = !view.models().iter().any(|m| m.account == account);
+    view.listed(panel).iter().position(|row| match row {
+        Listed::Available(_) => fresh || searching,
+        Listed::Configured(_) => searching,
+        _ => false,
+    })
 }
 
 /// Enter: the one thing this row is for.
@@ -2129,8 +2229,10 @@ fn enter_key(
         // connected.
         Some(Listed::AddModel) => {
             let home = view.home_account().map(str::to_string);
+            let wanted = panel.query.trim().to_string();
             panel.show(Screen::Providers);
             panel.from_models = true;
+            panel.wanted = wanted;
             point_at_row(view, panel, home.map(RowId::Account));
             Step::Stay
         }
@@ -2211,7 +2313,19 @@ fn enter_key(
             // models. The row being written stays where it is until the write
             // lands; past the last one the cursor is on the manual row, never on
             // an added model a further Enter would switch to.
-            panel.cursor = walk(listed, panel.cursor, true);
+            //
+            // Except when it is the one model a search came down to: there is
+            // no run to go on with, and what is left to do is use it. The
+            // cursor stays, follows it to the added ones, and Enter switches.
+            let searched_for = !panel.query.trim().is_empty()
+                && listed
+                    .iter()
+                    .filter(|row| matches!(row, Listed::Available(_)))
+                    .count()
+                    == 1;
+            if !searched_for {
+                panel.cursor = walk(listed, panel.cursor, true);
+            }
             let mut draft = ModelDraft::listed(&account, &item);
             // The one add-and-use: this Enter takes the claim, so the next
             // server row says 「添加」 and only saves.
@@ -2672,15 +2786,41 @@ fn save_model(
 /// the same reason: an accidental trailing newline off a web page must not end
 /// up inside a TOML string.
 ///
+/// On a row of the account form that holds no text, what was pasted says where
+/// it goes: an address to the address, anything else is the key.
+///
 /// True when something changed, so the caller knows whether a frame is owed.
 /// With no form open, paste into the list's search box.
-pub fn paste(panel: &mut Panel, secret: &mut String, text: &str) -> bool {
+pub fn paste(view: &ProvidersView, panel: &mut Panel, secret: &mut String, text: &str) -> bool {
     let line = text.split(['\r', '\n']).next().unwrap_or_default();
     if line.is_empty() {
         return false;
     }
     match panel.form.as_mut() {
         Some(Form::Account(form)) => {
+            if matches!(form.focus, AccountField::Protocol | AccountField::More) {
+                let line = line.trim();
+                let address = line.starts_with("http://") || line.starts_with("https://");
+                let field = match address {
+                    true => AccountField::Endpoint,
+                    false => AccountField::Key,
+                };
+                if line.is_empty() || !form.fields(view).contains(&field) {
+                    return false;
+                }
+                form.focus = field;
+                if address {
+                    form.endpoint = line.to_string();
+                    form.caret = form.endpoint.len();
+                    form.discovery = None;
+                } else {
+                    // The whole key, not more of one typed before.
+                    secret.clear();
+                    secret.push_str(line);
+                    form.key_len = secret.chars().count();
+                }
+                return true;
+            }
             if form.focus == AccountField::Key {
                 secret.push_str(line);
                 form.key_len = secret.chars().count();
@@ -3145,6 +3285,7 @@ mod tests {
             ("https://custom.test/route", "https://custom.test/route"),
         ] {
             let mut form = AccountForm::connect(&view, view.account("deepseek").unwrap());
+            assert_eq!(form.focus, AccountField::Key, "the one thing to fill in");
             form.endpoint = input.into();
             form.key_len = 8;
             assert!(!form.advanced);
@@ -3162,7 +3303,10 @@ mod tests {
                 ..Panel::new()
             };
             let mut secret = "test-key".to_string();
-            key(&view, &mut panel, &mut secret, press(Key::Right));
+            // It opens on the key; the protocol is two rows up.
+            for up in [Key::Up, Key::Up, Key::Right] {
+                key(&view, &mut panel, &mut secret, press(up));
+            }
             assert_eq!(secret, "test-key");
             let Step::SaveAccount { draft, .. } =
                 key(&view, &mut panel, &mut secret, press(Key::Enter))
@@ -3655,7 +3799,7 @@ mod tests {
                 // Enter the custom stop after the saved non-preset value.
                 run(&view, &mut panel, &mut secret, &[press(Key::Right)]);
             } else {
-                assert!(paste(&mut panel, &mut secret, input));
+                assert!(paste(&view, &mut panel, &mut secret, input));
             }
             let step = run(&view, &mut panel, &mut secret, &[press(Key::Enter)]);
             if let Some(expected) = expected {
@@ -4002,7 +4146,7 @@ mod tests {
             key(&view, &mut panel, &mut secret, press(Key::Enter)),
             Step::Stay
         );
-        assert!(paste(&mut panel, &mut secret, "sk-private"));
+        assert!(paste(&view, &mut panel, &mut secret, "sk-private"));
         assert!(!format!("{panel:?}").contains("sk-private"));
         let Step::SaveAccount { id, draft, .. } =
             key(&view, &mut panel, &mut secret, press(Key::Enter))
@@ -4039,7 +4183,7 @@ mod tests {
             ..Panel::new()
         };
         let mut secret = String::new();
-        assert!(paste(&mut panel, &mut secret, " 200k\n"));
+        assert!(paste(&view, &mut panel, &mut secret, " 200k\n"));
         let Some(Form::Model(form)) = panel.form.clone() else {
             panic!("the form stays open");
         };
@@ -4048,7 +4192,7 @@ mod tests {
         let mut form = form;
         form.window_typed = Some(String::new());
         panel.form = Some(Form::Model(form));
-        assert!(paste(&mut panel, &mut secret, "1e9"));
+        assert!(paste(&view, &mut panel, &mut secret, "1e9"));
         let Some(Form::Model(form)) = panel.form.clone() else {
             panic!("the form stays open");
         };
@@ -4103,7 +4247,7 @@ mod tests {
             &mut secret,
             &[press(Key::End), press(Key::Enter)],
         );
-        assert!(paste(&mut panel, &mut secret, "two\nlines\n"));
+        assert!(paste(&view, &mut panel, &mut secret, "two\nlines\n"));
         let Some(Form::Account(form)) = panel.form.clone() else {
             panic!("the form is up");
         };
@@ -4125,14 +4269,14 @@ mod tests {
             &mut secret2,
             &[press(Key::Tab), press(Key::Tab), press(Key::Tab)],
         );
-        assert!(paste(&mut panel2, &mut secret2, "sk-pasted\n"));
+        assert!(paste(&view, &mut panel2, &mut secret2, "sk-pasted\n"));
         assert_eq!(secret2, "sk-pasted");
         assert!(!format!("{panel2:?}").contains("sk-pasted"));
 
         // With no form up it is a search, because the box under the cursor is
         // the filter.
         let mut list = Panel::new();
-        assert!(paste(&mut list, &mut String::new(), "loc"));
+        assert!(paste(&view, &mut list, &mut String::new(), "loc"));
         assert_eq!(list.query, "loc");
     }
 
@@ -4637,6 +4781,268 @@ mod tests {
             }
         );
         assert_ne!(panel.discovery_request("deepseek"), Some(request));
+    }
+
+    /// A listing that failed is not one to keep: leaving the page and coming
+    /// back asks again. One that arrived is, and is not asked for twice.
+    #[test]
+    fn coming_back_to_a_page_asks_again_only_when_the_listing_failed() {
+        let view = view();
+        for (answer, asks) in [(Err("HTTP 500".to_string()), true), (Ok(vec![]), false)] {
+            let mut panel = Panel::new();
+            let mut secret = String::new();
+            run(&view, &mut panel, &mut secret, &[press(Key::Enter)]);
+            let request = panel.discovery_request("deepseek").unwrap();
+            assert!(panel.discovered(&view, "deepseek", request, answer));
+            let step = run(
+                &view,
+                &mut panel,
+                &mut secret,
+                &[press(Key::Esc), press(Key::Enter)],
+            );
+            assert_eq!(panel.screen, Screen::Detail("deepseek".into()));
+            assert_eq!(matches!(step, Step::Discover { .. }), asks, "{step:?}");
+        }
+        // Still on its way: one request, not two.
+        let mut panel = Panel::new();
+        let mut secret = String::new();
+        run(&view, &mut panel, &mut secret, &[press(Key::Enter)]);
+        let step = run(
+            &view,
+            &mut panel,
+            &mut secret,
+            &[press(Key::Esc), press(Key::Enter)],
+        );
+        assert_eq!(step, Step::Stay);
+    }
+
+    /// An account with nothing added yet was opened to add something: Enter does
+    /// that, whether its listing was there already or came while it was open.
+    #[test]
+    fn a_page_with_nothing_added_starts_on_what_can_be_added() {
+        let mut view = view();
+        Arc::make_mut(&mut view.models).clear();
+        let mut panel = Panel::new();
+        let mut secret = String::new();
+        run(&view, &mut panel, &mut secret, &[press(Key::Enter)]);
+        let request = panel.discovery_request("deepseek").unwrap();
+        assert!(panel.discovered(
+            &view,
+            "deepseek",
+            request,
+            Ok(vec![Discovered {
+                id: "flash".into(),
+                ..Default::default()
+            }])
+        ));
+        run(
+            &view,
+            &mut panel,
+            &mut secret,
+            &[press(Key::Esc), press(Key::Enter)],
+        );
+        assert_eq!(at(&view, &panel), Listed::Available(0));
+    }
+
+    /// Looking for a model that is not added yet leads to the account that has
+    /// it, and the search comes along.
+    #[test]
+    fn a_search_that_found_nothing_goes_on_in_the_account() {
+        let view = view();
+        let mut panel = Panel::models();
+        let mut secret = String::new();
+        for c in "kimi".chars() {
+            run(&view, &mut panel, &mut secret, &[press(Key::Char(c))]);
+        }
+        assert_eq!(at(&view, &panel), Listed::AddModel);
+        run(&view, &mut panel, &mut secret, &[press(Key::Enter)]);
+        assert_eq!(panel.screen, Screen::Providers);
+        assert_eq!(panel.query, "", "the accounts are all listed");
+        run(&view, &mut panel, &mut secret, &[press(Key::Enter)]);
+        let Screen::Detail(account) = panel.screen.clone() else {
+            panic!("{:?}", panel.screen)
+        };
+        assert_eq!(panel.query, "kimi");
+        // Its listing comes a moment later: the model looked for is under the
+        // cursor, and Enter adds it.
+        let request = panel.discovery_request(&account).unwrap();
+        let listing = ["flash", "kimi-k2.6"].map(|id| Discovered {
+            id: id.into(),
+            ..Default::default()
+        });
+        assert!(panel.discovered(&view, &account, request, Ok(listing.to_vec())));
+        assert_eq!(at(&view, &panel), Listed::Available(1));
+        // Once: the next account opened starts clean.
+        run(
+            &view,
+            &mut panel,
+            &mut secret,
+            &[press(Key::Esc), press(Key::Esc), press(Key::Enter)],
+        );
+        assert_eq!(panel.query, "");
+    }
+
+    /// A model found by searching is the one that was wanted: once it is
+    /// added the cursor is on it, and Enter switches to it.
+    #[test]
+    fn a_searched_model_keeps_the_cursor_once_it_is_added() {
+        let (view, mut panel) = on_page(&["flash", "pro"]);
+        let mut secret = String::new();
+        for c in "pro".chars() {
+            run(&view, &mut panel, &mut secret, &[press(Key::Char(c))]);
+        }
+        let step = run(&view, &mut panel, &mut secret, &[press(Key::Enter)]);
+        assert!(matches!(step, Step::SaveModels { .. }));
+        assert_eq!(at(&view, &panel), Listed::Available(1), "stays on it");
+        assert_eq!(
+            run(&view, &mut panel, &mut secret, &[press(Key::Enter)]),
+            Step::Stay,
+            "a second Enter while it is written does nothing"
+        );
+        let mut after = view.clone();
+        Arc::make_mut(&mut after.models).push(model("deepseek/pro", "deepseek"));
+        Arc::make_mut(&mut after.models).last_mut().unwrap().model = "pro".into();
+        follow_cursor(&view, &after, &mut panel);
+        assert!(panel.add_settled("deepseek", "pro", Ok(())));
+        assert_eq!(
+            run(&after, &mut panel, &mut secret, &[press(Key::Enter)]),
+            Step::Use {
+                id: "deepseek/pro".into(),
+                effort: None
+            }
+        );
+        // Several matches are a run of adds, as without a search.
+        let (view, mut panel) = on_page(&["pro-1", "pro-2"]);
+        for c in "pro".chars() {
+            run(&view, &mut panel, &mut secret, &[press(Key::Char(c))]);
+        }
+        run(&view, &mut panel, &mut secret, &[press(Key::Enter)]);
+        assert_eq!(at(&view, &panel), Listed::Available(1));
+    }
+
+    /// Esc with something typed gives the whole list back; the next one leaves.
+    #[test]
+    fn esc_clears_the_search_before_it_leaves() {
+        let view = view();
+        let mut secret = String::new();
+        for mut panel in [Panel::models(), Panel::new()] {
+            let screen = panel.screen.clone();
+            view.settle_cursor(&mut panel);
+            for c in "local".chars() {
+                run(&view, &mut panel, &mut secret, &[press(Key::Char(c))]);
+            }
+            let pointed = at(&view, &panel);
+            let all = view.listed(&Panel {
+                query: String::new(),
+                ..panel.clone()
+            });
+            assert!(view.listed(&panel).len() < all.len());
+            assert_eq!(
+                run(&view, &mut panel, &mut secret, &[press(Key::Esc)]),
+                Step::Stay
+            );
+            assert!(panel.query.is_empty());
+            assert_eq!(panel.screen, screen);
+            assert_eq!(at(&view, &panel), pointed, "still on the one it found");
+            // Nothing found: back to the top, not down on the pinned add row.
+            for c in "zzz".chars() {
+                run(&view, &mut panel, &mut secret, &[press(Key::Char(c))]);
+            }
+            assert!(at(&view, &panel).pinned());
+            run(&view, &mut panel, &mut secret, &[press(Key::Esc)]);
+            assert!(!at(&view, &panel).pinned());
+            assert_eq!(
+                run(&view, &mut panel, &mut secret, &[press(Key::Esc)]),
+                Step::Close
+            );
+        }
+    }
+
+    /// Pasted on a row that holds no text, a key or an address still lands in
+    /// its own field — dropped without a word, the person thinks it is in.
+    #[test]
+    fn a_paste_on_a_row_without_text_goes_to_its_own_field() {
+        let view = view();
+        let row = view.account("deepseek").unwrap().clone();
+        for from in [AccountField::Protocol, AccountField::More] {
+            let mut form = AccountForm::connect(&view, &row);
+            form.focus = from;
+            let mut panel = Panel {
+                form: Some(Form::Account(form)),
+                ..Panel::new()
+            };
+            let mut secret = "typed-before".to_string();
+            assert!(paste(&view, &mut panel, &mut secret, " sk-private\n"));
+            assert_eq!(secret, "sk-private", "the whole key, once");
+            let Some(Form::Account(form)) = &panel.form else {
+                panic!("the form");
+            };
+            assert_eq!((form.focus, form.key_len), (AccountField::Key, 10));
+            assert!(!format!("{panel:?}").contains("sk-private"));
+        }
+        let mut panel = Panel {
+            form: Some(Form::Account(AccountForm::edit(&view, &row))),
+            ..Panel::new()
+        };
+        let mut secret = String::new();
+        assert!(paste(&view, &mut panel, &mut secret, "https://new.test/v1"));
+        let Some(Form::Account(form)) = &panel.form else {
+            panic!("the form");
+        };
+        assert_eq!(form.focus, AccountField::Endpoint);
+        assert_eq!(form.endpoint, "https://new.test/v1");
+        assert!(secret.is_empty());
+    }
+
+    /// Both lists call an account by one name; two that share it are told
+    /// apart by their ids.
+    #[test]
+    fn an_account_has_one_name_everywhere() {
+        let mut view = view();
+        Arc::make_mut(&mut view.accounts)[0].label = "公司网关".into();
+        assert_eq!(view.account_name("deepseek"), "公司网关");
+        assert_eq!(view.account_name("not-listed"), "not-listed");
+        // Its name finds its models.
+        let mut panel = Panel::models();
+        panel.query = "公司".into();
+        assert_eq!(
+            view.listed(&panel),
+            vec![Listed::Group(0), Listed::Model(0), Listed::AddModel]
+        );
+        Arc::make_mut(&mut view.accounts)[1].label = "公司网关".into();
+        assert_eq!(view.account_name("deepseek"), "公司网关 (deepseek)");
+        assert_eq!(view.account_name("local"), "公司网关 (local)");
+    }
+
+    #[test]
+    fn a_typed_name_is_whole_before_it_is_part_of_one() {
+        let named = |id: &str, wire: &str, account: &str| ModelRow {
+            model: wire.into(),
+            ..model(id, account)
+        };
+        let view = ProvidersView::new(
+            vec![account("gw", 3), account("direct", 1)],
+            vec![
+                named("gw-kimi-k2.6", "kimi-k2.6", "gw"),
+                named("gw-glm-5", "glm-5", "gw"),
+                named("gw-glm-5-air", "glm-5-air", "gw"),
+                named("glm-5", "glm-5", "direct"),
+            ],
+            vec![],
+            vec![],
+        );
+        let one = |typed: &str| match view.named(typed) {
+            Named::One(row) => row.id.clone(),
+            other => panic!("{typed}: {other:?}"),
+        };
+        assert_eq!(one("glm-5"), "glm-5", "a whole id wins over every part");
+        assert_eq!(one("kimi-k2.6"), "gw-kimi-k2.6");
+        assert_eq!(one("KIMI"), "gw-kimi-k2.6");
+        assert_eq!(one("air"), "gw-glm-5-air");
+        assert_eq!(view.named("glm"), Named::Several);
+        assert_eq!(view.named("gw"), Named::Several);
+        assert_eq!(view.named("qwen"), Named::Nothing);
+        assert_eq!(view.named("  "), Named::Nothing);
     }
 
     #[test]

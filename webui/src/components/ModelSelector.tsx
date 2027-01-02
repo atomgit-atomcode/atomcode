@@ -1,10 +1,12 @@
-import { CheckIcon, ChevronDown } from './icons';
+import { ChevronDown } from './icons';
 import { relayPage } from '../lib/transport';
 import { ModelCardDialog } from './ModelCardDialog';
+import { ModelMenu, NoModelMenu } from './ModelMenu';
 import { useState, useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import { getModels, ModelInfo, postLiveReasoningEffort, ReasoningEffortError } from '../api';
 import { useT } from '../settings';
 import { displayedModel, type RuntimeModelIdentity } from '../lib/modelIdentity';
+import { accountHint, modelName } from '../lib/modelMenu';
 import { useComposerToolbarHold } from '../lib/composerFocus';
 import { MsgKey } from '../i18n';
 
@@ -27,6 +29,9 @@ function areModelsEqual(a: ModelInfo[], b: ModelInfo[]): boolean {
     if (
       ma.provider !== mb.provider ||
       ma.model !== mb.model ||
+      ma.display_name !== mb.display_name ||
+      ma.account !== mb.account ||
+      ma.account_label !== mb.account_label ||
       ma.is_default !== mb.is_default ||
       ma.model_card_id !== mb.model_card_id ||
       ma.model_card_status !== mb.model_card_status ||
@@ -52,6 +57,11 @@ export function ModelSelector({
   onChange,
   onDefaultChange,
   onEffortChange,
+  openRequest,
+  onOpened,
+  onModels,
+  onManage,
+  onSignIn,
 }: {
   value: string | null;
   runtime?: RuntimeModelIdentity | null;
@@ -62,12 +72,25 @@ export function ModelSelector({
   onChange: (p: string) => void;
   onDefaultChange?: (p: string) => void;
   onEffortChange?: (provider: string, effort: string | null) => void;
+  /** Open the menu from elsewhere (`/model`), searching for `query`. */
+  openRequest?: { query: string } | null;
+  /** The request was taken: it must not open the menu again when the composer
+   * moves and this button is built anew. */
+  onOpened?: () => void;
+  /** The list as the daemon last sent it. */
+  onModels?: (models: ModelInfo[]) => void;
+  /** Open the provider settings, on the form that adds one when `add`. */
+  onManage?: (add: boolean) => void;
+  onSignIn?: () => void;
 }) {
   const t = useT();
   const [models, setModels] = useState<ModelInfo[]>([]);
+  // Known once a list has arrived: an empty one then means nothing is set up.
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
   const [cardModel, setCardModel] = useState<ModelInfo | null>(null);
-  const [effortOpen, setEffortOpen] = useState(false);
   const [effortSaving, setEffortSaving] = useState(false);
   const [effortError, setEffortError] = useState<string | null>(null);
   // undefined = "show the provider's persisted value"; a string/null is a
@@ -77,9 +100,10 @@ export function ModelSelector({
   const [effortDraft, setEffortDraft] = useState<string | null | undefined>(undefined);
   const toolbarHold = useComposerToolbarHold();
 
+  const empty = loaded && models.length === 0;
   const [popupStyle, setPopupStyle] = useState<{position: 'fixed'; left: string; right: string; width: string; top: string; bottom: string; maxHeight: string} | undefined>();
   useLayoutEffect(() => {
-    if (!open && !effortOpen) return;
+    if (!open) return;
     const position = () => {
       if (!ref.current) return;
       const rect = (ref.current.querySelector('.model-selector-trigger') ?? ref.current).getBoundingClientRect();
@@ -88,14 +112,19 @@ export function ModelSelector({
       const visibleBottom = visibleTop + (viewport?.height ?? window.innerHeight);
       const visibleLeft = viewport?.offsetLeft ?? 0;
       const visibleWidth = viewport?.width ?? window.innerWidth;
-      const width = Math.max(0, Math.min(effortOpen ? 280 : 350, visibleWidth - 24));
+      const width = Math.max(0, Math.min(empty ? 300 : 380, visibleWidth - 24));
       const left = Math.max(visibleLeft + 12, Math.min(rect.right - width, visibleLeft + visibleWidth - width - 12));
       const above = Math.max(0, rect.top - visibleTop - 20);
       const below = Math.max(0, visibleBottom - rect.bottom - 20);
       const base = {position: 'fixed' as const, left: `${left}px`, right: 'auto', width: `${width}px`};
-      setPopupStyle(above >= (effortOpen ? 170 : 280) || above >= below
-        ? {...base, top: 'auto', bottom: `${window.innerHeight - rect.top + 8}px`, maxHeight: `${Math.min(280, above)}px`}
-        : {...base, top: `${rect.bottom + 8}px`, bottom: 'auto', maxHeight: `${Math.min(280, below)}px`});
+      // A phone on its side, or with its keyboard up, has room on neither side
+      // of the button: the menu goes over it.
+      const over = !empty && Math.max(above, below) < 300;
+      setPopupStyle(over
+        ? {...base, top: `${visibleTop + 8}px`, bottom: 'auto', maxHeight: `${Math.max(0, visibleBottom - visibleTop - 16)}px`}
+        : above >= (empty ? 170 : 320) || above >= below
+        ? {...base, top: 'auto', bottom: `${window.innerHeight - rect.top + 8}px`, maxHeight: `${Math.min(480, above)}px`}
+        : {...base, top: `${rect.bottom + 8}px`, bottom: 'auto', maxHeight: `${Math.min(480, below)}px`});
     };
     position();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(position);
@@ -111,30 +140,36 @@ export function ModelSelector({
       window.visualViewport?.removeEventListener('resize', position);
       window.visualViewport?.removeEventListener('scroll', position);
     };
-  }, [open, effortOpen]);
+  }, [open, empty]);
 
   const modelsRef = useRef(models);
   modelsRef.current = models;
   const openRef = useRef(open);
   openRef.current = open;
-  const effortOpenRef = useRef(effortOpen);
-  effortOpenRef.current = effortOpen;
+  const onModelsRef = useRef(onModels);
+  onModelsRef.current = onModels;
 
   useEffect(() => {
     let active = true;
     let pending = false;
+    // Rows being chosen from do not change under the pointer; an open menu
+    // with no rows yet is waiting for them.
+    const choosing = () => openRef.current && modelsRef.current.length > 0;
     const refresh = () => {
-      if (pending || (relayPage && document.hidden) || openRef.current || effortOpenRef.current) return;
+      if (pending || (relayPage && document.hidden) || choosing()) return;
       pending = true;
       getModels().then((next) => {
         if (!active) return;
-        if (openRef.current || effortOpenRef.current) return;
+        setLoaded(true);
+        setFailed(false);
+        onModelsRef.current?.(next);
+        if (choosing()) return;
         if (!areModelsEqual(modelsRef.current, next)) {
           setModels(next);
           const defaultModel = next.find((model) => model.is_default) ?? next[0];
           if (defaultModel) onDefaultChange?.(defaultModel.provider);
         }
-      }).catch(() => {}).finally(() => { pending = false; });
+      }).catch(() => { if (active) setFailed(true); }).finally(() => { pending = false; });
     };
     refresh();
     const timer = window.setInterval(refresh, relayPage ? 15_000 : 2_000);
@@ -148,26 +183,31 @@ export function ModelSelector({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [onDefaultChange]);
+  const close = () => {
+    setOpen(false);
+    ref.current?.querySelector<HTMLButtonElement>('.model-selector-trigger')?.focus();
+  };
   useLayoutEffect(() => {
-    if (!open && !effortOpen) return;
+    if (!open) return;
     const h = (e: MouseEvent) => {
-      const tgt = e.target as Node;
-      if (ref.current && !ref.current.contains(tgt)) { setOpen(false); setEffortOpen(false); }
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { setOpen(false); setEffortOpen(false); ref.current?.querySelector<HTMLButtonElement>('.model-selector-trigger')?.focus(); }
-    };
+    // Inside the menu Esc is the menu's own; here it is pressed anywhere else.
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
     document.addEventListener('mousedown', h);
     document.addEventListener('keydown', escape);
     return () => { document.removeEventListener('mousedown', h); document.removeEventListener('keydown', escape); };
-  }, [open, effortOpen]);
+  }, [open]);
+  useLayoutEffect(() => {
+    if (!openRequest) return;
+    setQuery(openRequest.query);
+    setOpen(true);
+    onOpened?.();
+  }, [openRequest]);
   const current = displayedModel(models, value, runtime);
   const currentProvider = useRef(current?.provider);
   currentProvider.current = current?.provider;
-  useEffect(() => { setEffortDraft(undefined); }, [effortOpen, current?.provider, liveEffort]);
-  useLayoutEffect(() => {
-    if (effortOpen) ref.current?.querySelector<HTMLButtonElement>('.model-effort-name')?.focus();
-  }, [effortOpen]);
+  useEffect(() => { setEffortDraft(undefined); }, [open, current?.provider, liveEffort]);
   // Switching models resets the effort display back to the new model's
   // persisted value; capability declarations decide whether the selector appears.
   useEffect(() => { setEffortOverride(undefined); }, [current?.provider, current?.model]);
@@ -198,100 +238,77 @@ export function ModelSelector({
       else setEffortError(message);
     }).finally(() => setEffortSaving(false));
   };
-  // 同名模型可能来自多个 Provider（如两个 deepseek-v4-flash）。仅在模型名重复时
-  // 附上 Provider 标识以区分，唯一的模型名保持简洁。
-  const modelCounts = new Map<string, number>();
-  for (const m of models) modelCounts.set(m.model, (modelCounts.get(m.model) ?? 0) + 1);
-  const isDup = (name: string) => (modelCounts.get(name) ?? 0) > 1;
-  // Provider 名常形如 "AtomGit-deepseek-v4-flash"（厂商前缀 + 模型名）。去掉其中
-  // 重复的模型名片段，得到简短厂商标识（→ "AtomGit"）；不含模型名的原样返回（→ "DeepSeek"）。
-  const providerLabel = (m: ModelInfo): string => {
-    const i = m.provider.indexOf(m.model);
-    if (i < 0) return m.provider;
-    const stripped = (m.provider.slice(0, i) + m.provider.slice(i + m.model.length))
-      .replace(/^[-_/\s]+|[-_/\s]+$/g, '');
-    return stripped || m.provider;
+  const hint = current ? accountHint(models, current) : '';
+  const pick = (model: ModelInfo) => {
+    const same = model.provider === current?.provider && model.model === current?.model;
+    if (!same) onChange(model.provider);
+    // A model that takes an effort level has one more thing to choose, and the
+    // control for it is right below. Picking the one in use is being done.
+    if (same || !model.effort_applicable) close();
   };
+  const leave = (go?: () => void) => () => { setOpen(false); go?.(); };
   return (
     <div class={'model-controls' + (currentTurn ? ' has-pending-model' : '')}>
       {cardModel && <ModelCardDialog model={cardModel} onClose={() => setCardModel(null)} />}
       {effortError && <span role="alert">{effortError}</span>}
       {currentTurn && current && <span class="model-next-turn" role="status">{t('model.nextTurnStatus', {current:currentTurn.model??currentTurn.provider, next:current.model})}</span>}
-      <div class="model-selector unified-model-selector model-selector-up" ref={ref}>
-        <button class="model-selector-trigger" title={current?.model} aria-expanded={open || effortOpen}
+      <div class={'model-selector unified-model-selector model-selector-up' + (hint ? ' names-account' : '')} ref={ref}>
+        <button class="model-selector-trigger" title={current && (hint ? `${current.model} · ${hint}` : current.model)}
+          aria-haspopup="dialog" aria-expanded={open}
           // Keeps the mobile composer expanded while the trigger is pressed — see lib/composerFocus.
           onPointerDown={toolbarHold.onPointerDown}
           onPointerUp={toolbarHold.onPointerUp}
           onPointerCancel={toolbarHold.onPointerCancel}
-          onClick={() => {
-            // With no effort to set, the card only names the model: a click asks for the list.
-            if (effortOpen && !current?.effort_applicable) { setEffortOpen(false); setOpen(true); }
-            else if (open || effortOpen) { setOpen(false); setEffortOpen(false); }
-            else if (current?.effort_applicable) setEffortOpen(true);
-            else setOpen(true);
-          }} type="button">
-          <span class="model-selector-label">{current ? current.model : t('model.label')}{currentTurn && <span class="model-next-turn-badge"> · {t('model.nextTurn')}</span>}</span>
-          {current && isDup(current.model) && <span class="model-selector-provider">{providerLabel(current)}</span>}
+          onClick={() => { setQuery(''); setOpen((was) => !was); }} type="button">
+          <span class="model-selector-label">{current ? modelName(current) : t(empty ? 'model.none' : 'model.label')}{currentTurn && <span class="model-next-turn-badge"> · {t('model.nextTurn')}</span>}</span>
+          {hint && <span class="model-selector-provider">{hint}</span>}
           {current?.effort_applicable && effort !== null && <span class="model-effort-summary">{effortLabel(effort)}</span>}
           <span class="model-selector-chevron"><ChevronDown /></span>
         </button>
-        {effortOpen && current && (
-          <div class="model-dropdown model-effort-panel" style={popupStyle}>
-            <div class="model-effort-heading">
-              <span>{t(current.effort_applicable ? 'effort.label' : 'model.label')}</span>
-              {current.effort_applicable && <strong aria-live="polite">{effortLabel(effortDraft !== undefined ? effortDraft : effort)}</strong>}
-            </div>
-            <button class="model-effort-name" type="button" onClick={() => { ref.current?.querySelector<HTMLButtonElement>('.model-selector-trigger')?.focus(); setEffortOpen(false); setOpen(true); }}>
-              <span>{current.model}{isDup(current.model) ? ` (${providerLabel(current)})` : ''}</span>
-              <span aria-hidden="true">›</span>
-            </button>
-            {current.effort_applicable && (() => {
+        {open && empty && (
+          <NoModelMenu style={popupStyle} onClose={close}
+            onAdd={onManage && leave(() => onManage(true))} onSignIn={onSignIn && leave(onSignIn)} />
+        )}
+        {open && !empty && (
+          // A request with another name starts the menu over with that name.
+          <ModelMenu key={query} models={models} current={current} initialQuery={query} style={popupStyle} onPick={pick} onClose={close}
+            waiting={loaded ? undefined : t(failed ? 'model.loadFailed' : 'sidebar.loading')}
+            onCard={(model) => { setCardModel(model); setOpen(false); }}
+            onManage={onManage && leave(() => onManage(false))}>
+            {current?.effort_applicable && (() => {
               // The server owns the order, including levels newer than this UI.
               const options = current.effort_levels?.length
                 ? [{val: null}, ...Array.from(new Set(current.effort_levels)).map(val => ({val}))]
                 : EFFORT_OPTIONS;
               const preview = effortDraft !== undefined ? effortDraft : effort;
               const index = Math.max(0, options.findIndex(o => o.val === preview));
-              return <div class="model-effort-slider" style={{'--effort-count': options.length}}>
-                <input type="range" min="0" max={options.length - 1} step="1" value={index}
-                  aria-label={t('effort.label')} aria-valuetext={effortLabel(preview)}
-                  disabled={effortBlocked || options.length < 2} aria-disabled={effortBlocked || effortSaving} aria-busy={effortSaving}
-                  onInput={e => {
-                    if (effortSaving) { e.currentTarget.value = String(index); return; }
-                    setEffortDraft(options[Number(e.currentTarget.value)].val);
-                  }}
-                  onChange={e => {
-                    if (effortSaving) { e.currentTarget.value = String(index); return; }
-                    selectEffort(options[Number(e.currentTarget.value)].val);
-                  }} />
-                <div class="model-effort-stops" role="group" aria-label={t('effort.label')}>
-                  {options.map((o, i) => <button key={o.val ?? 'default'} type="button"
-                    class={i === index ? 'active' : ''} aria-pressed={i === index}
-                    disabled={effortBlocked || effortSaving} onClick={() => selectEffort(o.val)}>{effortLabel(o.val)}</button>)}
+              return <div class="model-effort-panel">
+                <div class="model-effort-heading">
+                  <span>{t('effort.label')}</span>
+                  <strong aria-live="polite">{effortLabel(preview)}</strong>
                 </div>
-                {effortBlocked && <p class="model-effort-hint">{t('effort.busy')}</p>}
+                <div class="model-effort-slider" style={{'--effort-count': options.length}}>
+                  <input type="range" min="0" max={options.length - 1} step="1" value={index}
+                    aria-label={t('effort.label')} aria-valuetext={effortLabel(preview)}
+                    disabled={effortBlocked || options.length < 2} aria-disabled={effortBlocked || effortSaving} aria-busy={effortSaving}
+                    onInput={e => {
+                      if (effortSaving) { e.currentTarget.value = String(index); return; }
+                      setEffortDraft(options[Number(e.currentTarget.value)].val);
+                    }}
+                    onChange={e => {
+                      if (effortSaving) { e.currentTarget.value = String(index); return; }
+                      selectEffort(options[Number(e.currentTarget.value)].val);
+                    }} />
+                  <div class="model-effort-stops" role="group" aria-label={t('effort.label')}>
+                    {options.map((o, i) => <button key={o.val ?? 'default'} type="button"
+                      class={i === index ? 'active' : ''} aria-pressed={i === index}
+                      disabled={effortBlocked || effortSaving} onClick={() => selectEffort(o.val)}>{effortLabel(o.val)}</button>)}
+                  </div>
+                  {effortBlocked && <p class="model-effort-hint">{t('effort.busy')}</p>}
+                </div>
               </div>;
             })()}
-            {!current.effort_applicable && <p class="model-effort-hint">{t('effort.unavailable')}</p>}
-          </div>
-        )}
-        {open && (
-          <div class="model-dropdown model-choice-list" style={popupStyle}>
-            {models.map((m) => (
-              <div class="model-card-row" key={m.provider}><button
-                class={'model-item' + (m.provider === current?.provider && m.model === current?.model ? ' active' : '')}
-                type="button"
-                title={m.provider}
-                onClick={() => { onChange(m.provider); setOpen(false); setEffortOpen(true); }}
-              >
-                <span class="menu-item-text">
-                  <span class="model-item-model">{m.model}</span>
-                  {isDup(m.model) && <span class="mode-item-desc">{providerLabel(m)}</span>}
-                </span>
-                {m.provider === current?.provider && m.model === current?.model && <span class="menu-item-check model-choice-check"><CheckIcon size={16} /></span>}
-              </button><button type="button" class="model-card-info" aria-label={`${t('cards.open')}: ${m.model}`} title={t('cards.open')} onClick={() => { setCardModel(m); setOpen(false); }}>{m.model_card_status === 'no_public_data' ? t('cards.noPublicBadge') : 'ⓘ'}</button></div>
-            ))}
-          </div>
+          </ModelMenu>
         )}
       </div>
     </div>

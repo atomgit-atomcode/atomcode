@@ -1533,6 +1533,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the provider panel (`modules/providers.rs`) ──
         Msg::ProvidersNoMatch => "  no provider matches".into(),
+        Msg::ModelsNoMatch => "  no model matches".into(),
         Msg::ProviderFormEdit { id } => format!("change {id}").into(),
         Msg::ProviderFormAddAccount => "add a provider".into(),
         Msg::ProviderFormAddModelTo { account } => format!("add a model to {account}").into(),

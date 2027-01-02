@@ -222,10 +222,16 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
   // Moving between sections swaps the dialog but not the panel people see, so
   // only the first one arrives with the opening animation.
   const [settingsMoved, setSettingsMoved] = useState(false);
+  // The model settings were opened to add a provider, not to look at them.
+  const [addingProvider, setAddingProvider] = useState(false);
   const moveSettings = useCallback((section: SettingsSection) => { setSettingsMoved(true); setSettingsSection(section); }, []);
-  useEffect(() => { if (!settingsSection) setSettingsMoved(false); }, [settingsSection]);
+  useEffect(() => { if (!settingsSection) { setSettingsMoved(false); setAddingProvider(false); } }, [settingsSection]);
+  const openModelSettings = useCallback((add: boolean) => { setAddingProvider(add); setSettingsSection('model'); }, []);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [signInRequest, setSignInRequest] = useState(0);
+  // The sidebar says how the sign-in is going, so it has to be in sight.
+  const signIn = useCallback(() => { setSidebarOpen(true); setSidebarCollapsed(false); setSignInRequest((n) => n + 1); }, []);
   const [sessionListVersion, setSessionListVersion] = useState(0);
   // The last name the live stream announced, for its row in the sidebar.
   const [announcedName, setAnnouncedName] = useState<{ id: string; name: string } | null>(null);
@@ -867,6 +873,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         mcpCount={mcp.status?.servers?.length ?? 0}
         onOpenCwd={() => { if (!heldByCompaction()) setShowCwd('add'); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
+        signInRequest={signInRequest}
       />
       {/* Resize handle: invisible drag strip on the sidebar's right edge.
           Hidden on mobile (sidebar is a drawer) and when collapsed (icon rail). */}
@@ -1062,6 +1069,8 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
             onConversationInfo={setConversationInfo}
             skillInsert={skillInsert}
             onOpenPage={setPage}
+            onOpenModelSettings={openModelSettings}
+            onSignIn={signIn}
             composerInsert={composerInsert}
             continueSession={continueSession}
             onContinued={() => setContinueSession(null)}
@@ -1119,7 +1128,7 @@ export function App({ initialProject }: { initialProject?: ProjectState } = {}) 
         <GeneralDialog onClose={() => setSettingsSection(null)} />
       )}
       {settingsSection === 'model' && (
-        <ModelConfigDialog onClose={() => setSettingsSection(null)} />
+        <ModelConfigDialog adding={addingProvider} onClose={() => setSettingsSection(null)} />
       )}
       {settingsSection === 'remote' && (
         <RemoteAccessDialog onClose={() => setSettingsSection(null)} />

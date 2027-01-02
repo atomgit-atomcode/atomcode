@@ -3869,13 +3869,14 @@ impl Host {
     }
 
     /// Open the providers panel on its 模型 list, opening it if it is not
-    /// already up. What `/model` lands on.
+    /// already up. What `/model` lands on — with `query` in the search box when
+    /// a name was typed that more than one model answers to.
     ///
     /// Opening-if-closed rather than a toggle: `/model` means "show me the
     /// models", never "hide them if they happen to be up". Returns false only
     /// when there is nothing to draw the panel with — the same refusal
     /// [`Self::toggle_providers`] gives — so the caller can say so.
-    pub fn open_providers_on_models(&self) -> bool {
+    pub fn open_providers_on_models(&self, query: &str) -> bool {
         if !self.providers_open() && !self.toggle_providers() {
             return false;
         }
@@ -3890,6 +3891,8 @@ impl Host {
             }
             panel.from_models = false;
             panel.show(crate::providers::Screen::Models);
+            panel.query = query.trim().to_string();
+            panel.cursor = 0;
             view.settle_cursor(panel);
         }
         true
@@ -4385,10 +4388,11 @@ impl Host {
             .providers_secret
             .lock()
             .expect("provider secret poisoned");
+        let view = m.providers.clone();
         let Some(panel) = m.providers_panel.as_mut() else {
             return false;
         };
-        crate::providers::paste(panel, &mut secret, text)
+        crate::providers::paste(&view, panel, &mut secret, text)
     }
 
     /// Action buttons share the panel's rendered geometry and keyboard dispatch.

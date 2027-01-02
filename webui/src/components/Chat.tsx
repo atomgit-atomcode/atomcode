@@ -71,7 +71,7 @@ import { rankSessionReferences, sessionReferenceToken } from '../lib/sessionRefe
 import { sessionReferenceCandidates, setDefaultModel } from '../api';
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, RunningModeUnchanged, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
+import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, type ModelInfo, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, RunningModeUnchanged, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
 import {
   parseSlashCommand,
   buildCommandMap,
@@ -96,6 +96,7 @@ import { connectEscapeStop } from '../lib/escapeStop';
 import { deriveTurnNavigation, createTurnNavigationIntent, turnAtReadingSpan } from '../lib/turnNavigation';
 import { ModelSelector } from './ModelSelector';
 import { mayFollowModelDefault, type RuntimeModelIdentity } from '../lib/modelIdentity';
+import { namedModel } from '../lib/modelMenu';
 import { ModeSelector } from './ModeSelector';
 import { AttachMenu } from './AttachMenu';
 import { FilePicker } from './FilePicker';
@@ -408,6 +409,9 @@ interface ChatProps {
   /** 侧栏「技能」菜单选中的技能：变化时把 `/name ` 插入输入框。 */
   skillInsert?: { name: string; seq: number } | null;
   onOpenPage: (page: 'skills' | 'mcp') => void;
+  /** The model settings, on the form that adds a provider when `add`. */
+  onOpenModelSettings?: (add: boolean) => void;
+  onSignIn?: () => void;
   /** A scoped new-task request. Prefill only; never submits or writes a task. */
   composerInsert?: { text: string; seq: number; sessionId: string } | null;
   /** Go on with the turn this session was cut off in, once it is open. */
@@ -594,7 +598,7 @@ const SLASH_ICONS: Record<string, typeof ReviewIcon> = {
   undo: UndoIcon, fork: CopyIcon, context: InfoIcon, memory: ChatIcon, skills: SparklesIcon, mcp: PuzzleIcon,
 };
 
-export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, skillInsert, onOpenPage, composerInsert, continueSession, onContinued, onSessionRenamed, onOpenPackages }: ChatProps) {
+export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, onConversationInfo, skillInsert, onOpenPage, onOpenModelSettings, onSignIn, composerInsert, continueSession, onContinued, onSessionRenamed, onOpenPackages }: ChatProps) {
   const t = useT();
   const [compactTimeline, setCompactTimeline] = useState(() => window.matchMedia('(max-width: 767px)').matches);
   const limits = timelineLimits(compactTimeline);
@@ -952,6 +956,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setProvider(name);
     }
   }, []);
+  /** What the model button last heard from the daemon; `null` before that. */
+  const modelsRef = useRef<ModelInfo[] | null>(null);
+  const keepModels = useCallback((models: ModelInfo[]) => { modelsRef.current = models; }, []);
+  const [modelMenu, setModelMenu] = useState<{ query: string } | null>(null);
+  const modelMenuOpened = useCallback(() => setModelMenu(null), []);
   const [modeState, setModeState] = useState(() => initModeState('build'));
   // A queued prompt may have frozen a different mode. Show that turn's
   // actual approval mode without changing the selection for future prompts.
@@ -3498,11 +3507,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setMode: (m) => {
         switchMode(m, (confirmed) => pushCommandNotice(t('cmd.mode.done', { mode: confirmed })));
       },
-      // openModelPicker: ModelSelector 是自包含组件，无法从外部以编程方式打开。
-      openModelPicker: () => { pushCommandNotice(t('cmd.model.openHint')); },
-      // setProvider: 委托给 switchProvider（实时同步 + 本地状态）。
+      openModelPicker: () => setModelMenu({ query: '' }),
+      // A whole id or name, or any part of one: one match switches, several are
+      // offered to pick from.
       setProvider: (name) => {
-        switchProvider(name);
+        const models = modelsRef.current;
+        const found = models?.length ? namedModel(models, name) : 'several';
+        // With no list to look in yet, the menu waits for it on that name.
+        if (found === 'several') setModelMenu({ query: name });
+        else if (found === 'none') pushCommandNotice(t('cmd.model.unknown', { name }));
+        else switchProvider(found.provider);
       },
       // changeDir: 直接调 api.ts 的 changeDir（POST /cd），并把新目录上报给 App。
       changeDir: async (path) => {
@@ -4564,6 +4578,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       compactCommandRef.current || compactingRef.current,
     );
     if (disposition === 'blocked') { heldByCompaction(); return; }
+    // With no model set up the message could only fail. It stays in the box,
+    // and the menu says how to get one.
+    if (modelsRef.current?.length === 0 && !busyRef.current && !runtimeModelRef.current?.model) { setModelMenu({ query: '' }); return; }
 
     // 清空输入框（无论立即发送还是排队）。
     setInput('');
@@ -5944,6 +5961,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             onEffortChange={(provider, effort) => setReasoningEffort({provider, effort})}
             onChange={(p) => switchProvider(p)}
             onDefaultChange={followDefaultProvider}
+            openRequest={modelMenu}
+            onOpened={modelMenuOpened}
+            onModels={keepModels}
+            onManage={onOpenModelSettings}
+            onSignIn={onSignIn}
           />
           <div class="input-turn-controls">
             {canStop || canStopCompaction ? (
