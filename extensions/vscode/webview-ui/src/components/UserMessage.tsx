@@ -17,7 +17,7 @@ export function UserMessage({ message, className = '', searchQuery, isCurrentMat
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.text);
   const t = useT();
-  const { dispatch, editQueuedMessage, removeQueuedMessage } = useChatContext();
+  const { state, dispatch, editQueuedMessage, removeQueuedMessage, steerQueuedMessage } = useChatContext();
   const saveDraft = () => {
     const next = draft.trim();
     if (!next) return;
@@ -66,8 +66,19 @@ export function UserMessage({ message, className = '', searchQuery, isCurrentMat
       <div className="user-message-bubble">
         {message.queued && (
           <div className="user-message-status">
-            <span>{t('user.queued')}</span>
-            <span className="user-message-queued-actions">
+            <span>{t(message.steering ? 'user.steering' : 'user.queued')}</span>
+            {!message.steering && <span className="user-message-queued-actions">
+              {/* A slash command is run by the next turn, not read by this one. */}
+              {!editing && state.isGenerating && !state.recoveryLocked && !/^\/[\w:-]+(\s|$)/.test(message.text) && (
+                <button
+                  type="button"
+                  className="user-message-queued-action"
+                  title={t('user.queuedSteerTitle')}
+                  onClick={() => steerQueuedMessage(message.id)}
+                >
+                  ↳ {t('user.queuedSteer')}
+                </button>
+              )}
               {!editing && (
                 <button
                   type="button"
@@ -95,10 +106,10 @@ export function UserMessage({ message, className = '', searchQuery, isCurrentMat
                   <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
                 </svg>
               </button>
-            </span>
+            </span>}
           </div>
         )}
-        {editing && message.queued ? (
+        {editing && message.queued && !message.steering ? (
           <div className="user-message-queued-editor">
             <textarea
               className="user-message-queued-editor-input"

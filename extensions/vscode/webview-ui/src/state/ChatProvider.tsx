@@ -14,6 +14,7 @@ interface ChatContextValue {
   send: (text: string, images?: ImageData[]) => void;
   editQueuedMessage: (id: string, text: string) => void;
   removeQueuedMessage: (id: string) => void;
+  steerQueuedMessage: (id: string) => void;
   stop: () => void;
   newConversation: () => void;
   selectModel: (provider: string, model?: string) => void;
@@ -106,6 +107,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         case 'queuedMessageSent':
         case 'queuedMessageEdited':
         case 'queuedMessageRemoved':
+        case 'queuedMessageSteering':
+          dispatch(msg);
+          break;
+        case 'steered':
+          markStreamActivity();
           dispatch(msg);
           break;
         case 'clearQueuedMessages':
@@ -451,6 +457,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     postMessage({ type: 'removeQueuedMessage', id, sessionId: stateRef.current.activeSessionId });
   }, []);
 
+  const steerQueuedMessage = useCallback((id: string) => {
+    postMessage({ type: 'steerQueuedMessage', id, sessionId: stateRef.current.activeSessionId });
+  }, []);
+
   const newConversation = useCallback(() => {
     postMessage({ type: 'newConversation' });
   }, []);
@@ -537,6 +547,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     send,
     editQueuedMessage,
     removeQueuedMessage,
+    steerQueuedMessage,
     stop,
     openSidebar,
     newConversation,

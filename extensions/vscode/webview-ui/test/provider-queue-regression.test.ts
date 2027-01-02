@@ -46,7 +46,10 @@ const vscodeMock = {
   },
   env: { language: 'en' },
   commands: {},
-  l10n: { t: (value: string) => value },
+  l10n: {
+    t: (value: string, args?: Record<string, unknown>) =>
+      value.replace(/\{(\w+)\}/g, (hole, name) => String(args?.[name] ?? hole)),
+  },
   ViewColumn: { Beside: 2, Active: -1 },
 };
 (Module as unknown as { _load: typeof Module['_load'] })._load = function patchedLoad(request, parent, isMain) {
@@ -2677,6 +2680,172 @@ async function testQueueChangesRespectDequeueOrder() {
   }
 }
 
+/** A tab with one turn running, whose page and daemon are the test's own. */
+async function runningTab(steer: (request: Record<string, unknown>) => Promise<unknown>) {
+  const sent: string[] = [];
+  const steered: Array<Record<string, unknown>> = [];
+  const posted: Array<Record<string, any>> = [];
+  const streams: Array<Record<string, (...args: unknown[]) => void>> = [];
+  const warnings: string[] = [];
+  const provider = new ChatViewProvider({ fsPath: '/extension' } as never, {
+    activeSessions: async () => [],
+    stopGeneration: async () => ({ success: true }),
+    listSessions: async () => [],
+    streamChat: ({ message }: { message: string }, callbacks: typeof streams[number]) => {
+      sent.push(message);
+      streams.push(callbacks);
+      return new AbortController();
+    },
+    steer: (request: Record<string, unknown>) => {
+      steered.push(request);
+      return steer(request);
+    },
+  } as never);
+  let state = initialState;
+  const show = (message: Record<string, any>) => {
+    posted.push(message);
+    if (message.type === 'text') state = chatReducer(state, { type: 'APPEND_TEXT', content: message.content });
+    else if (message.type === 'generationStarted') state = chatReducer(state, { type: 'START_GENERATION' });
+    else if (message.type === 'resumeStreaming') state = chatReducer(state, { type: 'RESUME_STREAMING' });
+    else if (message.type === 'userMessage') state = chatReducer(state, { type: 'ADD_USER_MESSAGE', text: message.text });
+    else if (message.type === 'done') state = chatReducer(state, { type: 'DONE' } as never);
+    else if (/^(queuedMessage|steered)/.test(message.type)) state = chatReducer(state, message as never);
+  };
+  let receive!: (message: unknown) => Promise<void>;
+  const webview = {
+    onDidReceiveMessage(listener: typeof receive) { receive = listener; },
+    postMessage: show,
+  };
+  const panel = { webview };
+  const host = provider as unknown as {
+    _webviewPanels: Map<typeof webview, typeof panel>;
+    _panels: Map<string, typeof panel>;
+    _panelReady: Map<string, boolean>;
+    _getRuntime(sid: string): { isGenerating: boolean; queuedMessages: Array<{ text: string }> };
+    _setupWebviewMessageHandler(view: typeof webview, mode: string): void;
+    _replayStreamBuffer(sid: string, rt: unknown, view: typeof webview): number;
+  };
+  host._webviewPanels.set(webview, panel);
+  host._panels.set('a', panel);
+  host._panelReady.set('a', true);
+  host._setupWebviewMessageHandler(webview, 'tab');
+  const window = vscodeMock.window as Record<string, unknown>;
+  const previous = window.showWarningMessage;
+  window.showWarningMessage = (message: string) => { warnings.push(message); };
+
+  state = chatReducer(state, { type: 'ADD_USER_MESSAGE', text: 'first' });
+  await receive({ type: 'send', text: 'first' });
+  streams[0].onText('before');
+  state = chatReducer(state, { type: 'ADD_QUEUED_MESSAGE', id: 'id-2', text: 'second' });
+  await receive({ type: 'send', clientMessageId: 'id-2', text: 'second' });
+  return {
+    sent, steered, posted, streams, warnings, receive,
+    page: () => ({
+      messages: state.messages.map((message) => `${message.role}: ${message.text}`),
+      queued: state.queuedMessages.map((message) => `${message.text}${message.steering ? ' (steering)' : ''}`),
+    }),
+    runtime: () => host._getRuntime('a'),
+    reopen: () => {
+      state = initialState;
+      host._replayStreamBuffer('a', host._getRuntime('a'), webview);
+    },
+    settle: () => new Promise((resolve) => setTimeout(resolve, 120)),
+    close: () => {
+      window.showWarningMessage = previous;
+      provider.dispose();
+    },
+  };
+}
+
+// #1556: a message sent during a turn could only wait for the turn to end.
+async function testQueuedMessageCanJoinTheRunningTurn() {
+  const tab = await runningTab(async () => ({ accepted: true }));
+  try {
+    await tab.receive({ type: 'steerQueuedMessage', id: 'id-2' });
+    assert.deepEqual(tab.steered, [{ session_id: 'a', message: 'second', images: undefined, client_input_id: 'id-2' }]);
+    assert.deepEqual(tab.page().queued, ['second (steering)'], 'shown as sent only once the model has it');
+    // It is out of reach now: neither sent twice nor taken back.
+    await tab.receive({ type: 'steerQueuedMessage', id: 'id-2' });
+    await tab.receive({ type: 'removeQueuedMessage', id: 'id-2' });
+    assert.equal(tab.steered.length, 1);
+    assert.deepEqual(tab.page().queued, ['second (steering)']);
+
+    tab.streams[0].onSteered('id-2');
+    tab.streams[0].onText('after');
+    const story = { messages: ['user: first', 'assistant: before', 'user: second', 'assistant: after'], queued: [] };
+    assert.deepEqual(tab.page(), story);
+    tab.reopen();
+    assert.deepEqual(tab.page(), story, 'a page opened during the turn shows the same order');
+
+    tab.streams[0].onDone(0, 0, 'a', 'stopped');
+    await tab.settle();
+    assert.deepEqual(tab.sent, ['first'], 'the message is not sent a second time');
+  } finally {
+    tab.close();
+  }
+}
+
+async function testMessageTheTurnCannotTakeIsSentAfterIt() {
+  const withdrawn = Symbol('withdrawn');
+  for (const [answer, notice] of [
+    [{ accepted: false, reason: 'not_running' }, 0],
+    [{ accepted: false, reason: 'refused', error: 'busy' }, 1],
+    [new Error('HTTP 404: not found'), 1],
+    [new Error('Invalid JSON response: <!doctype html>'), 1],
+    [withdrawn, 0],
+  ] as Array<[unknown, number]>) {
+    let reply!: () => void;
+    const answered = new Promise<void>((resolve) => { reply = resolve; });
+    const tab = await runningTab(async () => {
+      await answered;
+      if (answer instanceof Error) throw answer;
+      return answer === withdrawn ? { accepted: true } : answer;
+    });
+    try {
+      const steering = tab.receive({ type: 'steerQueuedMessage', id: 'id-2' });
+      await new Promise((resolve) => setTimeout(resolve));
+      assert.equal(tab.steered.length, 1);
+      if (answer === withdrawn) {
+        reply();
+        await steering;
+        tab.streams[0].onSteerWithdrawn('id-2');
+        assert.deepEqual(tab.page().queued, ['second']);
+      }
+      tab.streams[0].onDone(0, 0, 'a', 'stopped');
+      await tab.settle();
+      if (answer !== withdrawn) {
+        assert.deepEqual(tab.sent, ['first'], 'not sent while the daemon may still take it');
+        reply();
+        await steering;
+        await tab.settle();
+      }
+      assert.deepEqual(tab.sent, ['first', 'second']);
+      assert.deepEqual(tab.page().queued, []);
+      assert.equal(tab.warnings.length, notice, String(tab.warnings));
+      assert.doesNotMatch(String(tab.warnings), /doctype/);
+    } finally {
+      tab.close();
+    }
+  }
+}
+
+async function testStoppingGivesBackAMessageTheModelDidNotGet() {
+  const tab = await runningTab(async () => ({ accepted: true }));
+  try {
+    await tab.receive({ type: 'steerQueuedMessage', id: 'id-2' });
+    await tab.receive({ type: 'stop' });
+    await tab.settle();
+    assert.deepEqual(
+      tab.posted.filter((message) => message.type === 'insertText').map((message) => message.text),
+      ['second'],
+    );
+    assert.deepEqual(tab.runtime().queuedMessages, []);
+    assert.deepEqual(tab.sent, ['first']);
+  } finally {
+    tab.close();
+  }
+}
+
 async function testRecoveryCheckQueuesMessageInsteadOfDroppingIt() {
   const client = {
     activeSessions: async () => ['session-a'],  // 旧回合仍活
@@ -3060,6 +3229,9 @@ Promise.resolve()
   .then(testPanelDisposePreservesQueuedMessagesForReopen)
   .then(testQueueEditorWaitsForHostConfirmation)
   .then(testQueueChangesRespectDequeueOrder)
+  .then(testQueuedMessageCanJoinTheRunningTurn)
+  .then(testMessageTheTurnCannotTakeIsSentAfterIt)
+  .then(testStoppingGivesBackAMessageTheModelDidNotGet)
   .then(testRecoveryCheckQueuesMessageInsteadOfDroppingIt)
   .then(testRecoveryCheckQueuesMessageWhenDaemonUnreachable)
   .then(testPollActiveSessionRecoveryResetsWhenTurnEnds)

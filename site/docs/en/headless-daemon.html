@@ -209,6 +209,7 @@ atomcode-daemon --host 127.0.0.1 --port 13456 \
         <tbody>
           <tr><td><code>GET /models</code></td><td>List available providers / models</td></tr>
           <tr><td><code>POST /chat</code></td><td>Send a prompt; returns an SSE stream</td></tr>
+          <tr><td><code>POST /chat/steer</code></td><td>Send a message into an in-progress <code>/chat</code>; not accepted when none is running</td></tr>
           <tr><td><code>POST /chat/stop</code></td><td>Stop an in-progress <code>/chat</code></td></tr>
         </tbody>
       </table></div>

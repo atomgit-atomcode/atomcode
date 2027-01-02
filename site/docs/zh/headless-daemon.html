@@ -209,6 +209,7 @@ atomcode-daemon --host 127.0.0.1 --port 13456 \
         <tbody>
           <tr><td><code>GET /models</code></td><td>列出可用的 provider / model</td></tr>
           <tr><td><code>POST /chat</code></td><td>发送一条 prompt,返回 SSE 流</td></tr>
+          <tr><td><code>POST /chat/steer</code></td><td>把一条消息插入正在进行的 <code>/chat</code>；没有正在进行的回合时不受理</td></tr>
           <tr><td><code>POST /chat/stop</code></td><td>停止正在进行的 <code>/chat</code></td></tr>
         </tbody>
       </table></div>

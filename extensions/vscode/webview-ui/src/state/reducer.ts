@@ -681,6 +681,54 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       };
     }
 
+    case 'queuedMessageSteering':
+      return {
+        ...state,
+        queuedMessages: state.queuedMessages.map((msg) =>
+          msg.id === action.id ? { ...msg, steering: action.steering } : msg,
+        ),
+      };
+
+    // The running turn took a message. What the model says from here on
+    // follows it, so the reply goes on in a new message below. The task list
+    // stays: it is still the same turn.
+    case 'steered': {
+      const queued = state.queuedMessages.find((msg) => msg.id === action.id);
+      const messages = [...state.messages];
+      const index = streamingAssistantIndex(messages);
+      if (index >= 0) {
+        const { blocks, toolCalls } = messages[index];
+        if (blocks?.length || toolCalls?.length) messages[index] = { ...messages[index], streaming: false };
+        else messages.splice(index, 1);
+      }
+      const user: ChatMessage = {
+        id: action.id,
+        role: 'user',
+        images: action.images,
+        timestamp: Date.now(),
+        ...queued,
+        text: action.text,
+        turnId: action.id,
+        queued: false,
+        steering: false,
+      };
+      const reply: ChatMessage = {
+        id: nextId(),
+        turnId: action.id,
+        role: 'assistant',
+        text: '',
+        blocks: [],
+        toolCalls: [],
+        streaming: true,
+        timestamp: Date.now(),
+      };
+      return {
+        ...state,
+        messages: [...messages, user, reply],
+        queuedMessages: state.queuedMessages.filter((msg) => msg.id !== action.id),
+      };
+    }
+
     case 'queuedMessageEdited': {
       return {
         ...state,

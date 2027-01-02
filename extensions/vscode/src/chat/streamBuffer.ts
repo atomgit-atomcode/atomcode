@@ -14,7 +14,7 @@ export function createRoundTracker() {
   let afterResult = false;
   const batch = new Set<string>();
   return ({ type, data }: StreamBufferEvent) => {
-    if (type === 'userMessage') {
+    if (type === 'userMessage' || type === 'steered') {
       round = 0;
       visible = afterResult = false;
       batch.clear();
@@ -48,7 +48,7 @@ export function reasoningRounds(buffer: StreamBufferEvent[]): string[][] {
   const track = createRoundTracker();
   for (const evt of buffer) {
     const { round } = track(evt);
-    if (evt.type === 'userMessage') rounds.splice(0, rounds.length, []);
+    if (evt.type === 'userMessage' || evt.type === 'steered') rounds.splice(0, rounds.length, []);
     if (round === rounds.length) rounds.push([]);
     if (evt.type === 'reasoning') rounds[round].push(evt.data.content);
   }

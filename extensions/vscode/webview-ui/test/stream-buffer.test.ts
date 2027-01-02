@@ -63,3 +63,16 @@ test('late reasoning flags reset across tool-result round boundaries', () => {
   ];
   assert.deepEqual(lateReasoningFlags(buffer), [false, false, true, false, false, false]);
 });
+
+test('a message taken into the turn starts its own rounds, as it does in the history', () => {
+  const buffer = [
+    event('userMessage', { text: 'hi' }),
+    event('reasoning', { content: 'before' }),
+    event('text', { content: 'answer0' }),
+    event('steered', { id: 'queued-1', text: 'one more thing' }),
+    event('reasoning', { content: 'after' }),
+    event('text', { content: 'answer1' }),
+  ];
+  assert.deepEqual(lateReasoningFlags(buffer), buffer.map(() => false));
+  assert.deepEqual(reasoningRounds(buffer), [['after']]);
+});

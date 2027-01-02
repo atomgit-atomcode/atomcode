@@ -730,6 +730,9 @@ pub(super) fn chat_startup_advisories() -> &'static StartupAdvisories {
 pub(crate) enum ChatTurnEvent {
     Runtime(CodingRuntimeEvent),
     StartupAdvisory(String),
+    /// The turn took, or a stop took back, a message sent into it.
+    Steered(String),
+    SteerWithdrawn(String),
 }
 
 /// Drive a native runtime over `conv` and forward its native events to the shared
@@ -771,6 +774,7 @@ pub(crate) async fn run_chat_turn_v2(
 ) {
     use atomcode_capabilities::tools::{ApprovalRequest, ApprovalResponse, APPROVAL_KIND};
     use atomcode_coding::{CodingRuntime, TurnCompletion};
+    use atomcode_kernel::event::AgentEvent;
 
     let emit = |event| {
         let _ = runtime_event_tx.send(ChatTurnEvent::Runtime(event));
@@ -866,6 +870,12 @@ pub(crate) async fn run_chat_turn_v2(
         return;
     }
 
+    let steers = active_chats.steers(&operation_id).await;
+    let abandon_steers = || {
+        for id in steers.abandon() {
+            let _ = runtime_event_tx.send(ChatTurnEvent::SteerWithdrawn(id));
+        }
+    };
     active_chats
         .bind_runtime(&operation_id, &session_id, handle.clone())
         .await;
@@ -882,14 +892,29 @@ pub(crate) async fn run_chat_turn_v2(
     // Once anything else arrives the turn is underway and later
     // `ControllerWarning`s are turn-time facts that always forward.
     let mut startup_advisories_open = true;
+    // The turn is over and a message sent into it is still unanswered: it opens
+    // the next turn, or the runtime refuses it and this was the end.
+    let mut finishing: Option<TurnCompletion> = None;
     let final_messages = loop {
         let ev = tokio::select! {
             _ = cancel.cancelled(), if !cancelled => {
                 cancelled = true;
+                steers.stop();
                 let _ = handle.cancel().await;
                 continue;
             }
+            _ = steers.settled(), if finishing.is_some() => {
+                finishing.take().map(CodingRuntimeEvent::TurnFinished)
+            }
             ev = events.recv() => ev,
+        };
+        let ev = match ev {
+            // It went without saying what became of them. The turn did end.
+            None | Some(CodingRuntimeEvent::RuntimeStopped(_)) if finishing.is_some() => {
+                abandon_steers();
+                finishing.take().map(CodingRuntimeEvent::TurnFinished)
+            }
+            ev => ev,
         };
         let Some(ev) = ev else {
             send_chat_runtime_error(
@@ -937,6 +962,7 @@ pub(crate) async fn run_chat_turn_v2(
                         // observes cancellation. Its wait must still fail closed.
                         _ = cancel.cancelled() => {
                             cancelled = true;
+                            steers.stop();
                             let _ = handle.cancel().await;
                             PermissionDecision::Deny.into()
                         }
@@ -963,6 +989,7 @@ pub(crate) async fn run_chat_turn_v2(
                 if cancel.is_cancelled() {
                     if !cancelled {
                         cancelled = true;
+                        steers.stop();
                         let _ = handle.cancel().await;
                     }
                     answer = PermissionDecision::Deny.into();
@@ -1017,6 +1044,7 @@ pub(crate) async fn run_chat_turn_v2(
                     }
                     _ = cancel.cancelled() => {
                         cancelled = true;
+                        steers.stop();
                         let _ = handle.cancel().await;
                         serde_json::Value::Null
                     }
@@ -1029,7 +1057,23 @@ pub(crate) async fn run_chat_turn_v2(
                 emit(CodingRuntimeEvent::Request(request.clone()));
                 let _ = handle.respond(request.id, serde_json::Value::Null).await;
             }
+            CodingRuntimeEvent::Agent(AgentEvent::Accepted { ref command, .. })
+                if steers.taken(command) =>
+            {
+                finishing = None;
+                let _ = runtime_event_tx.send(ChatTurnEvent::Steered(command.clone()));
+            }
+            CodingRuntimeEvent::Agent(AgentEvent::Rejected { ref command, .. })
+                if steers.withdrawn(command) =>
+            {
+                let _ = runtime_event_tx.send(ChatTurnEvent::SteerWithdrawn(command.clone()));
+            }
             CodingRuntimeEvent::TurnFinished(completion @ TurnCompletion::Completed { .. }) => {
+                if !cancelled && !steers.close() {
+                    finishing = Some(completion);
+                    continue;
+                }
+                abandon_steers();
                 let snapshot = match &completion {
                     TurnCompletion::Completed { snapshot, .. } => snapshot.clone(),
                     TurnCompletion::SnapshotUnavailable { .. } => unreachable!(),
@@ -1042,6 +1086,7 @@ pub(crate) async fn run_chat_turn_v2(
             event @ CodingRuntimeEvent::TurnFinished(TurnCompletion::SnapshotUnavailable {
                 ..
             }) => {
+                abandon_steers();
                 emit(event);
                 break None;
             }
@@ -1074,6 +1119,7 @@ pub(crate) async fn run_chat_turn_v2(
             }
         }
     };
+    abandon_steers();
     if let Some(terminal) = final_messages {
         let mut c = conv.lock().await;
         install_authoritative_terminal_snapshot(&mut c, terminal.snapshot, &turn_base);

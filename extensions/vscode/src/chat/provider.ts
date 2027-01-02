@@ -34,7 +34,15 @@ import {
 
 type WebviewMode = 'sidebar' | 'tab';
 type ContextItem = { path: string; type: string; fileName?: string; language?: string; selection?: string; startLine?: number; endLine?: number };
-type QueuedChatMessage = { text: string; context?: ContextItem[]; images?: ImageInput[]; clientMessageId?: string; approvalMode?: ApprovalMode };
+type QueuedChatMessage = {
+  text: string;
+  context?: ContextItem[];
+  images?: ImageInput[];
+  clientMessageId?: string;
+  approvalMode?: ApprovalMode;
+  /** Being sent into the running turn: the daemon is asked, then the model is to take it. */
+  steering?: 'asking' | 'accepted';
+};
 type WorkspacePathItem = { path: string; fileName: string; relativePath: string; isDir: boolean; depth: number };
 type PanelSessionInfo = {
   sessionId: string;
@@ -149,7 +157,7 @@ interface SessionRuntime {
   /// attach an old reasoning block to a different assistant message.
   reasoningRestores?: Array<{ index: number; content: string; anchor: string }>;
   eventBuffer: Array<{
-    type: 'userMessage' | 'text' | 'reasoning' | 'internalRound' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'permissionResolved' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
+    type: 'userMessage' | 'steered' | 'text' | 'reasoning' | 'internalRound' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'permissionResolved' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
     data: any;
   }>;
 }
@@ -729,12 +737,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             mode === 'tab' ? this._sessionIdForWebview(webview) : msg.sessionId,
           );
           break;
+        case 'steerQueuedMessage': {
+          const sid = mode === 'tab' ? this._sessionIdForWebview(webview) : msg.sessionId;
+          if (sid && typeof msg.id === 'string' && msg.id) await this._steerQueuedMessage(sid, msg.id);
+          break;
+        }
         case 'editQueuedMessage':
         case 'removeQueuedMessage': {
           const sid = mode === 'tab' ? this._sessionIdForWebview(webview) : msg.sessionId;
           if (!sid || typeof msg.id !== 'string' || !msg.id) break;
           const queue = this._sessionRuntimes.get(sid)?.queuedMessages;
-          const index = queue?.findIndex((q) => q.clientMessageId === msg.id) ?? -1;
+          const index = queue?.findIndex((q) => q.clientMessageId === msg.id && !q.steering) ?? -1;
           // Dequeue and mutation are synchronous. Only acknowledge a committed change.
           if (!queue || index < 0) {
             void vscode.window.showInformationMessage(
@@ -1461,48 +1474,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     this._postStreamEventIfReady(sid, { type: 'generationStarted' });
 
-    let fullMessage = trimmed;
-    if (context && context.length > 0) {
-      const parts: string[] = [];
-
-      for (const ctx of context) {
-        if (ctx.selection) {
-          // Use the attached content directly (editor selection or pasted
-          // file content — pasted files have no real path to read).
-          const location = ctx.startLine && ctx.endLine
-            ? ` (lines ${ctx.startLine}-${ctx.endLine})`
-            : '';
-          parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}${location}\n\`\`\`${ctx.language || ''}\n${ctx.selection}\n\`\`\``);
-        } else {
-          // Read entire file (with size limits)
-          try {
-            const uri = vscode.Uri.file(ctx.path);
-            const content = await vscode.workspace.fs.readFile(uri);
-            const MAX_FILE_SIZE_BYTES = 512 * 1024;
-
-            if (content.byteLength > MAX_FILE_SIZE_BYTES) {
-              parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}\n[File too large to attach (${Math.round(content.byteLength / 1024)} KB). Use a specific selection instead.]`);
-              continue;
-            }
-
-            if (isBinaryBuffer(content)) {
-              parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}\n[Binary file at ${ctx.path} — content not inlined. Use tools to read or parse it.]`);
-              continue;
-            }
-
-            const decoded = Buffer.from(content).toString('utf-8');
-            const ext = path.extname(ctx.path).slice(1);
-            parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}\n\`\`\`${ext}\n${decoded}\n\`\`\``);
-          } catch {
-            // Skip files that can't be read
-          }
-        }
-      }
-      if (parts.length > 0) {
-        fullMessage = 'The user has attached the following file(s)/selection(s) for context. The content is provided inline below — DO NOT use read_file to re-read them.\n\n'
-          + parts.join('\n\n') + '\n\n' + 'User question: ' + trimmed;
-      }
-    }
+    const fullMessage = await this._messageWithContext(trimmed, context);
 
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     const request: ChatRequest = {
@@ -1578,6 +1550,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (!srt) return;
         record(srt, { type: 'internalRound', data: { origin } });
         this._postStreamEventIfReady(streamSessionId, { type: 'internalRound', origin });
+      },
+      onSteered: (id) => {
+        const srt = runtimeForStream();
+        const index = srt?.queuedMessages.findIndex((queued) => queued.clientMessageId === id) ?? -1;
+        if (!srt || index < 0) return;
+        const [{ text, images }] = srt.queuedMessages.splice(index, 1);
+        record(srt, { type: 'steered', data: { id, text, images } });
+        this._postStreamEventIfReady(streamSessionId, { type: 'steered', id, text, images });
+      },
+      onSteerWithdrawn: (id) => {
+        const entry = runtimeForStream()?.queuedMessages.find((queued) => queued.clientMessageId === id);
+        if (entry) this._keepQueued(streamSessionId, entry);
       },
       onToolBatch: (calls) => {
         const srt = runtimeForStream();
@@ -1802,6 +1786,115 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  /** The message as the model reads it: the attached files and selections, then the text. */
+  private async _messageWithContext(
+    trimmed: string,
+    context?: ContextItem[],
+  ): Promise<string> {
+    if (context && context.length > 0) {
+      const parts: string[] = [];
+
+      for (const ctx of context) {
+        if (ctx.selection) {
+          // Use the attached content directly (editor selection or pasted
+          // file content — pasted files have no real path to read).
+          const location = ctx.startLine && ctx.endLine
+            ? ` (lines ${ctx.startLine}-${ctx.endLine})`
+            : '';
+          parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}${location}\n\`\`\`${ctx.language || ''}\n${ctx.selection}\n\`\`\``);
+        } else {
+          // Read entire file (with size limits)
+          try {
+            const uri = vscode.Uri.file(ctx.path);
+            const content = await vscode.workspace.fs.readFile(uri);
+            const MAX_FILE_SIZE_BYTES = 512 * 1024;
+
+            if (content.byteLength > MAX_FILE_SIZE_BYTES) {
+              parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}\n[File too large to attach (${Math.round(content.byteLength / 1024)} KB). Use a specific selection instead.]`);
+              continue;
+            }
+
+            if (isBinaryBuffer(content)) {
+              parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}\n[Binary file at ${ctx.path} — content not inlined. Use tools to read or parse it.]`);
+              continue;
+            }
+
+            const decoded = Buffer.from(content).toString('utf-8');
+            const ext = path.extname(ctx.path).slice(1);
+            parts.push(`File: ${ctx.fileName || path.basename(ctx.path)}\n\`\`\`${ext}\n${decoded}\n\`\`\``);
+          } catch {
+            // Skip files that can't be read
+          }
+        }
+      }
+      if (parts.length > 0) {
+        return 'The user has attached the following file(s)/selection(s) for context. The content is provided inline below — DO NOT use read_file to re-read them.\n\n'
+          + parts.join('\n\n') + '\n\n' + 'User question: ' + trimmed;
+      }
+    }
+    return trimmed;
+  }
+
+  /**
+   * Send a queued message into the turn that is running. One the turn cannot
+   * take goes back to the queue and is sent after the turn, as before.
+   */
+  private async _steerQueuedMessage(sessionId: string, id: string) {
+    const rt = this._sessionRuntimes.get(sessionId);
+    const entry = rt?.queuedMessages.find((queued) => queued.clientMessageId === id);
+    if (!rt || !entry) {
+      void vscode.window.showInformationMessage(
+        vscode.l10n.t('This message is no longer queued. Your change was not applied.'),
+      );
+      return;
+    }
+    if (entry.steering) return;
+    const generation = rt.streamGeneration;
+    const running = () => rt.isGenerating && rt.streamGeneration === generation
+      && rt.queuedMessages.includes(entry);
+    entry.steering = 'asking';
+    this._postMessageForSession(sessionId, { type: 'queuedMessageSteering', id, steering: true });
+    let refused: string | undefined;
+    try {
+      const message = await this._messageWithContext(entry.text, entry.context);
+      if (running() && !rt.abortController) {
+        // A turn from before this window was opened. Nothing would tell this
+        // window that the model has the message, or that it does not.
+        refused = vscode.l10n.t('this window did not start the turn');
+      } else if (running()) {
+        const answer = await this._client.steer({
+          session_id: sessionId,
+          message,
+          images: entry.images,
+          client_input_id: id,
+        });
+        if (answer.accepted && running()) {
+          entry.steering = 'accepted';
+          return;
+        }
+        if (!answer.accepted && answer.reason !== 'not_running') refused = answer.error ?? '';
+      }
+    } catch (e) {
+      // A daemon from before `/chat/steer` answers it with the web page.
+      refused = /^HTTP (404|405):|^Invalid JSON response:/.test(e instanceof Error ? e.message : String(e))
+        ? vscode.l10n.t('this AtomCode version does not support it')
+        : this._messageFromError(e);
+    }
+    if (!rt.queuedMessages.includes(entry)) return;
+    this._keepQueued(sessionId, entry);
+    if (refused !== undefined) {
+      void vscode.window.showWarningMessage(
+        vscode.l10n.t('The message could not join the running turn and will be sent after it: {message}', { message: refused }),
+      );
+    }
+    void this._sendNextQueuedMessage(sessionId);
+  }
+
+  private _keepQueued(sessionId: string, entry: QueuedChatMessage) {
+    entry.steering = undefined;
+    this._postMessageForSession(sessionId, { type: 'queuedMessageSteering', id: entry.clientMessageId, steering: false });
+  }
+
   private async _sendNextQueuedMessage(sessionId?: string) {
     if (this._approvalModeState.pendingMode) return;
     const sid = sessionId ?? this._focusedPanelId;
@@ -1816,6 +1909,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (this._sessionRuntimes.get(sid) !== rt || (rt.streamGeneration ?? 0) !== generation
           || rt.recoveryLocked || rt.isGenerating || this._approvalModeState.pendingMode) return;
     }
+    // The daemon may still take it into the turn that just ended. Its answer
+    // leads back here.
+    if (rt.queuedMessages[0]?.steering === 'asking') return;
     const next = rt.queuedMessages.shift();
     if (!next) return;
     await this._handleSend(next.text, next.context, next.images, next.clientMessageId, sid, next.approvalMode);
@@ -2816,6 +2912,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'internalRound':
           post({ type: 'internalRound', origin: evt.data.origin });
+          break;
+        case 'steered':
+          post({ type: 'steered', ...evt.data });
           break;
         case 'toolBatchStart':
           post({ type: 'toolBatchStart', calls: evt.data.calls });

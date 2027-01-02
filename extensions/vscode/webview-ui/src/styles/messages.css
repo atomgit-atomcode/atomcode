@@ -167,6 +167,8 @@
   border-radius: 4px;
   background: transparent;
   color: var(--app-secondary-foreground, currentColor);
+  font: inherit;
+  white-space: nowrap;
   cursor: pointer;
 }
 

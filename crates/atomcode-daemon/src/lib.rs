@@ -39,6 +39,7 @@ mod api_voice;
 pub mod approval_mode;
 mod attention;
 mod capability_admin;
+mod chat_steer;
 mod commands;
 mod display_history;
 mod git_branch;
@@ -206,6 +207,11 @@ fn chat_message_routes() -> Router<AppState> {
         .route(
             "/chat",
             post(chat_stream).layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/chat/steer",
+            post(chat_steer::chat_steer)
+                .layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
         )
         .route(
             "/live/message",
@@ -587,6 +593,7 @@ struct ActiveChatOperation {
     owner: ChatOwner,
     finished: CancellationToken,
     runtime: watch::Sender<Option<atomcode_coding::CodingRuntimeHandle>>,
+    steers: Arc<chat_steer::ChatSteers>,
     /// The approval mode chosen while the turn runs; `None` until somebody
     /// changes the one it was started with.
     mode: Arc<watch::Sender<Option<crate::approval_mode::ApprovalMode>>>,
@@ -716,6 +723,7 @@ impl ActiveChatRegistry {
                 owner,
                 finished: CancellationToken::new(),
                 runtime: watch::channel(None).0,
+                steers: Arc::default(),
                 mode: Arc::new(watch::channel(None).0),
                 session_id: session_id.map(str::to_string),
                 request_id: request_id.map(str::to_string),
@@ -872,7 +880,31 @@ impl ActiveChatRegistry {
         atomcode_coding::RuntimeGeneration,
         atomcode_coding::CodingRuntimeHandle,
     )> {
-        let (mut ready, cancelled) = {
+        let (handle, _) = self.running_turn(session).await?;
+        Some((
+            atomcode_coding::RuntimeGeneration(handle.status().generation),
+            handle,
+        ))
+    }
+
+    /// The messages sent into the turn of `operation_id` while it runs.
+    async fn steers(&self, operation_id: &str) -> Arc<chat_steer::ChatSteers> {
+        match self.inner.read().await.operations.get(operation_id) {
+            Some(operation) => operation.steers.clone(),
+            // Nobody can address an operation that is gone.
+            None => Arc::default(),
+        }
+    }
+
+    /// The turn `session` is running, once its own message has been sent.
+    async fn running_turn(
+        &self,
+        session: &str,
+    ) -> Option<(
+        atomcode_coding::CodingRuntimeHandle,
+        Arc<chat_steer::ChatSteers>,
+    )> {
+        let (mut ready, cancelled, steers) = {
             let index = self.inner.read().await;
             let operation = index.operations.get(index.aliases.get(session)?)?;
             if operation.owner != ChatOwner::Turn
@@ -884,6 +916,7 @@ impl ActiveChatRegistry {
             (
                 operation.runtime.subscribe(),
                 operation.cancellation.clone(),
+                operation.steers.clone(),
             )
         };
         tokio::select! {
@@ -891,7 +924,7 @@ impl ActiveChatRegistry {
             _ = cancelled.cancelled() => None,
             result = ready.wait_for(Option::is_some) => {
                 let handle = result.ok()?.as_ref()?.clone();
-                Some((atomcode_coding::RuntimeGeneration(handle.status().generation), handle))
+                Some((handle, steers))
             }
         }
     }
@@ -5436,6 +5469,14 @@ pub enum ChatEvent {
     /// its turn follows.
     #[serde(rename = "input_withdrawn")]
     InputWithdrawn,
+    /// The model has a message sent with `/chat/steer`: it stands at this point
+    /// of the conversation.
+    #[serde(rename = "steered")]
+    Steered { client_input_id: String },
+    /// A message sent with `/chat/steer` was stopped before the model had it. It
+    /// is not in the conversation.
+    #[serde(rename = "steer_withdrawn")]
+    SteerWithdrawn { client_input_id: String },
     /// Exact provider/model resolved for this request.
     #[serde(rename = "runtime_info")]
     RuntimeInfo { provider: String, model: String },
@@ -6918,7 +6959,8 @@ impl ChatRuntimeProjector {
             }],
             Agent::TurnStarted { .. } => vec![ChatEvent::TurnStarted],
             Agent::InternalContinuation { origin } => vec![ChatEvent::InternalRound { origin }],
-            // One message per request, so there is no other it could be about.
+            // The request's own message: those sent after it are answered by
+            // `run_chat_turn_v2`.
             Agent::Rejected { .. } => vec![ChatEvent::InputWithdrawn],
             Agent::ToolCallStreaming { .. }
             | Agent::ToolBatchCompleted { .. }
@@ -7618,6 +7660,14 @@ async fn process_chat_request(
     while let Some(event) = runtime_event_rx.recv().await {
         let event = match event {
             live_api::ChatTurnEvent::Runtime(event) => event,
+            live_api::ChatTurnEvent::Steered(client_input_id) => {
+                let _ = event_tx.send(ChatEvent::Steered { client_input_id });
+                continue;
+            }
+            live_api::ChatTurnEvent::SteerWithdrawn(client_input_id) => {
+                let _ = event_tx.send(ChatEvent::SteerWithdrawn { client_input_id });
+                continue;
+            }
             live_api::ChatTurnEvent::StartupAdvisory(message) => {
                 let _ = event_tx.send(ChatEvent::StartupAdvisory {
                     project_bucket: project_bucket.clone(),
@@ -14308,6 +14358,313 @@ api_key = "fixture-a"
                 .expect("write provider response");
         });
         (format!("http://{address}/v1"), request_rx, task)
+    }
+
+    /// A `/chat` turn against a model that answers one request at a time, and
+    /// only when the test lets it.
+    struct SteeredChat {
+        app: Router,
+        events: mpsc::UnboundedReceiver<ChatEvent>,
+        requests: mpsc::UnboundedReceiver<String>,
+        answers: mpsc::UnboundedSender<&'static str>,
+        active_chats: ActiveChatRegistry,
+        turn: tokio::task::JoinHandle<()>,
+        _home: ScopedChatHome,
+    }
+
+    const STEERED_SESSION: &str = "55555555-5555-4555-8555-555555555555";
+
+    impl SteeredChat {
+        async fn start() -> Self {
+            use atomcode_capabilities::session::{
+                PresentationFile, SessionManager, SessionMeta, StorageOwner,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let home = ScopedChatHome::new();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let (requests_tx, requests) = mpsc::unbounded_channel();
+            let (answers, mut answers_rx) = mpsc::unbounded_channel::<&'static str>();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 8192];
+                    while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+                        request.extend_from_slice(&buffer[..read]);
+                        let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|length| length.trim().parse::<usize>().ok());
+                        if body.len() >= length.unwrap_or_default() {
+                            break;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    // Naming the session is a request of its own, beside the turn.
+                    let answer = if request.contains("You name conversations") {
+                        "a title"
+                    } else {
+                        let _ = requests_tx.send(request);
+                        let Some(answer) = answers_rx.recv().await else {
+                            return;
+                        };
+                        answer
+                    };
+                    let payload = serde_json::json!({
+                        "choices": [{ "delta": { "content": answer }, "finish_reason": "stop" }]
+                    });
+                    let sse = format!("data: {payload}\n\ndata: [DONE]\n\n");
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                                sse.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+            let mut config = Config::with_default_provider("main");
+            config
+                .providers
+                .insert("main".into(), test_provider("deepseek-v4-flash", url));
+            config.save(&Config::default_path()).unwrap();
+
+            let state = chat_test_state(&home);
+            let active_chats = state.active_chats.clone();
+            let app = chat_message_routes().with_state(state);
+            let admission = active_chats
+                .admit(Some(STEERED_SESSION), None)
+                .await
+                .unwrap();
+            let (event_tx, events) = mpsc::unbounded_channel();
+            let telemetry = chat_test_telemetry(&home);
+            let chats = active_chats.clone();
+            let working_dir = home._dir.path().join("project");
+            std::fs::create_dir_all(&working_dir).unwrap();
+            let manager = SessionManager::for_project(
+                &working_dir,
+                &atomcode_coding::config::product_dirs_from_env(),
+            );
+            let lease = manager.acquire_lease(STEERED_SESSION).unwrap();
+            let mut meta = SessionMeta::new(STEERED_SESSION, working_dir.to_string_lossy(), 1);
+            meta.owner = StorageOwner::Native;
+            manager
+                .commit_native_import(
+                    &lease,
+                    Some(&atomcode_kernel::message::SessionSnapshot::new(Vec::new())),
+                    Some(&PresentationFile::default()),
+                    &meta,
+                )
+                .unwrap();
+            drop(lease);
+            let turn = tokio::spawn(async move {
+                let operation_id = admission.operation_id.clone();
+                process_chat_request(
+                    ChatRequest {
+                        isolated_workspace: None,
+                        reasoning_effort: None,
+                        message: "first question".into(),
+                        working_dir: Some(working_dir),
+                        provider: Some("main".into()),
+                        session_id: Some(STEERED_SESSION.into()),
+                        request_id: None,
+                        images: Vec::new(),
+                        approval_mode: Some(crate::approval_mode::ApprovalMode::Auto),
+                        interactive_user_input: None,
+                    },
+                    event_tx,
+                    admission.cancellation,
+                    operation_id.clone(),
+                    chats.clone(),
+                    telemetry,
+                    permission_bridge::PermissionResponders::new(),
+                    permission_bridge::UserInputResponders::new(),
+                    false,
+                    false,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+                .await
+                .unwrap();
+                chats.complete(&operation_id).await;
+            });
+            Self {
+                app,
+                events,
+                requests,
+                answers,
+                active_chats,
+                turn,
+                _home: home,
+            }
+        }
+
+        async fn steer(&self, session: &str, id: &str, message: &str) -> serde_json::Value {
+            use tower::ServiceExt as _;
+            let body = serde_json::json!({
+                "session_id": session, "client_input_id": id, "message": message,
+            });
+            let response = self
+                .app
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/chat/steer")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        async fn request(&mut self) -> String {
+            tokio::time::timeout(std::time::Duration::from_secs(20), self.requests.recv())
+                .await
+                .expect("the model is asked")
+                .unwrap()
+        }
+
+        /// What the page is told, once the turn is over: text, interjections and ends.
+        async fn story(&mut self) -> Vec<String> {
+            tokio::time::timeout(std::time::Duration::from_secs(20), &mut self.turn)
+                .await
+                .expect("the turn ends")
+                .unwrap();
+            let mut story = Vec::new();
+            while let Ok(event) = self.events.try_recv() {
+                story.push(match event {
+                    ChatEvent::TextDelta { content } => format!("text {content}"),
+                    ChatEvent::Steered { client_input_id } => format!("steered {client_input_id}"),
+                    ChatEvent::SteerWithdrawn { client_input_id } => {
+                        format!("withdrawn {client_input_id}")
+                    }
+                    ChatEvent::InputWithdrawn => "opening message withdrawn".into(),
+                    ChatEvent::Done { .. } => "done".into(),
+                    ChatEvent::Stopped => "stopped".into(),
+                    ChatEvent::Error { message, .. } => format!("error {message}"),
+                    _ => continue,
+                });
+            }
+            story
+        }
+    }
+
+    // #1556: a message sent while a `/chat` turn runs could only wait for its end.
+    #[tokio::test]
+    async fn a_message_sent_into_a_running_chat_turn_is_answered_by_that_turn() {
+        let mut chat = SteeredChat::start().await;
+        assert!(chat.request().await.contains("first question"));
+        assert_eq!(
+            chat.steer(STEERED_SESSION, "steer-1", "also check the docs")
+                .await,
+            serde_json::json!({ "accepted": true })
+        );
+        // The same message sent again is not a second one.
+        assert_eq!(
+            chat.steer(STEERED_SESSION, "steer-1", "also check the docs")
+                .await["accepted"],
+            true
+        );
+        chat.answers.send("first answer").unwrap();
+        let second = chat.request().await;
+        assert_eq!(second.matches("also check the docs").count(), 1, "{second}");
+        chat.answers.send("second answer").unwrap();
+        assert_eq!(
+            chat.story().await,
+            [
+                "text first answer",
+                "steered steer-1",
+                "text second answer",
+                "done"
+            ]
+        );
+    }
+
+    // The runtime goes with the turn, so a message that arrived at its very end
+    // was lost with it.
+    #[tokio::test]
+    async fn a_chat_does_not_end_while_a_message_is_on_its_way() {
+        let mut chat = SteeredChat::start().await;
+        chat.request().await;
+        let operation = chat.active_chats.inner.read().await.aliases[STEERED_SESSION].clone();
+        let steers = chat.active_chats.steers(&operation).await;
+        steers.hold("slow");
+        chat.answers.send("first answer").unwrap();
+        // Long enough for the turn to be over but for that message.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!chat.turn.is_finished());
+        assert_eq!(
+            chat.steer(STEERED_SESSION, "steer-1", "one more thing")
+                .await["accepted"],
+            true
+        );
+        assert!(chat.request().await.contains("one more thing"));
+        assert!(steers.withdrawn("slow"));
+        chat.answers.send("second answer").unwrap();
+        assert_eq!(
+            chat.story().await,
+            [
+                "text first answer",
+                "steered steer-1",
+                "text second answer",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_for_a_chat_that_is_not_running_is_not_accepted() {
+        let mut chat = SteeredChat::start().await;
+        chat.request().await;
+        let refused = serde_json::json!({ "accepted": false, "reason": "not_running" });
+        assert_eq!(
+            chat.steer("another-session", "steer-1", "hello").await,
+            refused
+        );
+        chat.answers.send("answer").unwrap();
+        assert_eq!(chat.story().await, ["text answer", "done"]);
+        assert_eq!(
+            chat.steer(STEERED_SESSION, "steer-2", "late").await,
+            refused
+        );
+        assert!(chat.requests.try_recv().is_err(), "it opened a turn");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_chat_gives_back_the_message_it_had_not_read() {
+        let mut chat = SteeredChat::start().await;
+        chat.request().await;
+        assert_eq!(
+            chat.steer(STEERED_SESSION, "steer-1", "also check the docs")
+                .await["accepted"],
+            true
+        );
+        assert!(chat.active_chats.stop_alias(STEERED_SESSION).await);
+        assert_eq!(
+            chat.steer(STEERED_SESSION, "steer-2", "and the tests")
+                .await,
+            serde_json::json!({ "accepted": false, "reason": "not_running" })
+        );
+        let story = chat.story().await;
+        assert_eq!(story[0], "withdrawn steer-1", "{story:?}");
+        assert!(
+            !story.iter().any(|event| event.starts_with("steered")
+                || event.contains("steer-2")
+                || event == "opening message withdrawn"),
+            "{story:?}"
+        );
     }
 
     fn test_provider(

@@ -21,6 +21,8 @@ import {
   PermissionDecision,
   PermissionDecisionResponse,
   UserInputAnswerResponse,
+  SteerRequest,
+  SteerResponse,
   ProjectState,
   ProviderInfo,
   ProvidersResponse,
@@ -355,6 +357,11 @@ export class DaemonClient {
     });
   }
 
+  /** Send a message into the turn the session is running. It never starts one. */
+  steer(request: SteerRequest): Promise<SteerResponse> {
+    return this.post<SteerResponse>('/chat/steer', request);
+  }
+
   sendUserInputAnswer(
     sessionId: string,
     answer: {
@@ -670,6 +677,12 @@ export class DaemonClient {
         break;
       case 'internal_round':
         callbacks.onInternalRound?.(event.origin);
+        break;
+      case 'steered':
+        callbacks.onSteered?.(event.client_input_id);
+        break;
+      case 'steer_withdrawn':
+        callbacks.onSteerWithdrawn?.(event.client_input_id);
         break;
       case 'tool_batch':
         callbacks.onToolBatch(

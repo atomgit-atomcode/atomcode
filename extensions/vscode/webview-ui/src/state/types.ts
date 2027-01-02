@@ -194,6 +194,8 @@ export interface ChatMessage {
   text: string;
   blocks?: MessageBlock[];
   queued?: boolean;
+  /** A queued message on its way into the running turn. */
+  steering?: boolean;
   toolCalls?: ToolCallData[];
   artifacts?: ArtifactData[];
   permissionRequest?: PermissionRequestData;
@@ -274,7 +276,7 @@ export type SessionTerminalState =
 export type ChatAction =
   | { type: 'ADD_USER_MESSAGE'; text: string; contextFiles?: ContextFile[]; images?: ImageData[] }
   | { type: 'ADD_QUEUED_MESSAGE'; id: string; text: string; contextFiles?: ContextFile[]; images?: ImageData[] }
-  | Extract<ExtensionMessage, { type: 'queuedMessageSent' | 'queuedMessageEdited' | 'queuedMessageRemoved' }>
+  | Extract<ExtensionMessage, { type: 'queuedMessageSent' | 'queuedMessageEdited' | 'queuedMessageRemoved' | 'queuedMessageSteering' | 'steered' }>
   | { type: 'CLEAR_QUEUED_MESSAGES' }
   | { type: 'ADD_ASSISTANT_MESSAGE'; text: string }
   | { type: 'START_GENERATION' }
@@ -342,6 +344,8 @@ export type ExtensionMessage =
   | { type: 'queuedMessageSent'; id: string; text: string }
   | { type: 'queuedMessageEdited'; id: string; text: string }
   | { type: 'queuedMessageRemoved'; id: string }
+  | { type: 'queuedMessageSteering'; id: string; steering: boolean }
+  | { type: 'steered'; id: string; text: string; images?: ImageData[] }
   | { type: 'clearQueuedMessages' }
   | { type: 'assistantMessage'; text: string }
   | { type: 'generationStarted' }

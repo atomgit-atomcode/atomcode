@@ -48,6 +48,8 @@ export type ChatEvent =
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
   | { type: 'internal_round'; origin: string }
+  | { type: 'steered'; client_input_id: string }
+  | { type: 'steer_withdrawn'; client_input_id: string }
   | { type: 'tool_batch'; calls: Array<{ id: string; name: string; arguments: string }> }
   | { type: 'tool_start'; id?: string; name: string; arguments: string }
   | { type: 'tool_progress'; id: string; progress: string }
@@ -91,6 +93,21 @@ export interface UserInputPayload {
   question_call_id?: string;
   /** Legacy switch; the daemon normalizes it to true so free text stays available. */
   custom?: boolean;
+}
+
+export interface SteerRequest {
+  session_id: string;
+  message: string;
+  images?: ImageInput[];
+  /** Names the message in the turn's `steered` / `steer_withdrawn` events. */
+  client_input_id: string;
+}
+
+export interface SteerResponse {
+  accepted: boolean;
+  /** `not_running`: there is no turn to send it into. */
+  reason?: string;
+  error?: string;
 }
 
 export interface UserInputAnswerResponse {
@@ -366,6 +383,10 @@ export interface ChatStreamCallbacks {
   onPermissionResolved?: (callId: string, approvalId: string) => void;
   onUserInputResolved?: (requestId: number) => void;
   onReasoning?: (content: string) => void;
+  /** The model has a message sent with `steer`: it stands at this point of the turn. */
+  onSteered?: (clientInputId: string) => void;
+  /** A message sent with `steer` never reached the model. */
+  onSteerWithdrawn?: (clientInputId: string) => void;
   onInternalRound?: (origin: string) => void;
   onToolBatch: (calls: Array<{ id: string; name: string; args: string }>) => void;
   onToolStart: (id: string | undefined, name: string, args: string) => void;

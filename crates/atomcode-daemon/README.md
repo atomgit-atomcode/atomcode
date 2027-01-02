@@ -301,6 +301,8 @@ cargo run -p atomcode-daemon -- --no-auth
 | `artifact_start` | 检测到代码/HTML/SVG 等制品开始 |
 | `artifact_content` | 制品内容片段 |
 | `artifact_end` | 制品输出结束 |
+| `steered` | 模型已收到经 `/chat/steer` 发来的消息（含 `client_input_id`），它在对话里就排在这个位置 |
+| `steer_withdrawn` | 经 `/chat/steer` 发来的消息没有送到模型就被停止了（含 `client_input_id`），不在对话里 |
 | `done` | 聊天完成（含 `tokens`、`tool_calls`、`session_id`） |
 | `stopped` | 聊天被用户停止 |
 | `error` | 发生错误（含 `message`） |
@@ -312,6 +314,32 @@ curl -N -X POST http://127.0.0.1:13456/chat \
   -H "Content-Type: application/json" \
   -d '{"message": "Hello, how are you?"}'
 ```
+
+#### `POST /chat/steer`
+
+把一条消息插入该会话正在进行的 `/chat`，不打断模型。它从不自己开始回合。
+
+**请求体：**
+
+```json
+{
+  "session_id": "running-session-id",
+  "message": "顺便看下文档",
+  "client_input_id": "由客户端生成的唯一 ID"
+}
+```
+
+可选的 `images` 与 `/chat` 相同。同一个 `client_input_id` 重发，只算一条消息。
+
+**响应示例：**
+
+```json
+{ "accepted": true }
+```
+
+受理之后，模型何时收到由 `/chat` 的事件流说明：`steered` 或 `steer_withdrawn`，二者必有其一，且都在
+`done` 之前。没有受理的消息不会被发送：`{"accepted": false, "reason": "not_running"}` 表示没有正在进行的
+回合；`"reason": "refused"` 表示被拒绝，原因在 `error` 里。
 
 #### `POST /chat/stop`
 
