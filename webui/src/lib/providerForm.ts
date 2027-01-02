@@ -221,13 +221,15 @@ export interface DraftContext {
 
 export function firstBlocker(draft: ProviderDraft, ctx: DraftContext): Blocker | null {
   if (!draft.provider) return { kind: 'provider' };
+  // The address before the id: the form asks in that order, and names the
+  // account after the address.
+  const base = draft.baseUrl.trim();
+  if (base ? !validBaseUrl(base) : !ctx.hasDefaultEndpoint) return { kind: 'base_url' };
   if (draft.mode === 'custom') {
     const id = draft.id.trim();
     if (!id || !validAccountId(id)) return { kind: 'id' };
     if (ctx.takenIds.some((t) => t.toLowerCase() === id.toLowerCase())) return { kind: 'id_taken' };
   }
-  const base = draft.baseUrl.trim();
-  if (base ? !validBaseUrl(base) : !ctx.hasDefaultEndpoint) return { kind: 'base_url' };
   const keyProblem = apiKeyProblem(draft.apiKey);
   if (keyProblem) return { kind: 'api_key', problem: keyProblem };
   if (ctx.requiresKey && !draft.apiKey.trim()) return { kind: 'api_key', problem: 'missing' };

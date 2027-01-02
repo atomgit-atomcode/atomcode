@@ -46,6 +46,14 @@ try {
   await page.getByRole('button', { name: 'Models', exact: true }).click();
   await page.getByRole('button', { name: 'Add model provider' }).click();
   const form = page.locator('.add-provider-card');
+  const choose = async name => {
+    if (await form.getByRole('combobox').count() === 0) await form.getByRole('button', { name: 'Change', exact: true }).click();
+    await form.getByRole('option').filter({ hasText: name }).click();
+  };
+  const connection = form.locator('summary').filter({ hasText: 'Connection' });
+  // OpenAI gets a key here and lists its models by itself; these are Ollama's.
+  const local = () => requests.filter(request => request.type === 'ollama');
+  await choose('OpenAI');
   // A draft must survive accidental backdrop clicks and Escape.
   const key = form.locator('input[type=password]').first();
   await key.fill('unsaved-fixture-key');
@@ -55,56 +63,55 @@ try {
   assert(await form.isVisible(), 'Escape must not dismiss the provider form');
   assert.equal(await key.inputValue(), 'unsaved-fixture-key');
   await page.screenshot({path:`/tmp/atomcode-modal-provider-${width}.png`});
+  await connection.click();
   await form.getByRole('button', { name: 'Add header' }).click();
   await form.getByLabel('Header name').fill('Authorization');
   await form.getByLabel('Header value').fill('Bearer unsaved-fixture');
-  const choose = async name => { await form.locator('.custom-select-trigger').first().click(); await form.locator('.custom-select-option').filter({ hasText: name }).click(); };
   await choose('Ollama');
   await form.getByRole('alert').filter({ hasText: 'ollama serve' }).waitFor();
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].base_url, 'http://localhost:11434');
+  assert.equal(local().length, 1);
+  assert.equal(local()[0].base_url, 'http://localhost:11434');
   assert.equal(await form.getByLabel('Header value').count(), 0);
-  assert.equal('api_key' in requests[0], false);
-  assert.deepEqual(requests[0].headers, {});
+  assert.equal('api_key' in local()[0], false);
+  assert.deepEqual(local()[0].headers, {});
   assert.equal(writes, 0);
   await page.screenshot({ path: '/tmp/atomcode-ollama-guidance.png' });
   answer = { models: [{ id: 'local-model' }] };
   await form.getByRole('button', { name: 'Retry model discovery' }).click();
-  const picker = page.locator('.model-picker-modal');
-  await picker.getByText('local-model', { exact: true }).waitFor();
+  await form.getByText('local-model', { exact: true }).waitFor();
   await page.mouse.click(5, 5);
-  assert(await picker.isVisible(), 'backdrop must not dismiss the nested picker');
-  await picker.locator('button').first().focus();
-  await page.keyboard.press('Escape');
-  assert(await picker.isVisible(), 'Escape must not dismiss the nested picker');
-  assert(await form.isVisible(), 'the parent dialog remains open');
-  await picker.getByRole('button', { name: 'Cancel', exact: true }).click();
-  assert.equal(requests.length, 2);
+  const search = form.getByLabel('Search models');
+  await search.fill('nothing like it');
+  await form.getByText('No matching models', { exact: true }).waitFor();
+  await search.press('Escape');
+  await form.getByText('local-model', { exact: true }).waitFor();
+  await search.press('Escape');
+  assert(await form.getByText('local-model', { exact: true }).isVisible(), 'Escape empties the search and dismisses nothing');
+  assert.equal(local().length, 2);
   let release;
   const held = new Promise(resolve => { pending = callback => { release = callback; resolve(); }; });
   await form.getByRole('button', { name: 'Fetch available models' }).click(); await held;
-  await form.locator('summary').click();
+  await connection.click();
   await form.getByRole('textbox', { name: 'Base URL', exact: true }).fill('http://localhost:12345');
   release({ models: [{ id: 'stale-model' }] });
   answer = { models: [{ id: 'new-address-model' }] };
-  await picker.getByText('new-address-model', { exact: true }).waitFor();
+  await form.getByText('new-address-model', { exact: true }).waitFor();
   assert.equal(await page.getByText('stale-model', { exact: true }).count(), 0);
   assert.equal(requests.at(-1).base_url, 'http://localhost:12345');
-  await picker.getByRole('button', { name: 'Cancel', exact: true }).click();
   const heldAgain = new Promise(resolve => { pending = callback => { release = callback; resolve(); }; });
   await form.getByRole('button', { name: 'Fetch available models' }).click(); await heldAgain;
   await choose('OpenAI'); release({ error: 'stale-ollama-failure' });
   await page.waitForTimeout(400);
   assert.equal(await page.getByText('stale-ollama-failure', { exact: true }).count(), 0);
   // A manual click before the automatic debounce fires must make just one request.
-  const beforeManual = requests.length;
+  const beforeManual = local().length;
   answer = { error: 'manual-discovery-failure' };
   await choose('Ollama');
   await form.getByRole('button', { name: 'Fetch available models' }).click();
   await form.getByRole('alert').filter({ hasText: 'manual-discovery-failure' }).waitFor();
   await page.waitForTimeout(400);
-  assert.equal(requests.length, beforeManual + 1);
-  for (const request of requests) {
+  assert.equal(local().length, beforeManual + 1);
+  for (const request of local()) {
     assert.equal('api_key' in request, false);
     assert.deepEqual(request.headers, {});
   }

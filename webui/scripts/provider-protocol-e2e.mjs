@@ -98,15 +98,22 @@ try {
     const form = page.locator('.add-provider-card');
     const endpoint = form.getByRole('textbox', { name: 'Base URL', exact: true });
     const model = form.getByRole('textbox', { name: 'Model ID', exact: true });
+    const connection = form.locator('summary').filter({ hasText: 'Connection' });
+    // The provider first; its address and protocol are one line, opened here.
+    const vendor = async name => {
+      if (await form.getByRole('combobox').count() === 0) await form.getByRole('button', { name: 'Change', exact: true }).click();
+      await form.getByRole('combobox').waitFor();
+      await form.getByRole('option').filter({ has: page.locator('.search-list-name').getByText(name, { exact: true }) }).click();
+      await connection.click();
+    };
     const key = form.locator('input[type="password"]').first();
     const select = async name => {
-      await form.locator('.custom-select-trigger').nth(1).click();
+      await form.locator('.custom-select-trigger').first().click();
       await form.locator('.custom-select-option').getByText(name, { exact: true }).click();
     };
-    await endpoint.waitFor(); // Visible without opening advanced settings.
     for (const [, name, openai, anthropic] of addedPresets) {
-      await form.locator('.custom-select-trigger').first().click();
-      await form.locator('.custom-select-option').filter({ hasText: name }).click();
+      await vendor(name);
+      await connection.getByText(openai, { exact: false }).waitFor(); // Said without opening it.
       assert.equal(await endpoint.inputValue(), openai, name);
       assert.equal(await key.inputValue(), '', 'another vendor starts without a key');
       await key.fill('fixture-plan-key');
@@ -120,20 +127,18 @@ try {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), name);
     }
 
-    await form.locator('.custom-select-trigger').first().click();
-    await form.locator('.custom-select-option').filter({ hasText: 'Anthropic Official' }).click();
+    await vendor('Anthropic Official');
     assert.equal(await endpoint.inputValue(), 'https://api.anthropic.com');
-    assert.equal(await form.locator('.add-model-field').filter({ has: page.locator('.add-model-label', { hasText: /^Protocol$/ }) }).innerText(), 'Protocol\nAnthropic');
-    await form.locator('.custom-select-trigger').first().click();
-    await form.locator('.custom-select-option').filter({ hasText: 'Zhipu Coding' }).click();
+    await connection.getByText('Anthropic · https://api.anthropic.com', { exact: true }).waitFor();
+    await vendor('Zhipu Coding');
     await select('Anthropic');
     assert.equal(await endpoint.inputValue(), 'https://open.bigmodel.cn/api/anthropic');
     await select('OpenAI');
     assert.equal(await endpoint.inputValue(), 'https://open.bigmodel.cn/api/coding/paas/v4');
-    await form.locator('.custom-select-trigger').first().click();
-    await form.locator('.custom-select-option').filter({ hasText: 'TaoToken' }).click();
+    await vendor('TaoToken');
     assert.equal(await endpoint.inputValue(), connections[0].base_urls[0]);
     await key.fill('fixture-key');
+    await form.getByRole('button', { name: 'Enter a model ID by hand' }).click();
     await model.fill('old-openai-model');
     await endpoint.fill(connections[0].base_urls[1]);
     assert.equal(await key.inputValue(), '', 'another subdomain requires a new key');
@@ -141,26 +146,24 @@ try {
     await select('Anthropic');
     assert.equal(await endpoint.inputValue(), connections[1].base_urls[1]);
     assert.equal(await key.inputValue(), 'fixture-key');
-    assert.equal(await model.inputValue(), '', 'staged models must be reselected for a new protocol');
+    assert.equal(await model.count(), 0, 'staged models must be reselected for a new protocol');
     await select('OpenAI');
     assert.equal(await endpoint.inputValue(), connections[0].base_urls[1]);
     await form.getByRole('button', { name: 'Add header' }).click();
     await form.getByLabel('Header name').fill('Authorization');
     await form.getByLabel('Header value').fill('Bearer vendor-a-only');
-    await form.locator('.custom-select-trigger').first().click();
-    await form.locator('.custom-select-option').filter({ hasText: /^Alibaba ·/ }).click();
+    await vendor('Alibaba');
     assert.equal(await endpoint.inputValue(), 'https://dashscope.aliyuncs.com/compatible-mode/v1');
     assert.equal(await key.inputValue(), '');
     assert.equal(await form.getByLabel('Header value').count(), 0);
     await form.getByRole('button', { name: 'Fetch available models' }).click();
-    await page.locator('.model-picker-modal').getByRole('button', { name: 'Cancel' }).click();
+    await form.getByRole('option', { name: /listed-model/ }).waitFor();
     assert.equal(discoveries.at(-1).base_url, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
     assert.equal('api_key' in discoveries.at(-1), false);
     assert.deepEqual(discoveries.at(-1).headers, {});
     await select('Anthropic');
     assert.equal(await endpoint.inputValue(), 'https://dashscope.aliyuncs.com/apps/anthropic');
-    await form.locator('.custom-select-trigger').first().click();
-    await form.locator('.custom-select-option').filter({ hasText: 'TaoToken' }).click();
+    await vendor('TaoToken');
     assert.equal(await endpoint.inputValue(), connections[0].base_urls[0]);
     await endpoint.fill(connections[0].base_urls[2]);
     await select('Anthropic');
@@ -172,15 +175,14 @@ try {
     await select('Anthropic');
     await key.fill('new-target-key');
     await form.getByRole('button', { name: 'Fetch available models' }).click();
-    const picker = page.locator('.model-picker-modal');
-    await picker.getByText('listed-model', { exact: true }).waitFor();
-    await picker.getByText('models.dev suggestions · account access unverified', { exact: true }).waitFor();
+    await form.getByText('listed-model', { exact: true }).waitFor();
+    await form.getByText('models.dev suggestions · account access unverified', { exact: true }).waitFor();
     assert.equal(discoveries.at(-1).type, 'anthropic');
     assert.equal(discoveries.at(-1).base_url, connections[1].base_urls[1]);
     assert.equal(discoveries.at(-1).api_key, 'new-target-key');
-    await picker.getByText('Default level high', { exact: true }).waitFor();
-    await picker.getByText('listed-model', { exact: true }).click();
-    await picker.getByRole('button', { name: 'Add selected (1)', exact: true }).click();
+    await form.getByText('Default level high', { exact: true }).waitFor();
+    await form.getByText('listed-model', { exact: true }).click();
+    await form.getByText('1 selected · adjust settings', { exact: true }).click();
     const window = form.getByRole('textbox', { name: 'Context budget' });
     assert.equal(await window.inputValue(), '1M');
     await window.fill('64K');

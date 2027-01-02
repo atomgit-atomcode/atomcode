@@ -38,6 +38,7 @@ import {
 import { useSettings } from '../settings';
 import type { MsgKey } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
+import { SearchList } from './SearchList';
 import { Select } from './Select';
 import {
   ModelDraft,
@@ -62,6 +63,7 @@ import {
   toggleLevel,
   reasoningEditBody,
 } from '../lib/providerForm';
+import { CUSTOM, matchesProvider, suggestAccountId, type ProviderChoice } from '../lib/providerChoices';
 
 type T = (key: MsgKey, params?: Record<string, string | number>) => string;
 
@@ -157,6 +159,10 @@ export function ModelConfigDialog({ onClose, adding = false }: { onClose: () => 
   const [actionError, setActionError] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel | null>(adding ? { kind: 'add' } : null);
   const [probes, setProbes] = useState<Record<string, ProbeState>>({});
+  // The provider just added: the list sorts it in among the others, so the
+  // page goes to it and says which one it is.
+  const [added, setAdded] = useState<string | null>(null);
+  const list = useRef<HTMLDivElement>(null);
   const [confirm, setConfirm] = useState<
     { kind: 'account'; id: string; name: string; n: number } | { kind: 'model'; id: string; name: string } | null
   >(null);
@@ -237,7 +243,10 @@ export function ModelConfigDialog({ onClose, adding = false }: { onClose: () => 
   };
 
   const toggle = (next: Panel) => {
-    const go = () => setPanel((cur) => (samePanel(cur, next) ? null : next));
+    const go = () => {
+      setAdded(null);
+      setPanel((cur) => (samePanel(cur, next) ? null : next));
+    };
     if (mayLeave(go)) go();
   };
 
@@ -251,6 +260,14 @@ export function ModelConfigDialog({ onClose, adding = false }: { onClose: () => 
       return (a.label ?? a.id).localeCompare(b.label ?? b.id);
     });
   }, [config]);
+
+  const here = accounts.some((account) => account.id === added);
+  useLayoutEffect(() => {
+    if (!here) return;
+    const card = list.current?.querySelector<HTMLElement>('.account-card.just-added');
+    card?.scrollIntoView({ block: 'nearest' });
+    card?.focus({ preventScroll: true });
+  }, [added, here]);
 
   return (
     <>
@@ -282,7 +299,7 @@ export function ModelConfigDialog({ onClose, adding = false }: { onClose: () => 
               {!config && !loadError && <div class="modal-loading" role="status"><WorkingMark />{t('settings.loading')}</div>}
               {config && (
                 <>
-                  <div class="provider-list account-list">
+                  <div class="provider-list account-list" ref={list}>
                     {accounts.map((account) => (
                       <AccountCard
                         key={account.id}
@@ -290,6 +307,7 @@ export function ModelConfigDialog({ onClose, adding = false }: { onClose: () => 
                         account={account}
                         panel={panel}
                         probe={probes[account.id]}
+                        added={account.id === added}
                         onToggle={toggle}
                         onClosePanel={() => setPanel(null)}
                         onSaved={async (selection) => {
@@ -325,6 +343,7 @@ export function ModelConfigDialog({ onClose, adding = false }: { onClose: () => 
                       onCancel={() => setPanel(null)}
                       onCreated={async (account, models, probeable) => {
                         setPanel(null);
+                        setAdded(account);
                         await reload(true);
                         if (probeable) void probe(account, models[0]);
                       }}
@@ -388,6 +407,7 @@ function AccountCard({
   account,
   panel,
   probe,
+  added,
   onToggle,
   onClosePanel,
   onSaved,
@@ -401,6 +421,7 @@ function AccountCard({
   account: ProviderAccountInfo;
   panel: Panel | null;
   probe?: ProbeState;
+  added: boolean;
   onToggle: (p: Panel) => void;
   onClosePanel: () => void;
   onSaved: (selection?: string) => Promise<void>;
@@ -436,7 +457,7 @@ function AccountCard({
   const label = account.label ?? account.id;
   const editable = !account.managed;
   return (
-    <section class="account-card" aria-label={label}>
+    <section class={'account-card' + (added ? ' just-added' : '')} aria-label={label} tabIndex={added ? -1 : undefined}>
       <div class="provider-card-head">
         <div class="provider-identity">
           <span class="provider-name">{label}</span>
@@ -451,6 +472,7 @@ function AccountCard({
           <span class="provider-type">{account.preset_name}</span>
         )}
         {account.custom && <span class="account-tag">{t('providers.custom')}</span>}
+        {added && <span class="account-tag account-added" role="status">{t('providers.pickAlready')}</span>}
         {account.managed && <span class="provider-managed-badge">{t('settings.officialCodingPlan')}</span>}
         {editable && (
           <div class="provider-card-actions">
@@ -627,6 +649,19 @@ function HeaderRows({ rows, onChange }: { rows: HeaderRow[]; onChange: (rows: He
   </div>;
 }
 
+/** How a protocol is written for a person. */
+function protocolName(type: string | undefined): string {
+  return ({
+    openai: 'OpenAI',
+    anthropic: 'Anthropic',
+    responses: 'OpenAI Responses',
+    ollama: 'Ollama',
+    'deepseek-messages': 'DeepSeek Messages',
+  } as Record<string, string>)[type ?? ''] ?? type ?? '';
+}
+
+/** Adding a provider: choose it, give its key, tick models. The rest has an
+ * answer already and stays in one line that opens. */
 function AddProviderCard({
   config,
   onCancel,
@@ -640,14 +675,27 @@ function AddProviderCard({
   const presets = config.provider_presets ?? [];
   const protocols = config.provider_protocols ?? [];
   const hasDefault = config.providers.some((p) => p.is_default);
-  // Both drafts are kept: switching modes to look must not throw a typed form away.
+  // Both drafts are kept: looking at another way in must not throw a typed form away.
   const [mode, setMode] = useState<'preset' | 'custom'>(presets.length > 0 ? 'preset' : 'custom');
-  const [preset, setPreset] = useState<ProviderDraft>(() => blankDraft('preset', presets[0]?.id ?? ''));
+  const [choosing, setChoosing] = useState(presets.length > 0);
+  const [preset, setPreset] = useState<ProviderDraft>(() => blankDraft('preset', ''));
   const [custom, setCustom] = useState<ProviderDraft>(() => blankDraft('custom', protocols[0]?.id ?? ''));
   const [presetProtocol, setPresetProtocol] = useState('');
   const [setDefault, setSetDefault] = useState(!hasDefault);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // What the connection holds is whole: pasted, or left with Tab or Enter. A
+  // key half typed is not sent anywhere.
+  const [entered, setEntered] = useState(false);
+  const card = useRef<HTMLDivElement>(null);
+  const fields = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    // The form opens under every provider there is, often below the fold.
+    card.current?.scrollIntoView({ block: 'nearest' });
+    // On to what is asked for next: the address, else the key.
+    if (!choosing) fields.current?.querySelector<HTMLInputElement>('input.menu-input')?.focus();
+  }, [choosing]);
 
   const typed = mode === 'preset' ? preset : custom;
   const setDraft = mode === 'preset' ? setPreset : setCustom;
@@ -660,13 +708,36 @@ function AddProviderCard({
   const endpoint = typed.baseUrl.trim() || defaultEndpoint || '';
   const { draft, request } = providerConnection(typed, endpoint, selectedType ?? 'openai');
   const takenIds = (config.provider_accounts ?? []).map((a) => a.id);
-  const blocker = firstBlocker(draft, {
-    takenIds,
-    hasDefaultEndpoint: !!defaultEndpoint,
-    requiresKey: mode === 'preset' && !!chosen?.requires_api_key && selectedType !== 'ollama' && Object.keys(request.headers).length === 0,
-  });
+  const suggestedId = suggestAccountId(endpoint, takenIds);
+  const accountId = draft.id.trim() || suggestedId;
+  const local = selectedType === 'ollama';
+  const requiresKey = mode === 'preset' && !!chosen?.requires_api_key && !local && Object.keys(request.headers).length === 0;
+  const blocker = firstBlocker({ ...draft, id: accountId }, { takenIds, hasDefaultEndpoint: !!defaultEndpoint, requiresKey });
   // Editing model rows must not restart an automatic discovery.
   const discoveryRequest = useMemo(() => request, [selectedType, endpoint, draft.apiKey, draft.headers]);
+  const hasCredential = !!request.api_key || Object.keys(request.headers).length > 0;
+
+  const providers: ProviderChoice[] = [
+    ...presets.map((p) => ({
+      id: p.id,
+      name: p.display_name,
+      host: providerHost(p.default_base_url),
+      added: (config.provider_accounts ?? []).some((a) => a.provider === p.id),
+    })),
+    ...(protocols.length > 0 ? [{ id: CUSTOM, name: t('providers.modeCustom'), host: t('providers.modeCustomHint'), added: false }] : []),
+  ];
+
+  function choose({ id }: ProviderChoice) {
+    setMode(id === CUSTOM ? 'custom' : 'preset');
+    if (id !== CUSTOM && id !== preset.provider) {
+      // Another vendor: its own address, and no key or model of the last one.
+      setPreset({ ...preset, provider: id, baseUrl: '', models: [] });
+      setPresetProtocol('');
+      setEntered(false);
+    }
+    setError(null);
+    setChoosing(false);
+  }
 
   async function submit() {
     if (blocker || saving || headerProblem(draft.headers ?? [])) return;
@@ -674,7 +745,7 @@ function AddProviderCard({
     setError(null);
     try {
       const res = await createAccount({
-        id: mode === 'custom' ? draft.id.trim() : undefined,
+        id: mode === 'custom' ? accountId : undefined,
         provider: draft.provider,
         protocol: connection?.type,
         display_name: draft.displayName.trim() || undefined,
@@ -692,132 +763,142 @@ function AddProviderCard({
     }
   }
 
+  if (choosing) {
+    return (
+      <div class="provider-card add-provider-card" ref={card}>
+        <SearchList
+          label={t('providers.vendor')}
+          placeholder={t('providers.searchVendor')}
+          items={providers}
+          keyOf={(choice) => choice.id}
+          matches={matchesProvider}
+          picked={(choice) => choice.id === typed.provider && mode === 'preset'}
+          onPick={choose}
+          focus
+          empty={t('providers.pickEmpty')}
+          row={(choice) => (
+            <>
+              <span class="search-list-name">{choice.name}</span>
+              {choice.added && <small>{t('providers.pickAlready')}</small>}
+              <small class="search-list-note">{choice.host}</small>
+            </>
+          )}
+        />
+        <div class="add-model-actions">
+          <button class="btn" type="button" onClick={onCancel}>{t('common.cancel')}</button>
+        </div>
+      </div>
+    );
+  }
+
+  const protocolField = mode === 'custom' ? (
+    <div class="add-model-field">
+      <label class="add-model-label">{t('providers.protocol')}</label>
+      <Select
+        label={t('providers.protocol')}
+        value={draft.provider}
+        options={protocols.map((p) => {
+          const host = providerHost(p.default_base_url);
+          return { value: p.id, label: host ? `${p.display_name} · ${host}` : p.display_name };
+        })}
+        onChange={(provider) => setDraft({ ...draft, provider, models: [] })}
+      />
+    </div>
+  ) : connections.length > 1 ? (
+    <div class="add-model-field">
+      <label class="add-model-label">{t('providers.protocol')}</label>
+      <Select
+        label={t('providers.protocol')}
+        value={selectedType ?? ''}
+        options={connections.map((option) => ({ value: option.type, label: protocolName(option.type) }))}
+        onChange={(type) => {
+          if (type === selectedType) return;
+          const next = connections.find((option) => option.type === type);
+          if (!next || !connection) return;
+          setPresetProtocol(type);
+          setDraft({ ...draft, baseUrl: switchConnectionUrl(endpoint, connection.base_urls, next.base_urls), models: [] });
+        }}
+      />
+      <span class="field-hint">{t('providers.protocolEndpointHint')}</span>
+    </div>
+  ) : null;
+  const addressField = (
+    <div class="add-model-field">
+      <label class="add-model-label">{t('providers.baseUrl')}</label>
+      <input
+        class="menu-input"
+        type="url"
+        spellcheck={false}
+        placeholder={defaultEndpoint ?? (selectedType === 'anthropic' ? 'https://gateway.example' : 'https://gateway.example/v1')}
+        aria-label={t('providers.baseUrl')}
+        value={mode === 'preset' ? endpoint : draft.baseUrl}
+        onInput={(e) => setDraft({ ...draft, baseUrl: (e.target as HTMLInputElement).value })}
+      />
+    </div>
+  );
+
   return (
-    <div class="provider-card add-provider-card">
-      <div class="field-group">
-        <div class="segmented" role="tablist">
-          {(['preset', 'custom'] as const).map((m) => (
-            <button
-              key={m}
-              type="button"
-              role="tab"
-              aria-selected={mode === m}
-              class={'segmented-btn' + (mode === m ? ' active' : '')}
-              disabled={saving || (m === 'preset' && presets.length === 0)}
-              onClick={() => setMode(m)}
-            >
-              {m === 'preset' ? t('providers.modePreset') : t('providers.modeCustom')}
-            </button>
-          ))}
-        </div>
-        <span class="field-hint">{mode === 'preset' ? t('providers.modePresetHint') : t('providers.modeCustomHint')}</span>
-      </div>
-
-      <div class="add-model-field">
-        <label class="add-model-label">{mode === 'preset' ? t('providers.vendor') : t('providers.protocol')}</label>
-        <Select
-          label={mode === 'preset' ? t('providers.vendor') : t('providers.protocol')}
-          value={draft.provider}
-          options={choices.map((p) => {
-            const host = providerHost(p.default_base_url);
-            return { value: p.id, label: host ? `${p.display_name} · ${host}` : p.display_name };
-          })}
-          onChange={(v) => {
-            const address = draft.baseUrl.trim().replace(/\/+$/, '');
-            const knownAddress = !address || address === chosen?.default_base_url
-              || connections.some((option) => option.base_urls.includes(address));
-            if (mode === 'preset') setPresetProtocol('');
-            setDraft({ ...draft, provider: v, baseUrl: knownAddress ? '' : draft.baseUrl, models: [emptyModelDraft()] });
-          }}
-        />
-      </div>
-
-      {connections.length > 1 && (
-        <div class="add-model-field">
-          <label class="add-model-label">{t('providers.protocol')}</label>
-          <Select
-            label={t('providers.protocol')}
-            value={selectedType ?? ''}
-            options={connections.map((option) => ({ value: option.type, label: option.type === 'anthropic' ? 'Anthropic' : 'OpenAI' }))}
-            onChange={(type) => {
-              if (type === selectedType) return;
-              const next = connections.find((option) => option.type === type);
-              if (!next || !connection) return;
-              setPresetProtocol(type);
-              setDraft({ ...draft, baseUrl: switchConnectionUrl(endpoint, connection.base_urls, next.base_urls), models: [emptyModelDraft()] });
-            }}
-          />
-          <span class="field-hint">{t('providers.protocolEndpointHint')}</span>
-        </div>
-      )}
-
-      {mode === 'preset' && connections.length <= 1 && (
-        <div class="add-model-field">
-          <label class="add-model-label">{t('providers.protocol')}</label>
-          <span>{selectedType === 'openai' ? 'OpenAI' : selectedType === 'anthropic' ? 'Anthropic' : selectedType === 'responses' ? 'OpenAI Responses' : selectedType === 'ollama' ? 'Ollama' : selectedType === 'deepseek-messages' ? 'DeepSeek Messages' : selectedType}</span>
-        </div>
-      )}
-
-      {mode === 'custom' && (
-        <div class="add-model-field">
-          <label class="add-model-label">{t('providers.accountId')}</label>
-          <input
-            class="menu-input"
-            type="text"
-            spellcheck={false}
-            placeholder="my-gateway"
-            value={draft.id}
-            aria-label={t('providers.accountId')}
-            onInput={(e) => setDraft({ ...draft, id: (e.target as HTMLInputElement).value })}
-          />
-          <span class="field-hint">{t('providers.accountIdHint')}</span>
-        </div>
-      )}
-
-      <div class="add-model-field">
-        <label class="add-model-label">{t('providers.baseUrl')}</label>
-        <input
-          class="menu-input"
-          type="url"
-          spellcheck={false}
-          placeholder={defaultEndpoint ?? (selectedType === 'anthropic' ? 'https://gateway.example' : 'https://gateway.example/v1')}
-          aria-label={t('providers.baseUrl')}
-          value={mode === 'preset' ? endpoint : draft.baseUrl}
-          onInput={(e) => setDraft({ ...draft, baseUrl: (e.target as HTMLInputElement).value })}
-        />
-      </div>
-
-      <div class="add-model-field">
-        <label class="add-model-label">{t('providers.apiKey')}</label>
-        {selectedType === 'ollama' ? (
-          <span class="field-hint">{t('providers.apiKeyNone')}</span>
-        ) : (
-          <KeyInput
-            value={draft.apiKey}
-            onInput={(v) => setDraft({ ...draft, apiKey: v })}
-            placeholder={t('providers.apiKeyOptional')}
-          />
+    <div class="provider-card add-provider-card" ref={card}>
+      <div class="add-provider-chosen">
+        <strong>{mode === 'preset' ? chosen?.display_name : t('providers.modeCustom')}</strong>
+        {presets.length > 0 && (
+          <button class="link-btn" type="button" disabled={saving} onClick={() => setChoosing(true)}>{t('providers.changeVendor')}</button>
         )}
       </div>
 
-      <HeaderRows rows={draft.headers ?? []} onChange={(headers) => setDraft({ ...draft, headers })} />
-
-      <details class="add-provider-advanced">
-        <summary>{t('providers.advanced')}</summary>
-        <div class="add-model-field">
-          <label class="add-model-label">
-            {t('providers.displayName')} <small>{t('providers.optional')}</small>
-          </label>
-          <input
-            class="menu-input"
-            type="text"
-            value={draft.displayName}
-            placeholder={chosen?.display_name ?? ''}
-            aria-label={t('providers.displayName')}
-            onInput={(e) => setDraft({ ...draft, displayName: (e.target as HTMLInputElement).value })}
-          />
-        </div>
-      </details>
+      <div class="add-provider-connection" ref={fields}
+        onInput={(e) => setEntered((e as InputEvent).inputType === 'insertFromPaste')}
+        onChange={() => setEntered(true)}>
+        {mode === 'custom' && protocolField}
+        {mode === 'custom' && addressField}
+        {!local && (
+          <div class="add-model-field">
+            <label class="add-model-label">{t('providers.apiKey')}</label>
+            <KeyInput
+              value={draft.apiKey}
+              onInput={(v) => setDraft({ ...draft, apiKey: v })}
+              placeholder={requiresKey ? t('providers.apiKeyPaste') : t('providers.apiKeyOptional')}
+            />
+          </div>
+        )}
+        <details class="add-provider-advanced">
+          <summary>
+            {mode === 'preset' ? t('providers.connection') : t('providers.more')}
+            <code>{mode === 'preset' ? `${protocolName(selectedType)} · ${endpoint}` : accountId && `ID ${accountId}`}</code>
+          </summary>
+          {mode === 'preset' && protocolField}
+          {mode === 'preset' && addressField}
+          {mode === 'custom' && (
+            <div class="add-model-field">
+              <label class="add-model-label">{t('providers.accountId')}</label>
+              <input
+                class="menu-input"
+                type="text"
+                spellcheck={false}
+                placeholder={suggestedId || 'my-gateway'}
+                value={draft.id}
+                aria-label={t('providers.accountId')}
+                onInput={(e) => setDraft({ ...draft, id: (e.target as HTMLInputElement).value })}
+              />
+              <span class="field-hint">{t('providers.accountIdHint')}</span>
+            </div>
+          )}
+          <div class="add-model-field">
+            <label class="add-model-label">
+              {t('providers.displayName')} <small>{t('providers.optional')}</small>
+            </label>
+            <input
+              class="menu-input"
+              type="text"
+              value={draft.displayName}
+              placeholder={mode === 'preset' ? chosen?.display_name ?? '' : accountId}
+              aria-label={t('providers.displayName')}
+              onInput={(e) => setDraft({ ...draft, displayName: (e.target as HTMLInputElement).value })}
+            />
+          </div>
+          <HeaderRows rows={draft.headers ?? []} onChange={(headers) => setDraft({ ...draft, headers })} />
+        </details>
+      </div>
 
       <ModelRowsEditor
         key={`${mode}:${draft.provider}:${selectedType}`}
@@ -825,7 +906,8 @@ function AddProviderCard({
         levels={levelsOf(config)}
         setRows={(models) => setDraft({ ...draft, models })}
         discoveryIdentity={discoveryRequest}
-        autoDiscover={selectedType === 'ollama'}
+        autoDiscover={local || (entered && hasCredential)}
+        waiting={mode === 'preset' ? t('providers.listAfterKey') : t('providers.listAfterAddress')}
         discover={
           chosen?.discoverable !== false && endpoint && validBaseUrl(endpoint) && !apiKeyProblem(draft.apiKey) && !headerProblem(draft.headers ?? [])
             ? () => discoverProviderModels(discoveryRequest)
@@ -834,10 +916,12 @@ function AddProviderCard({
         discoverable={chosen?.discoverable !== false}
       />
 
-      <label class="field-row add-provider-default">
-        <input type="checkbox" checked={setDefault} onChange={() => setSetDefault(!setDefault)} />
-        <span>{t('providers.setFirstDefault')}</span>
-      </label>
+      {!!draft.models[0]?.model.trim() && (
+        <label class="field-row add-provider-default">
+          <input type="checkbox" checked={setDefault} onChange={() => setSetDefault(!setDefault)} />
+          <span>{t('providers.setNamedDefault', { model: draft.models[0].displayName.trim() || draft.models[0].model.trim() })}</span>
+        </label>
+      )}
 
       {error && (
         <div class="modal-error" role="alert">
@@ -858,10 +942,11 @@ function AddProviderCard({
 }
 
 function blankDraft(mode: 'preset' | 'custom', provider: string): ProviderDraft {
-  return { mode, provider, id: '', displayName: '', baseUrl: '', apiKey: '', models: [emptyModelDraft()] };
+  return { mode, provider, id: '', displayName: '', baseUrl: '', apiKey: '', models: [] };
 }
 
-/** Model rows, by hand or picked from what the endpoint lists. */
+/** The models a form is about to add: ticked in what the endpoint lists, or
+ * typed by hand. Each one's own settings stay folded until asked for. */
 function ModelRowsEditor({
   rows,
   setRows,
@@ -870,6 +955,7 @@ function ModelRowsEditor({
   discoverable,
   discoveryIdentity,
   autoDiscover = false,
+  waiting,
   existing = [],
 }: {
   rows: ModelDraft[];
@@ -880,13 +966,20 @@ function ModelRowsEditor({
   discoverable: boolean;
   /** Connection identity, independent of the freshly rendered callback. */
   discoveryIdentity: unknown;
+  /** List the models without being asked, once `discover` is there. */
   autoDiscover?: boolean;
+  /** What a listing still waits for. */
+  waiting?: string;
   existing?: string[];
 }) {
   const { t } = useSettings();
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
-  const [picking, setPicking] = useState<DiscoveredModelInfo[] | null>(null);
+  const [listed, setListed] = useState<DiscoveredModelInfo[] | null>(null);
+  const [open, setOpen] = useState(false);
+  const typing = useRef(false);
+  const drafts = useRef<HTMLDivElement>(null);
+  const section = useRef<HTMLDivElement>(null);
   // One row's reasoning settings open at a time, under that row.
   const [reasoningRow, setReasoningRow] = useState<number | null>(null);
 
@@ -907,10 +1000,10 @@ function ModelRowsEditor({
     const current = () => active.current === state && state.mounted && state.request === request;
     setFetching(true);
     setFetchError(null);
-    setPicking(null);
+    setListed(null);
     try {
       const models = await discover();
-      if (current()) setPicking(models);
+      if (current()) setListed(models);
     } catch (e) {
       if (current()) setFetchError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -922,7 +1015,7 @@ function ModelRowsEditor({
     const state = active.current;
     state.mounted = true;
     setFetchError(null);
-    setPicking(null);
+    setListed(null);
     setFetching(false);
     // Debounce address edits; a manual retry cancels this scheduled probe too.
     const request = state.request;
@@ -936,11 +1029,25 @@ function ModelRowsEditor({
     };
   }, [discoveryIdentity, autoDiscover]);
 
+  // The list makes the form taller: keep its last button within reach.
+  useLayoutEffect(() => {
+    if (listed) section.current?.closest('.add-provider-card, .inline-editor')?.scrollIntoView({ block: 'nearest' });
+  }, [listed]);
+
+  // With nothing to tick, the row to type into is there from the start.
+  const shown = rows.length || discoverable ? rows : [emptyModelDraft()];
   const update = (i: number, patch: Partial<ModelDraft>) =>
-    setRows(rows.map((r, j) => (j === i ? updateModelDraft(r, patch) : r)));
+    setRows(shown.map((r, j) => (j === i ? updateModelDraft(r, patch) : r)));
+
+  useLayoutEffect(() => {
+    if (!typing.current) return;
+    typing.current = false;
+    const ids = drafts.current?.querySelectorAll<HTMLInputElement>('.model-draft-id');
+    ids?.[ids.length - 1]?.focus();
+  }, [rows.length]);
 
   return (
-    <div class="add-model-field">
+    <div class="add-model-field" ref={section}>
       <div class="add-model-label-row">
         <label class="add-model-label">{t('providers.models')}</label>
         {discoverable ? (
@@ -952,100 +1059,114 @@ function ModelRowsEditor({
         )}
       </div>
       {fetchError && <div class="modal-error" role="alert">{fetchError}</div>}
-      <div class="model-draft-list">
-        <ModelColumns removable />
-        <p class="field-hint">{t('providers.contextBudgetHint')}</p>
-        {rows.map((row, i) => (
-          <div key={i}>
-          <div class="model-draft-row">
-            <input
-              class="menu-input model-draft-id"
-              type="text"
-              spellcheck={false}
-              placeholder={t('providers.modelId')}
-              aria-label={t('providers.modelId')}
-              value={row.model}
-              onInput={(e) => update(i, { model: (e.target as HTMLInputElement).value })}
-            />
-            <input
-              class="menu-input"
-              type="text"
-              placeholder={t('providers.displayName')}
-              aria-label={t('providers.displayName')}
-              value={row.displayName}
-              onInput={(e) => update(i, { displayName: (e.target as HTMLInputElement).value })}
-            />
-            <input
-              class={'menu-input model-draft-num' + (parseTokens(row.window) === null ? ' invalid' : '')}
-              type="text"
-              placeholder={t('providers.contextWindowPlaceholder')}
-              aria-label={t('providers.contextWindow')}
-              title={t('providers.contextBudgetHint')}
-              value={row.window}
-              onInput={(e) => update(i, { window: (e.target as HTMLInputElement).value })}
-            />
-            <input
-              class={'menu-input model-draft-num' + (parseTokens(row.maxTokens) === null ? ' invalid' : '')}
-              type="text"
-              placeholder={t('providers.maxTokensPlaceholder')}
-              aria-label={t('providers.maxTokens')}
-              title={t('providers.maxTokens')}
-              value={row.maxTokens}
-              onInput={(e) => update(i, { maxTokens: (e.target as HTMLInputElement).value })}
-            />
-            <Select
-              label={t('providers.vision')}
-              value={row.vision === null ? 'auto' : row.vision ? 'on' : 'off'}
-              options={[
-                { value: 'auto', label: t('providers.visionAuto') },
-                { value: 'on', label: t('providers.visionOn') },
-                { value: 'off', label: t('providers.visionOff') },
-              ]}
-              onChange={(v) => update(i, { vision: v === 'auto' ? null : v === 'on' })}
-            />
-            <button
-              class={'provider-action-btn reasoning-toggle' + (reasoningRow === i ? ' active' : '')}
-              type="button"
-              aria-expanded={reasoningRow === i}
-              onClick={() => setReasoningRow(reasoningRow === i ? null : i)}
-            >
-              {reasoningSummary(row.reasoning, t)}
-            </button>
-            <button
-              class="provider-action-btn danger"
-              type="button"
-              data-edits
-              disabled={rows.length === 1}
-              onClick={() => {
-                setRows(rows.filter((_, j) => j !== i));
-                setReasoningRow(null);
-              }}
-            >
-              {t('providers.removeRow')}
-            </button>
+      {listed ? (
+        <ModelChecklist
+          models={listed}
+          ticked={rows.map((r) => r.model.trim())}
+          existing={existing}
+          onTick={(models) => setRows(adoptPicked(rows, models, existing))}
+          onUntick={(ids) => {
+            setRows(rows.filter((r) => !ids.includes(r.model.trim())));
+            setReasoningRow(null);
+          }}
+        />
+      ) : waiting && !fetching && !fetchError && discoverable && (
+        <p class="field-hint">{waiting}</p>
+      )}
+      {shown.length > 0 && (
+        <details class="add-provider-advanced model-drafts" open={open || !discoverable}
+          onToggle={(e) => setOpen(e.currentTarget.open)}>
+          <summary>{t('providers.chosenModels', { n: rows.length })}</summary>
+          <div class="model-draft-list" ref={drafts}>
+            <ModelColumns removable />
+            <p class="field-hint">{t('providers.contextBudgetHint')}</p>
+            {shown.map((row, i) => (
+              <div key={i}>
+                <div class="model-draft-row">
+                  <input
+                    class="menu-input model-draft-id"
+                    type="text"
+                    spellcheck={false}
+                    placeholder={t('providers.modelId')}
+                    aria-label={t('providers.modelId')}
+                    value={row.model}
+                    onInput={(e) => update(i, { model: (e.target as HTMLInputElement).value })}
+                  />
+                  <input
+                    class="menu-input"
+                    type="text"
+                    placeholder={t('providers.displayName')}
+                    aria-label={t('providers.displayName')}
+                    value={row.displayName}
+                    onInput={(e) => update(i, { displayName: (e.target as HTMLInputElement).value })}
+                  />
+                  <input
+                    class={'menu-input model-draft-num' + (parseTokens(row.window) === null ? ' invalid' : '')}
+                    type="text"
+                    placeholder={t('providers.contextWindowPlaceholder')}
+                    aria-label={t('providers.contextWindow')}
+                    title={t('providers.contextBudgetHint')}
+                    value={row.window}
+                    onInput={(e) => update(i, { window: (e.target as HTMLInputElement).value })}
+                  />
+                  <input
+                    class={'menu-input model-draft-num' + (parseTokens(row.maxTokens) === null ? ' invalid' : '')}
+                    type="text"
+                    placeholder={t('providers.maxTokensPlaceholder')}
+                    aria-label={t('providers.maxTokens')}
+                    title={t('providers.maxTokens')}
+                    value={row.maxTokens}
+                    onInput={(e) => update(i, { maxTokens: (e.target as HTMLInputElement).value })}
+                  />
+                  <Select
+                    label={t('providers.vision')}
+                    value={row.vision === null ? 'auto' : row.vision ? 'on' : 'off'}
+                    options={[
+                      { value: 'auto', label: t('providers.visionAuto') },
+                      { value: 'on', label: t('providers.visionOn') },
+                      { value: 'off', label: t('providers.visionOff') },
+                    ]}
+                    onChange={(v) => update(i, { vision: v === 'auto' ? null : v === 'on' })}
+                  />
+                  <button
+                    class={'provider-action-btn reasoning-toggle' + (reasoningRow === i ? ' active' : '')}
+                    type="button"
+                    aria-expanded={reasoningRow === i}
+                    onClick={() => setReasoningRow(reasoningRow === i ? null : i)}
+                  >
+                    {reasoningSummary(row.reasoning, t)}
+                  </button>
+                  <button
+                    class="provider-action-btn danger"
+                    type="button"
+                    data-edits
+                    disabled={rows.length === 0}
+                    onClick={() => {
+                      setRows(rows.filter((_, j) => j !== i));
+                      setReasoningRow(null);
+                    }}
+                  >
+                    {t('providers.removeRow')}
+                  </button>
+                </div>
+                {reasoningRow === i && (
+                  <ReasoningFields value={row.reasoning} levels={levels} onChange={(reasoning) => update(i, { reasoning })} />
+                )}
+              </div>
+            ))}
           </div>
-          {reasoningRow === i && (
-            <ReasoningFields value={row.reasoning} levels={levels} onChange={(reasoning) => update(i, { reasoning })} />
-          )}
-          </div>
-        ))}
-      </div>
+        </details>
+      )}
       <div>
-        <button class="provider-action-btn" type="button" onClick={() => setRows([...rows, emptyModelDraft()])}>
+        <button class="link-btn" type="button"
+          onClick={() => {
+            typing.current = true;
+            setOpen(true);
+            setRows([...shown, emptyModelDraft()]);
+          }}>
           ＋ {t('providers.addModelRow')}
         </button>
       </div>
-      {picking && (
-        <ModelPicker
-          models={picking}
-          taken={[...existing, ...rows.map((r) => r.model.trim()).filter(Boolean)]}
-          onCancel={() => setPicking(null)}
-          onAdd={(picked) => {
-            setRows(adoptPicked(rows, picked, existing));
-            setPicking(null);
-          }}
-        />
-      )}
     </div>
   );
 }
@@ -1143,108 +1264,66 @@ function ReasoningFields({
   );
 }
 
-/** What an endpoint lists, to pick several from at once. Models already in
- * the form or the account are shown and cannot be picked twice. */
-function ModelPicker({
+/** What an endpoint lists, to tick several from. Models already on the
+ * account are shown and cannot be picked twice. */
+function ModelChecklist({
   models,
-  taken,
-  onCancel,
-  onAdd,
+  ticked,
+  existing,
+  onTick,
+  onUntick,
 }: {
   models: DiscoveredModelInfo[];
-  taken: string[];
-  onCancel: () => void;
-  onAdd: (picked: DiscoveredModelInfo[]) => void;
+  ticked: string[];
+  existing: string[];
+  onTick: (models: DiscoveredModelInfo[]) => void;
+  onUntick: (ids: string[]) => void;
 }) {
   const { t } = useSettings();
-  const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<string[]>([]);
-  const takenSet = new Set(taken);
-  const q = search.trim().toLowerCase();
-  const visible = models.filter(
-    (m) => !q || m.id.toLowerCase().includes(q) || (m.name ?? '').toLowerCase().includes(q),
-  );
-  const pickable = visible.filter((m) => !takenSet.has(m.id)).map((m) => m.id);
+  const has = new Set(existing);
+  const on = new Set(ticked);
   return (
-    <ModalOverlay>
-      <div class="modal-card modal-card-sm model-picker-modal" role="dialog" aria-label={t('providers.pickTitle')}>
-        <div class="modal-header">
-          <h3>{t('providers.pickTitle')}</h3>
-          <button class="ghost-btn modal-close" onClick={onCancel} aria-label={t('settings.close')}>
-            ×
-          </button>
-        </div>
-        <div class="modal-body">
-          <div class="model-discovery-picker model-discovery-picker-multi">
-            {models.some((model) => model.catalog_only) && (
-              <p class="field-hint">{t('providers.catalogCandidates')}</p>
-            )}
-            <input
-              class="menu-input"
-              type="search"
-              placeholder={t('providers.pickSearch')}
-              value={search}
-              onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
-            />
+    <>
+      {models.some((model) => model.catalog_only) && (
+        <p class="field-hint">{t('providers.catalogCandidates')}</p>
+      )}
+      <SearchList
+        label={t('providers.models')}
+        placeholder={t('providers.pickSearch')}
+        items={models}
+        keyOf={(model) => model.id}
+        matches={(model, query) => {
+          const q = query.trim().toLowerCase();
+          return model.id.toLowerCase().includes(q) || (model.name ?? '').toLowerCase().includes(q);
+        }}
+        multiple
+        picked={(model) => on.has(model.id)}
+        blocked={(model) => has.has(model.id)}
+        onPick={(model) => (on.has(model.id) ? onUntick([model.id]) : onTick([model]))}
+        empty={t('providers.pickEmpty')}
+        tools={(visible) => {
+          const open = visible.filter((model) => !has.has(model.id));
+          return open.length > 1 && (
             <div class="model-picker-bulk">
-              <button
-                class="link-btn"
-                type="button"
-                onClick={() => setSelected([...new Set([...selected, ...pickable])])}
-              >
-                {t('providers.pickAll')}
-              </button>
-              <button class="link-btn" type="button" onClick={() => setSelected([])}>
-                {t('providers.pickNone')}
-              </button>
+              <button class="link-btn" type="button" data-edits onClick={() => onTick(open)}>{t('providers.pickAll')}</button>
+              <button class="link-btn" type="button" data-edits disabled={!open.some((model) => on.has(model.id))}
+                onClick={() => onUntick(open.map((model) => model.id))}>{t('providers.pickNone')}</button>
             </div>
-            <div class="model-discovery-results">
-              {visible.length === 0 && <div class="field-hint">{t('providers.pickEmpty')}</div>}
-              {visible.map((m) => {
-                const exists = takenSet.has(m.id);
-                const checked = selected.includes(m.id);
-                return (
-                  <button
-                    key={m.id}
-                    class={'model-discovery-option' + (checked ? ' active' : '')}
-                    type="button"
-                    disabled={exists}
-                    title={m.name ?? m.id}
-                    onClick={() =>
-                      setSelected((cur) => (cur.includes(m.id) ? cur.filter((id) => id !== m.id) : [...cur, m.id]))
-                    }
-                  >
-                    <span class="model-discovery-checkbox" aria-hidden="true">
-                      {checked ? '✓' : ''}
-                    </span>
-                    <code>{m.id}</code>
-                    {m.context_window ? <small>{formatTokens(m.context_window)}</small> : null}
-                    {m.supports_vision === true && <small>{t('providers.visionOn')}</small>}
-                    {!!m.reasoning_effort_levels?.length && <small>{m.reasoning_effort_levels.join(' / ')}</small>}
-                    {m.catalog_default_effort && <small>{t('providers.reasoningDefault')} {m.catalog_default_effort}</small>}
-                    {exists && <small>{t('providers.pickAlready')}</small>}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button class="btn" type="button" onClick={onCancel}>
-            {t('common.cancel')}
-          </button>
-          <button
-            class="btn btn-primary"
-            type="button"
-            data-edits
-            disabled={selected.length === 0}
-            onClick={() => onAdd(models.filter((m) => selected.includes(m.id)))}
-          >
-            {t('providers.pickAdd', { n: selected.length })}
-          </button>
-        </div>
-      </div>
-    </ModalOverlay>
+          );
+        }}
+        row={(model) => (
+          <>
+            <span class={'search-list-box' + (on.has(model.id) ? ' on' : '')} aria-hidden="true">{on.has(model.id) ? '✓' : ''}</span>
+            <code class="search-list-name">{model.id}</code>
+            {has.has(model.id) && <small>{t('providers.pickAlready')}</small>}
+            {model.supports_vision === true && <small>{t('providers.vision')}</small>}
+            {!!model.reasoning_effort_levels?.length && <small>{model.reasoning_effort_levels.join(' / ')}</small>}
+            {model.catalog_default_effort && <small>{t('providers.reasoningDefault')} {model.catalog_default_effort}</small>}
+            {model.context_window ? <small class="search-list-note">{formatTokens(model.context_window)}</small> : null}
+          </>
+        )}
+      />
+    </>
   );
 }
 
@@ -1391,7 +1470,7 @@ function AddModelsPanel({
   onSaved: (selection?: string) => Promise<void>;
 }) {
   const { t } = useSettings();
-  const [rows, setRows] = useState<ModelDraft[]>([emptyModelDraft()]);
+  const [rows, setRows] = useState<ModelDraft[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const blocker = modelsBlocker(rows, existing);
@@ -1420,7 +1499,7 @@ function AddModelsPanel({
         existing={existing}
         discoverable={discoverable}
         discoveryIdentity={`${account.id}:${account.type}:${account.base_url}`}
-        autoDiscover={account.type === 'ollama'}
+        autoDiscover
         discover={
           discoverable && account.base_url
             ? () =>

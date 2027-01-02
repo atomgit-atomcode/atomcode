@@ -2901,7 +2901,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .modal-overlay.settings-overlay { padding: calc(env(safe-area-inset-top, 0px) + var(--notice-height, 0px)) 0 env(safe-area-inset-bottom, 0px); background: var(--app-primary-background); }
 .modal-card.settings-shell {
   /* The text column keeps one width however wide the window is. */
-  --settings-inset: max(24px, calc((100% - 760px) / 2));
+  --settings-foot: 48px; --settings-inset: max(24px, calc((100% - 760px) / 2));
   position: relative;
   display: grid;
   grid-template: auto minmax(0, 1fr) auto / 260px minmax(0, 1fr);
@@ -2920,7 +2920,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .settings-shell > .modal-header { grid-area: header; padding: 56px var(--settings-inset) 16px; }
 .settings-shell > .modal-header h3 { font-size: 1.5rem; font-weight: 600; }
 .settings-shell > .modal-header .modal-close { position: absolute; top: 12px; right: 16px; margin: 0; }
-.settings-shell > .modal-body { grid-area: body; min-height: 0; overflow-y: auto; padding: 8px var(--settings-inset) 48px; }
+.settings-shell > .modal-body { grid-area: body; min-height: 0; overflow-y: auto; padding: 8px var(--settings-inset) var(--settings-foot); }
 .settings-shell > .modal-footer { grid-area: footer; padding-inline: var(--settings-inset); }
 .settings-nav {
   grid-area: nav;
@@ -3404,85 +3404,6 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   gap: 12px;
 }
 
-.model-discovery-picker {
-  display: grid;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid var(--app-border-subtle);
-  border-radius: 10px;
-  background: var(--app-layer-2-background);
-}
-
-.model-discovery-results {
-  display: grid;
-  gap: 3px;
-  max-height: 220px;
-  overflow-y: auto;
-}
-
-.model-discovery-picker-multi .model-discovery-option {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 8px;
-  text-align: left;
-}
-
-.model-discovery-checkbox {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 1rem;
-  height: 1rem;
-  flex: 0 0 1rem;
-  border: 1px solid var(--app-border-subtle);
-  border-radius: 4px;
-  color: var(--app-accent-color);
-  font-size: .75rem;
-  line-height: 1;
-}
-
-.model-discovery-option.active .model-discovery-checkbox {
-  border-color: var(--app-accent-color);
-}
-
-.model-discovery-picker-multi .model-discovery-option small {
-  color: var(--app-secondary-foreground);
-}
-
-.model-discovery-summary {
-  color: var(--app-secondary-foreground);
-  font-size: .82rem;
-  padding: 4px 2px 0;
-}
-
-.model-discovery-option {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  padding: 8px 10px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--app-primary-foreground);
-  text-align: left;
-  cursor: pointer;
-}
-
-.model-discovery-option:hover,
-.model-discovery-option.active {
-  background: var(--app-hover-background);
-}
-
-.model-discovery-option code {
-  max-width: 50%;
-  overflow: hidden;
-  color: var(--app-secondary-foreground);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .add-model-row {
   display: flex;
   gap: 12px;
@@ -3625,6 +3546,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   cursor: pointer;
 }
 .link-btn:hover { text-decoration: underline; }
+.link-btn:disabled { color: var(--app-caption-foreground); cursor: default; text-decoration: none; }
 .inline-editor,
 .add-provider-card {
   display: flex;
@@ -3644,7 +3566,24 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   color: var(--app-secondary-foreground);
   margin-bottom: 6px;
 }
+.add-provider-advanced summary code { margin-left: 8px; color: var(--app-caption-foreground); font-family: var(--app-monospace-font-family); overflow-wrap: anywhere; }
 .add-provider-advanced[open] { display: flex; flex-direction: column; gap: 10px; }
+.add-provider-advanced > .add-model-field { margin-top: 10px; }
+.add-provider-chosen { display: flex; align-items: baseline; gap: 10px; font-size: 0.9375rem; }
+.add-provider-connection { display: flex; flex-direction: column; gap: 10px; }
+.account-card.just-added { outline: none; }
+/* Ticking models makes the form grow; its buttons stay where they are. */
+.add-provider-card .add-model-actions {
+  position: sticky;
+  /* Past the page's own padding, to its very edge. */
+  bottom: calc(-1 * var(--settings-foot));
+  margin: 0 -12px -12px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--app-hairline);
+  border-radius: 0 0 var(--corner-radius-small) var(--corner-radius-small);
+  background: var(--app-input-background);
+}
+.account-card .account-added { color: var(--app-success-foreground); }
 .add-provider-default { display: flex; align-items: center; gap: 6px; font-size: 0.8125rem; }
 .form-blocker {
   margin-right: auto;
@@ -3696,14 +3635,53 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   .model-draft-row.no-remove { grid-template-columns: 1fr 1fr; }
   .model-draft-head { display: none; }
 }
-.model-picker-modal .model-discovery-results { max-height: 50vh; }
-/* Here the id is the row's text, not a note beside a name. */
-.model-picker-modal .model-discovery-option code {
-  max-width: none;
+.model-picker-bulk { display: flex; gap: 12px; padding: 8px 12px 2px; }
+/* A searchable list inside a form: the providers on offer, or the models one
+ * lists. Its rows scroll in their own box, so the buttons below stay near. */
+.search-list { overflow: hidden; border: 1px solid var(--app-hairline); border-radius: var(--corner-radius-medium); }
+.search-list .model-menu-search { padding: 0 12px; }
+.search-list .model-menu-search input { height: 38px; font-size: 0.8125rem; }
+.search-list-rows { position: relative; max-height: min(280px, 40vh); overflow-y: auto; overscroll-behavior: contain; padding: 4px; }
+.search-list-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--corner-radius-small);
+  background: transparent;
   color: var(--app-primary-foreground);
-  font-family: var(--app-monospace-font-family);
+  font: inherit;
+  font-size: 0.8125rem;
+  text-align: left;
+  cursor: pointer;
 }
-.model-picker-bulk { display: flex; gap: 12px; }
+.search-list-row.lit { background: var(--app-list-hover-background); }
+.search-list-row:disabled { cursor: default; opacity: 0.6; }
+.search-list-name { min-width: 0; overflow-wrap: anywhere; }
+code.search-list-name { font-family: var(--app-monospace-font-family); }
+.search-list-row small { flex: none; color: var(--app-caption-foreground); font-size: 0.75rem; }
+.search-list-row .search-list-note { margin-left: auto; }
+.search-list-box {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: 1.5px solid var(--app-border-strong);
+  border-radius: 4px;
+  font-size: 0.6875rem;
+  line-height: 1;
+}
+.search-list-box.on { border-color: var(--app-button-background); background: var(--app-button-background); color: var(--app-button-foreground); }
+.search-list > .field-hint { margin: 0; padding: 4px 12px 12px; }
+@media (max-width: 720px) {
+  .search-list .model-menu-search input { font-size: 16px; }
+  .search-list-row { flex-wrap: wrap; gap: 2px 10px; min-height: 44px; }
+}
 
 /* === Model Selector === */
 .model-selector {

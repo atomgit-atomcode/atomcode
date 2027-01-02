@@ -42,6 +42,7 @@
     "test:model-menu": "node scripts/model-menu-e2e.mjs",
     "test:mobile-model-collapse": "node scripts/mobile-model-collapse-e2e.mjs",
     "test:provider-protocol": "node scripts/provider-protocol-e2e.mjs",
+    "test:provider-add": "node scripts/provider-add-e2e.mjs",
     "test:vision-preprocessor": "node scripts/vision-preprocessor-e2e.mjs",
     "test:model-cards": "node scripts/model-cards-e2e.mjs",
     "test:git-branch": "node scripts/git-branch-e2e.mjs",

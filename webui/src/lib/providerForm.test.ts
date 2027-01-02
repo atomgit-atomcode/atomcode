@@ -147,7 +147,8 @@ test('the form names the first thing that blocks it, in order', () => {
   assert.deepEqual(firstBlocker(draft({ apiKey: '' }), ctx), { kind: 'api_key', problem: 'missing' });
   assert.deepEqual(firstBlocker(draft({ models: [] }), ctx), { kind: 'no_models' });
   // Two problems at once: only the first is reported.
-  assert.deepEqual(firstBlocker(draft({ id: '', baseUrl: '' }), ctx), { kind: 'id' });
+  assert.deepEqual(firstBlocker(draft({ id: '', baseUrl: '' }), ctx), { kind: 'base_url' }, 'the address names the account');
+  assert.deepEqual(firstBlocker(draft({ id: '', apiKey: '' }), ctx), { kind: 'id' });
 });
 
 test('a preset needs no id and no endpoint when it has its own', () => {
