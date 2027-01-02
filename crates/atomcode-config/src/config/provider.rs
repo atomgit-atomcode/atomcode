@@ -127,6 +127,11 @@ pub struct ProviderConfig {
     pub response_header_timeout_secs: Option<std::num::NonZeroU64>,
 }
 
+fn account_provider<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let name = String::deserialize(from)?;
+    Ok(super::provider_preset::account_preset_id(&name).to_owned())
+}
+
 /// A provider *account*: a reusable connection + credential identity (new schema,
 /// design §3.2). `provider` references a preset id (see
 /// [`super::provider_preset`]) or a custom-compatible preset. One account can
@@ -135,7 +140,9 @@ pub struct ProviderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderAccountConfig {
     /// Preset id or custom protocol preset (`openai-compatible` /
-    /// `anthropic-compatible`).
+    /// `anthropic-compatible`). Read through
+    /// [`super::provider_preset::account_preset_id`].
+    #[serde(deserialize_with = "account_provider")]
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,

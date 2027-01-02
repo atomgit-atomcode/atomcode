@@ -382,6 +382,19 @@ pub fn preset_or_compatible(id: &str) -> &'static ProviderPreset {
     preset(id).unwrap_or(&OPENAI_COMPATIBLE)
 }
 
+/// The preset id an account's `provider` means.
+///
+/// A `[providers.*]` entry names its protocol in `type`, and two of those names
+/// are not preset ids. Kept as they are, they would count as an unknown vendor,
+/// and a Claude or Responses account would be sent OpenAI chat requests.
+pub fn account_preset_id(name: &str) -> &str {
+    match name {
+        "claude" => "anthropic",
+        "responses" => RESPONSES_COMPATIBLE.id,
+        other => other,
+    }
+}
+
 /// Connection choices for a vendor. Matching indices in `base_urls` refer to
 /// the same service/plan; changing protocol must never switch billing routes.
 /// `preset_id` is an existing persisted protocol, not a new account format.

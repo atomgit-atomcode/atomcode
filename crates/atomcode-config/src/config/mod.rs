@@ -6025,6 +6025,58 @@ reasoning_effort_levels = ["low", "high", "max"]
         }
     }
 
+    /// `[providers.*]` names its protocol in `type`. An account that uses the
+    /// same name speaks the same protocol, instead of becoming an OpenAI one.
+    #[test]
+    fn an_account_takes_the_protocol_names_a_provider_entry_takes() {
+        for (name, wire) in [
+            ("claude", "anthropic"),
+            ("anthropic", "anthropic"),
+            ("responses", "responses"),
+            ("deepseek-messages", "deepseek-messages"),
+            ("ollama", "ollama"),
+            ("opencode", "openai"),
+            ("openai", "openai"),
+        ] {
+            let account = format!(
+                "default_model = \"m\"\n[provider_accounts.a]\nprovider = \"{name}\"\n\
+                 base_url = \"https://gw.example/v1\"\napi_key = \"k\"\n\
+                 [models.m]\naccount = \"a\"\nmodel = \"x\"\n"
+            );
+            let entry = format!(
+                "default_provider = \"m\"\n[providers.m]\ntype = \"{name}\"\n\
+                 base_url = \"https://gw.example/v1\"\napi_key = \"k\"\nmodel = \"x\"\n"
+            );
+            for input in [account, entry] {
+                let config: Config = toml::from_str(&input).unwrap();
+                let resolved = config.resolve_model(None).unwrap();
+                assert_eq!(resolved.provider_type, wire, "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_account_named_claude_has_what_the_anthropic_one_has() {
+        let _env = EnvRestore::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let config: Config = toml::from_str(
+            "default_model = \"m\"\n[provider_accounts.a]\nprovider = \"claude\"\n\
+             [models.m]\naccount = \"a\"\nmodel = \"claude-haiku-5-5\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.validate_provider_accounts_and_models(),
+            Vec::<String>::new()
+        );
+        // What a screen matches against the presets it offers.
+        assert_eq!(config.provider_accounts["a"].provider, "anthropic");
+        let resolved = config.resolve_model(None).unwrap();
+        assert_eq!(
+            resolved.base_url.as_deref(),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(resolved.api_key.as_deref(), Some("sk-ant-test"));
+    }
+
     #[test]
     fn resolve_model_uses_preset_default_base_url_when_account_omits_it() {
         let toml = "default_model = \"acc/ds\"\n\n[provider_accounts.acc]\nprovider = \"deepseek\"\napi_key = \"sk-x\"\n\n[models.\"acc/ds\"]\naccount = \"acc\"\nmodel = \"deepseek-chat\"\ncontext_window = 131072\n";

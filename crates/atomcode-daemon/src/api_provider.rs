@@ -164,16 +164,19 @@ fn apply_patch_to_new_schema_model(
     // Connection fields → the SHARED account (chosen "account is the connection"
     // semantics). Presence guaranteed by the up-front check above.
     if let Some(account) = config.provider_accounts.get_mut(&account_id) {
-        use atomcode_config::config::provider_preset::preset_or_compatible;
+        use atomcode_config::config::provider_preset::{account_preset_id, preset_or_compatible};
         if let Some(value) = req.provider_type {
+            // It may also send a protocol name that is no preset id: `responses`,
+            // as shown for a Responses account, or `claude`.
+            let value = account_preset_id(&value);
             // The page sends the wire it shows (`openai`) for an account that
             // names a vendor (`deepseek`). The same wire is no change: rewriting
             // the vendor into its wire would drop what the preset knows — its
             // endpoint, its key variable — for every model on the account.
             let same_wire = preset_or_compatible(&account.provider).provider_type
-                == preset_or_compatible(&value).provider_type;
+                == preset_or_compatible(value).provider_type;
             if !same_wire {
-                account.provider = value;
+                account.provider = value.to_owned();
             }
         }
         if req.clear_api_key {
@@ -1506,6 +1509,37 @@ mod tests {
         let account = &config.provider_accounts["deepseek"];
         assert_eq!(account.provider, "anthropic");
         assert_eq!(account.base_url.as_deref(), Some("https://gw.example"));
+    }
+
+    /// A client is shown `responses` for a Responses account, and the JetBrains
+    /// plugin says `claude`: neither is a preset id, and stored as they came they
+    /// would read as an OpenAI account.
+    #[test]
+    fn a_protocol_name_that_is_no_preset_id_is_stored_as_the_preset_it_means() {
+        for (stored, sent, after) in [
+            ("openai-responses", "responses", "openai-responses"),
+            ("anthropic-compatible", "claude", "anthropic-compatible"),
+            ("deepseek", "responses", "openai-responses"),
+            ("deepseek", "claude", "anthropic"),
+        ] {
+            let mut config: Config = serde_json::from_value(serde_json::json!({
+                "provider_accounts": {
+                    "a": { "provider": stored, "base_url": "https://gw.example/v1" }
+                },
+                "models": { "m": { "account": "a", "model": "x" } }
+            }))
+            .unwrap();
+            let req: PatchProviderRequest = serde_json::from_value(serde_json::json!({
+                "type": sent,
+                "context_window": 64000
+            }))
+            .unwrap();
+            assert!(apply_patch_to_new_schema_model(&mut config, "m", req));
+            assert_eq!(
+                config.provider_accounts["a"].provider, after,
+                "{stored} told {sent}"
+            );
+        }
     }
 
     #[test]
