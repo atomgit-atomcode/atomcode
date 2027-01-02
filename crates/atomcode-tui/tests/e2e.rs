@@ -9827,9 +9827,16 @@ impl atomcode_tui::plugins::Plugins for Recorded {
         self.note(format!("untrust {plugin}@{market}"));
         Ok(format!("已取消信任 {plugin}@{market}"))
     }
-    async fn add_market(&self, url: &str) -> Result<String, String> {
+    async fn add_market(&self, url: &str) -> Result<atomcode_tui::plugins::MarketAdd, String> {
+        use atomcode_tui::plugins::MarketAdd;
         self.note(format!("add {url}"));
-        Ok(format!("加上了市场 {url}"))
+        Ok(match url.starts_with("https://") {
+            true => MarketAdd::Added(format!("加上了市场 {url}")),
+            false => MarketAdd::Found {
+                said: format!("只在别处找到 {url}"),
+                url: format!("https://example.com/{url}.git"),
+            },
+        })
     }
     async fn update_market(&self, name: &str) -> Result<String, String> {
         self.note(format!("update-market {name}"));
@@ -9980,6 +9987,60 @@ async fn plugin_subcommands_do_the_same_jobs_from_the_line() {
 
     s.term.type_line("/plugin install nothing-by-that-name");
     until(&s, "没有叫 nothing-by-that-name 的插件").await;
+    task.abort();
+}
+
+/// A name that leads to a repository the person did not write out is asked about,
+/// from the command line and from the panel, and added only once agreed to.
+#[tokio::test]
+async fn a_marketplace_found_elsewhere_is_added_only_when_agreed_to() {
+    let dir = scratch("plugins-found");
+    let port = Arc::new(Recorded::default());
+    let s = start_with_plugins(tree(&dir, &replay(r#"{ text = "ok" }"#), &[]), port.clone()).await;
+    let task = s.open().await;
+    s.quiet().await;
+    let did = || port.did.lock().expect("recording poisoned").clone();
+
+    // Typed, and turned down.
+    s.term.type_line("/plugin marketplace add acme/one");
+    until(&s, "要加这个仓库吗").await;
+    assert!(s.screen().contains("只在别处找到 acme/one"));
+    s.term.press(KeyPress::plain(Key::Esc));
+    s.quiet().await;
+    assert_eq!(did(), ["add acme/one"]);
+
+    // Typed, and agreed to.
+    s.term.type_line("/plugin marketplace add acme/two");
+    until(&s, "要加这个仓库吗").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "加上了市场 https://example.com/acme/two.git").await;
+    assert_eq!(
+        did()[1..],
+        ["add acme/two", "add https://example.com/acme/two.git"]
+    );
+
+    // In the panel the form comes back with the address in full.
+    s.term.type_line("/plugin");
+    until(&s, "把代码排整齐").await;
+    s.term.press(KeyPress::new(
+        Key::Char('a'),
+        atomcode_tui::surface::Mods::CTRL,
+    ));
+    until(&s, "可以是：").await;
+    for c in "acme/three".chars() {
+        s.term.press(KeyPress::plain(Key::Char(c)));
+    }
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "https://example.com/acme/three.git").await;
+    assert!(
+        s.screen().contains("只在别处找到 acme/three"),
+        "{}",
+        s.screen()
+    );
+    assert_eq!(did()[3..], ["add acme/three"]);
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "加上了市场 https://example.com/acme/three.git").await;
+    assert_eq!(did()[4..], ["add https://example.com/acme/three.git"]);
     task.abort();
 }
 

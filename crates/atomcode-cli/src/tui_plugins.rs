@@ -32,7 +32,7 @@ use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::module::{Modules, Mounted};
 use atomcode_tui::plugin::ModulesSvc;
 use atomcode_tui::plugins::{
-    HookTrust, MarketRow, PluginRow, Plugins, PluginsView, Scope, DSH_SOURCE,
+    HookTrust, MarketAdd, MarketRow, PluginRow, Plugins, PluginsView, Scope, DSH_SOURCE,
 };
 
 use serde_json::Value;
@@ -621,20 +621,34 @@ impl Plugins for DiskPlugins {
             .join("\n"))
     }
 
-    async fn add_market(&self, url: &str) -> Result<String, String> {
+    async fn add_market(&self, url: &str) -> Result<MarketAdd, String> {
         let job = format!("market:{url}");
         let url = url.to_string();
         let added = spawn(move || {
             marketplace::add_marketplace(&atomcode_coding::config::product_dirs_from_env(), &url)
         })
-        .await?
-        .map_err(|e| {
-            tr(SMsg::MarketAddFailed {
-                error: &format!("{e:#}"),
-            })
-            .into_owned()
-        })?;
-        if !self.wanted(&job) {
+        .await?;
+        // Asked whatever came of it: an address given up on and then refused would
+        // otherwise be taken away again the next time it is added.
+        let wanted = self.wanted(&job);
+        let added = match added {
+            Ok(added) => added,
+            Err(e) => match e.downcast_ref::<marketplace::FoundOnPlatform>() {
+                Some(found) if wanted => {
+                    return Ok(MarketAdd::Found {
+                        said: found.to_string(),
+                        url: found.url.clone(),
+                    })
+                }
+                _ => {
+                    return Err(tr(SMsg::MarketAddFailed {
+                        error: &format!("{e:#}"),
+                    })
+                    .into_owned())
+                }
+            },
+        };
+        if !wanted {
             let name = added.name.clone();
             let _ = spawn(move || {
                 marketplace::remove_marketplace(
@@ -643,7 +657,9 @@ impl Plugins for DiskPlugins {
                 )
             })
             .await;
-            return Ok(tr(SMsg::CancelledNothingLeft { what: &added.name }).into_owned());
+            return Ok(MarketAdd::Added(
+                tr(SMsg::CancelledNothingLeft { what: &added.name }).into_owned(),
+            ));
         }
         // **加市场不等于装插件**,这是这句话存在的理由:老前端反复见到人加完市场就去
         // 用插件带的命令,然后以为坏了。所以把它带了什么、下一步怎么装,一起说出来。
@@ -661,12 +677,16 @@ impl Plugins for DiskPlugins {
             })
             .into_owned(),
         };
-        Ok(tr(SMsg::MarketAdded {
-            name: &added.name,
-            source: short(&added.git_commit),
-            carries: &names,
-        })
-        .into_owned())
+        // The address in full: with a name given in short, this is where the person
+        // sees whose repository it turned out to be.
+        Ok(MarketAdd::Added(
+            tr(SMsg::MarketAdded {
+                name: &added.name,
+                source: &format!("{} @ {}", added.source, short(&added.git_commit)),
+                carries: &names,
+            })
+            .into_owned(),
+        ))
     }
 
     async fn update_market(&self, name: &str) -> Result<String, String> {

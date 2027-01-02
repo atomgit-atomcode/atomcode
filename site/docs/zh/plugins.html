@@ -78,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>Plugin 系统</b><em>20 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>Plugin 系统</b><em>21 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="plugin-系统">Plugin 系统</h1>
       <p class="lede">Plugin 是一组 skill / 命令 / hook 的集合,通过 git 仓库分发。一行 <code>/plugin install</code> 就能把别人写好的工作流装到 AtomCode 里,装完即用。AtomCode 的 plugin 协议与 Claude Code 兼容,CC 生态的 plugin 仓库可以直接安装运行。</p>
@@ -114,7 +114,7 @@ atomcode plugin list</code></pre>
         </thead>
         <tbody>
           <tr><td><code>/plugin</code></td><td>打开<strong>交互式插件管理器</strong>(上/下选择,回车确认,Esc 返回),可在里面浏览 marketplace、安装/卸载插件、添加/移除 marketplace</td></tr>
-          <tr><td><code>/plugin marketplace add &lt;url&gt;</code></td><td>克隆一个 git 仓库并注册为 marketplace。GitHub 仓库可简写为 <code>owner/repo</code></td></tr>
+          <tr><td><code>/plugin marketplace add &lt;url&gt;</code></td><td>克隆一个 git 仓库并注册为 marketplace。GitHub 仓库可简写为 <code>owner/repo</code>；其他平台写出域名，如 <code>atomgit.com/owner/repo</code>。GitHub 上找不到、而 AtomGit 上有同名仓库时，会先问你再添加</td></tr>
           <tr><td><code>/plugin marketplace remove &lt;name&gt;</code></td><td>移除已注册的 marketplace(若其下还有已装插件会拒绝)</td></tr>
           <tr><td><code>/plugin marketplace update &lt;name&gt;</code></td><td>拉取该 marketplace 仓库的最新提交,刷新可用插件列表</td></tr>
           <tr><td><code>/plugin marketplace list</code></td><td>列出所有已注册的 marketplace</td></tr>
@@ -148,7 +148,7 @@ atomcode plugin list</code></pre>
 /plugin list</code></pre>
 
       <h3 id="方式-3cli">方式 3:CLI</h3>
-      <pre><code>atomcode plugin marketplace add &lt;git-url 或 owner/repo&gt;
+      <pre><code>atomcode plugin marketplace add &lt;git-url 或 owner/repo 或 域名/owner/repo&gt;
 atomcode plugin install &lt;plugin&gt;@&lt;marketplace&gt;
 atomcode plugin list
 atomcode plugin uninstall &lt;plugin&gt;@&lt;marketplace&gt;
@@ -278,7 +278,7 @@ atomcode plugin marketplace remove|update|list</code></pre>
       <h2 id="实战装昇腾插件">实战:装昇腾插件</h2>
       <pre><code>/plugin marketplace add https://gitcode.com/gmq123/ascend-model-agent-plugin
 # &gt; cloning marketplace from https://gitcode.com/...
-# &gt; marketplace `ascend-model-agent-plugin` added at 7a59537 (1 plugins)
+# &gt; marketplace `ascend-model-agent-plugin` added from https://gitcode.com/gmq123/ascend-model-agent-plugin at 7a59537 (1 plugins)
 
 /plugin install ascend-model-agent-plugin@ascend-model-agent-plugin
 # &gt; installing `...`...

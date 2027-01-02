@@ -2486,6 +2486,7 @@ pub enum Msg<'a> {
         n: usize,
         names: &'a str,
     },
+    MarketFoundTitle,
     MarketAdded {
         name: &'a str,
         source: &'a str,

@@ -11046,7 +11046,15 @@ impl CommandSet for PluginCommands {
                         }
                         announce(t(Msg::MarketFetching { what: rest }).into_owned());
                         match port.add_market(rest).await {
-                            Ok(said) => reload_then(ctx, said).await,
+                            Ok(crate::plugins::MarketAdd::Added(said)) => {
+                                reload_then(ctx, said).await
+                            }
+                            Ok(crate::plugins::MarketAdd::Found { said, url }) => {
+                                // Said above the question, and still there as the
+                                // answer to what was typed once it is gone.
+                                announce(said);
+                                Outcome::Open(add_found_market(&url))
+                            }
                             Err(why) => Outcome::Refused(why),
                         }
                     }
@@ -11084,6 +11092,24 @@ impl CommandSet for PluginCommands {
             other => Outcome::Refused(t(Msg::PluginUnknownAction { what: other }).into_owned()),
         }
     }
+}
+
+/// The question before adding a repository the person did not name in full.
+/// Answering it runs the same command with the full address.
+fn add_found_market(url: &str) -> Arc<crate::wizard::Wizard> {
+    use crate::wizard::{StepDef, StepKind, Wizard};
+    let title = t(Msg::MarketFoundTitle).into_owned();
+    // The address is what is being agreed to, so it stands alone and in full: a
+    // step cuts the lines that do not fit, and this is what a screen of eighty holds.
+    let step =
+        StepDef::new("found", title.clone(), StepKind::Note).saying(crate::width::wrap(url, 74));
+    Wizard::new(
+        "market-found",
+        title,
+        vec![step],
+        Box::new(|_| {}),
+        format!("/plugin marketplace add {url}"),
+    )
 }
 
 /// Say what landed, then build the graph again.
@@ -11583,5 +11609,25 @@ mod setup_tests {
             Outcome::Refused(why) => assert!(!why.is_empty(), "refused with nothing"),
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod found_market_tests {
+    /// What is agreed to is the address, so none of it may be cut off.
+    #[test]
+    fn the_question_shows_the_whole_address() {
+        use crate::overlay::Overlay;
+        let url =
+            "https://atomgit.com/an-organisation-with-a-long-name/and-a-repository-with-one.git";
+        let asked = super::add_found_market(url);
+        let moment = crate::Moment::default();
+        let room = crate::frame::Rect::sized(77, 20);
+        let drawn: String = asked
+            .render(&crate::Viewport::new(room, &moment))
+            .iter()
+            .map(|line| line.plain().trim().to_string())
+            .collect();
+        assert!(drawn.contains(url), "{drawn}");
     }
 }

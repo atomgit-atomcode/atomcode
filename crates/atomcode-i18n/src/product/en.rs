@@ -2868,8 +2868,9 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliDocsHooksMdHookUsageGuide => "  docs/hooks.md - Hook usage guide".into(),
         Msg::CliPinnedDshRuntimeReady => "Pinned DSH runtime is ready.".into(),
         Msg::CliAddMarketplace { error } => format!("add marketplace: {error}").into(),
-        Msg::CliMarketplaceAddedPlugins { name, git_commit, plugins } => {
-            format!("  marketplace `{name}` added at {git_commit} ({plugins} plugins)").into()
+        Msg::CliMarketplaceAddFound { url } => format!("If that is the one you want, run:\n  atomcode plugin marketplace add {url}").into(),
+        Msg::CliMarketplaceAddedPlugins { name, source, git_commit, plugins } => {
+            format!("  marketplace `{name}` added from {source} at {git_commit} ({plugins} plugins)").into()
         }
         Msg::CliRemoveMarketplace { error } => format!("remove marketplace: {error}").into(),
         Msg::CliMarketplaceRemoved { name } => format!("  marketplace `{name}` removed").into(),
@@ -5832,6 +5833,15 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         }
         Msg::CapSpawnGitClone => "spawn git clone".into(),
         Msg::CapGitCloneFailed { stderr } => format!("git clone failed: {stderr}").into(),
+        Msg::CapMarketplaceFoundOnPlatform { given, url } => {
+            format!("`{given}` is not on GitHub, or you have no access to it. {url} has the same name but may belong to somebody else, so it was not added.").into()
+        }
+        Msg::CapMarketplaceNotOnGithub { given, host } => {
+            format!("`{given}` is not on GitHub, or you have no access to it; {host} does not show it either. Check the name; for a private repository use its SSH address (git@…), and for another host write it out, such as `gitlab.com/{given}`.").into()
+        }
+        Msg::CapMarketplaceLookedUpOnGithub { error, given, host } => {
+            format!("{error}\n`{given}` was looked up on GitHub; for a repository on {host} write `{host}/{given}`.").into()
+        }
         Msg::CapSpawnGitPull => "spawn git pull".into(),
         Msg::CapGitPullFailed { stderr } => format!("git pull failed: {stderr}").into(),
         Msg::CapSpawnGitRevParse => "spawn git rev-parse".into(),

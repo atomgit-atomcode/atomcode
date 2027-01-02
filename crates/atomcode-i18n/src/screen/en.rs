@@ -1503,7 +1503,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the plugin panel (`modules/plugins.rs`) ──
         Msg::AddMarketNotesHead => "it can be:".into(),
-        Msg::AddMarketNoteHttps => "  · https://atomgit.com/someone/some-repo.git".into(),
+        Msg::AddMarketNoteHttps => "  · atomgit.com/someone/some-repo (with or without https://)".into(),
         Msg::AddMarketNoteSsh => "  · git@atomgit.com:someone/some-repo.git".into(),
         Msg::AddMarketNoteGithub => "  · someone/some-repo (a repository on GitHub)".into(),
         Msg::AddMarketNoteLocal => "  · file:///a/local/repository".into(),
@@ -1661,6 +1661,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MarketCarriesNothing => "it carries no plugins".into(),
         Msg::MarketCarriesSome { n, names } => format!("it carries {n} plugins: {names} …").into(),
         Msg::MarketCarriesAll { n, names } => format!("it carries {n} plugins: {names}").into(),
+        Msg::MarketFoundTitle => "Add this repository?".into(),
         Msg::MarketAdded { name, source, carries } => format!("added the marketplace {name} ({source}). {carries}. Installing is still one at a time: `/plugin install <name>`, or enter in the panel").into(),
         Msg::MarketUpdateFailed { error } => format!("could not update it: {error}").into(),
         Msg::MarketUpdated { name, commit, plugins } => format!("marketplace {name} updated to {commit}, carrying {plugins} plugins").into(),

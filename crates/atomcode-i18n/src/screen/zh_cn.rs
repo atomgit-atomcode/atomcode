@@ -1391,7 +1391,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the plugin panel (`modules/plugins.rs`) ──
         Msg::AddMarketNotesHead => "可以是：".into(),
-        Msg::AddMarketNoteHttps => "  · https://atomgit.com/某某/某仓库.git".into(),
+        Msg::AddMarketNoteHttps => "  · atomgit.com/某某/某仓库（前面带不带 https:// 都行）".into(),
         Msg::AddMarketNoteSsh => "  · git@atomgit.com:某某/某仓库.git".into(),
         Msg::AddMarketNoteGithub => "  · 某某/某仓库（GitHub 上的仓库）".into(),
         Msg::AddMarketNoteLocal => "  · file:///本地/某个仓库".into(),
@@ -1551,6 +1551,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::MarketCarriesNothing => "它没带插件".into(),
         Msg::MarketCarriesSome { n, names } => format!("它带着 {n} 个插件：{names} …").into(),
         Msg::MarketCarriesAll { n, names } => format!("它带着 {n} 个插件：{names}").into(),
+        Msg::MarketFoundTitle => "要加这个仓库吗？".into(),
         Msg::MarketAdded { name, source, carries } => format!("加上了市场 {name}（{source}）。{carries}。装还是要一个个装：`/plugin install <名字>`，或者在面板里按 enter").into(),
         Msg::MarketUpdateFailed { error } => format!("更新不了：{error}").into(),
         Msg::MarketUpdated { name, commit, plugins } => format!("市场 {name} 更新到 {commit}，带着 {plugins} 个插件").into(),

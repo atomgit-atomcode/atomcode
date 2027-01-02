@@ -1284,7 +1284,7 @@ enum MarketplaceCli {
     },
     /// Clone a marketplace git repo and register it locally.
     Add {
-        /// Git URL (https or ssh) of a marketplace repo, or owner/repo on GitHub.
+        /// Git URL (https or ssh) of a marketplace repo, owner/repo on GitHub, or host/owner/repo.
         url: String,
     },
     /// Drop a registered marketplace. Refuses if any plugin still installed.
@@ -5622,14 +5622,18 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 &url,
             )
             .map_err(|e| {
-                anyhow::anyhow!(t(Msg::CliAddMarketplace {
-                    error: &format!("{:#}", e)
-                }))
+                let mut said = format!("{e:#}");
+                if let Some(found) = e.downcast_ref::<marketplace::FoundOnPlatform>() {
+                    said.push('\n');
+                    said.push_str(&t(Msg::CliMarketplaceAddFound { url: &found.url }));
+                }
+                anyhow::anyhow!(t(Msg::CliAddMarketplace { error: &said }))
             })?;
             println!(
                 "{}",
                 t(Msg::CliMarketplaceAddedPlugins {
                     name: &info.name.to_string(),
+                    source: &info.source,
                     git_commit: &(&info.git_commit[..7.min(info.git_commit.len())]).to_string(),
                     plugins: &info.plugins.len().to_string()
                 })

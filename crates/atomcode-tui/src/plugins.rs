@@ -1003,6 +1003,16 @@ fn take_at(s: &mut String, at: usize) {
     }
 }
 
+/// 加一个市场的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarketAdd {
+    /// 加上了,和给人看的那句话。
+    Added(String),
+    /// 什么都没加:人写的那个名字只在别处找到了一个同名仓库。是不是人要的那个,
+    /// 只有人知道,所以先问(`said` 是要问的话),答应了再拿完整地址 `url` 来加一次。
+    Found { said: String, url: String },
+}
+
 /// 读插件,和改插件。
 ///
 /// 由启动屏幕的那一方填,和 `crate::providers::Providers` 同一个形状、同一条
@@ -1063,7 +1073,7 @@ pub trait Plugins: Send + Sync {
         self.install(spec, DSH_SOURCE, scope).await
     }
 
-    async fn add_market(&self, url: &str) -> Result<String, String>;
+    async fn add_market(&self, url: &str) -> Result<MarketAdd, String>;
 
     async fn update_market(&self, name: &str) -> Result<String, String>;
 

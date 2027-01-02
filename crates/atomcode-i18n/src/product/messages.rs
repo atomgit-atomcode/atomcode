@@ -3964,8 +3964,12 @@ pub enum Msg<'a> {
     CliAddMarketplace {
         error: &'a str,
     },
+    CliMarketplaceAddFound {
+        url: &'a str,
+    },
     CliMarketplaceAddedPlugins {
         name: &'a str,
+        source: &'a str,
         git_commit: &'a str,
         plugins: &'a str,
     },
@@ -7104,6 +7108,19 @@ pub enum Msg<'a> {
     CapSpawnGitClone,
     CapGitCloneFailed {
         stderr: &'a str,
+    },
+    CapMarketplaceFoundOnPlatform {
+        given: &'a str,
+        url: &'a str,
+    },
+    CapMarketplaceNotOnGithub {
+        given: &'a str,
+        host: &'a str,
+    },
+    CapMarketplaceLookedUpOnGithub {
+        error: &'a str,
+        given: &'a str,
+        host: &'a str,
     },
     CapSpawnGitPull,
     CapGitPullFailed {

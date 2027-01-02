@@ -49,13 +49,50 @@ pub fn validate_git_url(url: &str) -> Result<()> {
 
 /// The address to clone for what a person gave as a marketplace. `owner/name` is
 /// a repository on GitHub, which is how plugin authors write it in their install
-/// instructions; anything else has to be a full git URL.
+/// instructions; `host/owner/name` is an https address copied without its scheme;
+/// anything else has to be a full git URL.
 pub(super) fn resolve_marketplace_url(given: &str) -> Result<String> {
     if is_github_shorthand(given) {
         return expand_github_repo(given);
     }
-    validate_git_url(given)?;
-    Ok(given.to_string())
+    let url = if lacks_only_the_scheme(given) {
+        format!("https://{given}")
+    } else {
+        given.to_string()
+    };
+    validate_git_url(&url)?;
+    Ok(url)
+}
+
+/// Where the same `owner/name` would be on the platform this build belongs to:
+/// its host, and the address there. `None` for anything that is not the
+/// shorthand, and for a build that belongs to no platform.
+pub(super) fn on_the_platform(given: &str) -> Option<(&'static str, String)> {
+    let host = atomcode_config::endpoints::trusted_domains().first()?;
+    is_github_shorthand(given).then(|| {
+        let name = strip_git_suffix_once(given);
+        (host.as_str(), format!("https://{host}/{name}.git"))
+    })
+}
+
+/// `atomgit.com/owner/name`: a host with a dot in it and a word at the end, then
+/// at least an owner and a name. The host is spelled out, so nothing is guessed.
+fn lacks_only_the_scheme(given: &str) -> bool {
+    let Some((host, path)) = given.split_once('/') else {
+        return false;
+    };
+    let label = |l: &str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    let Some((_, last)) = host.rsplit_once('.') else {
+        return false;
+    };
+    host.split('.').all(label)
+        && last.chars().all(|c| c.is_ascii_alphabetic())
+        && path.trim_matches('/').contains('/')
+        && !path.contains(char::is_whitespace)
 }
 
 /// `owner/name` and nothing that could be a path or a host: a GitHub owner has no
@@ -224,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn a_marketplace_can_be_given_as_owner_and_name() {
+    fn a_marketplace_can_be_given_in_short() {
         for (given, url) in [
             (
                 "Lum1104/Understand-Anything",
@@ -232,6 +269,9 @@ mod tests {
             ),
             ("o/my.plugin_2", "https://github.com/o/my.plugin_2.git"),
             ("o/r.git", "https://github.com/o/r.git"),
+            ("atomgit.com/o/r", "https://atomgit.com/o/r"),
+            ("github.com/o/r.git", "https://github.com/o/r.git"),
+            ("git.x-y.org/group/sub/r", "https://git.x-y.org/group/sub/r"),
             ("https://x.com/o/r", "https://x.com/o/r"),
             ("git@x.com:o/r.git", "git@x.com:o/r.git"),
             ("file:///tmp/r", "file:///tmp/r"),
@@ -256,6 +296,12 @@ mod tests {
             "o/..",
             "o/.git",
             "gitcode.com/repo",
+            "gitcode.com/repo/",
+            "../a/b",
+            "./a/b",
+            "v1.2/a/b",
+            "-x.com/o/r",
+            "x.com/o/r --upload-pack=x",
             "C:/repo",
             "-x/repo",
             "o/-x",
@@ -263,6 +309,19 @@ mod tests {
             "o/r --upload-pack=x",
         ] {
             assert!(resolve_marketplace_url(given).is_err(), "{given}");
+        }
+    }
+
+    #[test]
+    fn only_the_shorthand_has_a_place_on_the_platform() {
+        let host = &atomcode_config::endpoints::trusted_domains()[0];
+        for given in ["o/r", "o/r.git"] {
+            let (named, url) = on_the_platform(given).unwrap();
+            assert_eq!(named, host);
+            assert_eq!(url, format!("https://{host}/o/r.git"));
+        }
+        for given in ["github.com/o/r", "https://github.com/o/r", "./r"] {
+            assert!(on_the_platform(given).is_none(), "{given}");
         }
     }
 

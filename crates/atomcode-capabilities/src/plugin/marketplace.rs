@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use super::manifest::{load_marketplace_manifest, MarketplaceManifest, PluginSource};
 use super::paths;
 use super::state::{load_marketplaces_file, save_marketplaces_file, MarketplaceEntry};
-use super::url::{infer_marketplace_name_from_url, resolve_marketplace_url};
+use super::url::{infer_marketplace_name_from_url, on_the_platform, resolve_marketplace_url};
 use crate::ProductDirs;
 use atomcode_config::i18n::{t, Msg};
 
@@ -179,13 +179,73 @@ impl std::fmt::Display for MarketplaceExists {
 
 impl std::error::Error for MarketplaceExists {}
 
+/// Nothing was added: GitHub shows no `given`, and the platform has a repository
+/// of that name at `url`. Whose it is only the person can say, so a front end asks
+/// before adding it.
+#[derive(Debug)]
+pub struct FoundOnPlatform {
+    pub given: String,
+    pub url: String,
+}
+
+impl std::fmt::Display for FoundOnPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&t(Msg::CapMarketplaceFoundOnPlatform {
+            given: &self.given,
+            url: &self.url,
+        }))
+    }
+}
+
+impl std::error::Error for FoundOnPlatform {}
+
+/// The host shows no such repository: there is none, or this person may not see
+/// it. Hosts answer both alike, so the two cannot be told apart.
+#[derive(Debug)]
+struct RepositoryHidden(String);
+
+impl std::fmt::Display for RepositoryHidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RepositoryHidden {}
+
+/// What to say when GitHub did not give `given`. The platform is asked only when
+/// GitHub answered and shows no such repository: when GitHub could not be reached,
+/// the same words must not lead to another repository on another network.
+fn not_from_github(given: &str, error: anyhow::Error, user_dir: &Path) -> anyhow::Error {
+    let Some((host, url)) = on_the_platform(given) else {
+        return error;
+    };
+    if !error.is::<RepositoryHidden>() {
+        return anyhow!(t(Msg::CapMarketplaceLookedUpOnGithub {
+            error: &format!("{error:#}"),
+            given,
+            host,
+        }));
+    }
+    let there = git_ls_remote_head(&url, None).is_ok()
+        || auth_retry_args(&url, user_dir)
+            .is_some_and(|auth| git_ls_remote_head(&url, Some(&auth)).is_ok());
+    if there {
+        return anyhow!(FoundOnPlatform {
+            given: given.to_string(),
+            url,
+        });
+    }
+    anyhow!(t(Msg::CapMarketplaceNotOnGithub { given, host }))
+}
+
 /// Clone a marketplace, parse its manifest, and persist registration.
 /// Caller is responsible for showing UX (spinner). This call blocks on git.
-pub fn add_marketplace(dirs: &ProductDirs, url: &str) -> Result<MarketplaceInfo> {
+/// Fails with [`FoundOnPlatform`] when there is something to ask the person.
+pub fn add_marketplace(dirs: &ProductDirs, given: &str) -> Result<MarketplaceInfo> {
     let user_dir = dirs.user();
     // The full address is also what gets registered: updating, cloning again and
     // comparing with a plugin's own source all read it back.
-    let url = resolve_marketplace_url(url)?;
+    let url = resolve_marketplace_url(given)?;
     let url = url.as_str();
     let url_tail = infer_marketplace_name_from_url(url)?;
 
@@ -217,12 +277,13 @@ pub fn add_marketplace(dirs: &ProductDirs, url: &str) -> Result<MarketplaceInfo>
 
     if let Err(e) = git_clone(url, &tmp_dir, user_dir) {
         cleanup(&tmp_dir);
-        return Err(e).with_context(|| {
+        let e = e.context(
             t(Msg::CapClone {
                 url: &url.to_string(),
             })
-            .into_owned()
-        });
+            .into_owned(),
+        );
+        return Err(not_from_github(given, e, user_dir));
     }
 
     let commit = match git_rev_parse(&tmp_dir) {
@@ -479,16 +540,22 @@ pub(super) fn clone_with_optional_auth(
                 &String::from_utf8_lossy(&out2.stderr)
             ));
         }
-        bail!(auth_required_message(
+        bail!(RepositoryHidden(auth_required_message(
             GitStep::Clone,
             url,
             &stderr,
             user_dir
-        ));
+        )));
     }
-    bail!(t(Msg::CapGitCloneFailed {
-        stderr: &summarize_git_stderr(&stderr).to_string()
-    }));
+    let failed = t(Msg::CapGitCloneFailed {
+        stderr: &summarize_git_stderr(&stderr).to_string(),
+    })
+    .into_owned();
+    // GitHub's own words to somebody whose git does have credentials.
+    if stderr.contains("Repository not found") {
+        bail!(RepositoryHidden(failed));
+    }
+    bail!(failed);
 }
 
 /// `git pull --ff-only` in `repo`, anonymously first; on auth failure for a
@@ -670,9 +737,10 @@ fn parse_ls_remote_head(stdout: &str) -> Option<String> {
 /// any objects. This is ONE `git ls-remote` process rather than the whole
 /// `git pull` tree (fetch → git-remote-https → credential helper) — so the
 /// once-a-day auto-refresh can skip pulling marketplaces that haven't moved.
-fn git_ls_remote_head(url: &str) -> Result<String> {
+fn git_ls_remote_head(url: &str, auth: Option<&[String; 2]>) -> Result<String> {
     let git = find_git()?;
     let out = git_command(&git)
+        .args(auth.into_iter().flatten())
         .args(["ls-remote", url, "HEAD"])
         .output()
         .context(t(Msg::CapSpawnGitLsRemote))?;
@@ -750,7 +818,7 @@ pub fn update_marketplace(dirs: &ProductDirs, name: &str) -> Result<MarketplaceI
         // credential helper). That per-startup burst is what trips Windows AV
         // heuristics. On any ls-remote error, or a moved HEAD, fall through to
         // a real pull so we never miss a genuine update.
-        match git_ls_remote_head(&entry.source) {
+        match git_ls_remote_head(&entry.source, None) {
             Ok(remote_sha) if remote_sha == entry.git_commit => {
                 return Ok(MarketplaceInfo {
                     name: name.to_string(),
@@ -1378,27 +1446,126 @@ fatal: fetch-pack: invalid index-pack output\n";
         assert_eq!(info.plugins, vec!["solo-plugin"]);
     }
 
+    fn folder_of(repo: &Path) -> String {
+        format!("file://{}/", repo.parent().unwrap().display())
+    }
+
+    /// Runs `f` with what `acme` has on GitHub, and on the platform, fetched from
+    /// these places instead: git's own address rewriting stands in for the network.
+    fn with_hosts<T>(github: &str, platform: &str, f: impl FnOnce() -> T) -> T {
+        let host = &atomcode_config::endpoints::trusted_domains()[0];
+        let config = [
+            (
+                format!("url.{github}.insteadOf"),
+                "https://github.com/acme/".to_string(),
+            ),
+            (
+                format!("url.{platform}.insteadOf"),
+                format!("https://{host}/acme/"),
+            ),
+            // Nobody's stored password, and no proxy between the test and itself.
+            ("credential.helper".into(), String::new()),
+            ("http.proxy".into(), String::new()),
+        ];
+        let mut env = vec![("GIT_CONFIG_COUNT".to_string(), config.len().to_string())];
+        for (at, (key, value)) in config.into_iter().enumerate() {
+            env.push((format!("GIT_CONFIG_KEY_{at}"), key));
+            env.push((format!("GIT_CONFIG_VALUE_{at}"), value));
+        }
+        for (name, value) in &env {
+            std::env::set_var(name, value);
+        }
+        for asks in ["GIT_ASKPASS", "SSH_ASKPASS"] {
+            std::env::remove_var(asks);
+        }
+        let out = f();
+        for (name, _) in &env {
+            std::env::remove_var(name);
+        }
+        out
+    }
+
+    /// A host that wants a password for everything, which is how GitHub answers
+    /// for a repository that is private or not there.
+    fn closed_host() -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut asked = BufReader::new(&stream).lines();
+                while asked.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                let _ = (&stream).write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\n\
+                      Content-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        at
+    }
+
+    /// What GitHub does not show may be somebody else's on the platform: it is
+    /// reported for the person to decide, and nothing is added.
+    #[test]
+    #[serial_test::serial]
+    fn a_name_found_only_on_the_platform_is_asked_about() {
+        let _home = isolated_home();
+        let dirs = _home.dirs();
+        let repo = make_bare_repo_with_manifest("solo.git", None);
+        let err = with_hosts(&closed_host(), &folder_of(&repo), || {
+            add_marketplace(&dirs, "acme/solo")
+        })
+        .unwrap_err();
+        let found = err.downcast_ref::<FoundOnPlatform>().expect("asked about");
+        let host = &atomcode_config::endpoints::trusted_domains()[0];
+        assert_eq!(found.given, "acme/solo");
+        assert_eq!(found.url, format!("https://{host}/acme/solo.git"));
+        assert!(list_marketplaces(&dirs).unwrap().is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_name_found_nowhere_says_where_it_was_looked_for() {
+        let _home = isolated_home();
+        let dirs = _home.dirs();
+        let err = with_hosts(&closed_host(), "file:///nowhere/", || {
+            add_marketplace(&dirs, "acme/solo")
+        })
+        .unwrap_err();
+        assert!(!err.is::<FoundOnPlatform>());
+        let said = format!("{err:#}");
+        let host = &atomcode_config::endpoints::trusted_domains()[0];
+        assert!(said.contains("GitHub") && said.contains(host), "{said}");
+    }
+
+    /// Without an answer from GitHub nobody knows what the name means there, so
+    /// the platform's repository is not offered in its place.
+    #[test]
+    #[serial_test::serial]
+    fn an_unreachable_github_does_not_lead_to_the_platform() {
+        let _home = isolated_home();
+        let dirs = _home.dirs();
+        let repo = make_bare_repo_with_manifest("solo.git", None);
+        let err = with_hosts("http://127.0.0.1:1/", &folder_of(&repo), || {
+            add_marketplace(&dirs, "acme/solo")
+        })
+        .unwrap_err();
+        assert!(!err.is::<FoundOnPlatform>());
+        let said = format!("{err:#}");
+        let host = &atomcode_config::endpoints::trusted_domains()[0];
+        assert!(said.contains(&format!("`{host}/acme/solo`")), "{said}");
+    }
+
     /// `owner/name` is fetched from GitHub and registered under the full address.
-    /// Git's own address rewriting stands in for the network.
     #[test]
     #[serial_test::serial]
     fn add_marketplace_from_github_shorthand() {
         let _home = isolated_home();
         let dirs = _home.dirs();
         let repo = make_bare_repo_with_manifest("solo.git", None);
-        let here = format!("url.file://{}/.insteadOf", repo.parent().unwrap().display());
-        let rewrite = [
-            ("GIT_CONFIG_COUNT", "1"),
-            ("GIT_CONFIG_KEY_0", here.as_str()),
-            ("GIT_CONFIG_VALUE_0", "https://github.com/acme/"),
-        ];
-        for (name, value) in rewrite {
-            std::env::set_var(name, value);
-        }
-        let added = add_marketplace(&dirs, "acme/solo");
-        for (name, _) in rewrite {
-            std::env::remove_var(name);
-        }
+        let added = with_hosts(&folder_of(&repo), "file:///nowhere/", || {
+            add_marketplace(&dirs, "acme/solo")
+        });
         assert_eq!(added.unwrap().name, "solo");
         let file = paths::marketplaces_file(dirs.user()).unwrap();
         let state = load_marketplaces_file(&file).unwrap();

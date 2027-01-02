@@ -162,7 +162,7 @@ pub fn zh(path: &str) -> Option<&'static str> {
         "plugin marketplace dsh-index" => "读取 DSH format-1 插件索引，包括确切版本与安装来源",
         "plugin marketplace dsh-index <url>" => "索引的 HTTPS 链接或本地文件链接",
         "plugin marketplace add" => "克隆一个插件市场 git 仓库并登记到本地",
-        "plugin marketplace add <url>" => "插件市场仓库的 Git 链接（https 或 ssh），GitHub 仓库可写成 owner/repo",
+        "plugin marketplace add <url>" => "插件市场仓库的 Git 链接（https 或 ssh），GitHub 仓库可写成 owner/repo，其他平台可写成 域名/owner/repo",
         "plugin marketplace remove" => "移除已登记的插件市场。仍有插件安装自该市场时会拒绝",
         "plugin marketplace remove <name>" => "插件市场名称（`marketplace list` 中显示的名称）",
         "plugin marketplace update" => "重新拉取已登记的插件市场并刷新其插件索引",

@@ -114,7 +114,7 @@ atomcode plugin list</code></pre>
         </thead>
         <tbody>
           <tr><td><code>/plugin</code></td><td>Open the <strong>interactive plugin manager</strong> (↑/↓ to select, Enter to confirm, Esc to go back). Browse marketplaces, install/uninstall plugins, add/remove marketplaces — all from one screen</td></tr>
-          <tr><td><code>/plugin marketplace add &lt;url&gt;</code></td><td>Clone a git repo and register it as a marketplace. A GitHub repo can be written as <code>owner/repo</code></td></tr>
+          <tr><td><code>/plugin marketplace add &lt;url&gt;</code></td><td>Clone a git repo and register it as a marketplace. A GitHub repo can be written as <code>owner/repo</code>; for other hosts include the host, as in <code>atomgit.com/owner/repo</code>. If GitHub has no such repo but AtomGit does, you are asked before it is added</td></tr>
           <tr><td><code>/plugin marketplace remove &lt;name&gt;</code></td><td>Remove a registered marketplace (refuses if any of its plugins are still installed)</td></tr>
           <tr><td><code>/plugin marketplace update &lt;name&gt;</code></td><td>Pull the latest commit for a marketplace repo, refreshing its plugin list</td></tr>
           <tr><td><code>/plugin marketplace list</code></td><td>List all registered marketplaces</td></tr>
@@ -148,7 +148,7 @@ atomcode plugin list</code></pre>
 /plugin list</code></pre>
 
       <h3 id="method-3-cli">Method 3: CLI</h3>
-      <pre><code>atomcode plugin marketplace add &lt;git-url or owner/repo&gt;
+      <pre><code>atomcode plugin marketplace add &lt;git-url or owner/repo or host/owner/repo&gt;
 atomcode plugin install &lt;plugin&gt;@&lt;marketplace&gt;
 atomcode plugin list
 atomcode plugin uninstall &lt;plugin&gt;@&lt;marketplace&gt;
@@ -279,7 +279,7 @@ atomcode plugin marketplace remove|update|list</code></pre>
       <h2 id="walkthrough-installing-the-ascend-plugin">Walkthrough: installing the Ascend plugin</h2>
       <pre><code>/plugin marketplace add https://gitcode.com/gmq123/ascend-model-agent-plugin
 # &gt; cloning marketplace from https://gitcode.com/...
-# &gt; marketplace `ascend-model-agent-plugin` added at 7a59537 (1 plugins)
+# &gt; marketplace `ascend-model-agent-plugin` added from https://gitcode.com/gmq123/ascend-model-agent-plugin at 7a59537 (1 plugins)
 
 /plugin install ascend-model-agent-plugin@ascend-model-agent-plugin
 # &gt; installing `...`...

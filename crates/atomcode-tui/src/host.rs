@@ -4533,6 +4533,23 @@ impl Host {
         true
     }
 
+    /// Put a repository found under the name the person gave into the add form, in
+    /// full: Enter adds it, and nothing is added until then. Not over a form opened
+    /// in the meantime.
+    pub fn offer_market(&self, url: String) -> bool {
+        let mut m = self.moment.write().expect("moment poisoned");
+        match m.plugins_panel.as_mut() {
+            Some(panel) if panel.form.is_none() => {
+                let caret = url.len();
+                panel.form = Some(crate::plugins::Form::AddMarket(
+                    crate::plugins::AddMarketForm { url, caret },
+                ));
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Run one key against the plugins panel: the panel it writes back, and the
     /// work to send over the seam when the key asked for some.
     pub fn plugins_key(

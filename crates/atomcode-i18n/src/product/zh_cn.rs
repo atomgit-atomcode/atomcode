@@ -2712,8 +2712,9 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CliDocsHooksMdHookUsageGuide => "  docs/hooks.md - hook 使用说明".into(),
         Msg::CliPinnedDshRuntimeReady => "固定版本的 DSH 运行环境已就绪。".into(),
         Msg::CliAddMarketplace { error } => format!("添加市场失败：{error}").into(),
-        Msg::CliMarketplaceAddedPlugins { name, git_commit, plugins } => {
-            format!("  已添加市场 `{name}`，版本 {git_commit}（{plugins} 个插件）").into()
+        Msg::CliMarketplaceAddFound { url } => format!("确认要用它，请运行：\n  atomcode plugin marketplace add {url}").into(),
+        Msg::CliMarketplaceAddedPlugins { name, source, git_commit, plugins } => {
+            format!("  已添加市场 `{name}`，来自 {source}，版本 {git_commit}（{plugins} 个插件）").into()
         }
         Msg::CliRemoveMarketplace { error } => format!("删除市场失败：{error}").into(),
         Msg::CliMarketplaceRemoved { name } => format!("  已删除市场 `{name}`").into(),
@@ -4920,6 +4921,15 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         }
         Msg::CapSpawnGitClone => "启动 git clone".into(),
         Msg::CapGitCloneFailed { stderr } => format!("git clone 失败：{stderr}").into(),
+        Msg::CapMarketplaceFoundOnPlatform { given, url } => {
+            format!("GitHub 上找不到 `{given}`，或者没有权限查看。{url} 有同名仓库，作者不一定相同，所以没有自动添加。").into()
+        }
+        Msg::CapMarketplaceNotOnGithub { given, host } => {
+            format!("GitHub 上找不到 `{given}`，或者没有权限查看；{host} 上也没有找到。请检查名称；私有仓库请用 SSH 地址（git@…），其他平台请写出域名，例如 `gitee.com/{given}`。").into()
+        }
+        Msg::CapMarketplaceLookedUpOnGithub { error, given, host } => {
+            format!("{error}\n`{given}` 是按 GitHub 仓库查找的；{host} 上的仓库请写成 `{host}/{given}`。").into()
+        }
         Msg::CapSpawnGitPull => "启动 git pull".into(),
         Msg::CapGitPullFailed { stderr } => format!("git pull 失败：{stderr}").into(),
         Msg::CapSpawnGitRevParse => "启动 git rev-parse".into(),

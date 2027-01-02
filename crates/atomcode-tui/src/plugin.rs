@@ -7943,6 +7943,7 @@ impl Tui {
         let control = self.client.control();
         let root = self.client.root();
         tokio::spawn(async move {
+            let mut found = None;
             let done = match step {
                 Step::Install {
                     plugin,
@@ -7968,7 +7969,16 @@ impl Tui {
                     plugin,
                     marketplace,
                 } => port.untrust(&plugin, &marketplace).await,
-                Step::AddMarket { url } => port.add_market(&url).await,
+                Step::AddMarket { url } => match port.add_market(&url).await {
+                    Ok(crate::plugins::MarketAdd::Added(said)) => Ok(said),
+                    // Nothing changed on disk, so it takes the way a refusal does,
+                    // and the form comes back with the address to agree to.
+                    Ok(crate::plugins::MarketAdd::Found { said, url }) => {
+                        found = Some(url);
+                        Err(said)
+                    }
+                    Err(why) => Err(why),
+                },
                 Step::UpdateMarket { name } => port.update_market(&name).await,
                 Step::RemoveMarket { name } => port.remove_market(&name).await,
                 Step::Stay | Step::Close | Step::Cancel { .. } => return,
@@ -7978,6 +7988,9 @@ impl Tui {
             // that has to be closed to be believed.
             host.plugins_busy(None);
             host.show_plugins(port.rows());
+            if let Some(url) = found {
+                host.offer_market(url);
+            }
             match done {
                 Ok(said) => {
                     host.said(said, false);
