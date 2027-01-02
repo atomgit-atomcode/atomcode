@@ -1038,7 +1038,7 @@ pub enum IncompleteReason {
     /// The output limit ended the reply after the model had reasoned: its
     /// thinking took the room the summary needed.
     ReasoningTruncated,
-    /// The output limit ended a reply that had no reasoning.
+    /// The output limit ended a reply that had text and no reasoning.
     Truncated,
     /// The reply finished without any summary text.
     EmptyBody,
@@ -1205,7 +1205,8 @@ pub async fn summarize_span(
         }
         let prompt = summary_prompt(previous.as_deref(), &remaining[..end], focus);
         let escalate_to = escalated_summary_tokens(window, max_output);
-        match summarize_window(provider, &prompt, &[], max_output, escalate_to).await {
+        let thinking = SummaryThinking::Least;
+        match summarize_window(provider, &prompt, &[], thinking, max_output, escalate_to).await {
             Ok(summary) => {
                 previous = Some(summary);
                 remaining = &remaining[end..];
@@ -1241,7 +1242,6 @@ async fn summarize_span_fork(
         0 => 128_000,
         n => n,
     };
-    let max_output = (window / 8).clamp(1, MAX_SUMMARY_TOKENS);
     // Size pre-estimate via the calibrated per-message estimator (it accounts
     // for images and tool calls a byte/4 heuristic would under-count): a
     // replay that cannot fit the window is a doomed billed request — skip the
@@ -1255,8 +1255,19 @@ async fn summarize_span_fork(
         .map(|message| u64::from(message.estimate_tokens()))
         .sum::<u64>()
         + tool_tokens;
-    let input_limit = atomcode_kernel::agent::effective_input_limit(window, Some(max_output));
-    if estimated_tokens >= u64::from(input_limit) {
+    let fits = |cap: u32| {
+        let limit = atomcode_kernel::agent::effective_input_limit(window, Some(cap));
+        estimated_tokens < u64::from(limit)
+    };
+    // This request thinks as hard as the conversation does, and thinking counts
+    // against the cap: where there is room, it gets what the conversation's own
+    // requests get, which the gateway is known to accept.
+    let least = (window / 8).clamp(1, MAX_SUMMARY_TOKENS);
+    let usual = provider
+        .default_max_output_tokens()
+        .unwrap_or(least)
+        .clamp(least, (window / 8).max(1));
+    let Some(max_output) = [usual, least].into_iter().find(|&cap| fits(cap)) else {
         return Err(SummaryError::Provider(ProviderError {
             retryable: false,
             message: "the replayed prefix cannot fit the window".into(),
@@ -1264,7 +1275,7 @@ async fn summarize_span_fork(
             code: Some("context_length_exceeded".into()),
             retry_after_secs: None,
         }));
-    }
+    };
     let mut prompt = prefix.to_vec();
     // A fork boundary can land just after an assistant tool call. Never send
     // a partial tool exchange or repair it into a different cached prefix.
@@ -1274,10 +1285,19 @@ async fn summarize_span_fork(
         return Err(SummaryError::Incomplete(IncompleteReason::UnpairedPrefix));
     }
     prompt.push(instruction);
-    // No larger retry here: a failed fork already falls back to the windowed
-    // transcript path, which has it, and replaying the whole prefix twice
-    // would bill the largest request there is a second time.
-    summarize_window(provider, &prompt, &parent.tools, max_output, None).await
+    // Out of room while thinking, it is asked once more: the prefix is cached by
+    // then, and the transcript path would bill the same history as new.
+    let escalate_to = escalated_summary_tokens(window, max_output).filter(|&cap| fits(cap));
+    let thinking = SummaryThinking::Like(parent.reasoning_effort);
+    summarize_window(
+        provider,
+        &prompt,
+        &parent.tools,
+        thinking,
+        max_output,
+        escalate_to,
+    )
+    .await
 }
 
 fn summary_prompt(previous: Option<&str>, transcript: &str, focus: Option<&str>) -> Vec<Message> {
@@ -1325,6 +1345,17 @@ fn summary_service_failed(error: &ProviderError) -> bool {
         || summary_retryable(error)
 }
 
+/// How a summary request thinks.
+#[derive(Clone, Copy)]
+enum SummaryThinking {
+    /// Not at all, or as little as the model allows: nothing is cached for it.
+    Least,
+    /// As the conversation's own requests do. Thinking settings are part of what
+    /// a cached prefix is found by, so turning them down here would bill the whole
+    /// history as new.
+    Like(Option<atomcode_kernel::provider::ReasoningEffort>),
+}
+
 /// One summary request, with bounded transient retries; and when its thinking
 /// ran into `max_output`, one more request at `escalate_to`. A gateway that
 /// refuses the larger cap leaves the first failure as the answer: the refusal
@@ -1333,10 +1364,11 @@ async fn summarize_window(
     provider: &dyn LlmProvider,
     prompt: &[Message],
     tools: &[ToolDef],
+    thinking: SummaryThinking,
     max_output: u32,
     escalate_to: Option<u32>,
 ) -> Result<String, SummaryError> {
-    let first = summarize_attempts(provider, prompt, tools, max_output).await;
+    let first = summarize_attempts(provider, prompt, tools, thinking, max_output).await;
     let (Err(SummaryError::Incomplete(IncompleteReason::ReasoningTruncated)), Some(larger)) =
         (&first, escalate_to)
     else {
@@ -1347,7 +1379,7 @@ async fn summarize_window(
         retry_max_output = larger,
         "summary thinking used the whole output limit; retrying once with more room"
     );
-    match summarize_attempts(provider, prompt, tools, larger).await {
+    match summarize_attempts(provider, prompt, tools, thinking, larger).await {
         Err(SummaryError::Provider(error)) if summary_request_rejected(&error) => {
             tracing::info!(
                 http_status = error.http_status,
@@ -1373,15 +1405,20 @@ async fn summarize_attempts(
     provider: &dyn LlmProvider,
     prompt: &[Message],
     tools: &[ToolDef],
+    thinking: SummaryThinking,
     max_output: u32,
 ) -> Result<String, SummaryError> {
     // One owner for transient retries, including adapter authentication replays.
     // A completed window starts a fresh allowance; inference time is not a wait budget.
     let budget = RequestRecoveryBudget::new(2, Duration::from_secs(30));
+    let (prefer_no_thinking, reasoning_effort) = match thinking {
+        SummaryThinking::Least => (true, lowest_effort(&provider.effort_levels())),
+        SummaryThinking::Like(effort) => (false, effort),
+    };
     let options = ChatOptions {
         max_tokens: Some(max_output),
-        prefer_no_thinking: true,
-        reasoning_effort: lowest_effort(&provider.effort_levels()),
+        prefer_no_thinking,
+        reasoning_effort,
         request_recovery: Some(budget.clone()),
         rate_limit_retry_owner: RateLimitRetryOwner::Kernel,
         ..ChatOptions::default()
@@ -1418,6 +1455,8 @@ async fn collect_summary(
         .map_err(SummaryError::Provider)?;
     let mut out = String::new();
     let mut reasoning_bytes = 0usize;
+    // Some models think without showing it: the signature is then all that comes.
+    let mut signed = false;
     let mut completed = false;
     let body_budget =
         MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2);
@@ -1439,7 +1478,7 @@ async fn collect_summary(
                 return incomplete(IncompleteReason::ToolCall, out.len(), reasoning_bytes);
             }
             StreamEvent::Done { truncated: true } => {
-                let reason = if reasoning_bytes > 0 {
+                let reason = if reasoning_bytes > 0 || signed || out.is_empty() {
                     IncompleteReason::ReasoningTruncated
                 } else {
                     IncompleteReason::Truncated
@@ -1448,6 +1487,7 @@ async fn collect_summary(
             }
             StreamEvent::Done { truncated: false } => completed = true,
             StreamEvent::Reasoning(text) => reasoning_bytes += text.len(),
+            StreamEvent::ReasoningSignature { .. } => signed = true,
             StreamEvent::TextDelta(text) => {
                 if text.len() > body_budget.saturating_sub(out.len()) {
                     return incomplete(
@@ -3670,25 +3710,12 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn summaries_ignore_max_on_replay_and_transcript() {
-        use atomcode_kernel::{message::ParentPromptReplay, provider::ReasoningEffort};
-        let span = vec![Message::user("remember this")];
-        let parent = ParentPromptContext {
-            tools: Default::default(),
-            replay: Some(ParentPromptReplay {
-                messages: std::sync::Arc::new(span.clone()),
-                system_messages: 0,
-                history: 0..=1,
-                reasoning_effort: Some(ReasoningEffort::Max),
-            }),
-        };
-        for context in [Some(&parent), None] {
-            summarize_span(&CannedSummaryProvider, &span, None, None, context)
-                .await
-                .unwrap();
-        }
+    #[test]
+    fn the_lowest_effort_is_one_the_endpoint_offers() {
+        use atomcode_kernel::provider::ReasoningEffort;
         assert_eq!(lowest_effort(&[]), None);
+        let levels = ["max", "low", "high"].map(String::from);
+        assert_eq!(lowest_effort(&levels), Some(ReasoningEffort::Low));
     }
 
     struct CannedSummaryProvider;
@@ -3697,23 +3724,15 @@ mod tests {
         fn model_name(&self) -> &str {
             "canned"
         }
-        fn effort_levels(&self) -> Vec<String> {
-            vec!["max".into(), "low".into(), "high".into()]
-        }
         async fn chat_stream(
             &self,
             _: &[Message],
             _: &[atomcode_kernel::tool::ToolDef],
-            opts: &ChatOptions,
+            _: &ChatOptions,
         ) -> Result<
             futures::stream::BoxStream<'static, StreamEvent>,
             atomcode_kernel::stream::ProviderError,
         > {
-            assert!(opts.prefer_no_thinking);
-            assert_eq!(
-                opts.reasoning_effort,
-                Some(atomcode_kernel::provider::ReasoningEffort::Low)
-            );
             Ok(Box::pin(futures::stream::iter(vec![
                 StreamEvent::TextDelta("PRIOR CONTEXT SUMMARY".into()),
                 StreamEvent::Done { truncated: false },

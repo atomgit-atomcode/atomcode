@@ -1,4 +1,5 @@
 use super::*;
+use atomcode_kernel::provider::ReasoningEffort;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -12,6 +13,9 @@ struct Probe {
     sent: Mutex<Vec<Vec<Message>>>,
     sent_tools: Mutex<Vec<Vec<String>>>,
     sent_max_tokens: Mutex<Vec<Option<u32>>>,
+    sent_thinking: Mutex<Vec<(bool, Option<ReasoningEffort>)>>,
+    efforts: Vec<String>,
+    max_output: Option<u32>,
 }
 
 fn answer(text: &str) -> Reply {
@@ -36,6 +40,12 @@ impl LlmProvider for Probe {
     fn context_window(&self) -> u32 {
         self.window
     }
+    fn default_max_output_tokens(&self) -> Option<u32> {
+        self.max_output
+    }
+    fn effort_levels(&self) -> Vec<String> {
+        self.efforts.clone()
+    }
     async fn chat_stream(
         &self,
         messages: &[Message],
@@ -51,10 +61,10 @@ impl LlmProvider for Probe {
             "caller must own retries"
         );
         assert_eq!(options.rate_limit_retry_owner, RateLimitRetryOwner::Kernel);
-        assert_eq!(
-            options.reasoning_effort, None,
-            "do not silently lower effort"
-        );
+        self.sent_thinking
+            .lock()
+            .unwrap()
+            .push((options.prefer_no_thinking, options.reasoning_effort));
         self.sent_max_tokens
             .lock()
             .unwrap()
@@ -260,6 +270,7 @@ async fn a_service_that_failed_is_not_asked_again_in_other_words() {
             ..Default::default()
         };
         let parent = ParentPromptContext {
+            reasoning_effort: None,
             replay: None,
             tools: Arc::new([]),
         };
@@ -471,6 +482,7 @@ async fn summarize_span_fork_replays_the_parent_prefix() {
         ..Default::default()
     };
     let parent = ParentPromptContext {
+        reasoning_effort: None,
         replay: None,
         tools: Arc::new([atomcode_kernel::tool::ToolDef {
             name: "bash".into(),
@@ -520,6 +532,7 @@ async fn summarize_span_fork_overflows_into_the_transcript_path() {
         ..Default::default()
     };
     let parent = ParentPromptContext {
+        reasoning_effort: None,
         replay: None,
         tools: Arc::new([]),
     };
@@ -548,6 +561,7 @@ async fn summarize_span_fork_replays_full_prefix_longer_than_span() {
         ..Default::default()
     };
     let parent = ParentPromptContext {
+        reasoning_effort: None,
         replay: None,
         tools: Arc::new([]),
     };
@@ -587,6 +601,7 @@ async fn summarize_span_fork_falls_back_when_its_request_is_refused() {
         ..Default::default()
     };
     let parent = ParentPromptContext {
+        reasoning_effort: None,
         replay: None,
         tools: Arc::new([]),
     };
@@ -636,6 +651,7 @@ async fn summarize_span_fork_rejects_tool_calls_with_text_and_falls_back() {
             ..Default::default()
         };
         let parent = ParentPromptContext {
+            reasoning_effort: None,
             tools: Arc::new([tool.clone()]),
             replay: None,
         };
@@ -769,4 +785,112 @@ async fn a_finished_reply_with_only_thinking_is_an_empty_body() {
         SummaryError::Incomplete(IncompleteReason::EmptyBody)
     ));
     assert_eq!(provider.sent.lock().unwrap().len(), 1);
+}
+
+/// A replay is only found in the cache under the thinking settings it was sent
+/// with, so it keeps them; a transcript shares no cache, and thinks least.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_replay_thinks_as_the_conversation_does_and_a_transcript_least() {
+    for effort in [Some(ReasoningEffort::Max), None] {
+        let provider = Probe {
+            efforts: vec!["max".into(), "low".into(), "high".into()],
+            replies: Mutex::new(VecDeque::from([
+                Err(failure("unauthorized", false)),
+                answer("recovered summary"),
+            ])),
+            ..Default::default()
+        };
+        let parent = ParentPromptContext {
+            tools: Arc::new([]),
+            reasoning_effort: effort,
+            replay: None,
+        };
+        let span = vec![Message::user("q")];
+        summarize_span(&provider, &span, Some(&span), None, Some(&parent))
+            .await
+            .unwrap();
+        assert_eq!(
+            *provider.sent_thinking.lock().unwrap(),
+            [(false, effort), (true, Some(ReasoningEffort::Low))]
+        );
+    }
+}
+
+/// What a replay may write: the conversation's own limit where the window has
+/// room for it beside the history, the small one where it does not.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_replay_has_the_conversations_room_to_think_in() {
+    for (max_output, history, expected) in [
+        (Some(64_000), 4, 64_000),
+        (None, 4, MAX_SUMMARY_TOKENS),
+        // Never less than a summary needs, nor more than an eighth of the window.
+        (Some(1_000), 4, MAX_SUMMARY_TOKENS),
+        (Some(600_000), 4, 125_000),
+        // The history leaves room for the small limit only.
+        (Some(64_000), 820_000 * 4, MAX_SUMMARY_TOKENS),
+    ] {
+        let provider = Probe {
+            window: 1_000_000,
+            max_output,
+            ..Default::default()
+        };
+        let parent = ParentPromptContext {
+            tools: Arc::new([]),
+            reasoning_effort: None,
+            replay: None,
+        };
+        let span = vec![Message::user("x".repeat(history))];
+        summarize_span(&provider, &span, Some(&span), None, Some(&parent))
+            .await
+            .unwrap();
+        assert_eq!(
+            *provider.sent_max_tokens.lock().unwrap(),
+            [Some(expected)],
+            "{max_output:?} beside {history} bytes"
+        );
+    }
+}
+
+/// Thinking that used up the limit, shown or not, is given more room on the same
+/// cached prefix before the history is paid for again as a transcript.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_replay_that_ran_out_of_room_thinking_is_asked_again_with_more() {
+    let hidden = Ok(vec![
+        StreamEvent::ReasoningSignature {
+            opaque: "sig".into(),
+            provider: "anthropic".into(),
+        },
+        StreamEvent::TextDelta("partial".into()),
+        StreamEvent::Done { truncated: true },
+    ]);
+    let nothing_shown = Ok(vec![StreamEvent::Done { truncated: true }]);
+    for reply in [thought_until_the_limit(), hidden, nothing_shown] {
+        let provider = Probe {
+            window: 1_000_000,
+            max_output: Some(32_000),
+            replies: Mutex::new(VecDeque::from([reply, answer("the summary")])),
+            ..Default::default()
+        };
+        let parent = ParentPromptContext {
+            tools: Arc::new([]),
+            reasoning_effort: Some(ReasoningEffort::High),
+            replay: None,
+        };
+        let span = vec![Message::system("persona"), Message::user("q")];
+        let body = summarize_span(&provider, &span, Some(&span), None, Some(&parent))
+            .await
+            .unwrap();
+        assert!(body.contains("the summary"));
+        let sent = provider.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1], "the cached prefix is replayed");
+        assert_eq!(
+            *provider.sent_max_tokens.lock().unwrap(),
+            [Some(32_000), Some(125_000)]
+        );
+        assert_eq!(
+            *provider.sent_thinking.lock().unwrap(),
+            [(false, Some(ReasoningEffort::High)); 2]
+        );
+    }
 }

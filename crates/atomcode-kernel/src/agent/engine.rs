@@ -1419,6 +1419,7 @@ impl RunningAgent {
             sacred_floor: floor,
             parent: Some(ParentPromptContext {
                 tools: self.tools.snapshot().defs_arc(),
+                reasoning_effort: self.chat_options.reasoning_effort,
                 replay: None,
             }),
         }));
@@ -1475,6 +1476,7 @@ impl RunningAgent {
                 sacred_floor: floor,
                 parent: Some(ParentPromptContext {
                     tools: self.tools.snapshot().defs_arc(),
+                    reasoning_effort: self.chat_options.reasoning_effort,
                     replay: None,
                 }),
             };

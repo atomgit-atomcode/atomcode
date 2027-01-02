@@ -2673,14 +2673,14 @@ impl Listener<TurnFinishing> for WorkspaceCaptureBarrier {
 /// window, or once a request would not fit beside its reply and a summary sheds
 /// enough of it, older turns are summarized by the configured summary model
 /// when `[compaction].summary_model` names one, and by the conversation's own
-/// model otherwise — the
+/// model otherwise, a team member's or sub-agent's being the one it runs on — the
 /// last summary updated rather than rewritten, the first request and about a
 /// quarter of the window of recent turns kept; on an overflow, stub → truncate
 /// → summarize, splitting a turn too long to keep whole. A `/compact` the
 /// person asks for is that summary, steered by their focus. Every summary is
 /// billed to whoever wrote it — the configured model's account when one is
-/// named, the session's side provider otherwise — and every way it can fail
-/// falls back to something model-free.
+/// named, the session's side provider or the member's own model otherwise — and
+/// every way it can fail falls back to something model-free.
 pub(crate) struct CompactionCodingPlugin {
     pub(crate) providers: crate::on_harness::SharedCompactionProviders,
     /// `[compaction].summary_model` — a model selection id the drain summary is
@@ -2741,16 +2741,59 @@ struct CodingCompaction {
     summary_providers: Option<Arc<crate::config::SubagentModelProviders>>,
 }
 
+/// Whether two handles are the same provider.
+fn same_provider(
+    a: &Arc<dyn atomcode_kernel::provider::LlmProvider>,
+    b: &Arc<dyn atomcode_kernel::provider::LlmProvider>,
+) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
 impl CodingCompaction {
-    /// The policy, summarizing with the conversation's own model. Resolved per
-    /// call: `/model` and a logout swap the provider under it.
+    fn session_providers(&self) -> Option<crate::on_harness::CompactionProviders> {
+        self.provider.read().ok().and_then(|slot| slot.clone())
+    }
+
+    /// The model the agent writing `log` runs on, when that is not the session's:
+    /// a team member or sub-agent given its own, which also bills what it is asked.
+    /// Found by the log: a member a person compacts is not the agent running.
+    fn own_model(
+        &self,
+        log: &atomcode_harness::session::SessionLog,
+    ) -> Option<Arc<dyn atomcode_kernel::provider::LlmProvider>> {
+        use atomcode_harness::seams::{AgentsSvc, LlmSvc};
+        let agent = self.ctx.service::<AgentsSvc>()?.by_session(log.id())?;
+        let own = agent.ctx().service::<LlmSvc>()?;
+        if self
+            .ctx
+            .service::<LlmSvc>()
+            .is_some_and(|shared| same_provider(&shared, &own))
+        {
+            return None;
+        }
+        // What its requests go through, as the agent loop takes it.
+        let own = own.request_snapshot().map_or(own, |(provider, _)| provider);
+        self.session_providers()
+            .is_none_or(|session| !same_provider(&session.primary, &own))
+            .then_some(own)
+    }
+
+    /// The policy, summarizing with the model of the conversation in `log`.
+    /// Resolved per call: `/model` and a logout swap the provider under it.
     fn strategy(
         &self,
+        log: &atomcode_harness::session::SessionLog,
     ) -> (
         atomcode_capabilities::compaction::OverflowCompaction,
         Option<Arc<dyn atomcode_kernel::provider::LlmProvider>>,
     ) {
-        let provider = self.provider.read().ok().and_then(|slot| slot.clone());
+        let provider = match self.own_model(log) {
+            Some(own) => Some(crate::on_harness::CompactionProviders {
+                primary: own.clone(),
+                summary: own,
+            }),
+            None => self.session_providers(),
+        };
         let stub = match self.stub_recent_budget {
             Some(limit) => {
                 atomcode_capabilities::compaction::StubCompaction::new(limit as usize, true)
@@ -2770,11 +2813,12 @@ impl CodingCompaction {
 
     /// The model `[compaction].summary_model` names, built where the subagent
     /// tiers are, so signing, product dirs, usage and telemetry are the host's.
-    /// `None` when none is named, or it is the conversation's own. No
+    /// `None` when none is named, or it is what this conversation runs on. No
     /// `llm-utility` rung: that slot is fixed at mount, and `/model` would leave
     /// the history going to an account the person has moved off (ADR 0015).
     fn summary_model(
         &self,
+        log: &atomcode_harness::session::SessionLog,
     ) -> Option<(
         &str,
         Result<Arc<dyn atomcode_kernel::provider::LlmProvider>, String>,
@@ -2783,7 +2827,24 @@ impl CodingCompaction {
         if id.is_empty() {
             return None;
         }
-        let built = self.summary_providers.as_ref()?.get(id).transpose()?;
+        let built = self.summary_providers.as_ref()?.get(id).transpose();
+        // Naming the session's own model builds nothing. To a member that runs on
+        // another one it is still the model the person named.
+        let built = match built {
+            Some(built) => built,
+            None => {
+                let own = self.own_model(log)?;
+                let inherited = self
+                    .ctx
+                    .service::<atomcode_harness::seams::DelegatedLlmSvc>()
+                    .and_then(|delegated| delegated.request_snapshot())
+                    .is_some_and(|(delegated, _)| same_provider(&delegated, &own));
+                if inherited {
+                    return None;
+                }
+                Ok(self.session_providers()?.summary)
+            }
+        };
         Some((id, built))
     }
 
@@ -2875,7 +2936,7 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         log: &atomcode_harness::session::SessionLog,
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> bool {
-        let (strategy, provider) = self.strategy();
+        let (strategy, provider) = self.strategy(log);
         let strategy = strategy
             .with_overflow_budget(
                 ask.history_limit,
@@ -2899,7 +2960,7 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         log: &atomcode_harness::session::SessionLog,
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> atomcode_harness::seams::CompactionAttempt {
-        let (strategy, provider) = self.strategy();
+        let (strategy, provider) = self.strategy(log);
         let strategy = strategy
             .with_overflow_budget(
                 ask.history_limit,
@@ -2912,7 +2973,7 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
             &strategy,
             log,
             ask,
-            || self.summary_model(),
+            || self.summary_model(log),
             |model, reason| self.summary_model_replaced(log, model, reason),
         )
         .await
@@ -4438,6 +4499,7 @@ mod tests {
         };
         let provider: crate::on_harness::SharedCompactionProviders =
             std::sync::Arc::new(std::sync::RwLock::new(None));
+        let log = super::SessionLog::new("no model");
 
         let small = super::CodingCompaction {
             ctx: context(),
@@ -4447,7 +4509,7 @@ mod tests {
             summary_model: None,
             summary_providers: None,
         }
-        .strategy()
+        .strategy(&log)
         .0;
         let plan = small.plan(&view).await;
         assert!(
@@ -4467,7 +4529,7 @@ mod tests {
             summary_model: None,
             summary_providers: None,
         }
-        .strategy()
+        .strategy(&log)
         .0;
         let plan = default.plan(&view).await;
         assert!(

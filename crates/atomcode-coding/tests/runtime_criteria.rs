@@ -138,6 +138,10 @@ fn assert_compaction_replays_sent_prefix(recorder: &Recorder, at: usize) {
         options[at].reasoning_effort,
         options[prior].reasoning_effort
     );
+    assert_eq!(
+        options[at].prefer_no_thinking,
+        options[prior].prefer_no_thinking
+    );
 }
 
 /// Long enough that a second copy reads as a re-dump rather than a coincidence.
@@ -7783,10 +7787,10 @@ async fn a_silent_stream_times_the_turn_out() {
 async fn a_requested_compaction_is_summarized_by_the_model_about_the_focus() {
     let env = env();
     let recorder = Arc::new(Recorder::default());
-    let mut runtime =
-        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
-            .await
-            .unwrap();
+    let mut input = start(env.project.path(), &recorder, SessionMode::Fresh);
+    let effort = Some(atomcode_kernel::provider::ReasoningEffort::High);
+    input.agent.chat_options.reasoning_effort = effort;
+    let mut runtime = CodingRuntime::start(input).await.unwrap();
     let id = runtime.session.clone().unwrap().id;
     for n in 0..6 {
         turn(
@@ -7826,6 +7830,10 @@ async fn a_requested_compaction_is_summarized_by_the_model_about_the_focus() {
         .map(|(index, _)| index)
         .expect("the summary request must carry the focus");
     assert_compaction_replays_sent_prefix(&recorder, summary_call);
+    assert_eq!(
+        recorder.options.lock().unwrap()[summary_call].reasoning_effort,
+        effort
+    );
     let meta = SessionManager::for_project(
         env.project.path(),
         &atomcode_coding::config::product_dirs_from_env(),

@@ -1693,6 +1693,15 @@ impl LlmProvider for SlotProvider {
     fn replays_reasoning(&self) -> bool {
         self.current().is_none_or(|p| p.replays_reasoning())
     }
+    /// What the slot holds now: a prompt sent to it is not one the next holder saw.
+    fn request_snapshot(
+        &self,
+    ) -> Option<(
+        Arc<dyn LlmProvider>,
+        Option<atomcode_kernel::provider::ReasoningEffort>,
+    )> {
+        self.current().map(|provider| (provider, None))
+    }
     async fn chat_stream(
         &self,
         messages: &[Message],
@@ -2691,6 +2700,44 @@ mod tests {
     use super::*;
     use crate::config::CodingAgentConfig;
     use atomcode_capabilities::session::PresentationFile;
+
+    /// A request is remembered by what it went to. After `/model` the slot holds
+    /// another provider, which must not be taken for the one that saw it.
+    #[test]
+    fn a_slots_snapshot_is_the_provider_it_holds_now() {
+        struct Named;
+        #[async_trait::async_trait]
+        impl LlmProvider for Named {
+            fn model_name(&self) -> &str {
+                "named"
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[atomcode_kernel::tool::ToolDef],
+                _: &atomcode_kernel::provider::ChatOptions,
+            ) -> Result<
+                futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+                atomcode_kernel::stream::ProviderError,
+            > {
+                unreachable!("no request is made here")
+            }
+        }
+        let (first, second): (Arc<dyn LlmProvider>, Arc<dyn LlmProvider>) =
+            (Arc::new(Named), Arc::new(Named));
+        let slot: SharedReviewProvider = Arc::new(std::sync::RwLock::new(Some(first.clone())));
+        let provider = SlotProvider::of(slot.clone());
+        let holds = |expected: &Arc<dyn LlmProvider>| {
+            let (now, effort) = provider.request_snapshot().unwrap();
+            Arc::ptr_eq(&now, expected) && effort.is_none()
+        };
+        assert!(holds(&first));
+        *slot.write().unwrap() = Some(second.clone());
+        assert!(holds(&second) && !holds(&first));
+        // Logged out: nothing to ask, and the slot says so itself.
+        *slot.write().unwrap() = None;
+        assert!(provider.request_snapshot().is_none());
+    }
 
     /// Choosing not to trust a project is not answered with how to trust it.
     #[test]

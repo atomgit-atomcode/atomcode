@@ -1430,3 +1430,283 @@ async fn a_read_only_catalog_holds_only_tools_that_read() {
     assert!(prompt.contains("Answer in French.\n\nThis is a read-only run."));
     app.shutdown().await;
 }
+
+/// One request a [`Speaker`] was asked.
+#[derive(Clone)]
+struct Asked {
+    model: String,
+    messages: Vec<Message>,
+    tools: Vec<String>,
+    options: atomcode_kernel::provider::ChatOptions,
+}
+
+impl Asked {
+    fn is_summary(&self) -> bool {
+        self.messages.first().is_some_and(|m| {
+            m.text
+                .starts_with("You are an anchored context summarization assistant")
+        }) || self.replays()
+    }
+    fn replays(&self) -> bool {
+        self.messages
+            .last()
+            .is_some_and(|m| m.text.starts_with("This is a maintenance task"))
+    }
+}
+
+/// Answers at length under its own name, and keeps what each model was asked.
+struct Speaker {
+    model: String,
+    asked: Arc<std::sync::Mutex<Vec<Asked>>>,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for Speaker {
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+    fn context_window(&self) -> u32 {
+        256_000
+    }
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[atomcode_kernel::tool::ToolDef],
+        options: &atomcode_kernel::provider::ChatOptions,
+    ) -> Result<
+        futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+        atomcode_kernel::stream::ProviderError,
+    > {
+        use atomcode_kernel::stream::{StreamEvent, TokenUsage};
+        let asked = Asked {
+            model: self.model.clone(),
+            messages: messages.to_vec(),
+            tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+            options: options.clone(),
+        };
+        let text = if asked.is_summary() {
+            format!("## Goal\n- summary by {}", self.model)
+        } else {
+            "a long answer ".repeat(2_000)
+        };
+        self.asked.lock().unwrap().push(asked);
+        Ok(Box::pin(futures::stream::iter(vec![
+            StreamEvent::TextDelta(text),
+            StreamEvent::Usage(TokenUsage {
+                prompt: 1_000,
+                completion: 10,
+                cached: 0,
+            }),
+            StreamEvent::Done { truncated: false },
+        ])))
+    }
+}
+
+struct SpeakerFactory(Arc<std::sync::Mutex<Vec<Asked>>>);
+
+impl atomcode_coding::CodingProviderFactory for SpeakerFactory {
+    fn build(
+        &self,
+        config: &CodingAgentConfig,
+        _session_id: Option<&str>,
+    ) -> Result<Arc<dyn LlmProvider>, atomcode_coding::ProviderBuildError> {
+        Ok(Arc::new(Speaker {
+            model: config.provider_name.clone(),
+            asked: self.0.clone(),
+        }))
+    }
+}
+
+/// A member's history is summarized by the model the member runs on, which is
+/// billed for it and reads it back from its own cache. `[compaction].summary_model`
+/// still decides for everyone.
+#[tokio::test]
+#[serial_test::serial(atomcode_home)]
+async fn a_member_is_summarized_by_the_model_it_runs_on() {
+    use atomcode_harness::agent::AgentStatus;
+    use atomcode_harness::seams::{AgentsSvc, CompactionAsk, CompactionSvc, ToolsSvc};
+
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("ATOMCODE_HOME", home.path());
+    // One account: a model may only delegate to what it can already spend on.
+    let registry: Arc<atomcode_config::config::Config> = Arc::new(
+        toml::from_str(
+            r#"
+default_model = "talk"
+[provider_accounts.custom]
+provider = "openai-compatible"
+base_url = "https://example.invalid/v1"
+api_key = "k"
+[models.talk]
+account = "custom"
+model = "talk-wire"
+[models.other]
+account = "custom"
+model = "other-wire"
+"#,
+        )
+        .unwrap(),
+    );
+
+    for (summary_model, member_model, writer, replays) in [
+        (None, Some("other"), "other", true),
+        (None, None, "talk", true),
+        // Named as the conversation's own, it is that for a member on it as well.
+        (Some("talk"), None, "talk", true),
+        (Some("talk"), Some("other"), "talk", false),
+        (Some("other"), None, "other", false),
+    ] {
+        let case = format!("summary_model {summary_model:?}, member on {member_model:?}");
+        let project = tempfile::tempdir().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory = Arc::new(SpeakerFactory(asked.clone()));
+        let mut cfg = CodingAgentConfig::new(
+            "k",
+            "https://talk.example/v1",
+            "talk-wire",
+            project.path(),
+            atomcode_coding::config::product_dirs_from_env(),
+        );
+        cfg.provider_name = "talk".into();
+        cfg.subagent_config = Some(registry.clone());
+        cfg.compact_summary_model = summary_model.map(str::to_owned);
+        atomcode_coding::install_subagent_tiers(factory, &mut cfg, &registry);
+        let opts = PrepareOptions {
+            session: SessionMode::Fresh,
+            subagents: atomcode_coding::SubagentPolicy::Enabled,
+            ..quiet_options()
+        };
+        let mut parts = prepare(&cfg, opts.clone()).await.unwrap();
+        let binding = parts.session.as_ref().unwrap();
+        let (manager, session_id) = (binding.manager.clone(), binding.id.clone());
+        let conversation = Arc::new(Speaker {
+            model: "talk".into(),
+            asked: asked.clone(),
+        });
+        let mounted = mount_parts(&parts, &cfg, &opts, conversation).await;
+        parts.publish_staged_session().unwrap();
+
+        let ctx = mounted.context();
+        let agents = ctx.service::<AgentsSvc>().unwrap();
+        let lead = agents.by_session(&session_id).expect("the lead");
+        let team = ctx.service::<ToolsSvc>().unwrap().get("team").unwrap();
+        let mut args = serde_json::json!({
+            "action": "delegate", "name": "mate", "role": "planner",
+            "task": "look around", "effort": "high",
+        });
+        if let Some(model) = member_model {
+            args["model"] = model.into();
+        }
+        let as_lead = async |args: serde_json::Value| {
+            let tool_ctx = atomcode_kernel::tool::ToolContext {
+                working_dir: project.path().to_path_buf(),
+                cancel: Default::default(),
+                progress: atomcode_kernel::tool::ProgressSink::noop(),
+                requester: None,
+            };
+            let team = team.clone();
+            let result = atomcode_harness::agent::as_agent(lead.ctx().clone(), async move {
+                team.execute(&args.to_string(), &tool_ctx).await
+            })
+            .await;
+            assert!(!result.is_error, "{case}: {}", result.content);
+        };
+        as_lead(args).await;
+        let mate = agents
+            .by_session(&format!("{session_id}/mate"))
+            .expect("the member");
+        for turn in 1..=6 {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while mate.status() != AgentStatus::Idle
+                || mate.inbox().has_waking_input()
+                || mate.session().current_turn() < turn
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{case}: turn {turn}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            if turn < 6 {
+                let text = format!("go on {turn}");
+                as_lead(serde_json::json!({ "action": "tell", "name": "mate", "text": text }))
+                    .await;
+            }
+        }
+
+        let billed = || -> std::collections::BTreeMap<String, u64> {
+            manager
+                .read_meta(&session_id)
+                .unwrap()
+                .detached_model_usage
+                .iter()
+                .map(|stat| (stat.provider_id.clone(), stat.tokens.total()))
+                .collect()
+        };
+        let (before, asked_before) = (billed(), asked.lock().unwrap().len());
+        let attempt = ctx
+            .service::<CompactionSvc>()
+            .unwrap()
+            .compact_attempt(
+                &mate.session(),
+                &CompactionAsk {
+                    history_limit: None,
+                    trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+                    window: 32_000,
+                    used_tokens: 30_000,
+                },
+            )
+            .await;
+        assert_eq!(attempt.diagnostic, None, "{case}");
+        let note = attempt.decision.expect("a summary").summary;
+        assert!(
+            note.contains(&format!("summary by {writer}")),
+            "{case}: {note}"
+        );
+
+        let all = asked.lock().unwrap().clone();
+        // The lead may be answering the member's report meanwhile.
+        let summaries: Vec<_> = all[asked_before..]
+            .iter()
+            .filter(|asked| asked.is_summary())
+            .collect();
+        let [summary] = summaries.as_slice() else {
+            panic!("{case}: one summary request, got {}", summaries.len());
+        };
+        assert_eq!(summary.model, writer, "{case}");
+        assert_eq!(summary.replays(), replays, "{case}");
+        if replays {
+            // Everything a cached prefix is found by is what the member last sent.
+            let sent = all[..asked_before]
+                .iter()
+                .rev()
+                .find(|asked| asked.messages.iter().any(|m| m.text.contains("go on 5")))
+                .expect("the member's last request");
+            let (_, prefix) = summary.messages.split_last().unwrap();
+            assert!(prefix.len() > 1, "{case}");
+            assert!(sent.messages.starts_with(prefix), "{case}");
+            assert_eq!(summary.model, sent.model, "{case}");
+            assert_eq!(summary.tools, sent.tools, "{case}");
+            assert!(!summary.options.prefer_no_thinking, "{case}");
+            assert_eq!(
+                summary.options.reasoning_effort, sent.options.reasoning_effort,
+                "{case}"
+            );
+            assert_eq!(
+                summary.options.reasoning_effort,
+                Some(atomcode_kernel::provider::ReasoningEffort::High),
+                "{case}"
+            );
+        } else {
+            assert!(summary.options.prefer_no_thinking, "{case}");
+        }
+
+        // Once, and to whoever wrote it.
+        let after = billed();
+        for id in ["talk", "other"] {
+            let spent = after.get(id).unwrap_or(&0) - before.get(id).unwrap_or(&0);
+            assert_eq!(spent, if id == writer { 1_010 } else { 0 }, "{case}: {id}");
+        }
+        mounted.shutdown().await;
+    }
+}

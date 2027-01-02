@@ -2168,6 +2168,118 @@ mod tests {
         ));
     }
 
+    /// A summary replays the conversation to read it from the cache, and the cache
+    /// is found by everything compared here: another thinking setting or effort
+    /// would bill the whole history as new.
+    #[tokio::test]
+    async fn a_replayed_summary_request_matches_the_conversations_cached_one() {
+        use atomcode_kernel::message::ParentPromptContext;
+
+        struct Bodies(AnthropicConfig, std::sync::Mutex<Vec<Value>>);
+        #[async_trait]
+        impl LlmProvider for Bodies {
+            fn model_name(&self) -> &str {
+                &self.0.model
+            }
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                tools: &[ToolDef],
+                options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                let body = build_request_body(&self.0.model, messages, tools, options, &self.0);
+                self.1.lock().unwrap().push(body);
+                Ok(Box::pin(futures::stream::iter([
+                    StreamEvent::TextDelta("the summary".into()),
+                    StreamEvent::Done { truncated: false },
+                ])))
+            }
+        }
+        fn unmarked(mut value: Value) -> Value {
+            match &mut value {
+                Value::Object(fields) => {
+                    fields.remove("cache_control");
+                    fields.values_mut().for_each(|v| *v = unmarked(v.take()));
+                }
+                Value::Array(items) => items.iter_mut().for_each(|v| *v = unmarked(v.take())),
+                _ => {}
+            }
+            value
+        }
+
+        let mut thought = Message::assistant("first answer", vec![]);
+        thought.reasoning_blocks = vec![ReasoningBlock {
+            text: "why".into(),
+            opaque: Some("sig".into()),
+            provider: Some("anthropic".into()),
+        }];
+        let history = [
+            Message::system("persona"),
+            Message::user("first"),
+            thought,
+            Message::user("second"),
+            Message::assistant("second answer", vec![]),
+        ];
+        let tools = [ToolDef {
+            name: "bash".into(),
+            description: "run a command".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        for model in ["claude-opus-4-8", "claude-opus-5", "claude-opus-5-6"] {
+            for effort in [Some(ReasoningEffort::High), None] {
+                let mut config = cfg();
+                config.model = model.into();
+                config.thinking = true;
+                let options = ChatOptions {
+                    reasoning_effort: effort,
+                    ..Default::default()
+                };
+                let sent = build_request_body(model, &history, &tools, &options, &config);
+
+                let provider = Bodies(config, Default::default());
+                let parent = ParentPromptContext {
+                    tools: tools.to_vec().into(),
+                    reasoning_effort: effort,
+                    replay: None,
+                };
+                crate::compaction::summarize_span(
+                    &provider,
+                    &history[1..],
+                    Some(&history),
+                    None,
+                    Some(&parent),
+                )
+                .await
+                .unwrap();
+                let bodies = provider.1.into_inner().unwrap();
+                let [replayed] = bodies.as_slice() else {
+                    panic!("{model}: one request, got {}", bodies.len());
+                };
+
+                assert_eq!(sent["thinking"]["type"], "adaptive", "{model}");
+                for field in [
+                    "model",
+                    "thinking",
+                    "output_config",
+                    "tool_choice",
+                    "tools",
+                    "system",
+                ] {
+                    assert_eq!(sent.get(field), replayed.get(field), "{model} {field}");
+                }
+                let before = unmarked(sent["messages"].clone());
+                let after = unmarked(replayed["messages"].clone());
+                assert!(
+                    after
+                        .as_array()
+                        .unwrap()
+                        .starts_with(before.as_array().unwrap()),
+                    "{model}: {after}\n{before}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn no_thinking_suppresses_adaptive_and_deepseek_default_effort() {
         for deepseek in [false, true] {

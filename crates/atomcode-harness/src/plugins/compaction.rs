@@ -319,11 +319,11 @@ impl StrategyView {
                 .map_or(0, |index| index + 1);
             (matched > 0 && matched >= through_summaries).then_some(ParentPromptContext {
                 tools: sent.tools,
+                reasoning_effort: sent.reasoning_effort,
                 replay: Some(ParentPromptReplay {
                     messages: sent.messages,
                     system_messages,
                     history: through_summaries..=matched,
-                    reasoning_effort: sent.reasoning_effort,
                 }),
             })
         });
