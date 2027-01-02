@@ -27,6 +27,8 @@ fn _isolate_atomcode_home() {
 
 const TITLE: &str = "修复登录";
 const SUGGESTION: &str = "跑一下测试。";
+/// Ends a turn with a question to the person, which is when a suggestion is asked for.
+const ASKS: &str = "done. 要跑一下测试吗？";
 
 /// Tells the three kinds of request apart and answers each its own way.
 struct Model {
@@ -88,7 +90,10 @@ impl LlmProvider for Provider {
                     "task",
                     serde_json::json!({ "description": "look around", "task": "看一下目录" }),
                 ),
-                _ => StreamEvent::TextDelta("done".into()),
+                Some(m) if m.role == Role::User && m.text == "just do it" => {
+                    StreamEvent::TextDelta("done".into())
+                }
+                _ => StreamEvent::TextDelta(ASKS.into()),
             };
             ("turn", answer)
         };
@@ -399,6 +404,24 @@ async fn what_to_say_next_is_suggested_when_the_work_is_over_and_billed() {
     };
     let store = store(project.path());
     until(&store, &id, |meta| billed(meta) == 24).await;
+}
+
+/// A reply that only reports leaves nothing to answer, so nothing is asked or paid.
+#[tokio::test]
+async fn a_reply_that_asks_nothing_gets_no_suggestion() {
+    let project = tempfile::tempdir().unwrap();
+    let model = Model::new(1);
+    let mut start = start(project.path(), &model, SessionMode::Fresh);
+    start.agent.next_prompt_suggestions = true;
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    turn(&mut runtime, "just do it").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(model.asked("suggestion"), 0);
+
+    turn(&mut runtime, "hello").await;
+    assert_eq!(suggested(&mut runtime).await, "跑一下测试");
+    assert_eq!(model.asked("suggestion"), 1);
+    stop(runtime).await;
 }
 
 /// `[ui] next_prompt_suggestions = false`: nothing is asked, so nothing is paid.

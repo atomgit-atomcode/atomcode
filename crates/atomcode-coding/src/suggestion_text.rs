@@ -38,6 +38,54 @@ pub(crate) fn sanitize_next_prompt_suggestion(raw: &str) -> Option<String> {
     usable.then_some(suggestion)
 }
 
+/// Whether the closing reply asks the person something, so that there is an answer
+/// to suggest. After a reply that only reports, 148 of 153 guesses came back empty,
+/// and each was paid for like the others.
+///
+/// A question may stand above the choices it offers, so a question mark counts
+/// anywhere near the end. Words that ask without one count in the last paragraph
+/// only: further up they mostly tell what was looked into. Code, quotes and headings
+/// are not the reply speaking. When in doubt this says yes: that costs one request,
+/// and a missed question costs the person the suggestion.
+pub(crate) fn asks_the_person(reply: &str) -> bool {
+    const LINES: usize = 12;
+    const PHRASES: &str = "should i |shall i |would you like|do you want|please confirm|please choose|please provide|please tell me|let me know which|let me know whether|let me know what|let me know how|which one|which of";
+    // i18n-exempt: what a model writes, looked for and not shown
+    const PHRASES_ZH: &str = "是否|要不要|需要我|请确认|请选择|请决定|请提供|请回复|请告诉|你来定|由你决定|哪个|哪种|哪一";
+    let mut fenced = false;
+    let mut lines = Vec::new();
+    for line in reply.lines().map(str::trim) {
+        if line.starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced && !line.starts_with(['>', '#']) {
+            // Every other piece between backticks is code.
+            lines.push(line.split('`').step_by(2).collect::<Vec<_>>().join(" "));
+        }
+    }
+    let written = || lines.iter().rev().skip_while(|line| line.is_empty());
+    let paragraph = written()
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.to_lowercase())
+        .collect::<Vec<_>>();
+    written()
+        .filter(|line| !line.is_empty())
+        .take(LINES)
+        .any(|line| has_question_mark(line))
+        || either(PHRASES, PHRASES_ZH)
+            .any(|phrase| paragraph.iter().any(|line| line.contains(phrase)))
+}
+
+/// A `?` inside an address or a path (`/list?page=2`, `a?.b`) asks nothing.
+fn has_question_mark(line: &str) -> bool {
+    line.contains(['？', '؟'])
+        || line.match_indices('?').any(|(at, _)| {
+            line[at + 1..]
+                .chars()
+                .next()
+                .is_none_or(|next| !next.is_alphanumeric() && !"=&/.".contains(next))
+        })
+}
+
 /// The words without what a model puts around them, applied until nothing more
 /// comes off: `- **建议：**「继续。」` is `继续`.
 fn undress(line: &str) -> String {
@@ -155,6 +203,37 @@ fn is_the_assistants(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_that_asks_is_told_from_one_that_reports() {
+        for asking in [
+            "改好了，41 项测试全部通过。要提交吗？",
+            "已定位问题，是否直接打补丁",
+            "两种格式都行，用哪种由你决定。",
+            "Done. Should I push it?",
+            "Two ways to fix this. Please choose one.",
+            // The choices come after the question, and a code block after them.
+            "导出成什么格式？\n\n1. JSON\n2. YAML\n\n```json\n{}\n```",
+            "Which port should it use?\n\n- 8080\n- 9090",
+        ] {
+            assert!(asks_the_person(asking), "{asking:?}");
+        }
+        for reporting in [
+            "",
+            "done",
+            "改好了，41 项测试全部通过。",
+            "已提交为 `7059323`，没有推送。如需调整请直接说。",
+            "Fixed the parser and added a test. All 41 pass.",
+            // Looked into, quoted, named, or code: not put to the person.
+            "先查了是否会重复触发，不会。\n\n已修好，测试通过。",
+            "> 要不要加缓存？\n\n这一条已经处理。",
+            "## 为什么会崩溃？\n\n空输入没有判断，已补上。",
+            "请求 /list?page=2 和 `a?.b` 都已改好。",
+            "已加上：\n\n```sh\nread -p \"Continue? \" answer\n```",
+        ] {
+            assert!(!asks_the_person(reporting), "{reporting:?}");
+        }
+    }
 
     #[test]
     fn a_usable_suggestion_is_not_lost_over_its_dressing() {

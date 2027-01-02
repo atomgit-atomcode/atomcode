@@ -146,6 +146,10 @@ impl LlmProvider for Scripted {
                 StreamEvent::TextDelta("接着把登录那条补上".into())
             }
             Some(m) if m.role == Role::Tool => StreamEvent::TextDelta(format!("saw: {}", m.text)),
+            // 结尾在问人,才有「接下来怎么答」可以建议。
+            Some(m) if m.role == Role::User && m.text == "修一下登录" => {
+                StreamEvent::TextDelta("改好了一处。登录那条要补上吗？".into())
+            }
             _ => StreamEvent::TextDelta(format!("answer {n}")),
         };
         Ok(Box::pin(futures::stream::iter(vec![
@@ -593,7 +597,7 @@ async fn a_front_end_hears_the_turn_and_the_facts_of_the_session_the_runtime_run
     );
 }
 
-/// 一个回合自己结束之后,宿主把「接下来也许会说什么」告诉屏幕。
+/// 一个回合以提问结束之后,宿主把「接下来也许会说什么」告诉屏幕。
 ///
 /// 钉的是**宿主那一段**:运行时一直在采这一次样(交互式启动就开着),而此前
 /// 它掉在 `translate` 的 `_ => None` 里 —— 每个回合白采一次,没有任何一处

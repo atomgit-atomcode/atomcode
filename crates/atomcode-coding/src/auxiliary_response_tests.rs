@@ -49,7 +49,7 @@ fn unsafe_streams(text: &str) -> Vec<Vec<StreamEvent>> {
 fn history() -> Vec<Message> {
     vec![
         Message::user("修复错误"),
-        Message::assistant("修改完成", vec![]),
+        Message::assistant("修改完成，要继续处理吗？", vec![]),
     ]
 }
 

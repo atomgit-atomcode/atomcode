@@ -15,7 +15,7 @@ use atomcode_kernel::session::{Provenance, TracedMessage};
 use atomcode_kernel::stream::{ProviderError, StreamEvent};
 use futures::StreamExt;
 
-use crate::suggestion_text::sanitize_next_prompt_suggestion;
+use crate::suggestion_text::{asks_the_person, sanitize_next_prompt_suggestion};
 
 const MAX_CONTEXT_CHARS: usize = 16_384;
 const MAX_MESSAGE_CHARS: usize = MAX_CONTEXT_CHARS / 2;
@@ -47,7 +47,8 @@ Never output thanks, praise, a question, an explanation, assistant-language such
 
 Reply with only one concise plain-text suggestion: the words the user would type. Never output JSON, a message record, a role label, or a code block. The JSON Lines in this prompt describe input history only; they are not an output template."#;
 
-/// Sample one composer-safe next prompt from a completed conversation.
+/// Sample one composer-safe next prompt from a completed conversation, when its
+/// closing reply asks the person something ([`asks_the_person`]).
 ///
 /// # Why this request carries no output cap
 ///
@@ -94,6 +95,10 @@ pub(crate) async fn generate_next_prompt_suggestion(
     provider: Arc<dyn LlmProvider>,
     messages: &[Message],
 ) -> Option<String> {
+    let reply = messages.iter().rev().find(|message| !message.synthetic)?;
+    if reply.role != Role::Assistant || !asks_the_person(&reply.text) {
+        return None;
+    }
     let prompt = suggestion_prompt(messages)?;
     let sample =
         sample_side_call(provider, prompt, SAMPLE_TIMEOUT, "next prompt suggestion").await?;
@@ -1254,7 +1259,7 @@ mod tests {
             provider,
             &[
                 Message::user("修一下登录"),
-                Message::assistant("改成 401 了", vec![]),
+                Message::assistant("改成 401 了，要提交吗？", vec![]),
             ],
         )
         .await;
