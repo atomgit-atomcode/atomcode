@@ -15,6 +15,7 @@ pub mod grape;
 pub mod http;
 pub mod oauth;
 pub mod openrouter;
+pub mod trust;
 
 pub use oauth::*;
 

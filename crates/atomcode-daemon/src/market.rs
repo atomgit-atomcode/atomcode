@@ -409,12 +409,21 @@ fn resolve(settings: &Settings, artifact: &Artifact) -> Target {
     target
 }
 
+/// `reqwest::get`, trusting what every other client here trusts.
+pub(crate) async fn download(url: &str) -> reqwest::Result<reqwest::Response> {
+    atomcode_auth::trust::apply_async(reqwest::Client::builder())
+        .build()?
+        .get(url)
+        .send()
+        .await
+}
+
 async fn fetch_document(settings: &Settings) -> Result<String, String> {
     match &settings.base {
         Base::Http(prefix) => {
             let url = join_http(prefix, "market.json");
             settings.plaintext_allowed(&url)?;
-            let client = reqwest::Client::builder()
+            let client = atomcode_auth::trust::apply_async(reqwest::Client::builder())
                 .timeout(Duration::from_secs(20))
                 .build()
                 .map_err(|error| {
@@ -1070,7 +1079,7 @@ async fn fetch_target(settings: &Settings, target: &Target) -> Result<Vec<u8>, S
         return Err(t(Msg::WebMarketEntryNoDownloadLocation).into_owned());
     };
     settings.plaintext_allowed(url)?;
-    let response = reqwest::get(url).await.map_err(|error| {
+    let response = download(url).await.map_err(|error| {
         t(Msg::WebDownloadFailed {
             error: &error.to_string(),
         })

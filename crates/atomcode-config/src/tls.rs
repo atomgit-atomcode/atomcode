@@ -1,4 +1,5 @@
-//! Process-wide TLS-version policy.
+//! Process-wide TLS policy: which certificate authorities to trust
+//! ([`extra_roots`]) and which protocol version to use.
 //!
 //! Some networks run a middlebox that resets TLS 1.3 handshakes at the connection
 //! layer (`os error 10054` / "connection reset" on Windows) while allowing TLS 1.2 —
@@ -10,12 +11,107 @@
 //! while automatic fallback is scoped to first-party endpoints and is only
 //! latched after a TLS-1.2 retry succeeds.
 
+use rustls::pki_types::{pem::PemObject, CertificateDer};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 /// Env override: `ATOMCODE_TLS_MAX=1.2` caps outbound TLS at 1.2 from process start.
 /// An escape hatch for users on a TLS-1.3-hostile network (works before any request)
 /// and a way to skip the first-request reset+retry the auto-fallback would otherwise do.
 pub const MAX_ENV: &str = "ATOMCODE_TLS_MAX";
+
+/// Env: a PEM file of certificate authorities to trust besides the built-in and
+/// system ones. Only AtomCode reads it; `SSL_CERT_FILE` is honored too, but it
+/// takes the place of the system store and other programs follow it as well.
+pub const CA_BUNDLE_ENV: &str = "ATOMCODE_CA_BUNDLE";
+
+/// The certificate authorities a client must trust on top of the ones built into
+/// reqwest, as DER. Each has been checked, so none can fail the client's build.
+///
+/// Read once per process: a change takes effect at the next start.
+pub fn extra_roots() -> impl Iterator<Item = &'static [u8]> {
+    static SYSTEM: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
+    SYSTEM
+        .get_or_init(system_roots)
+        .iter()
+        .chain(ca_bundle().as_ref().into_iter().flatten())
+        .map(AsRef::as_ref)
+}
+
+/// Why the file named by [`CA_BUNDLE_ENV`] is not in use, in the user's words;
+/// `None` when it is, or when there is none.
+pub fn ca_bundle_problem() -> Option<String> {
+    ca_bundle().as_ref().err().map(BundleProblem::message)
+}
+
+/// The system store, or what `SSL_CERT_FILE` / `SSL_CERT_DIR` put in its place.
+/// Windows needs no list: reqwest uses SChannel there, which asks the store itself.
+fn system_roots() -> Vec<CertificateDer<'static>> {
+    if cfg!(target_os = "windows") {
+        return Vec::new();
+    }
+    let found = rustls_native_certs::load_native_certs();
+    for error in &found.errors {
+        tracing::warn!("system certificate not loaded: {error}");
+    }
+    usable(found.certs)
+}
+
+#[derive(Debug)]
+enum BundleProblem {
+    Unreadable(PathBuf, std::io::Error),
+    NoCertificate(PathBuf),
+}
+
+impl BundleProblem {
+    fn message(&self) -> String {
+        use crate::i18n::{t, Msg};
+        match self {
+            Self::Unreadable(path, error) => t(Msg::ConfigCaBundleUnreadable {
+                path: &path.display().to_string(),
+                error: &error.to_string(),
+            }),
+            Self::NoCertificate(path) => t(Msg::ConfigCaBundleEmpty {
+                path: &path.display().to_string(),
+            }),
+        }
+        .into_owned()
+    }
+}
+
+fn ca_bundle() -> &'static Result<Vec<CertificateDer<'static>>, BundleProblem> {
+    static BUNDLE: OnceLock<Result<Vec<CertificateDer<'static>>, BundleProblem>> = OnceLock::new();
+    BUNDLE.get_or_init(
+        || match std::env::var_os(CA_BUNDLE_ENV).filter(|path| !path.is_empty()) {
+            Some(path) => read_bundle(Path::new(&path)),
+            None => Ok(Vec::new()),
+        },
+    )
+}
+
+fn read_bundle(path: &Path) -> Result<Vec<CertificateDer<'static>>, BundleProblem> {
+    let pem = std::fs::read(path).map_err(|error| BundleProblem::Unreadable(path.into(), error))?;
+    let roots = usable(CertificateDer::pem_slice_iter(&pem).filter_map(Result::ok));
+    if roots.is_empty() {
+        return Err(BundleProblem::NoCertificate(path.into()));
+    }
+    Ok(roots)
+}
+
+/// Only the certificates rustls takes as a root. Old system stores hold some it
+/// does not, and reqwest gives up on the whole client at the first (issue #514).
+fn usable(
+    found: impl IntoIterator<Item = CertificateDer<'static>>,
+) -> Vec<CertificateDer<'static>> {
+    let (kept, rejected): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|cert| rustls::RootCertStore::empty().add(cert.clone()).is_ok());
+    if !rejected.is_empty() {
+        tracing::warn!("skipped {} unusable root certificate(s)", rejected.len());
+    }
+    kept
+}
 
 /// Latched once [`latch_managed_tls12`] fires; never cleared for the process lifetime
 /// (a TLS-1.3-hostile path does not heal mid-session, and re-probing 1.3 on every
@@ -83,6 +179,34 @@ fn value_requests_tls12(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BAD_CERT: &str = "-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n";
+    const GOOD_CERT: &str = include_str!("../../atomcode-capabilities/tests/fixtures/tls/ca.pem");
+
+    fn bundle(content: &str) -> Result<usize, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corp.pem");
+        std::fs::write(&path, content).unwrap();
+        read_bundle(&path)
+            .map(|roots| roots.len())
+            .map_err(|problem| problem.message())
+    }
+
+    #[test]
+    fn a_bundle_keeps_its_good_certificates_and_drops_the_bad_ones() {
+        // One that rustls rejects would make reqwest refuse the whole client.
+        assert_eq!(bundle(&format!("{BAD_CERT}{GOOD_CERT}")), Ok(1));
+    }
+
+    #[test]
+    fn a_bundle_with_nothing_to_trust_says_which_file_and_why() {
+        for content in ["", "not a certificate", BAD_CERT] {
+            assert!(bundle(content).unwrap_err().contains("corp.pem"));
+        }
+        let missing = read_bundle(Path::new("no/such/corp.pem")).unwrap_err();
+        assert!(matches!(missing, BundleProblem::Unreadable(..)));
+        assert!(missing.message().contains("corp.pem"));
+    }
 
     #[test]
     fn value_1_2_requests_the_cap() {

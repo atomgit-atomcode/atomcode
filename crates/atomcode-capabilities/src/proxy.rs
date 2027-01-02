@@ -58,11 +58,11 @@ fn force_tls12() -> bool {
     }
 }
 
-/// Apply the process proxy policy to an async reqwest client builder, then cap at
-/// TLS 1.2 when [`force_tls12`] is set.
+/// Apply the process network policy to an async reqwest client builder: proxy,
+/// DNS, trusted certificate authorities, and a TLS 1.2 cap when [`force_tls12`].
 pub(crate) fn apply_async_proxy_policy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     #[cfg(feature = "provider")]
-    let builder = atomcode_auth::dns::apply_async(builder);
+    let builder = atomcode_auth::trust::apply_async(atomcode_auth::dns::apply_async(builder));
     let builder = if proxy_disabled() {
         builder.no_proxy()
     } else {
@@ -82,7 +82,7 @@ pub(crate) fn apply_blocking_proxy_policy(
     builder: reqwest::blocking::ClientBuilder,
 ) -> reqwest::blocking::ClientBuilder {
     #[cfg(feature = "provider")]
-    let builder = atomcode_auth::dns::apply_blocking(builder);
+    let builder = atomcode_auth::trust::apply_blocking(atomcode_auth::dns::apply_blocking(builder));
     let builder = if proxy_disabled() {
         builder.no_proxy()
     } else {

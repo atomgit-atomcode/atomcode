@@ -87,6 +87,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         }
         Msg::NetworkConnectHint => "网络连接失败。请检查网络、防火墙和代理设置（/proxy 或 HTTPS_PROXY），然后重试 /login。".into(),
         Msg::LoginProxyRefused => "代理服务器拒绝连接。请检查代理程序和端口。如果网络允许直连，可执行 /proxy no_proxy 后重试 /login。".into(),
+        Msg::LoginCertificateNotTrusted => "服务器证书不受信任。如果公司网络使用自己的证书，请加入系统证书库，或用环境变量 ATOMCODE_CA_BUNDLE 指定它的 PEM 文件，然后重启。".into(),
         Msg::NetworkConnectHintNoResolver =>
             "网络连接失败，且本机 /etc/resolv.conf 不可读。Termux 环境会尝试使用 $PREFIX/etc/resolv.conf，请检查该文件中是否有可用的 nameserver，并检查网络与代理。也可临时挂载有效配置：proot -b $PREFIX/etc/resolv.conf:/etc/resolv.conf atomcode。".into(),
         Msg::CpSetupHeader =>
@@ -2609,7 +2610,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             format!("{config_path} 中的 ACP 配置无效").into()
         }
         Msg::CliSomeSettingsNotInEffect { config_path, warning_list } => {
-            format!("{config_path} 中有些配置没有生效：\n{warning_list}").into()
+            format!("有些配置没有生效（{config_path}）：\n{warning_list}").into()
         }
         Msg::CliFailedLoadUsingDefaultConfiguration { config_path, error } => {
             format!("加载 {config_path} 失败（{error}），改用默认配置。").into()
@@ -3510,6 +3511,12 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::ConfigFailedParseConfig { path } => format!("解析配置失败：{path}").into(),
         Msg::ConfigProvidersIgnored { name, error } => {
             format!("已忽略 [providers.{name}]：{error}").into()
+        }
+        Msg::ConfigCaBundleUnreadable { path, error } => {
+            format!("环境变量 ATOMCODE_CA_BUNDLE 已忽略：读不了 {path}（{error}）").into()
+        }
+        Msg::ConfigCaBundleEmpty { path } => {
+            format!("环境变量 ATOMCODE_CA_BUNDLE 已忽略：{path} 里没有可用的 PEM 证书").into()
         }
         Msg::ConfigUnknownLspServerOption { extension, key, meant } => {
             let hint = meant.map(|meant| format!("，是不是想写 {meant}？")).unwrap_or_default();

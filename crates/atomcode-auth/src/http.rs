@@ -40,7 +40,10 @@ fn apply(builder: ClientBuilder, cfg: Option<&ProxyConfig>) -> Result<ClientBuil
 }
 
 fn build(cfg: Option<&ProxyConfig>, tls12: bool) -> Result<Client> {
-    let mut builder = apply(crate::dns::apply_blocking(Client::builder()), cfg)?;
+    let mut builder = apply(
+        crate::trust::apply_blocking(crate::dns::apply_blocking(Client::builder())),
+        cfg,
+    )?;
     if tls12 {
         builder = builder.max_tls_version(reqwest::tls::Version::TLS_1_2);
     }

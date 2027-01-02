@@ -23,6 +23,13 @@ fs2 = "0.4"
 sha2 = "0.10"
 # Same-directory temporary file + platform-correct atomic replacement.
 tempfile = "3"
+tracing = "0.1"
+# The certificate authorities of the operating system, for `tls::extra_roots`.
+rustls-native-certs = "0.8"
+# Parser only, no crypto provider: checks each certificate before reqwest gets
+# it, because one that rustls rejects makes reqwest refuse the whole client
+# (issue #514). Both are already in the tree through reqwest.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 # `getpwnam_r` for the sudo-aware home lookup in util::real_home_dir.

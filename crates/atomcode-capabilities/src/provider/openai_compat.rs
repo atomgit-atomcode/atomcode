@@ -459,98 +459,15 @@ impl OpenAiCompatProvider {
     }
 }
 
-/// Build a fresh streaming HTTP client from the process's current proxy env.
+/// Build a fresh streaming HTTP client from the process's current network policy.
 /// Extracted so [`SwappableClient`] can rebuild an identical client with an EMPTY
 /// connection pool when a pooled connection goes stale. `pub(crate)`: the
 /// Responses-API adapter reuses the identical client policy.
-#[cfg(test)]
-pub(crate) fn build_http_client(
-    connect_timeout: std::time::Duration,
-    skip_tls_verify: bool,
-    user_agent: Option<String>,
-    force_tls12: bool,
-) -> Result<reqwest::Client, ProviderError> {
-    build_account_http_client(
-        connect_timeout,
-        skip_tls_verify,
-        user_agent,
-        force_tls12,
-        false,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn build_account_http_client(
-    connect_timeout: std::time::Duration,
-    skip_tls_verify: bool,
-    user_agent: Option<String>,
-    force_tls12: bool,
-    custom_headers: bool,
-) -> Result<reqwest::Client, ProviderError> {
-    build_account_http_client_with_proxy(
-        connect_timeout,
-        skip_tls_verify,
-        user_agent,
-        force_tls12,
-        custom_headers,
-        None,
-    )
-}
-
 pub(crate) fn build_account_http_client_with_proxy(
     connect_timeout: std::time::Duration,
     skip_tls_verify: bool,
     user_agent: Option<String>,
     force_tls12: bool,
-    custom_headers: bool,
-    proxy: Option<&atomcode_config::proxy::ProxyConfig>,
-) -> Result<reqwest::Client, ProviderError> {
-    // First attempt: webpki base + OS native store + SSL_CERT_FILE (add_trusted_roots).
-    match build_http_client_inner(
-        connect_timeout,
-        skip_tls_verify,
-        user_agent.clone(),
-        force_tls12,
-        true,
-        custom_headers,
-        proxy,
-    ) {
-        Ok(client) => Ok(client),
-        Err(first) => {
-            // BACKSTOP (issue #514): even with the per-cert probe in `add_trusted_roots`,
-            // a poisoned SSL_CERT_FILE (or any other trust-root surprise) rejected by
-            // rustls at `.build()` aborts the ENTIRE client — leaving every provider dead
-            // on startup with an opaque "builder error". Rather than a total outage, retry
-            // ONCE with the INFALLIBLE webpki base only. Public-CA endpoints (the gateway,
-            // model APIs) still work; only a corporate MITM root would be lost, and a
-            // request-time TLS error is far better than a client that never builds.
-            tracing::warn!(
-                "http client build failed with the OS/SSL_CERT_FILE trust roots ({}); \
-                 retrying with the webpki base only — a custom/corporate root may be ignored (issue #514)",
-                first.message
-            );
-            build_http_client_inner(
-                connect_timeout,
-                skip_tls_verify,
-                user_agent,
-                force_tls12,
-                false,
-                custom_headers,
-                proxy,
-            )
-        }
-    }
-}
-
-/// Build a client with a single trust-root policy. `trust_os_roots=false` uses only
-/// the infallible webpki base (the backstop path); `true` layers the OS native store
-/// and `SSL_CERT_FILE` on top via [`add_trusted_roots`].
-fn build_http_client_inner(
-    connect_timeout: std::time::Duration,
-    skip_tls_verify: bool,
-    user_agent: Option<String>,
-    force_tls12: bool,
-    trust_os_roots: bool,
     custom_headers: bool,
     proxy: Option<&atomcode_config::proxy::ProxyConfig>,
 ) -> Result<reqwest::Client, ProviderError> {
@@ -575,18 +492,6 @@ fn build_http_client_inner(
     if force_tls12 {
         builder = builder.max_tls_version(reqwest::tls::Version::TLS_1_2);
     }
-    // TLS trust (issue #514): webpki base roots are always present so `.build()`
-    // never hard-fails on certs; layer the OS native store (corporate MITM CAs)
-    // and SSL_CERT_FILE on top, additively and best-effort. This is the DEFAULT
-    // v2 provider path. Mirrors `core::provider::add_trusted_roots` — kept
-    // crate-local because capabilities does not depend on core.
-    // Skip the rustls root-layering on Windows: the native-tls (SChannel) default backend
-    // trusts the Windows system store natively, and re-feeding certs through native-tls's
-    // parser risks rejecting one rustls accepted. Runtime `cfg!` keeps the fn referenced
-    // (no dead_code) while compiling the call out on Windows.
-    if trust_os_roots && !cfg!(target_os = "windows") {
-        builder = add_trusted_roots(builder);
-    }
     if skip_tls_verify {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -598,75 +503,6 @@ fn build_http_client_inner(
         message: format!("http client build failed: {}", retry::err_chain(&e)),
         ..Default::default()
     })
-}
-
-/// Add the OS native root store and `SSL_CERT_FILE` (if set) to the builder's
-/// trusted roots, ON TOP of the built-in webpki roots. Best-effort: unparseable
-/// certs, an unreadable/malformed `SSL_CERT_FILE`, or native-store load errors
-/// are warned and skipped — NEVER fatal (the webpki base guarantees a working
-/// client). Mirrors `core::provider::add_trusted_roots`; codex-style graceful
-/// `load_native_certs`. See issue #514.
-pub(crate) fn add_trusted_roots(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    // 1) OS native roots (corporate MITM CAs live here).
-    let native = rustls_native_certs::load_native_certs();
-    if !native.errors.is_empty() {
-        tracing::warn!(
-            "loaded OS native roots with {} error(s); using the {} that parsed (issue #514)",
-            native.errors.len(),
-            native.certs.len()
-        );
-    }
-    // `reqwest::Certificate::from_der` does NOT validate under rustls — it just stores
-    // the bytes and defers validation to `rustls::RootCertStore::add` INSIDE `.build()`,
-    // which aborts the WHOLE client on the first cert rustls rejects (a legacy OS root
-    // without X509v3 extensions is enough). Pre-filter each cert through the same rustls
-    // parser so one bad OS root can't take every provider down. reqwest's own native
-    // loader is likewise tolerant; ours must be too. See issue #514.
-    let mut rejected = 0usize;
-    for der in native.certs {
-        if rustls::RootCertStore::empty().add(der.clone()).is_err() {
-            rejected += 1;
-            continue;
-        }
-        if let Ok(cert) = reqwest::Certificate::from_der(der.as_ref()) {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    if rejected > 0 {
-        tracing::warn!(
-            "skipped {rejected} OS root cert(s) rustls rejected; they would have aborted the whole client build (issue #514)"
-        );
-    }
-
-    // 2) SSL_CERT_FILE override/extra (empty string = unset). Loaded explicitly
-    //    for cross-platform certainty. reqwest's `Certificate` is validated only
-    //    at `.build()`; unlike the native loop above we do NOT pre-probe these
-    //    (no DER in hand from `from_pem_bundle`), so a MALFORMED SSL_CERT_FILE
-    //    still poisons `.build()` — but the `build_http_client` BACKSTOP catches
-    //    that and rebuilds on the webpki base (never a panic; the file is then
-    //    ignored with a warning rather than killing the client). See #514.
-    let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty()) else {
-        return builder;
-    };
-    let Ok(pem) = std::fs::read(&path) else {
-        tracing::warn!("SSL_CERT_FILE={path:?} could not be read; ignoring (issue #514)");
-        return builder;
-    };
-    match reqwest::Certificate::from_pem_bundle(&pem) {
-        Ok(certs) => {
-            let count = certs.len();
-            for c in certs {
-                builder = builder.add_root_certificate(c);
-            }
-            tracing::info!("Loaded {count} TLS root(s) from SSL_CERT_FILE={path:?} (issue #514)");
-        }
-        Err(e) => {
-            tracing::warn!(
-                "SSL_CERT_FILE={path:?} is not a valid PEM bundle: {e}; ignoring (issue #514)"
-            );
-        }
-    }
-    builder
 }
 
 /// An HTTP client held behind a rebuild seam. `for_request()` refreshes automatic
@@ -8557,95 +8393,5 @@ mod tests {
             "2nd request must have effort stripped after the 400: {}",
             bodies[1]
         );
-    }
-
-    // ---- TLS root trust (issue #514) ----
-
-    #[test]
-    #[serial_test::serial(ssl_cert_file_env)]
-    fn build_http_client_builds_with_webpki_base_no_ssl_cert_file() {
-        std::env::remove_var("SSL_CERT_FILE");
-        // Plain build must succeed on the webpki base roots.
-        assert!(build_http_client(std::time::Duration::from_secs(5), false, None, false).is_ok());
-    }
-
-    #[test]
-    #[serial_test::serial(ssl_cert_file_env)]
-    fn build_http_client_recovers_from_malformed_ssl_cert_file_via_backstop() {
-        // A malformed SSL_CERT_FILE poisons the first `.build()` (rustls rejects the
-        // cert). BEFORE the #514 backstop this killed the whole client and left every
-        // provider dead on startup with an opaque "builder error". Now it must fall
-        // back to the infallible webpki base and STILL build — resilience over outage.
-        let tmp = tempfile::tempdir().unwrap();
-        let cert_path = tmp.path().join("roots.pem");
-        std::fs::write(
-            &cert_path,
-            "-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n",
-        )
-        .unwrap();
-        std::env::set_var("SSL_CERT_FILE", &cert_path);
-        let built = build_http_client(std::time::Duration::from_secs(5), false, None, false);
-        std::env::remove_var("SSL_CERT_FILE");
-        assert!(
-            built.is_ok(),
-            "a malformed SSL_CERT_FILE must fall back to the webpki base, not abort the client"
-        );
-    }
-
-    /// Only where reqwest is built on rustls. The Windows build uses SChannel
-    /// (`native-tls`) so that `*.atomgit.com` is not RST as a rustls fingerprint, and
-    /// there `from_der` validates through the OS instead of deferring to `build()` — the
-    /// premise this proof rests on. The user-facing backstop is covered on both backends
-    /// by `build_http_client_recovers_from_malformed_ssl_cert_file_via_backstop`.
-    #[test]
-    #[cfg(not(target_os = "windows"))]
-    fn reqwest_aborts_whole_build_on_one_bad_root() {
-        // ROOT-CAUSE PROOF (issue #514): `reqwest::Certificate::from_der` stores bytes
-        // WITHOUT validating under rustls; validation is deferred to
-        // `rustls::RootCertStore::add` inside `.build()`, which propagates an error and
-        // aborts the ENTIRE client on the first cert it rejects. A single legacy OS root
-        // is therefore enough to take every provider down — which is exactly why
-        // `add_trusted_roots` must pre-filter each cert.
-        let junk = reqwest::Certificate::from_der(&[0x30, 0x03, 0x02, 0x01, 0x00])
-            .expect("from_der stores bytes without validating under rustls");
-        let built = reqwest::Client::builder()
-            .add_root_certificate(junk)
-            .build();
-        assert!(
-            built.is_err(),
-            "reqwest aborts the whole build on one bad user root — the failure we defend against"
-        );
-    }
-
-    #[test]
-    fn rustls_probe_rejects_garbage_der_and_accepts_a_real_root() {
-        use rustls::pki_types::CertificateDer;
-        // The same probe `add_trusted_roots` uses to skip poison certs.
-        let probe = |der: Vec<u8>| {
-            rustls::RootCertStore::empty()
-                .add(CertificateDer::from(der))
-                .is_ok()
-        };
-        assert!(
-            !probe(vec![0x30, 0x03, 0x02, 0x01, 0x00]),
-            "garbage DER must be rejected by the probe (kept out of reqwest's builder)"
-        );
-        // A genuine OS root — if the machine has any — must be accepted, so the probe
-        // does not throw away the real trust anchors we need.
-        let native = rustls_native_certs::load_native_certs();
-        if let Some(good) = native.certs.into_iter().next() {
-            assert!(
-                probe(good.as_ref().to_vec()),
-                "a real OS root must survive the probe"
-            );
-        }
-    }
-
-    #[test]
-    #[serial_test::serial(ssl_cert_file_env)]
-    fn build_http_client_skip_tls_verify_still_builds() {
-        std::env::remove_var("SSL_CERT_FILE");
-        // Root loading happens before the danger_accept path.
-        assert!(build_http_client(std::time::Duration::from_secs(5), true, None, false).is_ok());
     }
 }

@@ -3127,7 +3127,9 @@ impl Config {
             })
             .into_owned()
         })?;
-        Self::parse_disk_content_tolerant(&content, path)
+        let (config, mut warnings) = Self::parse_disk_content_tolerant(&content, path)?;
+        warnings.extend(crate::tls::ca_bundle_problem());
+        Ok((config, warnings))
     }
 
     /// What `[lsp.servers.*]` of the file at `path` says that nothing reads, as

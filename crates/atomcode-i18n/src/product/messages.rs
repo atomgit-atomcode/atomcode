@@ -115,6 +115,7 @@ pub enum Msg<'a> {
     /// proxy/firewall path difference. Points at the actionable knobs.
     NetworkConnectHint,
     LoginProxyRefused,
+    LoginCertificateNotTrusted,
     /// Hint for a login connection failure when the resolver configuration is
     /// unreadable. Static musl builds fall back to `127.0.0.1` in that case, so
     /// name resolution — not a proxy — is what fails, and the hint names that.
@@ -4957,6 +4958,15 @@ pub enum Msg<'a> {
     ConfigProvidersIgnored {
         name: &'a str,
         error: &'a str,
+    },
+    /// The file `ATOMCODE_CA_BUNDLE` names cannot be read.
+    ConfigCaBundleUnreadable {
+        path: &'a str,
+        error: &'a str,
+    },
+    /// The file `ATOMCODE_CA_BUNDLE` names holds no certificate to trust.
+    ConfigCaBundleEmpty {
+        path: &'a str,
     },
     /// A key of `[lsp.servers.<extension>]` nothing reads, by name only: its
     /// value may be private.

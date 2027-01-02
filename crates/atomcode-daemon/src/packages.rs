@@ -1087,7 +1087,7 @@ async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
             "installing a bundle over plaintext http (operator enabled [market] allow_http)"
         );
     }
-    let response = reqwest::get(url).await.map_err(|error| {
+    let response = crate::market::download(url).await.map_err(|error| {
         t(Msg::WebDownloadFailed {
             error: &error.to_string(),
         })
@@ -1846,7 +1846,7 @@ pub async fn download_streaming(
 ) -> Result<Vec<u8>, String> {
     use futures::StreamExt;
     checked_bundle_url(url, allow_http)?;
-    let response = reqwest::get(url).await.map_err(|error| {
+    let response = crate::market::download(url).await.map_err(|error| {
         t(Msg::WebDownloadFailed {
             error: &error.to_string(),
         })

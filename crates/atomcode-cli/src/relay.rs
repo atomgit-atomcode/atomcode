@@ -275,7 +275,7 @@ async fn relay_auth_token() -> Result<String, String> {
 async fn fetch_relay_manifest() -> Result<RelayManifest, String> {
     let token = relay_auth_token().await?;
 
-    let client = reqwest::Client::builder()
+    let client = atomcode_auth::trust::apply_async(reqwest::Client::builder())
         .user_agent(concat!("atomcode/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(60))
@@ -627,7 +627,7 @@ async fn download_relay_client(
     let token = relay_auth_token().await?;
 
     // 构建 HTTP 客户端 + 添加鉴权头
-    let client = reqwest::Client::builder()
+    let client = atomcode_auth::trust::apply_async(reqwest::Client::builder())
         .user_agent(concat!("atomcode/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(60))

@@ -207,7 +207,7 @@ async fn start(target: &WebuiRelayTarget, page: WebuiPage) -> Result<String, Str
         .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let (ws, base) = relay_base(atomcode_config::endpoints::relay_url())?;
-    let http = reqwest::Client::builder()
+    let http = atomcode_auth::trust::apply_async(reqwest::Client::builder())
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()

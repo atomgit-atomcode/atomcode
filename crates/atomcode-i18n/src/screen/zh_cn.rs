@@ -1333,7 +1333,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderTopUp => "请到服务商处充值，或用 /model 换模型。".into(),
         Msg::ProviderCheckModelAndAddress => "请在 /provider 检查模型名和 base_url，或用 /model 换模型。".into(),
         Msg::ProviderShrinkRequest => "请用 /compact 压缩对话，或减少附件。".into(),
-        Msg::ProviderCheckCertificate => "请检查系统时间，以及代理或公司网络是否替换了证书。".into(),
+        Msg::ProviderCheckCertificate => "请检查系统时间。如果公司网络使用自己的证书，请用环境变量 ATOMCODE_CA_BUNDLE 指定它的 PEM 文件。".into(),
         Msg::ProviderFixAddress => "base_url 要以 http:// 或 https:// 开头，请在 /provider 里改正。".into(),
         Msg::ProviderOriginalError { error } => format!("原始错误：{error}").into(),
         Msg::ProviderReasonQuoted { reason, words } => format!("{reason}：{words}").into(),

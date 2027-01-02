@@ -75,13 +75,7 @@ async fn download<T: serde::de::DeserializeOwned + Send + 'static>(
     url: &str,
 ) -> Option<BTreeMap<String, T>> {
     let proxy = super::super::auto_proxy::for_request().await.ok()?;
-    let client = discovery_client(
-        &DiscoveryTransport::default(),
-        TIMEOUT,
-        true,
-        proxy.as_ref(),
-    )
-    .ok()?;
+    let client = discovery_client(&DiscoveryTransport::default(), TIMEOUT, proxy.as_ref()).ok()?;
     let response = client.get(url).send().await.ok()?.error_for_status().ok()?;
     let bytes = read_bounded_response(response, LIMIT).await.ok()?;
     let catalog: BTreeMap<String, T> =

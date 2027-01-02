@@ -119,7 +119,7 @@ fn client() -> Result<Client> {
     } else {
         Client::builder()
     };
-    Ok(builder
+    Ok(crate::trust::apply_blocking(builder)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(crate::ATOMCODE_USER_AGENT)
         .timeout(Duration::from_secs(30))

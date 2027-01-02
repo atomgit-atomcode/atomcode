@@ -507,14 +507,11 @@ pub(super) fn discovery_proxy_may_apply(
         })
 }
 
-/// The chat adapters' network policy — the `/proxy` setting and the OS /
-/// `SSL_CERT_FILE` roots — so a listing reaches every endpoint a chat does.
-/// `trust_os_roots = false` is the same webpki-only backstop the chat client
-/// falls back to when a bad root would abort the build.
+/// The chat adapters' network policy — the `/proxy` setting and the trusted
+/// certificate authorities — so a listing reaches every endpoint a chat does.
 fn discovery_client(
     transport: &DiscoveryTransport,
     timeout: Duration,
-    trust_os_roots: bool,
     proxy: Option<&atomcode_config::proxy::ProxyConfig>,
 ) -> Result<reqwest::Client, atomcode_kernel::stream::ProviderError> {
     let mut client = super::auto_proxy::apply(
@@ -524,9 +521,6 @@ fn discovery_client(
     .timeout(timeout)
     .redirect(reqwest::redirect::Policy::none())
     .danger_accept_invalid_certs(transport.skip_tls_verify);
-    if trust_os_roots && !cfg!(target_os = "windows") {
-        client = super::openai_compat::add_trusted_roots(client);
-    }
     if let Some(user_agent) = transport.user_agent.as_deref() {
         client = client.user_agent(user_agent);
     }
@@ -550,8 +544,7 @@ pub async fn fetch_discovery_body(
     let proxy = super::auto_proxy::for_request()
         .await
         .map_err(|_| DiscoveryRequestError::Transport)?;
-    let client = discovery_client(transport, timeout, true, proxy.as_ref())
-        .or_else(|_| discovery_client(transport, timeout, false, proxy.as_ref()))
+    let client = discovery_client(transport, timeout, proxy.as_ref())
         .map_err(|_| DiscoveryRequestError::Transport)?;
     let request = discovery_request(&client, &url, protocol, transport)?;
     let proxy_may_apply = protocol == "ollama" && discovery_proxy_may_apply(&url, proxy.as_ref());

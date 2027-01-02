@@ -59,8 +59,13 @@ const ASSET_PREFIX: &str = atomcode_config::distribution::RELEASE_ASSET_PREFIX;
 /// otherwise leave reqwest's env-based proxy detection intact. Same behavior as the
 /// retiring `atomcode_core::proxy::apply_async_proxy_policy`, using the config crate's
 /// proxy env items so this crate needs no `atomcode-core` dependency.
-fn apply_proxy_policy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+fn apply_network_policy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     atomcode_config::proxy::ensure_runtime_initialized();
+    // The system's certificate authorities and `ATOMCODE_CA_BUNDLE`, as every
+    // other client trusts them (`atomcode_auth::trust`).
+    let builder = atomcode_config::tls::extra_roots()
+        .filter_map(|der| reqwest::Certificate::from_der(der).ok())
+        .fold(builder, reqwest::ClientBuilder::add_root_certificate);
     if std::env::var(atomcode_config::proxy::MODE_ENV)
         .ok()
         .as_deref()
@@ -513,7 +518,7 @@ pub fn is_manifest_connection_failure(error: &anyhow::Error) -> bool {
 /// fast at startup); here the user explicitly asked for an upgrade, so
 /// waiting 30s for a slow mirror is acceptable.
 pub async fn fetch_manifest() -> Result<Manifest> {
-    let client = apply_proxy_policy(reqwest::Client::builder())
+    let client = apply_network_policy(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(ATOMCODE_USER_AGENT)
         .build()?;
@@ -606,7 +611,7 @@ async fn download_archive_and_verify(
     use futures::StreamExt;
 
     let url = format!("{url}.tar.gz");
-    let client = apply_proxy_policy(reqwest::Client::builder())
+    let client = apply_network_policy(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(600))
         .user_agent(ATOMCODE_USER_AGENT)
         .build()?;
@@ -731,7 +736,7 @@ async fn download_and_verify(
         let _ = std::fs::remove_file(dest);
     }
 
-    let client = apply_proxy_policy(reqwest::Client::builder())
+    let client = apply_network_policy(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(600))
         .user_agent(ATOMCODE_USER_AGENT)
         .build()?;

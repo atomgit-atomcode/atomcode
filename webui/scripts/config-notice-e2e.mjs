@@ -53,7 +53,7 @@ try {
     warnings = [LINE, '已忽略 [providers.x]：missing field `type`'];
     await open();
     await notice.waitFor();
-    assert.match(await notice.innerText(), /config\.toml 中有些配置没有生效/);
+    assert.match(await notice.innerText(), /有些配置没有生效/);
     assert.deepEqual(await notice.locator('li').allInnerTexts(), warnings);
     assert.equal(await notice.getAttribute('role'), 'status', 'a screen reader is not interrupted');
     const bar = await notice.boundingBox();

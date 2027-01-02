@@ -199,6 +199,16 @@ mode = "follow_system"    # default — honor env vars + OS system proxy
       </table></div>
       <p>IPv6 proxy hosts are bracketed automatically (<code>::1</code> → <code>http://[::1]:8080</code>). If a login attempt fails to connect or times out, the error message points at your proxy / network settings so you can tell a proxy problem apart from bad credentials.</p>
 
+      <h3 id="company-certificates">Company certificates</h3>
+      <p>If your company network uses its own root certificate, make AtomCode trust it in either way, then restart AtomCode:</p>
+      <ul>
+        <li><strong>Add it to the system certificate store</strong> (recommended): read on all three platforms, with nothing to set in AtomCode.</li>
+        <li><strong>Set <code>ATOMCODE_CA_BUNDLE</code></strong> to a PEM file, which may hold several certificates. They are trusted in addition to the built-in and system ones, by AtomCode only.</li>
+      </ul>
+      <pre><code>export ATOMCODE_CA_BUNDLE=/path/to/company-root.pem</code></pre>
+      <p>It applies to login, CodingPlan, every model, remote MCP servers, web fetch and search, AtomGit tools, and plugin and update downloads. A file that cannot be read or holds no usable certificate is ignored, and AtomCode says so at startup.</p>
+      <p>macOS and Linux also honor the common <code>SSL_CERT_FILE</code>, but it replaces the system store and other programs read it too. External programs AtomCode runs, such as <code>git</code>, use their own certificate settings.</p>
+
       <h2 id="common-provider-examples">Common provider examples</h2>
 
       <h3 id="claude-anthropic">Claude (Anthropic)</h3>

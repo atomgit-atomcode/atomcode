@@ -518,7 +518,7 @@ async fn call_model(
     let body = multipart(boundary, &source.model, wav);
     let url = format!("{}/audio/transcriptions", base.trim_end_matches('/'));
 
-    let client = reqwest::Client::builder()
+    let client = atomcode_auth::trust::apply_async(reqwest::Client::builder())
         .no_proxy()
         .timeout(std::time::Duration::from_secs(120))
         .build()
