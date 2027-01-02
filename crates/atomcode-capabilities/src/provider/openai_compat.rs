@@ -321,42 +321,6 @@ pub struct OpenAiCompatConfig {
     pub wire_dump_dir: Option<std::path::PathBuf>,
 }
 
-/// Canonical native-stack heuristic for whether a model name looks vision-capable.
-/// It gates provider image encoding and the `read_file` vision path; daemon live
-/// preprocessing also uses it. A drift would silently drop or wrongly forward images.
-pub fn model_suggests_vision(name: &str) -> bool {
-    let lowered = name.to_lowercase();
-    // A gateway that fronts many vendors qualifies the model with its vendor:
-    // OpenRouter ids are `anthropic/claude-opus-4.1`, `openai/gpt-4o`,
-    // `google/gemini-2.5-pro`, and Vertex's are a whole resource path ending in
-    // the model name. Every `starts_with` rule below looks at the *front* of
-    // the string, so on a prefixed id not one of them fired — a vision model
-    // behind `anthropic/…` was classified blind, and the image someone pasted
-    // for it was degraded to a caption with nothing saying so. The rules are
-    // about the model, so they run against the model: the last path segment,
-    // which is the whole name when there is no prefix.
-    let n = lowered.rsplit('/').next().unwrap_or(lowered.as_str());
-    n.contains("vision")
-        || n.contains("-vl")
-        || n.contains("vl-")
-        || n.contains("ocr")
-        || n.contains("-4v")
-        || n.contains("-4.1v")
-        || n.starts_with("gpt-4o")
-        || n.starts_with("claude-3")
-        || n.starts_with("claude-4")
-        || n.starts_with("claude-5")
-        || n.starts_with("claude-6")
-        || n.starts_with("claude-7")
-        || n.starts_with("claude-sonnet")
-        || n.starts_with("claude-opus")
-        || n.starts_with("claude-haiku")
-        || n.starts_with("gemini")
-        || n.starts_with("pixtral")
-        || n.contains("llava")
-        || n.contains("qvq")
-}
-
 impl OpenAiCompatConfig {
     pub fn new(
         api_key: impl Into<String>,
@@ -367,7 +331,7 @@ impl OpenAiCompatConfig {
         // Smart default so EVERY construction site (incl. the core-decoupled acp /
         // review / clix drivers that can't compute it) degrades images for a
         // text-only model instead of 400ing a resumed conversation.
-        let supports_vision = model_suggests_vision(&model);
+        let supports_vision = super::model_suggests_vision(&model);
         Self {
             api_key: api_key.into(),
             base_url: base_url.into(),
@@ -4158,75 +4122,6 @@ mod tests {
         assert_eq!(open_failure_request_count(Kernel, true, 429).await, 1);
     }
 
-    // Classification lock for every supported vision naming rule plus a
-    // representative text-only negative.
-    #[test]
-    fn model_suggests_vision_classification_lock() {
-        for m in [
-            "gpt-4-vision-preview",
-            "glm-4v",
-            "qwen2-vl-7b",
-            "vl-max",
-            "got-ocr2",
-            "grok-4v",
-            "step-4.1v",
-            "gpt-4o-mini",
-            "claude-3-5-sonnet",
-            "claude-sonnet-4-6",
-            "claude-opus-4-8",
-            "claude-haiku-4-5",
-            "gemini-2.0-flash",
-            "pixtral-12b",
-            "llava-1.6",
-            "qvq-72b",
-        ] {
-            assert!(model_suggests_vision(m), "should be vision: {m}");
-        }
-        for m in [
-            "glm-5.2",
-            "deepseek-v4",
-            "gpt-4-turbo",
-            "claude-2.1",
-            "o3-mini",
-        ] {
-            assert!(!model_suggests_vision(m), "should be text-only: {m}");
-        }
-    }
-
-    // A vendor prefix is a fact about the route, not about the model. Every
-    // `starts_with` rule looks at the front of the string, so before the
-    // last-segment normalization not one of them fired on a prefixed id:
-    // OpenRouter's `anthropic/claude-opus-4.1` was classified blind, and an
-    // image pasted for it was degraded to a caption in silence. This is the
-    // classification the paste gate and the degrade path both read.
-    #[test]
-    fn a_vendor_prefixed_id_is_classified_by_its_model_segment() {
-        for m in [
-            "anthropic/claude-opus-4.1",
-            "anthropic/claude-sonnet-4-6",
-            "openai/gpt-4o",
-            "google/gemini-2.5-pro",
-            "mistralai/pixtral-12b",
-            // Vertex hands over the whole resource path as the model id.
-            "projects/p/locations/us-central1/publishers/google/models/gemini-2.5-pro",
-            // A `:free`-style tag suffix leaves the family at the front.
-            "google/gemini-2.0-flash-exp:free",
-        ] {
-            assert!(model_suggests_vision(m), "should be vision: {m}");
-        }
-        // The vendor segment must not be able to call a model vision-capable on
-        // its own, and a prefixed text-only model must stay text-only: only the
-        // model segment decides, in both directions.
-        for m in [
-            "anthropic/claude-2.1",
-            "deepseek/deepseek-v4",
-            "openai/o3-mini",
-            "vision-plus/gpt-3.5",
-        ] {
-            assert!(!model_suggests_vision(m), "should be text-only: {m}");
-        }
-    }
-
     fn line(v: Value) -> String {
         format!("data: {}\n", v)
     }
@@ -4857,14 +4752,37 @@ mod tests {
         );
     }
 
+    /// Nothing but the model name given, as every caller outside coding does it:
+    /// the picture is in the request for a model that reads pictures, and only
+    /// its caption for one that does not.
     #[test]
-    fn new_defaults_supports_vision_from_model_name() {
-        // The smart default keeps core-decoupled callers (acp/review/clix) correct
-        // without wiring: text-only models degrade images, vision models keep them.
-        assert!(!OpenAiCompatConfig::new("k", "u", "glm-5.2").supports_vision);
-        assert!(!OpenAiCompatConfig::new("k", "u", "deepseek-v4-flash").supports_vision);
-        assert!(OpenAiCompatConfig::new("k", "u", "qwen3-vl-plus").supports_vision);
-        assert!(OpenAiCompatConfig::new("k", "u", "gpt-4o-mini").supports_vision);
+    fn a_picture_is_sent_to_the_models_known_to_read_pictures() {
+        use atomcode_kernel::message::ImageContent;
+        let picture = Message::user_with_images(
+            "look",
+            vec![ImageContent {
+                media_type: "image/png".into(),
+                data: "QUJD".into(),
+            }],
+        );
+        let content = |model: &str| {
+            let provider =
+                OpenAiCompatProvider::new(OpenAiCompatConfig::new("k", "https://x/v1", model))
+                    .unwrap();
+            let messages = [picture.clone()];
+            let body = provider.request_body(&messages, &[], &ChatOptions::default(), false);
+            body["messages"][0]["content"].clone()
+        };
+        for model in ["gpt-5.1", "o3", "kimi-k2.5", "glm-4.6v", "qwen3-vl-plus"] {
+            assert_eq!(
+                content(model)[1]["image_url"]["url"],
+                "data:image/png;base64,QUJD",
+                "{model}"
+            );
+        }
+        for model in ["glm-5.2", "deepseek-v4-flash", "o3-mini"] {
+            assert_eq!(content(model), "look", "{model}");
+        }
     }
 
     #[test]

@@ -3224,6 +3224,28 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_sent_to_every_claude_tier() {
+        let picture = Message::user_with_images(
+            "look",
+            vec![ImageContent {
+                media_type: "image/png".into(),
+                data: "QUJD".into(),
+            }],
+        );
+        for model in ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-6"] {
+            let body = build_request_body(
+                model,
+                std::slice::from_ref(&picture),
+                &[],
+                &ChatOptions::default(),
+                &AnthropicConfig::new("k", "https://x", model),
+            );
+            let content = &body["messages"][0]["content"];
+            assert_eq!(content[1]["source"]["data"], "QUJD", "{model}");
+        }
+    }
+
+    #[test]
     fn body_has_required_max_tokens_stream_and_system() {
         let mut c = cfg();
         c.max_tokens = 1000;

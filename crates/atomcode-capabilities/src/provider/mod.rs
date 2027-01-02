@@ -36,12 +36,13 @@ mod retry;
 mod sign;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
+/// Whether a model accepts pictures, by its name. One rule for the config, the
+/// request encoders here and `read_file`; see `atomcode-config/src/vision_names.rs`.
+pub use atomcode_config::util::model_name_suggests_vision as model_suggests_vision;
 pub use atomgit_sign::{atomgit_request_signer, is_atomgit_gateway, signer_available};
 pub use content_marker::contains_native_chat_template_token;
 pub use ollama::{OllamaConfig, OllamaProvider};
-pub use openai_compat::{
-    model_suggests_vision, reason_effort_applicable, OpenAiCompatConfig, OpenAiCompatProvider,
-};
+pub use openai_compat::{reason_effort_applicable, OpenAiCompatConfig, OpenAiCompatProvider};
 pub use reasoning::{ReasoningPolicy, REASONING_PLACEHOLDER};
 pub use responses::ResponsesProvider;
 pub use retry::RetryPolicy;

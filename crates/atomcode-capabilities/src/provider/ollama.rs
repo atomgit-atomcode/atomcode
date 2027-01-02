@@ -961,6 +961,34 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_sent_to_the_local_models_known_to_read_pictures() {
+        let picture = Message::user_with_images(
+            "look",
+            vec![ImageContent {
+                media_type: "image/png".into(),
+                data: "QUJD".into(),
+            }],
+        );
+        for (model, sent) in [
+            ("gemma3:12b", true),
+            ("qwen2.5vl:7b", true),
+            ("llama4:scout", true),
+            ("gemma3:1b", false),
+            ("qwen3:32b", false),
+        ] {
+            let body = build_request_body(
+                model,
+                std::slice::from_ref(&picture),
+                &[],
+                &ChatOptions::default(),
+                &OllamaConfig::new("http://localhost:11434", model),
+            );
+            let images = body["messages"][0].get("images");
+            assert_eq!(images, sent.then(|| json!(["QUJD"])).as_ref(), "{model}");
+        }
+    }
+
+    #[test]
     fn body_basics_options_tools_and_think() {
         let mut c = cfg();
         c.think = true;

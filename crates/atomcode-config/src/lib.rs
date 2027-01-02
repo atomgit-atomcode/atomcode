@@ -16,8 +16,11 @@ pub use atomcode_i18n::locale;
 /// The screen's own table is `atomcode_i18n::screen`.
 pub use atomcode_i18n::product as i18n;
 
-/// Vendored leaf helpers (home-dir resolution, vision heuristic) config needs.
+/// Vendored leaf helpers (home-dir resolution) config needs.
 pub mod util;
+
+/// Which models accept pictures, judged by name when nothing else says.
+mod vision_names;
 
 /// `[network.proxy]` config types + process-env proxy policy. HTTP-owning crates
 /// apply this policy to their own reqwest builders.

@@ -2,6 +2,7 @@
 //! only for a root process; ordinary users retain their own home directory.
 
 use crate::i18n::{t, Msg};
+pub use crate::vision_names::model_name_suggests_vision;
 use std::path::{Path, PathBuf};
 
 /// Where this program is installed: the path it had when it was first asked, which a host
@@ -113,44 +114,6 @@ fn get_user_home(username: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Heuristic: does this model name look vision-capable? Same rules as
-/// `atomcode_capabilities::provider::model_suggests_vision`, which is the copy
-/// the coding/provider side arms `supports_vision` from. This one backs
-/// `ProviderConfig::accepts_images` and the config's own active-model check.
-/// MUST stay in sync with that copy.
-pub fn model_name_suggests_vision(name: &str) -> bool {
-    let lowered = name.to_lowercase();
-    // A gateway that fronts many vendors qualifies the model with its vendor:
-    // OpenRouter ids are `anthropic/claude-opus-4.1`, `openai/gpt-4o`,
-    // `google/gemini-2.5-pro`, and Vertex's are a whole resource path ending in
-    // the model name. Every `starts_with` rule below looks at the *front* of
-    // the string, so on a prefixed id not one of them fired — a vision model
-    // behind `anthropic/…` was classified blind, and the image someone pasted
-    // for it was degraded to a caption with nothing saying so. The rules are
-    // about the model, so they run against the model: the last path segment,
-    // which is the whole name when there is no prefix.
-    let n = lowered.rsplit('/').next().unwrap_or(lowered.as_str());
-    n.contains("vision")
-        || n.contains("-vl")
-        || n.contains("vl-")
-        || n.contains("ocr")
-        || n.contains("-4v")
-        || n.contains("-4.1v")
-        || n.starts_with("gpt-4o")
-        || n.starts_with("claude-3")
-        || n.starts_with("claude-4")
-        || n.starts_with("claude-5")
-        || n.starts_with("claude-6")
-        || n.starts_with("claude-7")
-        || n.starts_with("claude-sonnet")
-        || n.starts_with("claude-opus")
-        || n.starts_with("claude-haiku")
-        || n.starts_with("gemini")
-        || n.starts_with("pixtral")
-        || n.contains("llava")
-        || n.contains("qvq")
 }
 
 #[cfg(test)]
