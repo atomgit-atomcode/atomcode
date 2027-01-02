@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use super::manifest::{load_marketplace_manifest, MarketplaceManifest, PluginSource};
 use super::paths;
 use super::state::{load_marketplaces_file, save_marketplaces_file, MarketplaceEntry};
-use super::url::{infer_marketplace_name_from_url, validate_git_url};
+use super::url::{infer_marketplace_name_from_url, resolve_marketplace_url};
 use crate::ProductDirs;
 use atomcode_config::i18n::{t, Msg};
 
@@ -183,7 +183,10 @@ impl std::error::Error for MarketplaceExists {}
 /// Caller is responsible for showing UX (spinner). This call blocks on git.
 pub fn add_marketplace(dirs: &ProductDirs, url: &str) -> Result<MarketplaceInfo> {
     let user_dir = dirs.user();
-    validate_git_url(url)?;
+    // The full address is also what gets registered: updating, cloning again and
+    // comparing with a plugin's own source all read it back.
+    let url = resolve_marketplace_url(url)?;
+    let url = url.as_str();
     let url_tail = infer_marketplace_name_from_url(url)?;
 
     let mp_root =
@@ -1373,6 +1376,36 @@ fatal: fetch-pack: invalid index-pack output\n";
         let info = add_marketplace(&dirs, &url).unwrap();
         assert_eq!(info.name, "solo-plugin");
         assert_eq!(info.plugins, vec!["solo-plugin"]);
+    }
+
+    /// `owner/name` is fetched from GitHub and registered under the full address.
+    /// Git's own address rewriting stands in for the network.
+    #[test]
+    #[serial_test::serial]
+    fn add_marketplace_from_github_shorthand() {
+        let _home = isolated_home();
+        let dirs = _home.dirs();
+        let repo = make_bare_repo_with_manifest("solo.git", None);
+        let here = format!("url.file://{}/.insteadOf", repo.parent().unwrap().display());
+        let rewrite = [
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", here.as_str()),
+            ("GIT_CONFIG_VALUE_0", "https://github.com/acme/"),
+        ];
+        for (name, value) in rewrite {
+            std::env::set_var(name, value);
+        }
+        let added = add_marketplace(&dirs, "acme/solo");
+        for (name, _) in rewrite {
+            std::env::remove_var(name);
+        }
+        assert_eq!(added.unwrap().name, "solo");
+        let file = paths::marketplaces_file(dirs.user()).unwrap();
+        let state = load_marketplaces_file(&file).unwrap();
+        assert_eq!(
+            state.marketplaces["solo"].source,
+            "https://github.com/acme/solo.git"
+        );
     }
 
     #[test]

@@ -114,7 +114,7 @@ atomcode plugin list</code></pre>
         </thead>
         <tbody>
           <tr><td><code>/plugin</code></td><td>打开<strong>交互式插件管理器</strong>(上/下选择,回车确认,Esc 返回),可在里面浏览 marketplace、安装/卸载插件、添加/移除 marketplace</td></tr>
-          <tr><td><code>/plugin marketplace add &lt;url&gt;</code></td><td>克隆一个 git 仓库并注册为 marketplace</td></tr>
+          <tr><td><code>/plugin marketplace add &lt;url&gt;</code></td><td>克隆一个 git 仓库并注册为 marketplace。GitHub 仓库可简写为 <code>owner/repo</code></td></tr>
           <tr><td><code>/plugin marketplace remove &lt;name&gt;</code></td><td>移除已注册的 marketplace(若其下还有已装插件会拒绝)</td></tr>
           <tr><td><code>/plugin marketplace update &lt;name&gt;</code></td><td>拉取该 marketplace 仓库的最新提交,刷新可用插件列表</td></tr>
           <tr><td><code>/plugin marketplace list</code></td><td>列出所有已注册的 marketplace</td></tr>
@@ -148,7 +148,7 @@ atomcode plugin list</code></pre>
 /plugin list</code></pre>
 
       <h3 id="方式-3cli">方式 3:CLI</h3>
-      <pre><code>atomcode plugin marketplace add &lt;git-url&gt;
+      <pre><code>atomcode plugin marketplace add &lt;git-url 或 owner/repo&gt;
 atomcode plugin install &lt;plugin&gt;@&lt;marketplace&gt;
 atomcode plugin list
 atomcode plugin uninstall &lt;plugin&gt;@&lt;marketplace&gt;

@@ -47,6 +47,67 @@ pub fn validate_git_url(url: &str) -> Result<()> {
     }
 }
 
+/// The address to clone for what a person gave as a marketplace. `owner/name` is
+/// a repository on GitHub, which is how plugin authors write it in their install
+/// instructions; anything else has to be a full git URL.
+pub(super) fn resolve_marketplace_url(given: &str) -> Result<String> {
+    if is_github_shorthand(given) {
+        return expand_github_repo(given);
+    }
+    validate_git_url(given)?;
+    Ok(given.to_string())
+}
+
+/// `owner/name` and nothing that could be a path or a host: a GitHub owner has no
+/// dot in it, so `./plugins`, `/tmp/repo` and `gitcode.com/repo` are refused as
+/// addresses instead of fetching somebody else's repository.
+fn is_github_shorthand(given: &str) -> bool {
+    let Some((owner, name)) = given.split_once('/') else {
+        return false;
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let segment = |s: &str| !s.is_empty() && !s.starts_with('-');
+    segment(owner)
+        && owner.chars().all(word)
+        && segment(name)
+        && name.chars().all(|c| word(c) || c == '.')
+        && !name.starts_with('.')
+        && !name.contains("..")
+}
+
+/// Expand a `github` shorthand (`owner/name`) into the canonical clone URL.
+/// Reject anything that doesn't look like a single `owner/name` segment to
+/// avoid command injection or path traversal in the resulting URL.
+pub(super) fn expand_github_repo(repo: &str) -> Result<String> {
+    let trimmed = repo.trim().trim_end_matches(".git").trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 2 || parts.iter().any(|s| s.is_empty()) {
+        bail!(t(Msg::CapGithubRepoOwnerNameFormGot {
+            repo: &repo.to_string()
+        }));
+    }
+    for seg in &parts {
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || seg.contains("..")
+        {
+            bail!(t(Msg::CapGithubRepoContainsDisallowedCharacters {
+                repo: &repo.to_string()
+            }));
+        }
+        // Reject leading `-`: `git clone https://github.com/-x/foo.git`
+        // (or any URL whose path component begins with `-`) lets git
+        // interpret the segment as a flag — CVE-2017-1000117 family.
+        if seg.starts_with('-') {
+            bail!(t(Msg::CapGithubRepoSegmentNotStart {
+                repo: &repo.to_string()
+            }));
+        }
+    }
+    Ok(format!("https://github.com/{}/{}.git", parts[0], parts[1]))
+}
+
 fn is_git_ssh_shorthand(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("git@") else {
         return false;
@@ -160,6 +221,69 @@ mod tests {
         ] {
             assert!(validate_git_url(u).is_err(), "{}", u);
         }
+    }
+
+    #[test]
+    fn a_marketplace_can_be_given_as_owner_and_name() {
+        for (given, url) in [
+            (
+                "Lum1104/Understand-Anything",
+                "https://github.com/Lum1104/Understand-Anything.git",
+            ),
+            ("o/my.plugin_2", "https://github.com/o/my.plugin_2.git"),
+            ("o/r.git", "https://github.com/o/r.git"),
+            ("https://x.com/o/r", "https://x.com/o/r"),
+            ("git@x.com:o/r.git", "git@x.com:o/r.git"),
+            ("file:///tmp/r", "file:///tmp/r"),
+        ] {
+            assert_eq!(resolve_marketplace_url(given).unwrap(), url, "{given}");
+        }
+    }
+
+    /// A mistyped path or host must not turn into somebody's GitHub repository.
+    #[test]
+    fn a_path_or_a_host_is_not_taken_for_a_github_repository() {
+        for given in [
+            "",
+            "name",
+            "./plugins",
+            "../plugins",
+            "~/plugins",
+            "/tmp/repo",
+            "a/b/c",
+            "o/r/",
+            "o/",
+            "o/..",
+            "o/.git",
+            "gitcode.com/repo",
+            "C:/repo",
+            "-x/repo",
+            "o/-x",
+            "$(id)/x",
+            "o/r --upload-pack=x",
+        ] {
+            assert!(resolve_marketplace_url(given).is_err(), "{given}");
+        }
+    }
+
+    #[test]
+    fn expand_github_repo_basic() {
+        assert_eq!(
+            expand_github_repo("anthropic/claude").unwrap(),
+            "https://github.com/anthropic/claude.git"
+        );
+        assert_eq!(
+            expand_github_repo("anthropic/claude.git").unwrap(),
+            "https://github.com/anthropic/claude.git"
+        );
+        assert!(expand_github_repo("just-name").is_err());
+        assert!(expand_github_repo("a/b/c").is_err());
+        assert!(expand_github_repo("../etc/passwd").is_err());
+        assert!(expand_github_repo("a/..").is_err());
+        assert!(expand_github_repo("$(rm -rf)/x").is_err());
+        // CVE-2017-1000117 family: `-x` would be treated as a git flag.
+        assert!(expand_github_repo("-x/repo").is_err());
+        assert!(expand_github_repo("repo/-x").is_err());
     }
 
     #[test]

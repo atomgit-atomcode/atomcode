@@ -1284,7 +1284,7 @@ enum MarketplaceCli {
     },
     /// Clone a marketplace git repo and register it locally.
     Add {
-        /// Git URL (https or ssh) of a marketplace repo.
+        /// Git URL (https or ssh) of a marketplace repo, or owner/repo on GitHub.
         url: String,
     },
     /// Drop a registered marketplace. Refuses if any plugin still installed.

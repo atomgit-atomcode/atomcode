@@ -2240,6 +2240,7 @@ pub enum Msg<'a> {
     AddMarketNotesHead,
     AddMarketNoteHttps,
     AddMarketNoteSsh,
+    AddMarketNoteGithub,
     AddMarketNoteLocal,
     PluginsNoMarketsYet,
     PluginsNoMatch,

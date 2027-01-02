@@ -32,7 +32,7 @@ use super::state::{
     load_installed_plugins_file, load_marketplaces_file, plugin_id, save_installed_plugins_file,
     InstallScope, InstalledPluginEntry,
 };
-use super::url::validate_git_url;
+use super::url::{expand_github_repo, validate_git_url};
 use crate::ProductDirs;
 
 #[derive(Debug, Clone)]
@@ -290,39 +290,6 @@ fn resolve_subdir_url(url: &str) -> Result<String> {
         validate_git_url(url)?;
         Ok(url.to_string())
     }
-}
-
-/// Expand a `github` shorthand (`owner/name`) into the canonical clone URL.
-/// Reject anything that doesn't look like a single `owner/name` segment to
-/// avoid command injection or path traversal in the resulting URL.
-fn expand_github_repo(repo: &str) -> Result<String> {
-    let trimmed = repo.trim().trim_end_matches(".git").trim_matches('/');
-    let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() != 2 || parts.iter().any(|s| s.is_empty()) {
-        bail!(pt(PMsg::CapGithubRepoOwnerNameFormGot {
-            repo: &repo.to_string()
-        }));
-    }
-    for seg in &parts {
-        if !seg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            || seg.contains("..")
-        {
-            bail!(pt(PMsg::CapGithubRepoContainsDisallowedCharacters {
-                repo: &repo.to_string()
-            }));
-        }
-        // Reject leading `-`: `git clone https://github.com/-x/foo.git`
-        // (or any URL whose path component begins with `-`) lets git
-        // interpret the segment as a flag — CVE-2017-1000117 family.
-        if seg.starts_with('-') {
-            bail!(pt(PMsg::CapGithubRepoSegmentNotStart {
-                repo: &repo.to_string()
-            }));
-        }
-    }
-    Ok(format!("https://github.com/{}/{}.git", parts[0], parts[1]))
 }
 
 /// Expand a local filesystem path. `~` is expanded relative to the user's
@@ -1543,26 +1510,6 @@ mod tests {
         assert_eq!(normalize_git_url("https://x/r/"), "https://x/r");
         assert_eq!(normalize_git_url("https://x/r.git/"), "https://x/r");
         assert_eq!(normalize_git_url("https://x/r"), "https://x/r");
-    }
-
-    #[test]
-    fn expand_github_repo_basic() {
-        assert_eq!(
-            expand_github_repo("anthropic/claude").unwrap(),
-            "https://github.com/anthropic/claude.git"
-        );
-        assert_eq!(
-            expand_github_repo("anthropic/claude.git").unwrap(),
-            "https://github.com/anthropic/claude.git"
-        );
-        assert!(expand_github_repo("just-name").is_err());
-        assert!(expand_github_repo("a/b/c").is_err());
-        assert!(expand_github_repo("../etc/passwd").is_err());
-        assert!(expand_github_repo("a/..").is_err());
-        assert!(expand_github_repo("$(rm -rf)/x").is_err());
-        // CVE-2017-1000117 family: `-x` would be treated as a git flag.
-        assert!(expand_github_repo("-x/repo").is_err());
-        assert!(expand_github_repo("repo/-x").is_err());
     }
 
     /// `Local` source must never dedup against the marketplace clone — a

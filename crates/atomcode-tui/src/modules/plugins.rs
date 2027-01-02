@@ -199,12 +199,13 @@ fn layout(view: &PluginsView, panel: &Panel, h: usize) -> Vec<Row> {
 
 /// 加市场那张表单底下的例子。
 ///
-/// 三种写法各一行,因为人手里拿的多半是其中一种,而「支持哪几种」这件事,只有把
+/// 每种写法一行,因为人手里拿的多半是其中一种,而「支持哪几种」这件事,只有把
 /// 它们摆出来才说得清。
-const ADD_MARKET_NOTES: [Msg<'static>; 4] = [
+const ADD_MARKET_NOTES: [Msg<'static>; 5] = [
     Msg::AddMarketNotesHead,
     Msg::AddMarketNoteHttps,
     Msg::AddMarketNoteSsh,
+    Msg::AddMarketNoteGithub,
     Msg::AddMarketNoteLocal,
 ];
 
