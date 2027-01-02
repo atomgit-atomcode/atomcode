@@ -1440,7 +1440,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderTopUp => "Top up with the provider, or switch with /model.".into(),
         Msg::ProviderCheckModelAndAddress => "Check the model name and base_url in /provider, or switch with /model.".into(),
         Msg::ProviderShrinkRequest => "Shorten the conversation with /compact, or attach less.".into(),
-        Msg::ProviderCheckCertificate => "Check the system clock. If your company network uses its own certificate, point the ATOMCODE_CA_BUNDLE environment variable at its PEM file.".into(),
+        Msg::ProviderCheckCertificate => "Check the system clock. If your company network uses its own certificate, add it to the system store and try again, or point the ATOMCODE_CA_BUNDLE environment variable at its PEM file and restart.".into(),
         Msg::ProviderFixAddress => "base_url has to start with http:// or https://; correct it in /provider.".into(),
         Msg::ProviderOriginalError { error } => format!("Original error: {error}").into(),
         Msg::ProviderReasonQuoted { reason, words } => format!("{reason}: {words}").into(),

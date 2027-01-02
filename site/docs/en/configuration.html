@@ -78,7 +78,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Start</span><span>/</span><b>Configuration</b><em>11 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Start</span><span>/</span><b>Configuration</b><em>12 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="configuration">Configuration</h1>
       <p class="lede">AtomCode's config is TOML, supports any number of providers side by side, and lets you switch on the fly. This page explains every field and shows examples for common providers.</p>
@@ -200,13 +200,14 @@ mode = "follow_system"    # default — honor env vars + OS system proxy
       <p>IPv6 proxy hosts are bracketed automatically (<code>::1</code> → <code>http://[::1]:8080</code>). If a login attempt fails to connect or times out, the error message points at your proxy / network settings so you can tell a proxy problem apart from bad credentials.</p>
 
       <h3 id="company-certificates">Company certificates</h3>
-      <p>If your company network uses its own root certificate, make AtomCode trust it in either way, then restart AtomCode:</p>
+      <p>If your company network uses its own root certificate, make AtomCode trust it in either way:</p>
       <ul>
-        <li><strong>Add it to the system certificate store</strong> (recommended): read on all three platforms, with nothing to set in AtomCode.</li>
-        <li><strong>Set <code>ATOMCODE_CA_BUNDLE</code></strong> to a PEM file, which may hold several certificates. They are trusted in addition to the built-in and system ones, by AtomCode only.</li>
+        <li><strong>Add it to the system certificate store</strong> (recommended): read on all three platforms, with nothing to set in AtomCode. Then just send again; no restart is needed.</li>
+        <li><strong>Set <code>ATOMCODE_CA_BUNDLE</code></strong> to a PEM file, which may hold several certificates. They are trusted in addition to the built-in and system ones, by AtomCode only. Restart AtomCode after setting it; later changes to the file need no restart.</li>
       </ul>
       <pre><code>export ATOMCODE_CA_BUNDLE=/path/to/company-root.pem</code></pre>
       <p>It applies to login, CodingPlan, every model, remote MCP servers, web fetch and search, AtomGit tools, and plugin and update downloads. A file that cannot be read or holds no usable certificate is ignored, and AtomCode says so at startup.</p>
+      <p>When a model service's certificate is refused, AtomCode reads the certificates again and tries once more by itself (you may have just switched a VPN); if it is still refused, it says why right away.</p>
       <p>macOS and Linux also honor the common <code>SSL_CERT_FILE</code>, but it replaces the system store and other programs read it too. External programs AtomCode runs, such as <code>git</code>, use their own certificate settings.</p>
 
       <h2 id="common-provider-examples">Common provider examples</h2>

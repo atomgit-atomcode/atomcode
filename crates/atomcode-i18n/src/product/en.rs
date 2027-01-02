@@ -88,7 +88,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ChatFreshAuthRejected { detail } =>
             format!("The server refused a login credential that was just refreshed (HTTP 401), so the problem may be on its side. Try again shortly; if it keeps happening, run /login. The server said: {detail}").into(),
         Msg::NetworkConnectHint => "Connection failed. Check your network, firewall and proxy settings (/proxy or HTTPS_PROXY), then retry /login.".into(),
-        Msg::LoginCertificateNotTrusted => "The server's certificate is not trusted. If your company network uses its own certificate, add it to the system store or point the ATOMCODE_CA_BUNDLE environment variable at its PEM file, then restart.".into(),
+        Msg::LoginCertificateNotTrusted => "The server's certificate is not trusted. If your company network uses its own certificate, add it to the system store and try again, or point the ATOMCODE_CA_BUNDLE environment variable at its PEM file and restart.".into(),
         Msg::LoginProxyRefused => "Proxy connection refused. Check that the proxy is running on the configured port. If direct access is allowed, use /proxy no_proxy and retry /login.".into(),
         Msg::NetworkConnectHintNoResolver =>
             "Network connect failed, and /etc/resolv.conf is not readable on this host. Termux uses $PREFIX/etc/resolv.conf as a fallback; check its nameserver entries, network and proxy settings. A temporary alternative is to mount a valid configuration: proot -b $PREFIX/etc/resolv.conf:/etc/resolv.conf atomcode.".into(),

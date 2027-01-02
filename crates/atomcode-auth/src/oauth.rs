@@ -105,7 +105,7 @@ fn network_connect_hint(err: &reqwest::Error) -> Option<std::borrow::Cow<'static
             atomcode_config::i18n::Msg::LoginProxyRefused,
         ));
     }
-    if certificate_refused(err) {
+    if crate::trust::certificate_refused(err) {
         return Some(match atomcode_config::tls::ca_bundle_problem() {
             Some(problem) => problem.into(),
             None => {
@@ -120,16 +120,6 @@ fn network_connect_hint(err: &reqwest::Error) -> Option<std::borrow::Cow<'static
     } else {
         None
     }
-}
-
-/// The server was reached but its certificate is not trusted. rustls says so in
-/// English, Windows in the language of the system.
-fn certificate_refused(err: &reqwest::Error) -> bool {
-    std::iter::successors(std::error::Error::source(err), |cause| cause.source()).any(|cause| {
-        let said = cause.to_string();
-        // i18n-exempt: what the system says, classified not shown
-        said.contains("certificate") || said.contains("证书")
-    })
 }
 
 /// Wrap a login HTTP `send()` result with a failure context, appending the

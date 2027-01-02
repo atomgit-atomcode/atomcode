@@ -368,6 +368,7 @@ async fn open_stream(
     first_token: Duration,
 ) -> Result<reqwest::Response, ProviderError> {
     let mut attempt = 1u32;
+    let mut certificates_reread = false;
     loop {
         let http = client.for_request().await?;
         let mut req = http.post(url).json(body);
@@ -423,6 +424,13 @@ async fn open_stream(
                 return Ok(resp);
             }
             Err(e) => {
+                // Nothing was sent, so this is not counted as an attempt.
+                if client
+                    .reread_certificates(&e, &mut certificates_reread)
+                    .await?
+                {
+                    continue;
+                }
                 if retry::is_retryable_reqwest_error(&e) && attempt < policy.max_attempts {
                     let wait = retry::compute_backoff(attempt, policy);
                     tokio::time::sleep(wait).await;

@@ -14,7 +14,8 @@
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Env override: `ATOMCODE_TLS_MAX=1.2` caps outbound TLS at 1.2 from process start.
 /// An escape hatch for users on a TLS-1.3-hostile network (works before any request)
@@ -26,23 +27,40 @@ pub const MAX_ENV: &str = "ATOMCODE_TLS_MAX";
 /// takes the place of the system store and other programs follow it as well.
 pub const CA_BUNDLE_ENV: &str = "ATOMCODE_CA_BUNDLE";
 
+/// How long a reading of the system store is used: reading it is slow on macOS,
+/// and clients are built in bursts.
+const SYSTEM_ROOTS_AGE: Duration = Duration::from_secs(10);
+
+static SYSTEM_ROOTS: Mutex<Option<(Instant, Vec<CertificateDer<'static>>)>> = Mutex::new(None);
+
 /// The certificate authorities a client must trust on top of the ones built into
-/// reqwest, as DER. Each has been checked, so none can fail the client's build.
-///
-/// Read once per process: a change takes effect at the next start.
-pub fn extra_roots() -> impl Iterator<Item = &'static [u8]> {
-    static SYSTEM: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
-    SYSTEM
-        .get_or_init(system_roots)
-        .iter()
-        .chain(ca_bundle().as_ref().into_iter().flatten())
-        .map(AsRef::as_ref)
+/// reqwest. Each has been checked, so none can fail the client's build.
+pub fn extra_roots() -> Vec<CertificateDer<'static>> {
+    let known = SYSTEM_ROOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|(read, _)| read.elapsed() < SYSTEM_ROOTS_AGE)
+        .map(|(_, roots)| roots.clone());
+    let mut roots = known.unwrap_or_else(reread_system_roots);
+    roots.extend(ca_bundle().unwrap_or_default());
+    roots
+}
+
+/// Read the system store now, whatever the age of the last reading: a server's
+/// certificate was refused, and the missing one may just have been added.
+pub fn reread_system_roots() -> Vec<CertificateDer<'static>> {
+    let roots = system_roots();
+    *SYSTEM_ROOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((Instant::now(), roots.clone()));
+    roots
 }
 
 /// Why the file named by [`CA_BUNDLE_ENV`] is not in use, in the user's words;
 /// `None` when it is, or when there is none.
 pub fn ca_bundle_problem() -> Option<String> {
-    ca_bundle().as_ref().err().map(BundleProblem::message)
+    ca_bundle().err().map(|problem| problem.message())
 }
 
 /// The system store, or what `SSL_CERT_FILE` / `SSL_CERT_DIR` put in its place.
@@ -80,14 +98,11 @@ impl BundleProblem {
     }
 }
 
-fn ca_bundle() -> &'static Result<Vec<CertificateDer<'static>>, BundleProblem> {
-    static BUNDLE: OnceLock<Result<Vec<CertificateDer<'static>>, BundleProblem>> = OnceLock::new();
-    BUNDLE.get_or_init(
-        || match std::env::var_os(CA_BUNDLE_ENV).filter(|path| !path.is_empty()) {
-            Some(path) => read_bundle(Path::new(&path)),
-            None => Ok(Vec::new()),
-        },
-    )
+fn ca_bundle() -> Result<Vec<CertificateDer<'static>>, BundleProblem> {
+    match std::env::var_os(CA_BUNDLE_ENV).filter(|path| !path.is_empty()) {
+        Some(path) => read_bundle(Path::new(&path)),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn read_bundle(path: &Path) -> Result<Vec<CertificateDer<'static>>, BundleProblem> {

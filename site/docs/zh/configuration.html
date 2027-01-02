@@ -200,13 +200,14 @@ mode = "follow_system"    # 默认 —— 采用环境变量 + 系统代理
       <p>IPv6 代理主机会自动加方括号(<code>::1</code> → <code>http://[::1]:8080</code>)。若登录时连接失败或超时,错误信息会指向你的代理 / 网络设置,便于区分是代理问题还是凭据错误。</p>
 
       <h3 id="公司自定义证书">公司自定义证书</h3>
-      <p>公司网络用自己的根证书时,任选一种方式让 AtomCode 信任它,改完需重启 AtomCode:</p>
+      <p>公司网络用自己的根证书时,任选一种方式让 AtomCode 信任它:</p>
       <ul>
-        <li><strong>加入系统证书库</strong>(推荐):三个平台都会读取,不用再设置 AtomCode。</li>
-        <li><strong>设置 <code>ATOMCODE_CA_BUNDLE</code></strong>:指向一个 PEM 文件,可包含多张证书。它在内置证书和系统证书之外追加,只影响 AtomCode。</li>
+        <li><strong>加入系统证书库</strong>(推荐):三个平台都会读取,不用再设置 AtomCode。加好后重新发送即可,不用重启。</li>
+        <li><strong>设置 <code>ATOMCODE_CA_BUNDLE</code></strong>:指向一个 PEM 文件,可包含多张证书。它在内置证书和系统证书之外追加,只影响 AtomCode。设置后重启 AtomCode;以后更换文件内容不用重启。</li>
       </ul>
       <pre><code>export ATOMCODE_CA_BUNDLE=/path/to/company-root.pem</code></pre>
       <p>对登录、CodingPlan、所有模型、远程 MCP 服务、网页抓取与搜索、AtomGit 工具、插件与更新的下载都生效。文件读不了或里面没有可用证书时会忽略它,并在启动时提示。</p>
+      <p>模型服务的证书被拒绝时,AtomCode 会重新读取证书并自动再试一次(例如刚切换了 VPN);仍被拒绝就直接说明原因。</p>
       <p>macOS 和 Linux 也支持通用的 <code>SSL_CERT_FILE</code>,但它会取代系统证书库,其他程序也会读取。AtomCode 调用的外部程序(如 <code>git</code>)使用它们自己的证书设置。</p>
 
       <h2 id="常见-provider-配置示例">常见 provider 配置示例</h2>

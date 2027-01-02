@@ -556,6 +556,7 @@ async fn open_stream_attempts(
 ) -> Result<reqwest::Response, ProviderError> {
     let body_bytes = super::request_size::serialize(url, body)?;
     let mut attempt = 1u32;
+    let mut certificates_reread = false;
     let mut timeout_pool_refreshed = false;
     loop {
         let http = client.for_request().await?;
@@ -655,6 +656,13 @@ async fn open_stream_attempts(
                 return Ok(resp);
             }
             Err(e) => {
+                // Nothing was sent, so this is not counted as an attempt.
+                if client
+                    .reread_certificates(&e, &mut certificates_reread)
+                    .await?
+                {
+                    continue;
+                }
                 if caller_recovers
                     && (retry::is_stale_connection_error(&e) || retry::chain_has_tls_corruption(&e))
                 {

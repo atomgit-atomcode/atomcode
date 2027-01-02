@@ -623,6 +623,27 @@ impl SwappableClient {
         self.with_proxy(proxy)
     }
 
+    /// Whether to send a request again whose server's certificate was refused. Once
+    /// per request, as for a stopped VPN proxy: the network may just have been
+    /// switched, or the company's certificate just installed, so the trusted ones
+    /// are read again for a fresh client. Refused even so, the person has to act
+    /// and hears it at once.
+    pub(crate) async fn reread_certificates(
+        &self,
+        error: &reqwest::Error,
+        already: &mut bool,
+    ) -> Result<bool, ProviderError> {
+        if *already || !atomcode_auth::trust::certificate_refused(error) {
+            return Ok(false);
+        }
+        *already = true;
+        // Off the async threads, as the proxy lookup is: slow on macOS.
+        let _ = tokio::task::spawn_blocking(atomcode_config::tls::reread_system_roots).await;
+        self.rebuild(self.is_tls12())?;
+        tracing::info!("server certificate was refused: trusted certificates read again, connection pool rebuilt");
+        Ok(true)
+    }
+
     fn with_proxy(
         &self,
         proxy: Option<atomcode_config::proxy::ProxyConfig>,
@@ -1335,6 +1356,7 @@ async fn open_stream_attempts(
     let mut tls12_probe = false;
     let mut auth_recovery_attempted = false;
     let mut fresh_credential_resent = false;
+    let mut certificates_reread = false;
     let mut replay_reason = None;
     let can_replay = |standalone| {
         request_recovery.map_or(standalone, |budget| {
@@ -1598,12 +1620,23 @@ async fn open_stream_attempts(
                 return Ok(resp);
             }
             Err(e) => {
+                if can_replay(true)
+                    && client
+                        .reread_certificates(&e, &mut certificates_reread)
+                        .await?
+                {
+                    replay_reason = Some("certificate_replay");
+                    continue;
+                }
                 if request_recovery.is_some() {
                     let corruption = retry::chain_has_tls_corruption(&e);
+                    // No TLS version cures a certificate.
+                    let handshake_failed =
+                        e.is_connect() && !atomcode_auth::trust::certificate_refused(&e);
                     let fallback = atomcode_config::tls::should_try_fallback(
                         url,
                         was_capped,
-                        e.is_connect() || corruption,
+                        handshake_failed || corruption,
                     );
                     if fallback || retry::is_stale_connection_error(&e) || corruption {
                         client.rebuild(was_capped || fallback)?;

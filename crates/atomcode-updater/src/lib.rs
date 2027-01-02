@@ -64,7 +64,8 @@ fn apply_network_policy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuild
     // The system's certificate authorities and `ATOMCODE_CA_BUNDLE`, as every
     // other client trusts them (`atomcode_auth::trust`).
     let builder = atomcode_config::tls::extra_roots()
-        .filter_map(|der| reqwest::Certificate::from_der(der).ok())
+        .into_iter()
+        .filter_map(|der| reqwest::Certificate::from_der(&der).ok())
         .fold(builder, reqwest::ClientBuilder::add_root_certificate);
     if std::env::var(atomcode_config::proxy::MODE_ENV)
         .ok()

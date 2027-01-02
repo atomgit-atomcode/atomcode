@@ -205,11 +205,16 @@ pub(crate) fn should_retry_open_status(code: u16, owner: RateLimitRetryOwner) ->
 /// `IncompleteMessage` ("connection closed before message completed"), which
 /// [`chain_has_incomplete_message`] covers; both forms are unified under
 /// [`is_stale_connection_error`].
+///
+/// A refused certificate is not among them: waiting does not change it, and the
+/// person has to hear what to do. `SwappableClient::reread_certificates` has
+/// already sent the request once more by then.
 pub(crate) fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
-    err.is_timeout()
-        || err.is_connect()
-        || is_stale_connection_error(err)
-        || chain_has_tls_corruption(err)
+    !atomcode_auth::trust::certificate_refused(err)
+        && (err.is_timeout()
+            || err.is_connect()
+            || is_stale_connection_error(err)
+            || chain_has_tls_corruption(err))
 }
 
 /// True if any error in `err`'s `source()` chain is an `io::Error` whose kind

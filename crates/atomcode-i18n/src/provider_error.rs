@@ -426,7 +426,8 @@ fn kind(error: &str) -> Kind {
         known(Msg::ProviderConnectionTimeout, Msg::ProviderCheckConnection)
     } else if any(&["overloaded"]) {
         known(Msg::ProviderBusy, Msg::ProviderTryAgain)
-    } else if any(&["certificate"]) {
+    // i18n-exempt: how a Chinese Windows says it, classified not shown
+    } else if any(&["certificate", "证书"]) {
         known(
             Msg::ProviderCertificateFailed,
             Msg::ProviderCheckCertificate,
@@ -807,6 +808,9 @@ mod tests {
                 assert_eq!(said.lines().count(), 1, "{said}");
             }
             assert!(advice(&cases[cases.len() - 1].0).contains(&*t(Msg::ProviderCertificateFailed)));
+            // The same on a Chinese Windows, which says it in its own language.
+            let windows = "open failed: error sending request for url (https://x/): client error (Connect): 证书链是由不受信任的颁发机构颁发的。 (os error -2146893019)";
+            assert!(advice(windows).contains(&*t(Msg::ProviderCertificateFailed)));
         }
     }
 
