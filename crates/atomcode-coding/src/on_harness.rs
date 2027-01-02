@@ -942,7 +942,7 @@ fn config_rows_for(cfg: &crate::CodingAgentConfig, runtime: bool) -> Result<Laye
         .map_err(|e| e.to_string())?
         .patch(
             "host-tools",
-            serde_json::json!({"auto_review": cfg.auto_review}),
+            serde_json::json!({"auto_review": cfg.auto_review, "unattended": !cfg.interactive}),
         )
         .map_err(|e| e.to_string())?
         .patch(
@@ -3114,21 +3114,23 @@ struct SkillFirst {
 }
 
 #[async_trait]
-impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for SkillFirst {
+impl atomcode_plexus::Waterfall<atomcode_harness::events::PreStep> for SkillFirst {
     async fn handle(
         &self,
-        req: &mut atomcode_harness::events::ModelRequest,
-        next: atomcode_plexus::Next<'_, atomcode_harness::events::AgentRequest>,
-    ) -> Result<atomcode_harness::events::ModelResponse, atomcode_harness::events::RequestError>
-    {
-        // Opening turn only, and round 1 of it: the reminder has to land before
+        step: &mut atomcode_harness::events::StepDecision,
+        next: atomcode_plexus::Next<'_, atomcode_harness::events::PreStep>,
+    ) -> atomcode_harness::events::StepDecision {
+        let mut step = next.run(step).await;
+        // Opening turn only, and step 1 of it: the reminder has to land before
         // the model's first action, not after it has already gone exploring.
-        let opening = req.round == 1
+        let opening = step.step == 1
+            && step.message.is_some()
+            && step.rejected.is_none()
             && atomcode_harness::agent::scoped(&self.ctx)
                 .service::<atomcode_harness::seams::SessionSvc>()
-                .map_or(req.turn == 1, |session| !session.begun_before(req.turn));
+                .map_or(step.turn == 1, |session| !session.begun_before(step.turn));
         if !opening {
-            return next.run(req).await;
+            return step;
         }
         let enabled = self
             .ctx
@@ -3139,18 +3141,16 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for Skil
                 .service::<atomcode_harness::seams::SkillsSvc>()
                 .is_some_and(|skills| !skills.is_empty());
         if !enabled {
-            return next.run(req).await;
+            return step;
         }
-        // Appended to the REQUEST, not committed to the log: it is ephemeral
-        // steering for one round, and a log full of nudges is a log nobody can
-        // read. The loop's "model-visible content is logged" invariant is
-        // checked on the assembled messages before the request is built, so a
-        // tail added here is outside it by construction. Taken off again after,
-        // so a request sent again carries it once.
-        let reminder = atomcode_capabilities::reminder::synthetic_system_reminder(
-            crate::skill_first::SKILL_FIRST_BODY,
-        );
-        atomcode_harness::tail::with_tail(req, vec![reminder], next).await
+        // Logged right after the message, once a conversation. It was added to
+        // the first request alone, and the second, without it, paid the first
+        // answer again as new input.
+        step.appended.push((
+            atomcode_capabilities::reminder::system_reminder(crate::skill_first::SKILL_FIRST_BODY),
+            atomcode_harness::session::InjectionOrigin::Reminder,
+        ));
+        step
     }
 }
 
@@ -3166,10 +3166,7 @@ impl Plugin for SkillFirstPlugin {
         "make a weak model check the skill catalog before it starts exploring"
     }
     async fn apply(&self, ctx: &Context, _config: &serde_json::Value) -> Result<(), String> {
-        // Innermost (`prepend = false`): the tail should be the last thing added
-        // before the provider sees the request, so recency — the whole point of
-        // putting it at the tail — is not spent by something appending after it.
-        let _ = ctx.on_waterfall::<atomcode_harness::events::AgentRequest>(
+        let _ = ctx.on_waterfall::<atomcode_harness::events::PreStep>(
             Arc::new(SkillFirst { ctx: ctx.clone() }),
             false,
         );

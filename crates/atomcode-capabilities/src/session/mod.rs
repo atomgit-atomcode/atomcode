@@ -44,7 +44,7 @@ mod usage_provider;
 mod working_dirs;
 pub mod worklog;
 pub use attention::{InterruptedTurn, INTERRUPTED_OFFERED_FOR_MS};
-pub use context::SessionContextHook;
+pub use context::{is_vcs_note, SessionContextHook};
 pub use events::SessionActivity;
 pub use manager::{
     aggregate_session_cost, CatalogDiagnostic, CatalogDiagnosticKind, CatalogEntry,
@@ -64,7 +64,7 @@ pub use rewind::{
 };
 pub use session_list::ListSessionsTool;
 pub use snapshot::{CodeRewindUnavailable, RewindTransactionReceipt, SnapshotHook};
-pub use status_reminder::StatusReminderHook;
+pub use status_reminder::{date_note_due, is_date_note};
 pub use transcript::{ToolRecord, TurnRecord, TurnTimestamp, UsageRecord};
 pub use usage_provider::UsageRecordingProvider;
 pub use working_dirs::WorkingDirs;

@@ -580,20 +580,19 @@ impl Tool for TaskTool {
         "task"
     }
     fn description(&self) -> &str {
-        "Delegate a self-contained task to a subagent with its own reduced tool set. Use it \
-         for work that would otherwise flood this conversation with intermediate output — a \
-         broad search, a survey of unfamiliar code. The subagent cannot ask you questions, so \
+        "Delegate a self-contained task to a subagent with fewer tools, for work that would \
+         flood this conversation, such as a broad search. It cannot ask you questions, so \
          state the task completely."
     }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "description": { "type": "string", "description": "A short (3-6 word) label for the person watching, in their language — shown where running subagents are listed, e.g. \"Audit Chat.tsx for bugs\"" },
-                "task": { "type": "string", "description": "The complete task, stated so it needs no follow-up" },
-                "instructions": { "type": "string", "description": "Extra standing instructions for the subagent" },
-                "model": { "type": "string", "description": "Run this subagent on a different model: a selection id from `describe_self(aspect=\"models\")`. Omit to use this conversation's model." },
-                "effort": { "type": "string", "description": "How hard the subagent should think, for a model that takes the knob — the levels each model accepts are in `describe_self(aspect=\"models\")`. Omit to leave this conversation's setting in charge." }
+                "description": { "type": "string", "description": "3-6 words for the person watching, in their language" },
+                "task": { "type": "string" },
+                "instructions": { "type": "string", "description": "Extra standing instructions" },
+                "model": { "type": "string", "description": "An id from describe_self(aspect=\"models\"); omit for this one" },
+                "effort": { "type": "string", "description": "A level from describe_self(aspect=\"models\"); omit to keep this one" }
             },
             "required": ["task"]
         })

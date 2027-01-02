@@ -1456,6 +1456,7 @@ pub struct BashStartTool {
     output_preview: Option<crate::tools::output_artifact::ArtifactStoreProvider>,
     /// What counts as a sensitive target — the same grant floor `bash` uses.
     sensitive: crate::tools::sensitive_path::SensitivePaths,
+    timeout_policy: Option<Arc<dyn super::TimeoutPolicy>>,
 }
 
 #[cfg(test)]
@@ -1481,7 +1482,15 @@ impl BashStartTool {
             label: "bash_start",
             sensitive,
             output_preview: None,
+            timeout_policy: None,
         }
+    }
+
+    /// The policy `bash` has beside it: where builds are waited for there, this
+    /// tool does not offer itself for them.
+    pub fn with_timeout_policy(mut self, policy: Arc<dyn super::TimeoutPolicy>) -> Self {
+        self.timeout_policy = Some(policy);
+        self
     }
 
     pub(crate) fn with_label(mut self, label: &'static str) -> Self {
@@ -1504,38 +1513,41 @@ impl Tool for BashStartTool {
         self.label
     }
     fn description(&self) -> &str {
-        macro_rules! base { () => {
-        "Start a shell command in the BACKGROUND and return a job id immediately (does not \
-         wait for it to finish). Use this instead of a large `timeout` for work that legitimately \
-         runs longer than the foreground `bash` limit (builds, servers, long test suites). \
-         Completion notifications default on in supporting hosts; do independent work or end \
-         your response to await completion, then collect output with `bash_poll`. Set \
-         notify_on_exit=false for servers/watchers or manual polling. Stop \
-         it early with `bash_kill`. Same shell, working directory, and environment as `bash`."
+        macro_rules! describe { ($what:literal $(, $more:literal)?) => {
+            concat!(
+                "Start a shell command in the BACKGROUND and return a job id at once: ", $what,
+                ". Collect output with `bash_poll`, stop it with `bash_kill`." $(, $more)?
+            )
         }; }
-        if self
+        let previews = self
             .output_preview
             .as_ref()
             .and_then(|provider| provider())
-            .is_some()
-        {
-            concat!(
-                base!(),
-                " Start the original command unchanged, without output filters or a \
-                 status-printing echo: for short output set `output_tail_lines` on \
-                 `bash_poll`, not here."
-            )
-        } else {
-            base!()
+            .is_some();
+        let waits_in_place = self
+            .timeout_policy
+            .as_ref()
+            .is_some_and(|policy| policy.waits_in_place());
+        match (waits_in_place, previews) {
+            (false, true) => describe!(
+                "servers, watchers, long builds and tests",
+                " Start the original command, without output filters."
+            ),
+            (false, false) => describe!("servers, watchers, long builds and tests"),
+            (true, true) => describe!(
+                "servers, watchers, and what needs more than 300 seconds",
+                " Start the original command, without output filters."
+            ),
+            (true, false) => describe!("servers, watchers, and what needs more than 300 seconds"),
         }
     }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "The shell command to run in the background" },
+                "command": { "type": "string" },
                 "notify_on_exit": { "type": "boolean", "default": true,
-                    "description": "Set false for servers/watchers or manual polling." }
+                    "description": "false for servers and watchers" }
             },
             "required": ["command"]
         })
@@ -1719,20 +1731,15 @@ impl Tool for PreviewedPoll {
 
 fn poll_description(preview: bool) -> &'static str {
     macro_rules! base { () => {
-        "Read a background job's status and output since the last poll. Read-only. \
-         For current progress, call once with wait_ms=0 to return immediately. \
-         Omitting wait_ms can block. To wait for new output, use wait_until=output \
-         with a positive wait_ms. For completion, if notifications are enabled and the host \
-         resumes you, end your response and collect once with wait_ms=0 after notification. \
-         Otherwise use a long wait_ms and repeat only while running. A timeout leaves the \
-         job running. Do not restart it, use shell sleep, or narrate empty checks."
+        "Read a background job's status and its output since the last poll. For progress, call \
+         once with wait_ms=0. If the host resumes you on completion, end your response and \
+         collect once afterwards; otherwise wait with a long wait_ms and repeat only while it \
+         runs. A timeout leaves the job running: do not restart it."
     }; }
     if preview {
         concat!(
             base!(),
-            " Pass `output_tail_lines: 12` for a short tail with the job's real status, \
-             not a filter or a closing echo in the command. For a truncated report, follow `fetch_output` \
-             pages for the omitted evidence before summarizing. Do not restart the job to recover output."
+            " For a short tail pass `output_tail_lines: 12`; for the rest use `fetch_output`."
         )
     } else {
         base!()
@@ -1751,9 +1758,9 @@ impl Tool for BashPollTool {
         json!({
             "type": "object",
             "properties": {
-                "job_id": { "type": "string", "description": "The job id returned by bash_start" },
-                "wait_until": { "type": "string", "enum": ["exit", "output"], "default": "exit", "description": "exit (default) accumulates output during the wait; output returns early on new output. Both return on status changes." },
-                "wait_ms": { "type": "integer", "minimum": 0, "default": DEFAULT_POLL_WAIT_MS, "description": "Maximum wait in milliseconds, clamped to this tool's maximum; 0 checks immediately." }
+                "job_id": { "type": "string" },
+                "wait_until": { "type": "string", "enum": ["exit", "output"], "default": "exit", "description": "output returns early on new output" },
+                "wait_ms": { "type": "integer", "minimum": 0, "default": DEFAULT_POLL_WAIT_MS, "description": "0 checks at once" }
             },
             "required": ["job_id"]
         })
@@ -1863,14 +1870,13 @@ impl Tool for BashKillTool {
         "bash_kill"
     }
     fn description(&self) -> &str {
-        "Stop a background `bash_start` job and kill its whole process tree. Poll once more \
-         afterwards to collect any final output."
+        "Stop a background job and its process tree. Poll once more for its final output."
     }
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "job_id": { "type": "string", "description": "The job id returned by bash_start" }
+                "job_id": { "type": "string" }
             },
             "required": ["job_id"]
         })

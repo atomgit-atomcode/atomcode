@@ -42,11 +42,7 @@ async fn a_pdf_reads_as_noted_text_and_a_crashing_parser_is_only_a_failed_read()
     pdf::register_worker(worker);
 
     let tool = ReadFileTool::new(false);
-    assert!(
-        tool.description().contains(".pdf"),
-        "{}",
-        tool.description()
-    );
+    assert!(tool.description().contains("PDF"), "{}", tool.description());
 
     std::fs::write(root.join("spec.PDF"), b"%PDF-1.7\n\0\x01binary").unwrap();
     let read = tool
@@ -60,7 +56,7 @@ async fn a_pdf_reads_as_noted_text_and_a_crashing_parser_is_only_a_failed_read()
         read.content
     );
     assert!(read.content.contains("1\t# Title"), "{}", read.content);
-    assert!(read.content.contains("\tsecond page"), "{}", read.content);
+    assert!(read.content.contains("\nsecond page"), "{}", read.content);
 
     let page = tool
         .execute(

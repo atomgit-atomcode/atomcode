@@ -52,16 +52,14 @@ impl Tool for ListDirTool {
         "list_directory"
     }
     fn description(&self) -> &str {
-        "List a directory tree (indented; directories end with '/'). `depth` controls \
-         recursion (default 2, max 5). Build/VCS/cache directories (node_modules, .git, \
-         target, …) are skipped. Relative paths resolve against the working directory."
+        "List a directory tree, skipping build and cache directories."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Directory to list (default: the working directory)" },
-                "depth": { "type": "integer", "description": "Max recursion depth (default 2, max 5)" }
+                "path": { "type": "string", "description": "Default: the working directory" },
+                "depth": { "type": "integer", "description": "Default 2, max 5" }
             }
         })
     }

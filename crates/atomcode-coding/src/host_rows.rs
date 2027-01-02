@@ -25,6 +25,7 @@
 //! |---|---|
 //! | `session_start` | first `agent/pre-step`; messages it appends ride as reminders |
 //! | `user_prompt_submit` | `agent/pre-step`, first step of a turn; `Err` rejects the input |
+//! | `prompt_note` | `agent/pre-step`, first step of a turn; logged as a reminder after the message |
 //! | `turn_start` | `agent/request`, first request of a turn, after the prompt is logged |
 //! | `pre_request` | `agent/request`, before delegating; only what it APPENDS is kept, as an ephemeral tail |
 //! | `pre_request_options`, `on_request` | `agent/request`, before delegating |
@@ -487,6 +488,16 @@ impl Waterfall<PreStep> for Bridge {
                 if let Err(reason) = submitted {
                     decision.rejected = Some(reason);
                     return decision.clone();
+                }
+                if self.hook.notes_prompts() {
+                    let mut said = self.conversation(&agent).messages;
+                    let mut opening = Message::user(text.clone());
+                    opening.synthetic = !matches!(decision.origin, MessageOrigin::User);
+                    said.push(opening);
+                    let ctx = self.turn_ctx(&agent, decision.turn, 1);
+                    if let Some(note) = self.hook.prompt_note(&said, &ctx).await {
+                        decision.appended.push((note, InjectionOrigin::Reminder));
+                    }
                 }
             }
         }
@@ -1234,6 +1245,8 @@ impl Plugin for HostToolsPlugin {
         #[derive(serde::Deserialize, Default)]
         struct Row {
             auto_review: Option<bool>,
+            #[serde(default)]
+            unattended: bool,
         }
         let row: Row = if config.is_null() {
             Row::default()
@@ -1241,6 +1254,14 @@ impl Plugin for HostToolsPlugin {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
         atomcode_harness::plugins::tools::mount(ctx, self.0.clone())?;
+        if row.unattended && !self.0.iter().any(|t| t.name() == "request_user_input") {
+            atomcode_harness::plugins::tools::contribute_prompt(
+                ctx,
+                "host-tool-ask",
+                56,
+                crate::persona::NOBODY_TO_ASK,
+            );
+        }
         // The product disables the harness's `tool-code-review` row and mounts
         // its own reviewer here (the product's limits and provider slot), so
         // the command that row would have registered is this row's to register
@@ -1515,17 +1536,24 @@ impl Plugin for CcHooksHostPlugin {
 
 atomcode_plexus::plexus_service!(LoadedContextSvc => atomcode_capabilities::session::SessionContextHook, "loaded-context", Core, "The instruction snapshot this runtime mounted");
 
-/// `session-context`: environment, project instructions and a git snapshot,
-/// contributed to the system prompt once per tree, plus bounded per-user-input
-/// workspace observations appended as logged reminders.
+/// After everything this product says the same way in every project. A provider
+/// charges in full for the prompt from the first byte that differs from the last
+/// session's, and this block differs with the directory: ahead of the tool
+/// guidance it had that guidance paid for again each time.
+const SESSION_CONTEXT_RANK: i32 = 100;
+
+/// `session-context`: environment and project instructions, contributed to the
+/// system prompt once per tree, plus what differs between two sessions in one
+/// project, appended as logged reminders: a VCS snapshot, the current date and
+/// bounded per-user-input workspace observations.
 ///
 /// The chain inserts this block as a leading system message at session start.
 /// A tree has no conversation to insert into — its system prompt is the prompt
 /// registry — so the block is a fragment, under the id the harness's
 /// `project-instructions` row uses: this block already carries the instructions,
-/// and two copies of AGENTS.md is worse than either. A continued session keeps
-/// its session-start VCS section while the detected VCS stays the same (see
-/// [`SessionContextHook::block`](atomcode_capabilities::session::SessionContextHook::block)).
+/// and two copies of AGENTS.md is worse than either. A session stored with a VCS
+/// section in its prompt keeps it there (see
+/// [`SessionContextHook::prompt_block`](atomcode_capabilities::session::SessionContextHook::prompt_block)).
 pub(crate) struct SessionContextPlugin {
     pub(crate) hook: Arc<atomcode_capabilities::session::SessionContextHook>,
     /// The system prompt the continued session was stored with, if any.
@@ -1548,10 +1576,10 @@ impl Plugin for SessionContextPlugin {
         &["agents"]
     }
     fn description(&self) -> &'static str {
-        "environment, project instructions and a session-start VCS snapshot, in the system prompt"
+        "environment and project instructions in the system prompt; a session-start VCS snapshot and the date as notes"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
-        let block = self.hook.block(self.stored.as_deref());
+        let (block, vcs) = self.hook.prompt_block(self.stored.as_deref());
         let _ = ctx
             .provide::<LoadedContextSvc>(self.hook.clone())
             .map_err(|e| e.to_string())?;
@@ -1562,9 +1590,67 @@ impl Plugin for SessionContextPlugin {
             }),
             false,
         );
+        let notes = SessionNotes {
+            ctx: ctx.clone(),
+            vcs,
+        };
+        let _ = ctx.on_waterfall::<PreStep>(Arc::new(notes), false);
         // Withdrawn with the row, like every other fragment.
-        atomcode_harness::plugins::tools::contribute_prompt(ctx, "project-instructions", 1, &block);
+        atomcode_harness::plugins::tools::contribute_prompt(
+            ctx,
+            "project-instructions",
+            SESSION_CONTEXT_RANK,
+            &block,
+        );
         Ok(())
+    }
+}
+
+/// The session this step belongs to, when it is the conversation's own rather
+/// than a subagent's.
+fn root_session(ctx: &Context) -> Option<Arc<SessionLog>> {
+    let session = atomcode_harness::agent::scoped(ctx).service::<SessionSvc>()?;
+    let agent = ctx.service::<AgentsSvc>()?.by_session(session.id())?;
+    agent.parent().is_none().then_some(session)
+}
+
+/// Tells the conversation what day it is and how the repository stood when the
+/// session started: logged notes, each added when what the model will be shown
+/// lacks it, or has the date of another day. Logged, because a note put at the
+/// end of each request and taken off again would cost the previous answer at full
+/// price every round (see
+/// [`status_reminder`](atomcode_capabilities::session::status_reminder)).
+struct SessionNotes {
+    ctx: Context,
+    /// `None` outside a repository, and for a session whose prompt has it.
+    vcs: Option<String>,
+}
+
+#[async_trait]
+impl Waterfall<PreStep> for SessionNotes {
+    async fn handle(&self, step: &mut StepDecision, next: Next<'_, PreStep>) -> StepDecision {
+        let mut step = next.run(step).await;
+        // A first step with nothing to say closes the turn, and the date alone is
+        // nothing to say.
+        if step.rejected.is_some() || (step.step == 1 && step.is_empty()) {
+            return step;
+        }
+        if let Some(session) = root_session(&self.ctx) {
+            let messages = session.derive_messages();
+            let said = messages.iter().map(|message| message.text.as_str());
+            // One kept from a turn the person stopped is on its way in already.
+            let said = said.chain(step.injections.iter().map(|(text, _)| text.as_str()));
+            let now = chrono::Local::now();
+            let date = atomcode_capabilities::session::date_note_due(said.clone(), now);
+            let told = said
+                .into_iter()
+                .any(atomcode_capabilities::session::is_vcs_note);
+            let vcs = self.vcs.clone().filter(|_| !told);
+            for note in date.into_iter().chain(vcs) {
+                step.injections.push((note, InjectionOrigin::Reminder));
+            }
+        }
+        step
     }
 }
 
@@ -1583,12 +1669,7 @@ impl Waterfall<PreStep> for TaskWorktreeContext {
             && step.message.is_some()
             && step.rejected.is_none()
         {
-            let scoped = atomcode_harness::agent::scoped(&self.ctx);
-            let root = scoped
-                .service::<SessionSvc>()
-                .and_then(|session| self.ctx.service::<AgentsSvc>()?.by_session(session.id()))
-                .is_some_and(|agent| agent.parent().is_none());
-            if root {
+            if root_session(&self.ctx).is_some() {
                 // Git can take its whole two seconds on a large or cold
                 // checkout, and the message is not in the log until it answers.
                 // A stop does not wait for it: the turn asks nothing any more.
@@ -3054,17 +3135,27 @@ pub(crate) struct CapabilityCommandsPlugin(
     pub(crate) bool,
 );
 
-/// Whether a command that outlives its timeout goes on as a background job.
-/// Asked per call: quality mode, which takes foreground work only, can be
-/// switched on in the middle of a session.
-struct KeepTimedOutCommands(Context);
+/// How this host waits for a long command.
+struct LongCommands {
+    ctx: Context,
+    /// One that outlives its timeout goes on as a background job.
+    keeps_timed_out: bool,
+    /// The end of a background job starts the model's next turn.
+    resumes: bool,
+}
 
-impl atomcode_capabilities::tools::bash::TimeoutPolicy for KeepTimedOutCommands {
+impl atomcode_capabilities::tools::bash::TimeoutPolicy for LongCommands {
+    /// Asked per call: quality mode, which takes foreground work only, can be
+    /// switched on in the middle of a session.
     fn keeps_running(&self) -> bool {
-        !self
-            .0
-            .service::<crate::quality::QualitySvc>()
-            .is_some_and(|quality| quality.enabled())
+        self.keeps_timed_out
+            && !self
+                .ctx
+                .service::<crate::quality::QualitySvc>()
+                .is_some_and(|quality| quality.enabled())
+    }
+    fn waits_in_place(&self) -> bool {
+        !self.resumes
     }
 }
 
@@ -3087,11 +3178,11 @@ impl Plugin for CapabilityCommandsPlugin {
         // stays attached shows the turn a completion starts (`-p` exits at its
         // first turn terminal), so only there may the model end its response.
         let keeps_timed_out = self.2.is_some() && self.3;
-        if keeps_timed_out {
-            let _ = ctx.provide::<atomcode_harness::seams::ShellTimeoutSvc>(Arc::new(
-                KeepTimedOutCommands(ctx.clone()),
-            ));
-        }
+        let _ = ctx.provide::<atomcode_harness::seams::ShellTimeoutSvc>(Arc::new(LongCommands {
+            ctx: ctx.clone(),
+            keeps_timed_out,
+            resumes: self.2.is_some(),
+        }));
         let (policy, knowledge) = if let Some(waits) = &self.2 {
             // The policy said once, at mount, reaches a model that has read
             // many rounds since; the job it is polling right now is better
@@ -3129,11 +3220,12 @@ impl Plugin for CapabilityCommandsPlugin {
         } else {
             (
                 "This host does not resume you when a background job finishes: the run ends \
-                 with your response. For bounded work that may take a long time, including \
-                 downloads, SDK installation, builds and tests, use bash_start and keep the \
-                 real operation in that tracked job so its exit status and output are \
-                 available. While it runs, do independent work if useful. If the task requires \
-                 completion, wait with bash_poll using a long wait_ms, and repeat while it \
+                 with your response. So run a command whose result you need, such as a build, \
+                 tests, an install or a download, with `bash`: it returns as soon as the \
+                 command ends, while bash_start needs another request to collect the result. \
+                 Use bash_start for what must go on while you work, such as a server, and for \
+                 a command that needs more than 300 seconds; there, \
+                 wait with bash_poll using a long wait_ms, and repeat while it \
                  reports running. Before your final answer, collect required results and \
                  bash_kill jobs that stopped mattering. Do not wait with shell \
                  sleep, ls or pgrep. A file existing or a process disappearing does not prove \

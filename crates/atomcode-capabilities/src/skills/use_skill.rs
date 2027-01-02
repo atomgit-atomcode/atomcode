@@ -34,17 +34,16 @@ impl Tool for UseSkillTool {
     fn description(&self) -> &str {
         // When to load one is said beside the catalog (`render::GUIDANCE`) and in the
         // system prompt's `## SKILLS`; this says only how to call it.
-        "Load a skill's instructions with arguments substituted, then follow them. When a \
-         skill matches the task, call this BEFORE any other work on it. \
-         Use only an exact name from '=== AVAILABLE SKILLS ===' or list_skills, which also \
-         finds skills omitted from that catalog; never invent or guess one."
+        "Load a skill's instructions, then follow them, BEFORE any other work it matches. \
+         Use only an exact name from '=== AVAILABLE SKILLS ===' or list_skills; never invent \
+         one."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "name": { "type": "string", "description": "Exact skill name from AVAILABLE SKILLS or list_skills; never invent a name" },
-                "arguments": { "type": "string", "description": "Arguments passed to the skill (optional)" }
+                "name": { "type": "string" },
+                "arguments": { "type": "string" }
             },
             "required": ["name"]
         })
@@ -115,11 +114,11 @@ impl Tool for ListSkillsTool {
         "list_skills"
     }
     fn description(&self) -> &str {
-        "Search available skills by name or description. Results are paginated (default 20, max 50), descriptions abbreviated. Use query or offset to discover more, then invoke an exact name with use_skill."
+        "Search available skills by name or description, a page at a time."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({ "type": "object", "properties": {
-            "query": {"type":"string", "description":"Case-insensitive name or description search"},
+            "query": {"type":"string"},
             "offset": {"type":"integer", "minimum":0},
             "limit": {"type":"integer", "minimum":1, "maximum":50}
         }, "additionalProperties":false })
@@ -291,13 +290,11 @@ mod tests {
     }
 
     #[test]
-    fn use_skill_schema_requires_an_exact_available_name() {
+    fn use_skill_requires_an_exact_available_name() {
         let tool = UseSkillTool::new(Arc::new(SkillRegistry::new()));
-        let schema = tool.parameters_schema().to_string();
-        assert!(schema.contains("Exact skill name"), "{schema}");
-        assert!(schema.contains("never invent"), "{schema}");
         assert!(
-            tool.description().contains("Use only an exact name"),
+            tool.description().contains("Use only an exact name")
+                && tool.description().contains("never invent"),
             "{}",
             tool.description()
         );

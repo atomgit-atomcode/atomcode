@@ -17,16 +17,12 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 // What is worth remembering is the persona's `## MEMORY` guidance; this says how to call it.
-const MEMORY_DESC: &str = "Persist a durable, non-obvious learning about the user or THIS \
-project so future sessions remember it — one concise line per entry. By `action`: `remember` adds an entry, \
-`forget` drops entries matching a keyword, `list` reviews them (filter by topic/status, or \
-`expired` / `expiring_within_days`). Entries have IDs and optional topic/source metadata: \
-`update` corrects content or metadata by ID, `pin` (pinned:true|false) changes budget priority, \
-and `deprecate` keeps an obsolete entry without injecting it. `ttl_days` on remember/update sets \
-an expiry (`clear_expiry` removes it); expired entries stay stored but are no longer injected. \
-ID mutations affect only the requested scope (project by default); `forget` without a scope covers \
-project and local memory, never global. Updating memory does not \
-rewrite this session's injected context.";
+const MEMORY_DESC: &str =
+    "Keep a durable, non-obvious learning about the user or THIS project for future \
+ sessions, one concise line per entry. `list` shows entries with their IDs; \
+ `update`, `pin` and `deprecate` take an ID; `forget` drops entries matching \
+ `keyword` in project and local memory, never global. It does not change what this \
+ session was already given.";
 
 /// Where each tier lives is the tool's to know, not the store's to look up: the
 /// host hands in its [`ProductDirs`], and may name a different global file on
@@ -207,19 +203,20 @@ impl Tool for MemoryTool {
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["remember", "forget", "list", "update", "pin", "deprecate"], "description": "remember; list/filter; exact update, pin or deprecate by ID; or explicit keyword deletion" },
-                "content": { "type": "string", "description": "The concise fact to remember (required for action=remember)" },
-                "keyword": { "type": "string", "description": "Substring of entries to remove (required for action=forget)" },
-                "id": { "type": "string", "description": "Exact ID from list; required for update/pin/deprecate" },
-                "topic": { "type": "string", "description": "Topic for remember/update or exact topic filter for list; empty string clears on update" },
-                "source": { "type": "string", "description": "Optional provenance, such as a document or session reference; empty string clears on update" },
-                "status": { "type": "string", "enum": ["active", "outdated", "deprecated"], "description": "Update state or list filter. Only active entries are injected." },
-                "ttl_days": {"type":"integer", "minimum":1, "maximum":36500, "description":"Set/renew expiry from this explicit write; remember/update only. Unrelated edits never renew."},
-                "clear_expiry": {"type":"boolean", "description":"Remove expiry on update; mutually exclusive with ttl_days"},
-                "expired": {"type":"boolean", "description":"List only entries whose expiry has passed"},
-                "expiring_within_days": {"type":"integer", "minimum":1, "maximum":36500, "description":"List active entries expiring in the next N days; exclusive with expired"},
-                "pinned": { "type": "boolean", "description": "Prioritize this active entry within the shared prompt budget" },
-                "scope": { "type": "string", "enum": ["project", "local", "global"], "description": "project (default) = this repo only; local = this repo on this machine only (not committed); global = all projects" }
+                "action": { "type": "string", "enum": ["remember", "forget", "list", "update", "pin", "deprecate"] },
+                "content": { "type": "string", "description": "The fact (remember, update)" },
+                "keyword": { "type": "string", "description": "For forget" },
+                "id": { "type": "string", "description": "From list" },
+                "topic": { "type": "string", "description": "Topic to set, or to filter list by; empty clears" },
+                "source": { "type": "string", "description": "Where it came from; empty clears" },
+                "status": { "type": "string", "enum": ["active", "outdated", "deprecated"] },
+                "ttl_days": {"type":"integer", "minimum":1, "maximum":36500, "description":"Expiry, for remember/update"},
+                "clear_expiry": {"type":"boolean"},
+                "expired": {"type":"boolean"},
+                "expiring_within_days": {"type":"integer", "minimum":1, "maximum":36500, "description":"List filter"},
+                "pinned": { "type": "boolean", "description": "For pin" },
+                "scope": { "type": "string", "enum": ["project", "local", "global"], "description": "project (default) = this repo; local = this repo on this machine, not committed; \
+                 global = all projects" }
             },
             "required": ["action"]
         })

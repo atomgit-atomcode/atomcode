@@ -8,7 +8,9 @@
 //!
 //! Detection excludes read-only commands and common preparation commands, while keeping
 //! custom check scripts eligible. A background check must have a known start receipt and
-//! a successful terminal poll, and must have started after the latest edit. Command
+//! a successful terminal poll, and must have started after the latest edit. Calls of
+//! one response run, and answer, in the order they were written, so a check written
+//! after an edit in the same response ran on that edit. Command
 //! classification is a heuristic; successful execution does not prove business correctness.
 
 use std::collections::{HashMap, HashSet};
@@ -296,7 +298,6 @@ pub fn unverified_edit(messages: &[Message], workspace: &Path) -> Option<NudgedE
     let mut edit_paths: HashMap<&str, String> = HashMap::new();
     let mut patch_code = HashSet::new();
     let mut poll_jobs: HashMap<&str, String> = HashMap::new();
-    let mut invoked_after: HashMap<&str, Option<String>> = HashMap::new();
     let mut jobs: HashMap<String, (bool, Option<String>)> = HashMap::new();
     let mut last_edit_id: Option<String> = None;
     let mut bash_after_edit = false;
@@ -309,7 +310,6 @@ pub fn unverified_edit(messages: &[Message], workspace: &Path) -> Option<NudgedE
                     if matches!(tc.name.as_str(), "bash" | "bash_start") {
                         if let Some(cmd) = bash_command(&tc.arguments) {
                             bash_cmds.insert(tc.id.as_str(), cmd);
-                            invoked_after.insert(tc.id.as_str(), last_edit_id.clone());
                         }
                     } else if tc.name == "bash_poll" {
                         if let Some(job) = poll_job(&tc.arguments) {
@@ -367,22 +367,17 @@ pub fn unverified_edit(messages: &[Message], workspace: &Path) -> Option<NudgedE
                     Some("bash" | "bash_start")
                         if !msg.is_error && started_job(&msg.text).is_some() =>
                     {
-                        if let (Some(job), Some(command), Some(edit)) = (
-                            started_job(&msg.text),
-                            bash_cmds.get(id),
-                            invoked_after.get(id),
-                        ) {
+                        if let (Some(job), Some(command)) =
+                            (started_job(&msg.text), bash_cmds.get(id))
+                        {
                             let check = bash_verifies(command);
-                            jobs.insert(job.to_string(), (check, edit.clone()));
-                            if check && edit == &last_edit_id {
+                            jobs.insert(job.to_string(), (check, last_edit_id.clone()));
+                            if check {
                                 bash_after_edit = false;
                             }
                         }
                     }
-                    Some("bash")
-                        if bash_cmds.get(id).is_some_and(|c| bash_verifies(c))
-                            && invoked_after.get(id) == Some(&last_edit_id) =>
-                    {
+                    Some("bash") if bash_cmds.get(id).is_some_and(|c| bash_verifies(c)) => {
                         bash_after_edit = !msg.is_error;
                     }
                     Some("bash_poll") => {
@@ -1136,6 +1131,45 @@ mod tests {
             owed_anywhere(&msgs).is_some(),
             "build must come AFTER the edit"
         );
+    }
+
+    #[test]
+    fn a_check_in_the_same_response_counts_when_it_was_written_after_the_edit() {
+        let response = |calls: [Message; 2]| {
+            let calls = calls.into_iter().flat_map(|m| m.tool_calls).collect();
+            Message::assistant("", calls)
+        };
+        let edit = || assistant_call("edit", "edit_file");
+        let check = || bash_call("check", "npm test");
+        let owed = |messages: &[Message]| owed_anywhere(messages).is_some();
+
+        let after = response([edit(), check()]);
+        let done = tool_result("edit", false);
+        assert!(!owed(&[
+            after.clone(),
+            done.clone(),
+            tool_result("check", false)
+        ]));
+        assert!(
+            owed(&[after.clone(), done.clone(), tool_result("check", true)]),
+            "it ran on the edit and failed"
+        );
+        assert!(
+            owed(&[
+                response([check(), edit()]),
+                tool_result("check", false),
+                done.clone()
+            ]),
+            "it ran before the edit"
+        );
+
+        let started = [after, done, start_receipt("check", "bg-1")];
+        assert!(owed(&started), "it is still running");
+        let ended = [
+            background_call("poll", "bash_poll", "bg-1"),
+            Message::tool_result("poll", "status: exited (code 0)", false),
+        ];
+        assert!(!owed(&[started.as_slice(), &ended].concat()));
     }
 
     #[test]

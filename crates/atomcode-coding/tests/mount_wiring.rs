@@ -1048,7 +1048,18 @@ async fn atomgit_discovery_loads_full_schemas_without_changing_the_executable_ca
                 !t.name.starts_with("atomgit_")
                     && !matches!(
                         t.name.as_str(),
-                        "builtin_search" | "debug" | "import_patch" | "apply_patch"
+                        "builtin_search"
+                            | "debug"
+                            | "import_patch"
+                            | "apply_patch"
+                            | "team"
+                            | "trace_callers"
+                            | "trace_callees"
+                            | "trace_chain"
+                            | "blast_radius"
+                            | "file_dependencies"
+                            | "list_sessions"
+                            | "session_reference"
                     )
             })
             .collect::<Vec<_>>()
@@ -1068,7 +1079,7 @@ async fn atomgit_discovery_loads_full_schemas_without_changing_the_executable_ca
 #[serial_test::serial(atomgit_env)]
 async fn the_first_request_stays_within_its_size_ceiling() {
     use std::sync::Mutex;
-    const CEILING_BYTES: usize = 82_000;
+    const CEILING_BYTES: usize = 61_000;
     #[derive(Default)]
     struct First(Mutex<Option<(usize, Vec<(String, usize)>)>>);
     #[async_trait::async_trait]
@@ -1115,10 +1126,25 @@ async fn the_first_request_stays_within_its_size_ceiling() {
     mounted.shutdown().await;
     let (text, mut tools) = first.0.lock().unwrap().take().expect("one request");
     let names = tools.iter().map(|(name, _)| name.as_str());
-    for deferred in ["debug", "import_patch", "apply_patch", "atomgit_issue"] {
+    for deferred in [
+        "debug",
+        "import_patch",
+        "apply_patch",
+        "atomgit_issue",
+        "team",
+        "trace_callers",
+        "session_reference",
+    ] {
         assert!(!names.clone().any(|name| name == deferred), "{deferred}");
     }
-    for resident in ["bash", "read_file", "edit_file", "grep", "builtin_search"] {
+    for resident in [
+        "bash",
+        "read_file",
+        "edit_file",
+        "search_replace",
+        "grep",
+        "builtin_search",
+    ] {
         assert!(names.clone().any(|name| name == resident), "{resident}");
     }
     let schemas: usize = tools.iter().map(|(_, bytes)| bytes).sum();

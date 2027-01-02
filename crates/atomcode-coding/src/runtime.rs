@@ -14641,15 +14641,6 @@ fn harness_host_state(
     // Everything the chain's `prepare` + `assemble` hang on the kernel agent that
     // the rows do not already carry, as the same objects.
     let hooks = crate::host_rows::HostHooks::with_snapshot(parts.snapshot_hook());
-    // The current-date tail: a per-turn `<system-reminder>` carrying today's date, appended
-    // AFTER the cached prefix. It is the SOLE date source — the persona no longer bakes a
-    // wall-clock date into the system prompt, because a date at the FRONT of the request
-    // re-prefills the whole cached prefix once per day (the `project_system_prompt_date`
-    // cache-poison bug). Unconditional: every session needs the model to know the date.
-    hooks.insert(
-        "status-reminder",
-        Arc::new(atomcode_capabilities::session::StatusReminderHook::new()),
-    );
     let mcp = parts.mcp_publication();
     let middleware = crate::host_rows::HostMiddleware::new();
     if let Some(telemetry) = &config.telemetry {
@@ -16404,9 +16395,11 @@ fn reachable_points(
 }
 
 /// Whether what `origin` injected was put there for one input alone: what was
-/// observed about the workspace, or a skill it invoked or was matched to.
+/// observed about the workspace, the date it was said on, or a skill it invoked
+/// or was matched to. A date or a repository snapshot the conversation still
+/// needs comes back with the next input.
 ///
-/// An invoked skill has an origin of its own. The other two are reminders among
+/// An invoked skill has an origin of its own. The others are reminders among
 /// others, told apart by their words, and only among those: whatever an extension
 /// or a teammate said is theirs. A continuation counts as one, being what every
 /// injection becomes in a log rebuilt from a snapshot (`events_from_snapshot`).
@@ -16416,6 +16409,8 @@ fn is_for_one_input(origin: &atomcode_harness::session::InjectionOrigin, text: &
         InjectionOrigin::Skill { .. } => true,
         InjectionOrigin::Reminder | InjectionOrigin::Continuation => {
             atomcode_capabilities::worktree_status::is_start_reminder(text)
+                || atomcode_capabilities::session::is_date_note(text)
+                || atomcode_capabilities::session::is_vcs_note(text)
                 || atomcode_capabilities::skills::auto_load::is_context(text)
         }
         _ => false,

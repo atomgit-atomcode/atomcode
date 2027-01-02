@@ -76,7 +76,7 @@ async fn filters_are_independent_and_exact_reads_ignore_discovery_filters() {
     let log = grep
         .execute(r#"{"pattern":"unique_log_needle","path":"debug.log"}"#, &c)
         .await;
-    assert!(log.content.contains("debug.log:1:"), "{}", log.content);
+    assert!(log.content.contains("debug.log\n1:"), "{}", log.content);
 }
 #[tokio::test]
 async fn entry_limit_is_incomplete_not_a_claim_of_absence_and_mount_defaults_can_be_overridden() {

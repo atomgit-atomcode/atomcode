@@ -36,11 +36,13 @@ const PERSONA_MARK: &str = "HOST-PERSONA-4417";
 const PROJECT_MARK: &str = "PROJMARK-7731";
 
 /// The code-analysis rows and what each puts in front of the model.
-const CODE_ROWS: &[(&str, &[&str], &str)] = &[
+/// Each row's tools, and what it says in the prompt. `None`: its schemas are sent on
+/// demand, and what it says comes with them.
+const CODE_ROWS: &[(&str, &[&str], Option<&str>)] = &[
     (
         "codeintel",
         &["list_symbols", "read_symbol", "find_references"],
-        "Use `list_symbols` / `read_symbol` to read code by symbol",
+        Some("Use `list_symbols` / `read_symbol` to read code by symbol"),
     ),
     (
         "code-graph",
@@ -51,12 +53,12 @@ const CODE_ROWS: &[(&str, &[&str], &str)] = &[
             "blast_radius",
             "file_dependencies",
         ],
-        "Before changing a shared function, use `trace_callers`",
+        None,
     ),
     (
         "tool-ast-grep",
         &["ast_grep"],
-        "Use `ast_grep` when you are looking for a code *shape*",
+        Some("Use `ast_grep` when you are looking for a code *shape*"),
     ),
 ];
 
@@ -69,11 +71,27 @@ struct Seen {
 }
 
 impl Seen {
+    /// What is offered: the schemas sent, and the tools `builtin_search` names.
     fn names(&self) -> Vec<String> {
-        self.tools.iter().map(|t| t.name.clone()).collect()
+        let on_demand = self
+            .tools
+            .iter()
+            .find(|t| t.name == "builtin_search")
+            .and_then(|t| t.description.split_once(" Available: "))
+            .map_or("", |(_, groups)| groups)
+            .split(['(', ')'])
+            .skip(1)
+            .step_by(2)
+            .flat_map(|names| names.split(", "));
+        self.tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .chain(on_demand)
+            .map(str::to_string)
+            .collect()
     }
     fn has_tool(&self, name: &str) -> bool {
-        self.tools.iter().any(|t| t.name == name)
+        self.names().iter().any(|offered| offered == name)
     }
 }
 
@@ -468,10 +486,12 @@ async fn a_host_layer_switches_off_whole_rows() {
                 "the control: `{row}` offers `{tool}`"
             );
         }
-        assert!(
-            product.system.contains(fragment),
-            "the control: `{row}` says `{fragment}`"
-        );
+        if let Some(fragment) = fragment {
+            assert!(
+                product.system.contains(fragment),
+                "the control: `{row}` says `{fragment}`"
+            );
+        }
     }
 
     let recorder = Arc::new(Recorder::default());
@@ -490,14 +510,16 @@ async fn a_host_layer_switches_off_whole_rows() {
                 seen.names()
             );
         }
-        assert!(
-            !seen.system.contains(fragment),
-            "`{row}` is off, its fragment must be too"
-        );
+        if let Some(fragment) = fragment {
+            assert!(
+                !seen.system.contains(fragment),
+                "`{row}` is off, its fragment must be too"
+            );
+        }
     }
     assert_eq!(
-        seen.tools.len(),
-        product.tools.len() - 9,
+        seen.names().len(),
+        product.names().len() - 9,
         "nine tools go with the three rows, and nothing else"
     );
     runtime.handle.shutdown().await.unwrap();

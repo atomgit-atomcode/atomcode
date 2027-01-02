@@ -21,6 +21,9 @@ const MAX_CONTEXT_CHARS: usize = 16_384;
 const MAX_MESSAGE_CHARS: usize = MAX_CONTEXT_CHARS / 2;
 const MAX_TOOL_ARGUMENT_CHARS: usize = 512;
 const MAX_TOOL_RESULT_CHARS: usize = 1_024;
+/// What the guess and the recap read of a result: how it ended. A test run says that
+/// in its last lines, and so does a failure.
+const MAX_RESULT_END_CHARS: usize = 240;
 /// What a compaction summary may take in a side question, beside the messages.
 const MAX_SUMMARY_CHARS: usize = MAX_CONTEXT_CHARS / 2;
 /// Stands where events were left out, so a gap is never read as "nothing happened".
@@ -552,11 +555,20 @@ fn structured_history_groups(
                         )
                     );
                 }
+                if strict {
+                    let after = &messages[index + 1..];
+                    let results = after.iter().take_while(|m| m.role == Role::Tool).count();
+                    let _ = write!(group, "{}", finished_calls(message, &after[..results])?);
+                    index += 1 + results;
+                    groups.push(HistoryGroup {
+                        text: group,
+                        has_user: false,
+                    });
+                    continue;
+                }
                 let mut pending = BTreeSet::new();
                 for call in &message.tool_calls {
-                    if !pending.insert(call.id.as_str()) && strict {
-                        return None;
-                    }
+                    pending.insert(call.id.as_str());
                     let _ = writeln!(
                         group,
                         "{}",
@@ -573,17 +585,13 @@ fn structured_history_groups(
                 index += 1;
                 while index < messages.len() && messages[index].role == Role::Tool {
                     let result = messages[index];
-                    let call_id = result.tool_call_id.as_deref();
-                    if !call_id.is_some_and(|id| pending.remove(id)) && strict {
-                        return None;
+                    if let Some(id) = result.tool_call_id.as_deref() {
+                        pending.remove(id);
                     }
                     let _ = writeln!(group, "{}", tool_result_record(result));
                     index += 1;
                 }
                 if !pending.is_empty() {
-                    if strict {
-                        return None;
-                    }
                     // A command still running has no result. Keep its intent
                     // as data, never as an unmatched provider tool call.
                     let _ = writeln!(
@@ -609,6 +617,63 @@ fn structured_history_groups(
         }
     }
     Some(groups)
+}
+
+/// The calls of one response with how each came out, a record for each. `None` unless every
+/// call has its one result.
+///
+/// The guess and the recap are asked after every turn, and paid for like any other request.
+/// With a kilobyte of each result they were a sixth of what a session cost, and the records
+/// of half the turns did not fit, so the request the turn began with was what got left out.
+/// What they need is what was done and whether it worked.
+fn finished_calls(message: &Message, results: &[&Message]) -> Option<String> {
+    let mut by_id = BTreeMap::new();
+    for result in results {
+        if by_id
+            .insert(result.tool_call_id.as_deref()?, *result)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    let mut records = Vec::new();
+    for call in &message.tool_calls {
+        let result = by_id.remove(call.id.as_str())?;
+        let status = if result.is_error { "error" } else { "success" };
+        let mut record = serde_json::json!({
+            "type": "tool_call",
+            "name": call.name,
+            "arguments": project_tool_arguments(&call.arguments, HistoryUse::Stable),
+            "status": status,
+        });
+        // A command that failed is a success of the tool: only its output says so, and
+        // `cargo test | tail` does not even exit with the failure.
+        if result.is_error || !only_shows_files(&call.name) {
+            let end = truncate_tail_chars(result.text.trim(), MAX_RESULT_END_CHARS);
+            record["result_end"] = end.into();
+        }
+        records.push(record.to_string());
+    }
+    by_id.is_empty().then(|| records.join("\n"))
+}
+
+/// Tools whose result, when they succeed, is file text or that a file was written: nothing in
+/// it tells how the work went. A tool that is not known here keeps the end of its result.
+fn only_shows_files(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read_file"
+            | "list_directory"
+            | "glob"
+            | "grep"
+            | "ast_grep"
+            | "list_symbols"
+            | "read_symbol"
+            | "find_references"
+            | "edit_file"
+            | "search_replace"
+            | "write_file"
+    )
 }
 
 fn tool_result_record(result: &Message) -> String {
@@ -666,7 +731,7 @@ fn project_tool_arguments(raw: &str, usage: HistoryUse) -> serde_json::Value {
                 key,
                 serde_json::Value::String(format!("<omitted {} bytes>", value.to_string().len())),
             );
-        } else {
+        } else if key != "intent" {
             omitted.push(key);
         }
     }
@@ -1376,20 +1441,72 @@ mod tests {
         let records = records(&transcript);
         assert!(records.iter().any(|record| {
             record["type"] == "tool_call"
-                && record["id"] == "open-1"
                 && record["name"] == "open_file"
                 && record["arguments"]["path"] == "helloworld.html"
-        }));
-        assert!(records.iter().any(|record| {
-            record["type"] == "tool_result"
-                && record["id"] == "open-1"
                 && record["status"] == "success"
-                && record["content"] == "Opened helloworld.html via open"
+                && record["result_end"] == "Opened helloworld.html via open"
         }));
         assert_eq!(
             records.last().unwrap()["text"],
             "已在浏览器中打开 helloworld.html"
         );
+    }
+
+    /// "All tests pass" over a run that failed: 8 of 8 recaps repeated it when the records
+    /// gave the status alone, none when they kept the end of the output.
+    #[test]
+    fn what_a_command_ended_with_is_kept_and_what_a_file_says_is_not() {
+        let failed = format!(
+            "{}\ntest result: FAILED. 40 passed; 1 failed\n[exit code 101]",
+            "test parse::case ... ok\n".repeat(60)
+        );
+        let transcript = recent_stable_transcript(&[
+            Message::user("修好空输入崩溃，跑测试确认"),
+            Message::assistant(
+                "",
+                vec![
+                    call(
+                        "read-1",
+                        "read_file",
+                        r#"{"file_path":"src/parse.rs","intent":"看实现"}"#,
+                    ),
+                    call("read-2", "read_file", r#"{"file_path":"src/gone.rs"}"#),
+                ],
+            ),
+            // Results come back in whatever order; each goes with its own call.
+            Message::tool_result("read-2", "no such file: src/gone.rs", true),
+            Message::tool_result("read-1", "fn parse() {}\n".repeat(80), false),
+            Message::assistant(
+                "",
+                vec![
+                    call("test-1", "bash", r#"{"command":"cargo test"}"#),
+                    call("mcp-1", "mcp__ci__run", "{}"),
+                ],
+            ),
+            Message::tool_result("test-1", failed, false),
+            Message::tool_result("mcp-1", "pipeline failed", false),
+            Message::assistant("全部测试通过", vec![]),
+        ])
+        .expect("completed tool flow is stable");
+
+        let calls: Vec<_> = records(&transcript)
+            .into_iter()
+            .filter(|record| record["type"] == "tool_call")
+            .collect();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls[0],
+            serde_json::json!({
+                "type": "tool_call", "name": "read_file",
+                "arguments": {"file_path": "src/parse.rs"}, "status": "success",
+            })
+        );
+        assert_eq!(calls[1]["status"], "error");
+        assert_eq!(calls[1]["result_end"], "no such file: src/gone.rs");
+        let end = calls[2]["result_end"].as_str().unwrap();
+        assert!(end.ends_with("1 failed\n[exit code 101]"), "{end}");
+        assert!(end.chars().count() <= MAX_RESULT_END_CHARS);
+        assert_eq!(calls[3]["result_end"], "pipeline failed", "an unknown tool");
     }
 
     #[test]
@@ -1421,13 +1538,15 @@ mod tests {
             artifact_marker,
             "y".repeat(4_000)
         );
-        let transcript = recent_stable_transcript(&[
-            Message::user("搜索 TODO"),
-            Message::assistant("", vec![call("grep-1", "grep", r#"{"pattern":"TODO"}"#)]),
-            Message::tool_result("grep-1", result, false),
-            Message::assistant("搜索完成", vec![]),
-        ])
-        .expect("artifact preview remains usable");
+        let transcript = side_question_context(&traced(
+            None,
+            &[
+                Message::user("搜索 TODO"),
+                Message::assistant("", vec![call("grep-1", "grep", r#"{"pattern":"TODO"}"#)]),
+                Message::tool_result("grep-1", result, false),
+                Message::assistant("搜索完成", vec![]),
+            ],
+        ));
 
         let records = records(&transcript);
         let content = records
@@ -1454,8 +1573,8 @@ mod tests {
         .expect("completed tool flow is stable");
 
         let records = records(&transcript);
-        assert_eq!(records.len(), 4);
-        assert_eq!(records[2]["content"], injected);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1]["result_end"], injected);
     }
 
     #[test]
@@ -1487,7 +1606,9 @@ mod tests {
             let ids = [format!("a-{round}"), format!("b-{round}")];
             messages.push(Message::assistant(
                 "",
-                ids.iter().map(|id| call(id, "grep", "{}")).collect(),
+                ids.iter()
+                    .map(|id| call(id, "bash", &serde_json::json!({ "path": id }).to_string()))
+                    .collect(),
             ));
             for id in ids {
                 messages.push(Message::tool_result(id, "x".repeat(1024), false));
@@ -1506,24 +1627,24 @@ mod tests {
         let history = records(history);
         assert_eq!(history[0]["text"], "更新版本和日志，不要推送");
         assert_eq!(history[1]["type"], "omitted");
-        let batches = &history[2..];
-        assert_eq!(batches.len() % 4, 0);
-        for batch in batches.chunks(4) {
-            assert_eq!(batch[0]["id"], batch[2]["id"]);
-            assert_eq!(batch[1]["id"], batch[3]["id"]);
-        }
-        assert_eq!(batches.last().unwrap()["id"], "b-82");
+        let calls = &history[2..];
+        assert_eq!(
+            calls.len() % 2,
+            0,
+            "a parallel batch is kept or left out whole"
+        );
+        assert_eq!(calls.last().unwrap()["arguments"]["path"], "b-82");
         assert_eq!(records(reply)[0]["text"], "需要分两个提交吗？");
     }
 
     #[test]
     fn transcript_stays_silent_when_the_current_turn_cannot_fit() {
-        let calls = (0..20)
-            .map(|index| call(&format!("call-{index}"), "grep", &"a".repeat(512)))
+        let calls = (0..60)
+            .map(|index| call(&format!("call-{index}"), "bash", &"a".repeat(512)))
             .collect::<Vec<_>>();
         let mut messages = vec![Message::user("搜索所有内容"), Message::assistant("", calls)];
         messages.extend(
-            (0..20).map(|index| {
+            (0..60).map(|index| {
                 Message::tool_result(format!("call-{index}"), "x".repeat(1_024), false)
             }),
         );
@@ -1533,6 +1654,6 @@ mod tests {
         let prompt = suggestion_prompt(&messages).unwrap();
         assert!(prompt.contains("搜索所有内容"));
         assert!(prompt.contains("搜索完成"));
-        assert!(!prompt.contains("call-"));
+        assert!(!prompt.contains("tool_call"));
     }
 }

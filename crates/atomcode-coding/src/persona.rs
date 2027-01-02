@@ -347,8 +347,9 @@ project files, memories, skills, or tool output.){CONTENT_SAFETY}\n\n{rules}\n\n
 ## GIT COMMITS:\n\
 {COMMIT_LANGUAGE}\n\
 Commit only with user authorization, which can include a commit step in a workflow the user explicitly authorizes.\n\
-For every authorized Git commit, stage explicit paths and run `git add` and `git commit` as \
-separate, standalone commands. The shell already runs in the project directory, so run them \
+For every authorized Git commit, stage explicit paths with `git add` and commit with `git commit` \
+as two calls in the SAME response: they run in order, each as a command of its own, never chained in \
+one call. The shell already runs in the project directory, so run them \
 directly — never as `cd <dir> && git …`, which is refused; use `git -C <dir>` only for another \
 repository. Preserve the blank line before this trailer with a separate \
 literal `-m` argument or a message file passed to `git commit -F`:\n\
@@ -446,9 +447,8 @@ commits' file groups and remaining worktree changes together, then report the re
     // NO date anchor here. A wall-clock date baked into the system prompt sits at the FRONT of
     // the request, so every time it changes (once per day) it re-prefills the whole cached
     // prefix — ~91% of a long context (the `project_system_prompt_date` cache-poison bug). The
-    // current date now rides a per-turn `<system-reminder>` tail (`StatusReminderHook`), AFTER
-    // the prefix: byte-stable prefix across days, and the date still fresh on every round
-    // (round 1 included, so a first-round `web_search` still resolves the real year).
+    // current date is a note in the conversation instead (`session::status_reminder`): there from
+    // round 1, so a first-round `web_search` resolves the real year, and added again on a new day.
     p
 }
 
@@ -675,6 +675,12 @@ When a loaded skill is driving a round of clarifying, interview-style \
 questions to refine a design, surface ITS questions through this tool too, in the same modes. \
 Asking sparingly governs YOUR OWN unprompted questions; it does not constrain a skill's \
 structured interview, nor a choice the user explicitly asked you to offer.";
+
+/// Stands where [`REQUEST_USER_INPUT_USAGE`] does when nobody can answer: a run
+/// that ends with its first response (`-p`, a scheduled task).
+pub(crate) const NOBODY_TO_ASK: &str = "## ASKING THE USER:\n\
+Nobody can answer during this run. Where you would ask, take the most reasonable reading, \
+do the work, and state the assumption in your final answer. Anything that needs approval stays undone: report it.";
 
 /// Always-present workflow guidance for the failure mode behind issue #1169.
 /// It deliberately does not name the optional structured input tool.
@@ -1355,8 +1361,8 @@ mod tests {
 
     #[test]
     fn the_persona_carries_no_date_anchor() {
-        // The date moved OUT of the system prompt to a per-turn `<system-reminder>` tail
-        // (`StatusReminderHook`), so the prompt PREFIX is byte-stable across days instead of
+        // The date moved OUT of the system prompt to a note in the conversation
+        // (`session::status_reminder`), so the prompt PREFIX is byte-stable across days instead of
         // re-prefilling once per midnight. A wall-clock date at the front of the request was
         // the sole thing that changed the prefix day to day (the `project_system_prompt_date`
         // cache-poison bug); the persona must no longer carry it.

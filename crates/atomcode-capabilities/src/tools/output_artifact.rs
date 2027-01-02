@@ -333,7 +333,7 @@ pub(crate) fn shell_preview_lines(
 pub(crate) fn add_shell_preview_schema(schema: &mut serde_json::Value) {
     schema["properties"]["output_tail_lines"] = serde_json::json!({
         "type": "integer", "minimum": 1, "maximum": 2000,
-        "description": "Show only the final N output lines (at most 12KiB), instead of using shell output filters. Execution and process status are unchanged; read omitted output with `fetch_output` when saved."
+        "description": "Show only the last N lines, with the real exit status"
     });
 }
 /// Stable prefix embedded in a conversation-visible result when the complete
@@ -349,6 +349,9 @@ pub const ARTIFACT_TRUNCATION_MARKER_PREFIX: &str = "[atomcode: output truncated
 /// shrinks below the original.
 const PREVIEW_HEAD: usize = 32 * 1024;
 const PREVIEW_TAIL: usize = 12 * 1024;
+/// Rows of passed tests shorter than this stay: the line that says they were left
+/// out is some 250 bytes itself.
+const PASSES_WORTH_SAVING: usize = 1024;
 pub(crate) const MAX_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Override the spill threshold. Data-dense scenarios (financial reports,
@@ -615,6 +618,35 @@ impl ArtifactMiddleware {
 }
 
 impl ArtifactMiddleware {
+    /// Keep a test run whole but for the rows of the tests that passed, whatever
+    /// its length. In a long one, a head and a tail would be mostly those rows and
+    /// could leave out the failure. Nothing changes unless the full output was
+    /// saved and leaving the rows out is worth the line that says so.
+    fn leave_out_passed_tests(&self, result: &mut atomcode_kernel::tool::ToolResult) -> bool {
+        let full = &result.content;
+        if full.len() > MAX_ARTIFACT_BYTES {
+            return false;
+        }
+        let Some((rest, passed)) = super::passed_tests::without(full) else {
+            return false;
+        };
+        if rest.len() > PREVIEW_HEAD + PREVIEW_TAIL || full.len() - rest.len() < PASSES_WORTH_SAVING
+        {
+            return false;
+        }
+        let Ok((id, fallback)) = self.save_capture(full.as_bytes()) else {
+            return false;
+        };
+        let temporary = if fallback.is_some() { "temporary " } else { "" };
+        result.content = format!(
+            "{ARTIFACT_TRUNCATION_MARKER_PREFIX} — {} bytes total. The rows of {passed} passed tests are \
+left out; everything else is below. Full output saved as {temporary}artifact {id}: \
+fetch_output(artifact_id=\"{id}\", offset=0, limit={FETCH_MAX_LIMIT}).]\n{rest}",
+            full.len()
+        );
+        true
+    }
+
     /// Spill an oversized result to the store and leave head+tail inline.
     ///
     /// The judgement, with no opinion about how it is delivered — the kernel
@@ -635,7 +667,7 @@ impl ArtifactMiddleware {
             return;
         }
         let total = result.content.len();
-        if total <= self.threshold_bytes() {
+        if self.leave_out_passed_tests(result) || total <= self.threshold_bytes() {
             return;
         }
         let head_end = head_boundary(&result.content, PREVIEW_HEAD);
@@ -1362,6 +1394,91 @@ mod tests {
         assert_eq!(super::spill_tail_starts_mid_line("+ a diff line"), None);
     }
 
+    /// A head and a tail of this run would show 270 passes and not the failure.
+    #[tokio::test]
+    async fn a_long_test_run_shows_its_failure_and_not_the_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(super::ArtifactStore::new(dir.path()));
+        let row = |n: usize, ok: &str| {
+            format!(
+                "# Subtest: case {n} {0}\n{ok} {n} - case {n} {0}\n",
+                "x".repeat(60)
+            )
+        };
+        let full = format!(
+            "TAP version 13\n{}{}{}1..600\n# fail 1\n",
+            (1..350).map(|n| row(n, "ok")).collect::<String>(),
+            row(350, "not ok"),
+            (351..601).map(|n| row(n, "ok")).collect::<String>(),
+        );
+        let mut result = atomcode_kernel::tool::ToolResult {
+            call_id: "c".into(),
+            content: full.clone(),
+            is_error: false,
+            images: vec![],
+        };
+        super::ArtifactMiddleware::new(store.clone())
+            .spill(&mut result, false)
+            .await;
+        let (marker, rest) = result.content.split_once('\n').unwrap();
+        assert!(marker.starts_with(super::ARTIFACT_TRUNCATION_MARKER_PREFIX));
+        assert!(marker.contains("599 passed tests"), "{marker}");
+        assert_eq!(marker.find(']'), Some(marker.len() - 1), "{marker}");
+        let failure = row(350, "not ok");
+        assert_eq!(rest, format!("TAP version 13\n{failure}1..600\n# fail 1\n"));
+        let id = super::artifact_id(full.as_bytes());
+        assert!(marker.contains(&id), "{marker}");
+        let saved = store.get(&id, 0, full.len()).unwrap().unwrap();
+        assert_eq!(saved, full.as_bytes());
+    }
+
+    /// Well under the limit, the passes are still what every later request would
+    /// read again. A short list of them stays, and so does anything that is not a
+    /// finished test run.
+    #[tokio::test]
+    async fn a_short_test_run_leaves_its_passes_out_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(super::ArtifactStore::new(dir.path()));
+        let run = |tests: usize| {
+            let rows: String = (1..=tests)
+                .map(|n| format!("# Subtest: case {n}\nok {n} - case {n}\n  ---\n  duration_ms: 0.2\n  type: 'test'\n  ...\n"))
+                .collect();
+            format!("TAP version 13\n{rows}1..{tests}\n# pass {tests}\n")
+        };
+        let spill = |content: String| {
+            let store = store.clone();
+            async move {
+                let mut result = atomcode_kernel::tool::ToolResult {
+                    call_id: "c".into(),
+                    content,
+                    is_error: false,
+                    images: vec![],
+                };
+                super::ArtifactMiddleware::new(store)
+                    .spill(&mut result, false)
+                    .await;
+                result.content
+            }
+        };
+        let full = run(30);
+        assert!(full.len() < 4096, "nowhere near the limit");
+        let shown = spill(full.clone()).await;
+        let (marker, rest) = shown.split_once('\n').unwrap();
+        assert!(marker.contains("30 passed tests"), "{marker}");
+        assert_eq!(rest, "TAP version 13\n1..30\n# pass 30\n");
+        let id = super::artifact_id(full.as_bytes());
+        assert!(marker.contains(&id), "{marker}");
+        assert_eq!(
+            store.get(&id, 0, full.len()).unwrap().unwrap(),
+            full.as_bytes()
+        );
+
+        let unfinished = full.replace("1..30\n", "");
+        for whole in [run(9), unfinished, "test a ... ok\n".repeat(9)] {
+            assert_eq!(spill(whole.clone()).await, whole);
+        }
+    }
+
     #[tokio::test]
     async fn over_threshold_stores_and_rewrites_deterministically() {
         use atomcode_kernel::middleware::ToolMiddleware;
@@ -1502,10 +1619,9 @@ impl atomcode_kernel::tool::Tool for FetchOutputTool {
     }
 
     fn description(&self) -> &str {
-        "Read more of a large tool output that was truncated. Pass the artifact_id from a \
-truncation marker plus a byte offset and limit. Before summarizing a report, read its \
-missing evidence. Follow the returned next offset until the needed range is covered. \
-If a page is unavailable, state the gap and avoid repeating side effects."
+        "Read more of a tool output that was truncated: the artifact_id from its marker, a byte \
+         offset and a limit. Read the missing part before summarizing; if it is unavailable, \
+         say so instead of running the command again."
     }
 
     fn read_only_hint(&self) -> bool {
@@ -1523,9 +1639,9 @@ If a page is unavailable, state the gap and avoid repeating side effects."
         serde_json::json!({
             "type": "object",
             "properties": {
-                "artifact_id": {"type": "string", "description": "id from a truncation marker"},
-                "offset": {"type": "integer", "description": "byte offset to start at (default 0)"},
-                "limit": {"type": "integer", "description": "max bytes to return (default/max 65536)"}
+                "artifact_id": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer", "description": "Default and maximum 65536"}
             },
             "required": ["artifact_id"]
         })

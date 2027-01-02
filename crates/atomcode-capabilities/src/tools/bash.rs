@@ -191,6 +191,11 @@ pub trait ShellExecutionObserver: Send + Sync {
 /// job's completion to the model, and the tools to follow it have to be there.
 pub trait TimeoutPolicy: Send + Sync {
     fn keeps_running(&self) -> bool;
+    /// The model never hears that a job ended, so a build is waited for in the call
+    /// that runs it: in the background it only costs a second request to collect.
+    fn waits_in_place(&self) -> bool {
+        false
+    }
 }
 
 /// How much of what a command already wrote its background receipt shows.
@@ -253,6 +258,12 @@ impl BashTool {
             .is_some_and(|policy| policy.keeps_running())
     }
 
+    fn waits_in_place(&self) -> bool {
+        self.timeout_policy
+            .as_ref()
+            .is_some_and(|policy| policy.waits_in_place())
+    }
+
     /// Use the host's existing artifact store for optional per-call previews.
     pub fn with_output_preview(self, store: Arc<super::ArtifactStore>) -> Self {
         self.with_output_preview_provider(Arc::new(move || Some(store.clone())))
@@ -286,15 +297,36 @@ struct Args {
     cwd: Option<String>,
 }
 
+/// Whether `path`, as given in a call, is the working directory itself.
+fn is_directory(path: &str, working_dir: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    real(&resolve_path(path, working_dir)) == real(working_dir)
+}
+
+/// The `cd` of `cd <working directory> && git …`, which changes nothing.
+///
+/// A model that opens one command this way opens the next ones this way too, and a
+/// `git add` or `git commit` behind a `cd` is refused by the index review. That it is told
+/// so up front does not stop it; told on the result of the command before, it does.
+fn needless_cd<'a>(command: &'a str, working_dir: &Path) -> Option<&'a str> {
+    let (cd, rest) = command.trim_start().split_once("&&")?;
+    let dir = cd.strip_prefix("cd ")?.trim();
+    let dir = ["'", "\""]
+        .iter()
+        .find_map(|quote| dir.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(dir);
+    let literal = !dir.is_empty() && !dir.contains(['$', '`', ';', '|', '&', '\n']);
+    (literal && rest.trim_start().starts_with("git ") && is_directory(dir, working_dir))
+        .then(|| cd.trim_end())
+}
+
 /// Other tools take the directory as a parameter, and a model that gives it here too would
 /// have its command run in another place than it asked for, without a word: refused, unless
 /// it is where the command runs anyway. Not honored: what a command may touch is judged from
 /// the command and the working directory.
 fn refuse_other_directory(label: &str, cwd: Option<&str>, working_dir: &Path) -> Option<String> {
     let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty())?;
-    let asked = resolve_path(cwd, working_dir);
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if real(&asked) == real(working_dir) {
+    if is_directory(cwd, working_dir) {
         return None;
     }
     Some(format!(
@@ -317,7 +349,7 @@ impl Tool for BashTool {
         let askpass_active = crate::askpass::current_env().is_some();
         #[cfg(not(unix))]
         let askpass_active = false;
-        shell_tool_description(
+        let description = shell_tool_description(
             cfg!(target_os = "windows"),
             windows_bash_active(),
             askpass_active,
@@ -325,22 +357,32 @@ impl Tool for BashTool {
                 .as_ref()
                 .and_then(|provider| provider())
                 .is_some(),
-        )
+        );
+        if self.waits_in_place() {
+            description
+                .strip_suffix(LONG_WORK_ELSEWHERE)
+                .unwrap_or(description)
+        } else {
+            description
+        }
     }
     fn parameters_schema(&self) -> serde_json::Value {
         let mut schema = json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "The shell command to run" },
-                "timeout": { "type": "integer", "description": "Max seconds to wait (default 60, max 300)" }
+                "command": { "type": "string" },
+                "timeout": { "type": "integer", "description": "Seconds, default 60, max 300" }
             },
             "required": ["command"]
         });
         if self.keeps_timed_out() {
             schema["properties"]["timeout"]["description"] = json!(
-                "Max seconds to wait here (default 60, max 300). A command still running then \
-                 is not stopped: it goes on as a background job and you get its job id."
+                "Seconds, default 60, max 300. A command still running then goes on as a \
+                 background job, and you get its job id."
             );
+        } else if self.waits_in_place() {
+            schema["properties"]["timeout"]["description"] =
+                json!("Seconds, max 300. Default 60, or 300 for a build or test.");
         }
         if self
             .output_preview
@@ -466,7 +508,7 @@ impl Tool for BashTool {
         // shells like oh-my-pi emit at run time rather than only at the timeout).
         let requested_timeout = a.timeout;
         let secs = requested_timeout
-            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .unwrap_or_else(|| default_timeout_secs(self.waits_in_place(), &a.command))
             .clamp(1, MAX_TIMEOUT_SECS);
         let dur = Duration::from_secs(secs);
         let clamp_notice = timeout_clamp_notice(secs, requested_timeout);
@@ -545,6 +587,14 @@ impl Tool for BashTool {
                     if self.label == "bash" && collected.exit.code == Some(0) && exit_diagnostic::may_mask_status(&a.command) {
                         exit_diagnostic::append_note(&mut result, output_preview.is_some());
                     }
+                    if self.label == "bash" && collected.exit.code == Some(0) {
+                        if let Some(cd) = needless_cd(&a.command, &ctx.working_dir) {
+                            result.content.push_str(&format!(
+                                "\n\n[Commands already start in this directory: leave out `{cd} &&`. \
+                                 Behind it, `git add` and `git commit` are refused.]"
+                            ));
+                        }
+                    }
                     result
                 },
                 Err(e) => err(format!("{}: error running command: {e}", self.label)),
@@ -568,7 +618,11 @@ impl Tool for BashTool {
                         Some(Ok((id, tail))) => ok(background::adopted_receipt(&id, secs, &tail)),
                         refused => {
                             process.kill().await;
-                            let mut msg = timeout_message(secs, &a.command);
+                            let mut msg = if self.waits_in_place() && secs < MAX_TIMEOUT_SECS {
+                                longer_timeout_message(secs)
+                            } else {
+                                timeout_message(secs, &a.command)
+                            };
                             if let Some(Err(reason)) = refused {
                                 msg.push_str(&format!(" It could not go on in the background: {reason}"));
                             }
@@ -829,6 +883,15 @@ pub(crate) fn windows_shell_label(bash_present: bool) -> &'static str {
 /// which cmd.exe can't parse, so the model thrashes into temp-file workarounds.
 /// Naming the real shell here removes the contradiction. Pure (takes a bool) so
 /// the Windows wording is unit-testable off Windows.
+/// Ends every [`shell_tool_description`], where a host that waits for a build in
+/// place can leave it out.
+macro_rules! long_work_elsewhere {
+    () => {
+        "\nLong work goes through `bash_start`."
+    };
+}
+const LONG_WORK_ELSEWHERE: &str = long_work_elsewhere!();
+
 fn shell_tool_description(
     is_windows: bool,
     bash_present: bool,
@@ -839,26 +902,16 @@ fn shell_tool_description(
     // macro (not a `const`) because `concat!` only splices literals.
     macro_rules! base {
         () => {
-            "Run a shell command in the working directory and return its combined \
-             stdout/stderr and exit code. Default timeout 60s (max 300). Destructive \
-             commands (recursive force delete, sudo, dd, history rewrites, …) are flagged \
-             risky and may require approval.\n\
-             File work goes through the dedicated tools: read_file (NOT cat/head/tail), \
-             grep (NOT grep/rg), glob (NOT find/fd), list_directory (NOT ls), edit_file / \
-             write_file (NEVER sed/awk/perl -i or `>`/`>>`/tee redirection). Reserve bash for \
-             git, builds, package managers, running commands, and aggregation pipelines \
-             (wc, sort, uniq, git log). Long builds/tests go through `bash_start`.\n\
-             This shell is NON-INTERACTIVE: stdin is not connected to a terminal, so a \
-             program cannot be driven with typed input once started. Do NOT launch REPLs (python/node/irb), \
-             editors (vim/nano), pagers (less/more), or full-screen/monitor programs \
-             (top/htop, the mysql/psql prompt) — they can't receive input and just block \
-             until the timeout. Run the work non-interactively instead: `python3 -c '…'` \
-             (or a script file), `git --no-pager …`, `mysql -e '…'`.\n\
-             Git commits are reviewed against the index as it stands, so run `git commit` as \
-             its own call, with nothing chained before or after it (`git add … && git commit`, \
-             `cd … && git commit`, `git commit … && git push` are refused before running). \
-             Stage explicit paths first (`git add a b`, optionally `&& git diff --cached \
-             --stat`), then commit in a separate call; use `git -C <dir>` instead of `cd`."
+            "Run a shell command in the working directory; returns stdout, stderr and the exit \
+             code. For git, builds, package managers, running commands, and pipelines that count \
+             or compare. File work has its own tools: read_file, grep, glob, list_directory, \
+             edit_file, write_file. Destructive commands may need approval.\n\
+             NON-INTERACTIVE: no REPLs, editors, pagers or full-screen programs; use \
+             `python3 -c`, `git --no-pager`, `mysql -e`.\n\
+             A commit is reviewed first, so run `git commit` as its own call: chained with \
+             anything, it is refused. Send it in the same response as the \
+             `git add <explicit paths>` call before it; calls run in order. Use \
+             `git -C <dir>` instead of `cd`."
         };
     }
     macro_rules! cmd_suffix {
@@ -928,18 +981,15 @@ fn shell_tool_description(
         ($suffix:expr) => {
             if output_preview {
                 concat!(
-                    "For builds, installs and tests, run the original command directly. Do not \
-                     append `| head`, `| tail` or `| tee` merely to shorten output, or end with \
-                     `echo $?`: these can hide failures. Instead pass `output_tail_lines: 12` \
-                     to this tool for a short preview with the real process status; retrieve \
-                     omitted captured output with `fetch_output` when saved. For long work use \
-                     `bash_start` with the original command, then set `output_tail_lines` on \
-                     `bash_poll`. Pipelines needed for actual data processing remain valid.\n\n",
+                    "Run the original command: no `| head`, `| tail`, `| tee` or `echo $?` to \
+                     shorten output, which can hide a failure. Use `output_tail_lines: 12` \
+                     instead, and `fetch_output` for the rest.\n",
                     base!(),
-                    $suffix
+                    $suffix,
+                    long_work_elsewhere!()
                 )
             } else {
-                concat!(base!(), $suffix)
+                concat!(base!(), $suffix, long_work_elsewhere!())
             }
         };
     }
@@ -1310,6 +1360,16 @@ fn timeout_clamp_notice(secs: u64, requested: Option<u64>) -> Option<String> {
     }
 }
 
+/// A build waited for in place gets all the time there is: stopped early, it is only
+/// run again. Anything else keeps the short default, which ends a command that hangs.
+fn default_timeout_secs(waits_in_place: bool, command: &str) -> u64 {
+    if waits_in_place && is_long_running_command(command) {
+        MAX_TIMEOUT_SECS
+    } else {
+        DEFAULT_TIMEOUT_SECS
+    }
+}
+
 /// The message for a command killed by the timeout.
 ///
 /// Pure so both branches are unit-testable without actually waiting `MAX_TIMEOUT_SECS`.
@@ -1344,14 +1404,19 @@ fn timeout_message(secs: u64, command: &str) -> String {
              with `bash_poll` and stop it with `bash_kill`."
         )
     } else {
-        format!(
-            "bash: timed out after {secs}s — pass a larger `timeout` (up to {MAX_TIMEOUT_SECS}s) \
-             if this command legitimately needs longer, or run it with `bash_start` to background it."
-        )
+        longer_timeout_message(secs)
     }
 }
 
-/// Recognize likely builds and tests from parsed invocations for timeout advice.
+fn longer_timeout_message(secs: u64) -> String {
+    format!(
+        "bash: timed out after {secs}s — pass a larger `timeout` (up to {MAX_TIMEOUT_SECS}s) \
+         if this command legitimately needs longer, or run it with `bash_start` to background it."
+    )
+}
+
+/// Recognize likely builds and tests from parsed invocations, for timeout advice and
+/// for the default where a build is waited for in place.
 fn is_long_running_command(command: &str) -> bool {
     bash_invocations(command).is_some_and(|invocations| {
         invocations.into_iter().any(|invocation| {
@@ -1370,7 +1435,14 @@ fn is_long_running_command(command: &str) -> bool {
                         _ => args,
                     };
                     match args {
-                        [subcommand, ..] if matches!(subcommand.as_str(), "build" | "test") => true,
+                        [subcommand, ..]
+                            if matches!(
+                                subcommand.as_str(),
+                                "build" | "check" | "clippy" | "test"
+                            ) =>
+                        {
+                            true
+                        }
                         [subcommand, action, ..] => subcommand == "nextest" && action == "run",
                         _ => false,
                     }
@@ -6153,6 +6225,11 @@ mod tests {
                 d.contains("run `git commit` as its own call"),
                 "desc must say a commit runs alone (win={win},bash={bash},askpass={askpass}): {d}"
             );
+            // Alone is not in a round of its own: staging and committing are two calls of one.
+            assert!(
+                d.contains("in the same response as the `git add <explicit paths>` call before it"),
+                "desc must say both go in one response (win={win},bash={bash},askpass={askpass}): {d}"
+            );
         }
         assert!(classify("git add a.md b.md && git commit -m docs").is_err());
         assert!(classify("git commit -m docs && git push").is_err());
@@ -7216,6 +7293,46 @@ mod tests {
         }
     }
 
+    /// Half the sessions that committed wrote `cd <here> && git status`, then `cd <here> &&
+    /// git add …`, which the index review refuses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cd_to_where_the_command_already_is_is_pointed_out() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        let here = d.path().to_string_lossy().to_string();
+        let run = |command: String| {
+            let ctx = ctx(d.path());
+            async move {
+                let args = json!({ "command": command }).to_string();
+                BashTool::default().execute(&args, &ctx).await.content
+            }
+        };
+        for cd in [
+            format!("cd {here}"),
+            format!("cd '{here}'"),
+            format!("cd \"{here}\""),
+            "cd .".to_string(),
+        ] {
+            let said = run(format!("{cd} && git --version")).await;
+            assert!(said.starts_with("git version"), "{said}");
+            assert!(said.contains(&format!("leave out `{cd} &&`")), "{said}");
+            assert_eq!(super::failed_exit(&said), None, "a note is not a failure");
+        }
+        for command in [
+            "git --version".to_string(),
+            "cd sub && git --version".to_string(),
+            format!("cd {here} && echo git"),
+            // It did not get that far, or it failed: that is what there is to read.
+            format!("cd {here} && git no-such-command"),
+            format!("cd {here}; git --version"),
+            format!("cd \"$PWD\" && git --version"),
+        ] {
+            let said = run(command.clone()).await;
+            assert!(!said.contains("leave out"), "{command}: {said}");
+        }
+    }
+
     #[tokio::test]
     async fn timeout_message_below_ceiling_points_at_the_knob() {
         let d = tempfile::tempdir().unwrap();
@@ -7319,6 +7436,8 @@ mod tests {
             "cargo   test --release",
             "cargo +nightly test",
             "cargo nextest run",
+            "cargo check -p app --all-targets",
+            "cargo clippy",
             "cd ui && go build",
             "pytest tests/ -x",
             "./run_build.sh",
@@ -7339,6 +7458,22 @@ mod tests {
             "ls",
         ] {
             assert!(!is_long_running_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn only_a_build_waited_for_in_place_gets_the_whole_ceiling_by_default() {
+        for (waits_in_place, command, secs) in [
+            (true, "cargo nextest run -p app", MAX_TIMEOUT_SECS),
+            (true, "git diff --check && cargo check", MAX_TIMEOUT_SECS),
+            (true, "grep -rn needle .", DEFAULT_TIMEOUT_SECS),
+            (false, "cargo nextest run -p app", DEFAULT_TIMEOUT_SECS),
+        ] {
+            assert_eq!(
+                default_timeout_secs(waits_in_place, command),
+                secs,
+                "{command}"
+            );
         }
     }
 

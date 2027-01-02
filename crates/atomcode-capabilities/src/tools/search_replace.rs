@@ -240,37 +240,27 @@ impl Tool for SearchReplaceTool {
         "search_replace"
     }
     fn description(&self) -> &str {
-        "Find and replace text across MANY files at once — replaces every occurrence in \
-         every matching file. Use for project-wide renames (a CSS class, an import, a \
-         config key, a string literal). For a single file, prefer `edit_file`. \
-         `regex:true` enables regex (`^` and `$` match at every line; with `$1`/`$2` capture groups in `replace`; write \
-         `${1}` when the number is followed by name characters, e.g. `${1}_DONE` — \
-         `$1_DONE` is read as the group name `1_DONE` and is now rejected); the \
-         default is literal matching. `glob` limits scope (e.g. \"*.rs\", \"src/**/*.ts\"); \
-         `path` sets the search root (default: working directory). Cross-file syntax deletion, or \
-         changes exceeding 20 files or 1000 matches, return a PREVIEW without writing. \
-         Inspect its counts and before/after samples; narrow an overbroad pattern rather than \
-         blindly applying it. To apply the reviewed plan, repeat identical arguments with its \
-         `preview_token`, `expected_files` and `expected_replacements` from the preview. \
-         Any changed target file or scope invalidates the token, including an earlier apply \
-         to the same file: preview and apply one at a time. `dry_run:true` \
-         previews any replacement. A failed batch attempts to restore its writes and reports \
-         uncertain files. Inspect them before retrying. This is text matching, NOT syntax-aware editing: a regex \
-         deleting empty parentheses also deletes function calls and declarations."
+        "Replace text in MANY files at once, every occurrence, e.g. a project-wide rename; \
+         for one file use `edit_file`. Literal unless `regex` is true. It matches text, not \
+         syntax. Deleting syntax across files, or changing more than 20 files or 1000 \
+         matches, returns a PREVIEW without writing: check its counts and samples, then \
+         repeat the same arguments with its `preview_token`, `expected_files` and \
+         `expected_replacements`. Preview and apply one at a time. After a failed batch, \
+         inspect the files it reports before retrying."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "search": { "type": "string", "description": "Text or regex pattern to find" },
-                "replace": { "type": "string", "description": "Replacement text (use $1, $2 for regex captures; use ${1} when a digit is followed by name characters — $${1}_DONE, not $1_DONE)" },
-                "glob": { "type": "string", "description": "File pattern to limit scope, e.g. \"*.rs\", \"src/**/*.ts\" (default: all files)" },
-                "path": { "type": "string", "description": "Directory to search in (default: working directory)" },
-                "regex": { "type": "boolean", "description": "Use regex matching (default: false = literal)" },
-                "dry_run": { "type": "boolean", "description": "Preview affected files, counts and samples without writing (default: false)" },
-                "preview_token": { "type": "string", "description": "Token from a reviewed preview; apply with identical search/replace/path/glob/regex and dry_run:false" },
-                "expected_files": { "type": "integer", "minimum": 0, "description": "Exact expected number of changed files; mismatch refuses all writes. Required when applying a guarded preview." },
-                "expected_replacements": { "type": "integer", "minimum": 0, "description": "Exact expected replacement count; mismatch refuses all writes. Required when applying a guarded preview." }
+                "search": { "type": "string" },
+                "replace": { "type": "string", "description": "With regex, $1 or ${1} for captures; ${1} when a letter, digit or _ follows" },
+                "glob": { "type": "string", "description": "e.g. \"src/**/*.ts\"" },
+                "path": { "type": "string", "description": "Default: the working directory" },
+                "regex": { "type": "boolean" },
+                "dry_run": { "type": "boolean", "description": "Preview without writing" },
+                "preview_token": { "type": "string", "description": "From a reviewed preview" },
+                "expected_files": { "type": "integer", "minimum": 0, "description": "From the preview" },
+                "expected_replacements": { "type": "integer", "minimum": 0, "description": "From the preview" }
             },
             "required": ["search", "replace"]
         })

@@ -43,20 +43,17 @@ impl Tool for AstGrepTool {
         "ast_grep"
     }
     fn description(&self) -> &str {
-        "Structural code search by AST pattern (native ast-grep) — finds syntax, not text. \
-         Use when a regex would be imprecise: locating a specific call shape, declaration, \
-         or construct. Metavariables: `$NAME` captures one node, `$_` matches one node \
-         unbound, `$$$` matches zero or more nodes (uppercase names; each must be a whole \
-         AST node). The pattern must parse as one valid node in the target language. \
-         `paths` defaults to the working directory; pass `lang` to force a language."
+        "Search code by syntax, not text: a call shape, declaration or construct. `$NAME` \
+         captures one node, `$_` any one, `$$$` zero or more. The pattern must parse as one \
+         node of the language."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Single AST pattern, e.g. \"$X.unwrap()\" or \"fn $NAME($$$) { $$$ }\"" },
-                "paths": { "type": "array", "items": { "type": "string" }, "description": "Files and directories, or globs such as src/**/*.ts, to search (default: working directory)" },
-                "lang": { "type": "string", "description": "Force a language (e.g. rust, typescript); omit to infer from file extensions" }
+                "pattern": { "type": "string", "description": "e.g. \"$X.unwrap()\" or \"fn $NAME($$$) { $$$ }\"" },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Files, directories or globs" },
+                "lang": { "type": "string", "description": "Omit to infer from the extension" }
             },
             "required": ["pattern"]
         })

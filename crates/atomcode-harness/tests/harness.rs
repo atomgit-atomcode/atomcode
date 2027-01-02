@@ -282,12 +282,12 @@ async fn the_persona_is_a_fragment_not_a_privileged_message() {
         vec![
             "persona-coding".to_string(),
             "self-knowledge".to_string(),
-            "tool-fs-world".to_string(),
             "tool-bash-world".to_string(),
             "tool-search-world".to_string(),
             "tool-todo".to_string(),
             "tool-ask".to_string(),
             "codeintel".to_string(),
+            "tool-fs-world".to_string(),
         ],
         "fragments are ranked, so the assembled prompt is stable across mount order"
     );

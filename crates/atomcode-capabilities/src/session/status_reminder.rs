@@ -1,74 +1,54 @@
-//! `StatusReminderHook` — a per-turn `<system-reminder>` tail carrying the current date so the
-//! model can resolve relative dates ("yesterday") into concrete `after`/`before` for
-//! [`recall`](super::recall). Deliberately DATE-only: wall-clock time, context pressure, and
-//! round counters are runtime concerns and are not pushed to the model.
+//! The current date, told to the model as a note in the conversation, so it can resolve
+//! relative dates ("yesterday") into concrete `after`/`before` for [`recall`](super::recall).
+//! Deliberately DATE-only: wall-clock time, context pressure, and round counters are runtime
+//! concerns and are not pushed to the model.
 //!
-//! This is the SOLE current-date source: the persona no longer carries a date anchor, because a
-//! wall-clock date baked into the system prompt sits at the FRONT of the request and re-prefills
-//! the whole cached prefix every time it changes (once per day per session — the
-//! `project_system_prompt_date` cache-poison bug). Moving the date to this tail keeps the system
-//! prefix byte-stable across days while keeping the date fresh every turn.
+//! This is the SOLE current-date source, and WHERE it sits decides what every request costs.
+//! An endpoint caches the request it was sent *and the answer it wrote after it*, and charges
+//! full price from the first byte that differs:
 //!
-//! Cache-safety discipline: **APPEND-ONLY at the tail** — it never mutates the cached prefix (the
-//! changing date sits AFTER the prefix), so prefix caching is unaffected. It fires on EVERY round,
-//! round 1 included: round 1 must carry the date too (else a first-round `web_search` falls back to
-//! the training year), and the user-after-user pair a round-1 append forms after the real user
-//! message is coalesced by strict providers (Anthropic `merge_consecutive_user`) and accepted by
-//! the rest — being at the tail, it never disturbs the prefix.
+//! * In the system prompt a new day re-prefills the whole conversation.
+//! * At the end of each request, taken off again for the next one, the note stood between the
+//!   request and the answer: the answer was never where the cache had it, so every round paid
+//!   for the previous answer again.
+//!
+//! So the note goes into the log once, where it first applies, and stays there. A later day, or
+//! a compaction that folded the note away, adds a new one; nothing already sent moves.
 //!
 //! The body is wrapped in `<system-reminder>…</system-reminder>` so the model reads it as
-//! INJECTED CONTEXT, not the user's own words (matching `PlanModeReminderHook`'s convention).
-//! Wall-clock lives in L1 (the kernel is clock-free); this reads the system-local time.
+//! INJECTED CONTEXT, not the user's own words. Wall-clock lives in L1 (the kernel is
+//! clock-free); the caller passes the system-local time in.
 
-use async_trait::async_trait;
-use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
-use atomcode_kernel::message::Message;
 use chrono::{DateTime, Local};
 
-/// Injects a `<system-reminder>` current-date tail on every round of every turn.
-pub struct StatusReminderHook;
+const OPENING: &str = "Current date: ";
 
-impl StatusReminderHook {
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Build the `<system-reminder>` body from wall-clock `now`. Pure (clock injected) so it is
-    /// unit-testable without a running agent.
-    fn render(now: DateTime<Local>) -> String {
-        // Date + weekday only — NO wall-clock time. The minute-level clock made chatty weak
-        // models (e.g. deepseek-v4-flash) editorialize about the hour ("要休息了吗？快 1 点了")
-        // instead of working, and relative-date resolution for `recall` needs only the date.
-        let date = format!(
-            "Current date: {} ({})",
-            now.format("%Y-%m-%d"),
-            now.format("%a")
-        );
-        crate::reminder::system_reminder(&date)
-    }
+/// The note for `now`.
+///
+/// Date + weekday only — NO wall-clock time. The minute-level clock made chatty weak models
+/// (e.g. deepseek-v4-flash) editorialize about the hour ("要休息了吗？快 1 点了") instead of
+/// working, and relative-date resolution for `recall` needs only the date.
+fn date_note(now: DateTime<Local>) -> String {
+    crate::reminder::system_reminder(&format!("{OPENING}{}", now.format("%Y-%m-%d (%a)")))
 }
 
-impl Default for StatusReminderHook {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Whether `text` is a date note, of any day.
+pub fn is_date_note(text: &str) -> bool {
+    crate::reminder::is_system_reminder(text)
+        && text
+            .strip_prefix(&format!("<{}>\n", crate::reminder::SYSTEM_REMINDER_TAG))
+            .is_some_and(|body| body.starts_with(OPENING))
 }
 
-#[async_trait]
-impl LifecycleHooks for StatusReminderHook {
-    async fn pre_request(&self, messages: &mut Vec<Message>, _ctx: &TurnCtx) {
-        // Every round, INCLUDING the first. The date is no longer carried by the persona
-        // (moving it OUT of the cached system prefix is the whole point — a wall-clock date at
-        // the FRONT of the request re-prefills the entire prefix once per day), so round 1 must
-        // carry it too or a first-round `web_search` falls back to the training year. The
-        // user-after-user pair a round-1 append forms after the user message is coalesced by
-        // strict providers (Anthropic `merge_consecutive_user`) and accepted by the rest;
-        // being at the TAIL, it never disturbs the cached prefix.
-        let body = Self::render(Local::now());
-        // `render` already returns the canonical wrapper; retain that exact wire text
-        // while marking it as runtime-owned rather than human-authored.
-        messages.push(Message::synthetic_user(body));
-    }
+/// The note to add before the next request, or `None` while the last one in `said` — what the
+/// model will be shown, in order — is still right.
+pub fn date_note_due<'a>(
+    mut said: impl DoubleEndedIterator<Item = &'a str>,
+    now: DateTime<Local>,
+) -> Option<String> {
+    let note = date_note(now);
+    let last = said.rfind(|text| is_date_note(text));
+    (last != Some(note.as_str())).then_some(note)
 }
 
 #[cfg(test)]
@@ -76,105 +56,44 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    fn ctx(round: u32, window: u32, used: u32) -> TurnCtx {
-        TurnCtx {
-            round,
-            max_rounds: Some(50),
-            context_window: window,
-            used_tokens: used,
-            ..Default::default()
-        }
+    fn at(day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+        Local
+            .with_ymd_and_hms(2026, 6, day, hour, minute, 0)
+            .single()
+            .unwrap()
     }
 
     #[test]
-    fn render_has_only_date_wrapped() {
-        let dt = Local
-            .with_ymd_and_hms(2026, 6, 15, 17, 34, 0)
-            .single()
-            .unwrap();
-        let s = StatusReminderHook::render(dt);
-        assert!(
-            s.starts_with("<system-reminder>") && s.ends_with("</system-reminder>"),
-            "must be wrapped so the model knows it's injected: {s}"
-        );
-        // Date + weekday only (no wall-clock HH:MM): the minute-level time made chatty weak
-        // models (deepseek-v4-flash) editorialize ("要休息了吗？快 1 点了"), and relative-date
-        // resolution for `recall` needs only the date.
-        assert!(s.contains("Current date: 2026-06-15 (Mon)"), "{s}");
-        assert!(
-            !s.contains("local time"),
-            "must not carry wall-clock time: {s}"
-        );
-        assert!(!s.contains("17:34"), "must not carry wall-clock time: {s}");
-        // Runtime pressure stays internal: neither context usage nor round counters are
-        // projected into the prompt, because weak models turn them into artificial urgency.
-        assert!(
-            !s.contains("Context window"),
-            "must not push a context-usage gauge: {s}"
-        );
-        assert!(!s.contains('%'), "must not push any usage percentage: {s}");
-        assert!(
-            !s.contains("Turn round"),
-            "must not push a round counter: {s}"
+    fn the_note_is_the_wrapped_date_and_nothing_else() {
+        // No clock (weak models editorialize about the hour) and no context gauge or round
+        // counter (weak models turn those into artificial urgency).
+        assert_eq!(
+            date_note(at(15, 17, 34)),
+            "<system-reminder>\nCurrent date: 2026-06-15 (Mon)\n</system-reminder>"
         );
     }
 
-    #[tokio::test]
-    async fn pre_request_never_injects_runtime_pressure() {
-        // The window is known AND nearly full — the exact case the old code injected a scary
-        // "Context window: … (95%)". It must NOT be surfaced to the model: pressure is handled
-        // silently by auto-compaction, and pushing the gauge made weak models false-complete or
-        // nag the user to compact. Only the date remains.
-        let mut messages = vec![
-            Message::system("s"),
-            Message::user("hi"),
-            Message::assistant("a", vec![]),
-        ];
-        StatusReminderHook::new()
-            .pre_request(&mut messages, &ctx(49, 128_000, 121_600))
-            .await;
-        let s = &messages.last().expect("status reminder").text;
-        assert!(
-            !s.contains("Context window"),
-            "no context-usage gauge pushed to the model: {s}"
-        );
-        assert!(
-            !s.contains('%'),
-            "no usage percentage pushed to the model: {s}"
-        );
-        assert!(s.contains("Current date"), "date is still carried: {s}");
-        assert!(!s.contains("Turn round"), "no round pressure: {s}");
+    #[test]
+    fn a_day_is_told_once_and_the_next_day_again() {
+        let monday = date_note_due(["hi"].into_iter(), at(15, 9, 0)).expect("nothing said yet");
+        let said = ["hi", monday.as_str(), "an answer"];
+        assert_eq!(date_note_due(said.into_iter(), at(15, 23, 59)), None);
+        let tuesday = date_note_due(said.into_iter(), at(16, 0, 0)).expect("a new day");
+        assert!(tuesday.contains("2026-06-16 (Tue)"), "{tuesday}");
+        // The latest note is the one that counts: Monday's is still in the history.
+        let said = [monday.as_str(), "an answer", tuesday.as_str(), "another"];
+        assert_eq!(date_note_due(said.into_iter(), at(16, 8, 0)), None);
     }
 
-    #[tokio::test]
-    async fn injects_the_date_tail_from_round_1() {
-        let hook = StatusReminderHook::new();
-        // Round 1 too: the date no longer rides the persona (it moved OUT of the cached
-        // system prefix), so every round — the first included — carries it at the tail. The
-        // user-after-user pair a round-1 append forms after the user message is coalesced by
-        // strict providers (Anthropic `merge_consecutive_user`) and accepted by the rest.
-        let mut r1 = vec![Message::system("s"), Message::user("hi")];
-        hook.pre_request(&mut r1, &ctx(1, 128_000, 0)).await;
-        assert_eq!(r1.len(), 3, "round 1 appends exactly one tail");
-        assert!(r1[2].synthetic, "runtime reminders must carry provenance");
+    #[test]
+    fn a_compaction_that_folded_the_note_away_brings_it_back() {
+        assert!(date_note_due(["summary of the work so far"].into_iter(), at(15, 9, 0)).is_some());
+    }
+
+    #[test]
+    fn a_date_the_person_wrote_is_not_the_note() {
         assert!(
-            r1[2].text.contains("<system-reminder>") && r1[2].text.contains("Current date"),
-            "round 1 carries the wrapped date: {:?}",
-            r1[2].text
-        );
-        // Round 2: exactly one wrapped tail appended, same as round 1.
-        let mut r2 = vec![
-            Message::system("s"),
-            Message::user("hi"),
-            Message::assistant("a", vec![]),
-        ];
-        hook.pre_request(&mut r2, &ctx(2, 128_000, 1_000)).await;
-        assert_eq!(r2.len(), 4, "round 2 appends exactly one tail");
-        assert!(r2[3].synthetic, "runtime reminders must carry provenance");
-        assert!(
-            r2[3].text.contains("<system-reminder>") && r2[3].text.contains("Current date"),
-            "tail carries the wrapped status: {:?}",
-            r2[3].text
+            date_note_due(["Current date: 2026-06-15 (Mon)"].into_iter(), at(15, 9, 0)).is_some()
         );
     }
 }

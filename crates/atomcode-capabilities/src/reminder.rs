@@ -1,7 +1,7 @@
 //! The `<system-reminder>` convention — the ONE place that owns it.
 //!
-//! Runtime context (the per-turn status from [`StatusReminderHook`], plan-mode notices, …)
-//! is injected into the conversation as a tail `Role::User` message WRAPPED in
+//! Runtime context (the [current date], plan-mode notices, …)
+//! is injected into the conversation as a `Role::User` message WRAPPED in
 //! `<system-reminder>…</system-reminder>`, so the model reads it as system-injected ambient
 //! context rather than the user's own words. (The coding persona documents this contract to
 //! the model; the Anthropic adapter coalesces the resulting user-after-user pair.)
@@ -11,7 +11,7 @@
 //! that motivated this: the date line was once emitted BARE (no wrapper), so the model read
 //! it as the user's own words.
 //!
-//! [`StatusReminderHook`]: crate::session::StatusReminderHook
+//! [current date]: crate::session::status_reminder
 
 /// The reminder tag name (without angle brackets) — the single source of truth. A matcher
 /// that wants to detect a reminder builds its needle from this (e.g. `format!("<{TAG}>")`).

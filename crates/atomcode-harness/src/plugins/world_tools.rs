@@ -90,7 +90,8 @@ impl Plugin for FsWorldToolsPlugin {
         // there" and "the file is not there *in this world*" are different
         // problems and only one of them is the model's to solve.
         let world = fs.describe().to_string();
-        super::tools::contribute_catalog_prompt(ctx, "tool-fs-world", 50, move |has| {
+        // It names the directory, so it goes behind what every project shares.
+        super::tools::contribute_catalog_prompt(ctx, "tool-fs-world", 99, move |has| {
             let mut text =
                 format!("Files you read and write live in this execution world: {world}.");
             if has("edit_file") {
@@ -205,7 +206,8 @@ impl Plugin for BashWorldToolPlugin {
                         shell.clone(),
                         sensitive,
                     )
-                    .with_output_preview_provider(provider),
+                    .with_output_preview_provider(provider)
+                    .with_timeout_policy(super::tools::shell_timeout_policy(ctx)),
                 ),
                 poll,
                 Arc::new(atomcode_capabilities::tools::bash::BashKillTool),

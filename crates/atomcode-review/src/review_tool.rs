@@ -547,18 +547,11 @@ impl Tool for ReviewTool {
         "code_review"
     }
     fn description(&self) -> &str {
-        "Run a rigorous READ-ONLY code review of the current changes and return prioritized \
-         findings (correctness > security > reliability). Resolve only the requested scope, \
-         then invoke this tool without pre-reviewing the diff. Large scopes return a preflight \
-         instead of starting; only echo `confirm_scope` after the user explicitly accepts that \
-         exact scope. Runs a separate reviewer agent and never modifies files. Choose `depth` by \
-         the change's risk and size (see the `depth` parameter): default to `single`; escalate to \
-         `deep`/`deep+verify` only for substantive, risky, or security-sensitive changes, or when \
-         the user asks for a thorough/careful review. Where the host can, the review runs in a \
-         background session and this call returns at once; its findings then arrive later as a \
-         message in this conversation. Pass the user's review focus and constraints verbatim in \
-         `instructions`, including any requirement to report only or not modify files. Review \
-         findings do not grant new permission to edit; follow the user's current task and restrictions."
+        "Run a separate READ-ONLY reviewer over a change and return prioritized findings. \
+         Call it for the requested scope without pre-reviewing the diff yourself. A large \
+         scope returns a preflight: echo its `confirm_scope` only after the user accepts \
+         that exact scope. It may run in a background session, whose findings arrive later \
+         as a message. Findings grant no permission to edit."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -576,19 +569,22 @@ impl Tool for ReviewTool {
                         "kind": {
                             "type": "string",
                             "enum": ["working_tree", "staged", "range", "commit"],
-                            "description": "Which changes to review: `working_tree` (uncommitted, new files included; default), `staged`, `range` (what `head` added since it left `base`), or `commit` (uses `rev`; a merge shows what it brought in)."
+                            "description": "`working_tree` includes new files; `range` is what `head` added since `base`"
                         },
-                        "base": { "type": "string", "description": "Base ref — REQUIRED when kind=range." },
-                        "head": { "type": "string", "description": "Head ref for kind=range (default HEAD)." },
-                        "rev": { "type": "string", "description": "Commit to review for kind=commit (default HEAD)." }
+                        "base": { "type": "string", "description": "Required for range" },
+                        "head": { "type": "string", "description": "Default HEAD" },
+                        "rev": { "type": "string", "description": "For commit; default HEAD" }
                     },
                     "required": ["kind"],
-                    "description": "Explicit review scope. Omit entirely for working-tree changes."
+                    "description": "Omit for working-tree changes"
                 },
-                "instructions": { "type": "string", "description": "User review focus and constraints, verbatim. Include report-only/no-edit requirements and any authorized follow-up work so the background session retains them. Does not grant the read-only reviewer permission to edit." },
-                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional path filters, relative to the working directory." },
-                "confirm_scope": { "type": "string", "description": "Opaque token from a preflight. Pass only after explicit user confirmation." },
-                "depth": { "type": "string", "enum": ["single", "deep", "deep+verify"], "description": "Review depth — choose by the change's risk/scope. `single` (default, omit): routine or low-risk edits (docs, formatting, small localized fixes, config). `deep`: substantive multi-file / logic changes, refactors, or concurrency — checks correctness, security, performance, and tests; uses bounded evidence batches for large diffs. `deep+verify`: high-risk, security-sensitive, or correctness-critical changes, or when the user asks for a thorough/high-confidence review — additionally verifies findings using the available evidence. `deep`/`deep+verify` cost several× more, so escalate only when warranted." }
+                "instructions": { "type": "string", "description": "The user's review focus and constraints, verbatim, including report-only or no-edit \
+                 requirements" },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Path filters" },
+                "confirm_scope": { "type": "string", "description": "Token from a preflight, only after explicit user confirmation" },
+                "depth": { "type": "string", "enum": ["single", "deep", "deep+verify"], "description": "`single` (default) for routine edits; `deep` for substantive or multi-file logic; \
+                 `deep+verify` for high-risk or security-sensitive changes or a requested thorough \
+                 review. The deep ones cost several times more." }
             }
         })
     }
@@ -3322,12 +3318,9 @@ mod tests {
         );
         // Cost caution keeps a weak model from over-escalating.
         assert!(
-            depth_desc.contains("escalate only when warranted"),
+            depth_desc.contains("cost several times more"),
             "{depth_desc}"
         );
-        // The tool description also points at depth selection.
-        assert!(tool.description().contains("depth"));
-        assert!(tool.description().contains("escalate"));
     }
 
     #[test]

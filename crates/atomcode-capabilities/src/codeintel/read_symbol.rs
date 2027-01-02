@@ -31,20 +31,16 @@ impl Tool for ReadSymbolTool {
         "read_symbol"
     }
     fn description(&self) -> &str {
-        "Read the complete source of a symbol (function / class / struct / method) \
-         by name, with line numbers. More precise than read_file — returns exactly the \
-         symbol, or every one in the file that has the name; `line` picks one of them. Use list_symbols first to discover names and line ranges. For a large symbol, \
-         prefer read_file with offset/limit or ranges to inspect only the relevant section; \
-         avoid rereading source already in context. Relative paths resolve against \
-         the working directory."
+        "Read the whole source of a function, class, struct or method by name. For a large \
+         one read a window with read_file."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": { "type": "string", "description": "Path to the source file (absolute, or relative to the working directory)" },
-                "symbol": { "type": "string", "description": "Name of the symbol to read" },
-                "line": { "type": "integer", "description": "Optional: a line inside the one that is meant, when several symbols of the file share the name" }
+                "file_path": { "type": "string" },
+                "symbol": { "type": "string" },
+                "line": { "type": "integer", "description": "A line inside the one meant, when several share the name" }
             },
             "required": ["file_path", "symbol"]
         })

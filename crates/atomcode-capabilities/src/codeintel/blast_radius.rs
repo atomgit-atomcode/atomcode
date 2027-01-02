@@ -34,16 +34,13 @@ impl Tool for BlastRadiusTool {
         "blast_radius"
     }
     fn description(&self) -> &str {
-        "Estimate the blast radius of changing a file: direct dependents (depth 1), \
-         indirect dependents (depth 2-3), and total impacted file count, counted from calls \
-         between functions. Relative paths \
-         resolve against the working directory."
+        "Count the files that depend on a file, directly and indirectly, by calls."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "file": { "type": "string", "description": "File path (absolute or relative to the working directory)" }
+                "file": { "type": "string" }
             },
             "required": ["file"]
         })

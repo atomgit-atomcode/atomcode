@@ -68,20 +68,19 @@ impl Tool for GlobTool {
         "glob"
     }
     fn description(&self) -> &str {
-        "Find files by glob pattern (e.g. `**/*.rs`, `src/**/*.ts`) under a base \
-         directory, gitignore-aware by default. For a known file path use read_file directly; discovery can omit files. Set respect_gitignore/include_hidden/follow_symlinks explicitly when needed. `**` crosses directories, `*` does not. Build/VCS/ \
-         cache directories are skipped. Relative base paths resolve against the working \
-         directory. If a filtered search is empty, retry within the same path with the relevant filters; do not expand to parent directories or an entire disk without the user's request."
+        "Find files by pattern, skipping ignored files and build directories. `**` crosses \
+         directories, `*` does not. If the result is empty, retry within the same path, not \
+         in parent directories or the whole disk."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "respect_gitignore": { "type": "boolean", "description": "Honor ignore files and skip build directories; false includes ignored/build content, excluding VCS metadata and product internals" },
-                "include_hidden": { "type": "boolean", "description": "Include hidden files and directories" },
-                "follow_symlinks": { "type": "boolean", "description": "Follow directory links within filesystem permissions; loops are not traversed" },
-                "pattern": { "type": "string", "description": "Glob pattern, e.g. **/*.rs" },
-                "path": { "type": "string", "description": "Base directory to search (default: the working directory)" }
+                "respect_gitignore": { "type": "boolean", "description": "false also searches ignored and build content" },
+                "include_hidden": { "type": "boolean" },
+                "follow_symlinks": { "type": "boolean" },
+                "pattern": { "type": "string", "description": "e.g. src/**/*.ts" },
+                "path": { "type": "string", "description": "Default: the working directory" }
             },
             "required": ["pattern"]
         })

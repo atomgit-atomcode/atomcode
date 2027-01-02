@@ -24,19 +24,14 @@ impl Tool for ListSymbolsTool {
         "list_symbols"
     }
     fn description(&self) -> &str {
-        "List the functions, classes, structs, methods and other symbols defined in a \
-         source file, each with its line range. Faster and more precise than read_file \
-         for understanding a file's structure before editing. Use the returned ranges to read \
-         only relevant code with read_file; avoid following a large symbol listing with \
-         reads of every symbol or the whole module. Supports Rust, Python, \
-         JS/TS/TSX, Go, Java, C/C++, C#, HTML, PHP. Relative paths resolve against the \
-         working directory."
+        "List the functions, classes and other symbols of a source file with their line \
+         ranges, to read only the relevant ones."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": { "type": "string", "description": "Path to the source file (absolute, or relative to the working directory)" }
+                "file_path": { "type": "string" }
             },
             "required": ["file_path"]
         })

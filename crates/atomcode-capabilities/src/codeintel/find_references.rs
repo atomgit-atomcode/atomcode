@@ -29,16 +29,14 @@ impl Tool for FindReferencesTool {
         "find_references"
     }
     fn description(&self) -> &str {
-        "Find all references to a symbol (function/class/variable) across the project as \
-         whole-word textual matches, gitignore-aware (build/cache dirs are skipped). Returns file:line: content. Relative \
-         paths resolve against the working directory."
+        "Find every whole-word occurrence of a symbol in the project."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "symbol": { "type": "string", "description": "Symbol name to find references for" },
-                "path": { "type": "string", "description": "Directory or file to search (default: the working directory)" }
+                "symbol": { "type": "string" },
+                "path": { "type": "string", "description": "Default: the working directory" }
             },
             "required": ["symbol"]
         })

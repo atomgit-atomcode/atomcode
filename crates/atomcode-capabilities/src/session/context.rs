@@ -36,6 +36,18 @@ const GIT_SECTION_END: &str = "run `git status` for live state.)";
 const JJ_SECTION_SEP: &str = "\n\n=== JUJUTSU WORKSPACE";
 const JJ_SECTION_END: &str = "\nUse `jj status` and `jj diff` to check live state.";
 
+/// Whether `text` is the note [`SessionContextHook::prompt_block`] gives.
+pub fn is_vcs_note(text: &str) -> bool {
+    crate::reminder::is_system_reminder(text)
+        && text
+            .strip_prefix(&format!("<{}>\n", crate::reminder::SYSTEM_REMINDER_TAG))
+            .is_some_and(|body| {
+                [GIT_SECTION_SEP, JJ_SECTION_SEP]
+                    .iter()
+                    .any(|opening| body.starts_with(opening.trim_start()))
+            })
+}
+
 /// Injects environment, project instructions and VCS context at session start.
 pub struct SessionContextHook {
     working_dir: PathBuf,
@@ -116,27 +128,7 @@ impl SessionContextHook {
     pub fn block(&self, stored: Option<&str>) -> String {
         let jj = self.jujutsu_workspace();
         let saved = stored.and_then(|text| text.find(CONTEXT_HEADER).map(|at| &text[at..]));
-        let (separator, end) = if jj.is_some() {
-            (JJ_SECTION_SEP, JJ_SECTION_END)
-        } else {
-            (GIT_SECTION_SEP, GIT_SECTION_END)
-        };
-        let restored = saved.and_then(|text| {
-            let complete = text
-                .split(separator)
-                .skip(1)
-                .find_map(|section| section.find(end).map(|at| &section[..at + end.len()]));
-            // Older standalone Git blocks can omit the closing sentence.
-            let legacy = || {
-                if jj.is_none() && stored.is_some_and(|prompt| prompt.starts_with(CONTEXT_HEADER)) {
-                    return text.split_once(separator).map(|(_, tail)| tail);
-                }
-                None
-            };
-            let section = complete.or_else(legacy)?;
-            Some(format!("{}{section}", &separator[2..]))
-        });
-        let snapshot = restored.or_else(|| match jj {
+        let snapshot = Self::saved_vcs(stored, jj.is_some()).or_else(|| match jj {
             // Older sessions can carry a Git section or no VCS section at all.
             // Pay the prefix-cache miss once to switch them to jj guidance.
             Some(workspace) => Some(self.jujutsu_snapshot(&workspace)),
@@ -144,11 +136,64 @@ impl SessionContextHook {
             None if saved.is_some_and(|text| !text.contains(JJ_SECTION_SEP)) => None,
             None => self.git_snapshot(),
         });
+        self.with_vcs(snapshot)
+    }
+
+    /// The block for a system prompt, and the note that goes into the conversation
+    /// with it.
+    ///
+    /// Endpoints put the tool definitions after the system prompt, and charge in
+    /// full from the first byte that differs from an earlier request. A snapshot
+    /// in the prompt differs after every commit and every edited file, so each
+    /// session paid for all the tool definitions again. Said in the conversation
+    /// it changes nothing ahead of it.
+    ///
+    /// A session stored with a snapshot in its prompt keeps it there, and gets no
+    /// note: moving it would cost that session its whole cached prefix.
+    pub fn prompt_block(&self, stored: Option<&str>) -> (String, Option<String>) {
+        let jj = self.jujutsu_workspace();
+        if let Some(saved) = Self::saved_vcs(stored, jj.is_some()) {
+            return (self.with_vcs(Some(saved)), None);
+        }
+        let snapshot = match jj {
+            Some(workspace) => Some(self.jujutsu_snapshot(&workspace)),
+            None => self.git_snapshot(),
+        };
+        let note = snapshot.map(|text| crate::reminder::system_reminder(&text));
+        (self.with_vcs(None), note)
+    }
+
+    fn with_vcs(&self, snapshot: Option<String>) -> String {
         let base = self.render_base();
         match snapshot {
             Some(snapshot) => format!("{base}\n\n{snapshot}"),
             None => base,
         }
+    }
+
+    /// The VCS section `stored` carries, when it is of the kind in use now.
+    fn saved_vcs(stored: Option<&str>, jj: bool) -> Option<String> {
+        let saved = stored.and_then(|text| text.find(CONTEXT_HEADER).map(|at| &text[at..]));
+        let (separator, end) = if jj {
+            (JJ_SECTION_SEP, JJ_SECTION_END)
+        } else {
+            (GIT_SECTION_SEP, GIT_SECTION_END)
+        };
+        saved.and_then(|text| {
+            let complete = text
+                .split(separator)
+                .skip(1)
+                .find_map(|section| section.find(end).map(|at| &section[..at + end.len()]));
+            // Older standalone Git blocks can omit the closing sentence.
+            let legacy = || {
+                if !jj && stored.is_some_and(|prompt| prompt.starts_with(CONTEXT_HEADER)) {
+                    return text.split_once(separator).map(|(_, tail)| tail);
+                }
+                None
+            };
+            let section = complete.or_else(legacy)?;
+            Some(format!("{}{section}", &separator[2..]))
+        })
     }
 
     fn jujutsu_workspace(&self) -> Option<crate::workspace_vcs::JujutsuWorkspace> {
@@ -640,6 +685,42 @@ mod tests {
             h2.block(None).contains("=== GIT STATUS"),
             "git section inside a repo"
         );
+    }
+
+    #[test]
+    fn a_commit_or_an_edit_changes_the_note_and_not_the_prompt() {
+        let repo = tempfile::tempdir().unwrap();
+        git_init(repo.path());
+        std::fs::write(repo.path().join("a.txt"), "1").unwrap();
+        git_commit(repo.path(), "first");
+        let hook = SessionContextHook::new(repo.path(), repo.path().join("nohome"));
+        let (prompt, note) = hook.prompt_block(None);
+        let note = note.expect("a repository has a note");
+        assert!(is_vcs_note(&note) && note.contains("first"), "{note}");
+        assert!(!prompt.contains("GIT STATUS"), "{prompt}");
+
+        std::fs::write(repo.path().join("b.txt"), "2").unwrap();
+        git_commit(repo.path(), "second");
+        std::fs::write(repo.path().join("c.txt"), "3").unwrap();
+        let (later, moved) = hook.prompt_block(None);
+        assert_eq!(later, prompt, "every session opens with the same bytes");
+        let moved = moved.unwrap();
+        assert!(
+            moved.contains("second") && moved.contains("c.txt"),
+            "{moved}"
+        );
+
+        // A continued session renders what it was stored with.
+        assert_eq!(hook.prompt_block(Some(&prompt)).0, prompt);
+        // One stored before the note existed keeps its snapshot where it was.
+        let old = hook.block(None);
+        std::fs::write(repo.path().join("d.txt"), "4").unwrap();
+        assert_eq!(hook.prompt_block(Some(&old)), (old, None));
+
+        let bare = tempfile::tempdir().unwrap();
+        let outside = SessionContextHook::new(bare.path(), bare.path().join("nohome"));
+        assert_eq!(outside.prompt_block(None).1, None);
+        assert!(!is_vcs_note("=== GIT STATUS the person pasted"));
     }
 
     #[tokio::test]

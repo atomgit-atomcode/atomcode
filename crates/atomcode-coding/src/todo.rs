@@ -1,7 +1,7 @@
 //! `TodoHook` — injects the current todo list as an ephemeral `<system-reminder>` at
 //! the TAIL of every request, so the model always sees current progress even after the
 //! originating todowrite result is compacted away. Cache-safe: tail-only, per-request
-//! clone (never stored) — mirrors PlanModeGate / StatusReminderHook.
+//! clone (never stored) — mirrors PlanModeGate.
 
 use async_trait::async_trait;
 use atomcode_capabilities::reminder::synthetic_system_reminder;
@@ -302,24 +302,35 @@ fn high_confidence_complex_engineering_request(messages: &[Message]) -> bool {
 
 #[async_trait]
 impl LifecycleHooks for TodoEagerHook {
+    /// An order is for the one request that also forces the tool: left in the
+    /// conversation it would be given again at every step.
     async fn pre_request(&self, messages: &mut Vec<Message>, ctx: &TurnCtx) {
-        if !self.should_activate(messages, ctx) {
+        if !self.should_hard_force(messages, ctx) {
             return;
         }
-        // `should_activate` already passed, so branch on the raw policy — no need
-        // to re-derive the current todo list via should_hard_force / a weak-model
-        // helper. The two arms are mutually exclusive: `force_complex_for_weak_model`
-        // is only set for DeepSeek `auto` (remapped to Preferred, never `Always`).
-        let lead = if self.eagerness == TodoEagerness::Always {
-            "You MUST call `todowrite` now, before any other tool or prose. Create the complete execution plan, not placeholder items: cover investigation, architecture/module design, implementation, and verification where relevant. Each item must name a concrete outcome that a later turn can execute without re-planning."
-        } else if self.force_complex_for_weak_model
+        let lead =
+            "You MUST call `todowrite` now, before any other tool or prose. Create the complete execution plan, not placeholder items: cover investigation, architecture/module design, implementation, and verification where relevant. Each item must name a concrete outcome that a later turn can execute without re-planning.";
+        messages.push(synthetic_system_reminder(lead));
+    }
+
+    fn notes_prompts(&self) -> bool {
+        self.eagerness == TodoEagerness::Preferred
+    }
+
+    /// Advice stays where it was given: taken off after the first request it cost
+    /// the first answer at full price (see [`LifecycleHooks::prompt_note`]).
+    async fn prompt_note(&self, messages: &[Message], ctx: &TurnCtx) -> Option<String> {
+        if !self.notes_prompts() || !self.should_activate(messages, ctx) {
+            return None;
+        }
+        let lead = if self.force_complex_for_weak_model
             && high_confidence_complex_engineering_request(messages)
         {
             "This request shows strong signals of multi-step engineering work (refactor, migration, feature build, redesign). If it genuinely spans several phases that will take many rounds, or an investigation whose outcome decides the changes, call `todowrite` first and lay out a concrete plan — investigation, architecture/module design, implementation, verification — with outcomes a later turn can execute without re-planning. If it is work you can finish in a few rounds — a single change, the same edit across a few files, one bug fix with its check — or purely informational, skip the list and act directly."
         } else {
             "Before acting, decide whether this task benefits from a todo list. If it is genuinely multi-step — several distinct requests or phases that will take many rounds, or an investigation whose outcome decides the changes — call `todowrite` now. A useful plan covers the complete request from investigation and architecture/module design through implementation and verification, with concrete outcomes a later turn can execute without re-planning. Skip it for work you can finish in a few rounds — a single quick edit, the same change across a few files, one bug fix with its check — or a purely informational request."
         };
-        messages.push(synthetic_system_reminder(lead));
+        Some(synthetic_system_reminder(lead).text)
     }
 
     async fn pre_request_options(
@@ -1534,15 +1545,14 @@ mod tests {
     async fn auto_prefers_deepseek_v4_flash_on_each_new_task() {
         let hook = TodoEagerHook::new("deepseek-v4-flash", "openai", TodoEagerness::Auto);
         let mut msgs = vec![Message::user("analyze and fix this")];
-        hook.pre_request(
-            &mut msgs,
-            &TurnCtx {
-                round: 1,
-                ..Default::default()
-            },
-        )
-        .await;
-        assert!(msgs.last().unwrap().text.contains("todowrite"));
+        let ctx = TurnCtx {
+            round: 1,
+            ..Default::default()
+        };
+        let note = hook.prompt_note(&msgs, &ctx).await;
+        assert!(note.is_some_and(|note| note.contains("todowrite")));
+        hook.pre_request(&mut msgs, &ctx).await;
+        assert_eq!(msgs.len(), 1, "logged once, and not added to a request too");
     }
 
     #[tokio::test]
@@ -1551,17 +1561,16 @@ mod tests {
             round: 1,
             ..Default::default()
         };
-        let mut ordinary = vec![Message::user("analyze and fix this")];
-        TodoEagerHook::new("ordinary-model", "openai", TodoEagerness::Auto)
-            .pre_request(&mut ordinary, &ctx)
+        let messages = vec![Message::user("analyze and fix this")];
+        let ordinary = TodoEagerHook::new("ordinary-model", "openai", TodoEagerness::Auto)
+            .prompt_note(&messages, &ctx)
             .await;
-        assert_eq!(ordinary.len(), 1, "ordinary Auto stays quiet");
+        assert_eq!(ordinary, None, "ordinary Auto stays quiet");
 
-        let mut deepseek = vec![Message::user("analyze and fix this")];
-        TodoEagerHook::new("deepseek-v4-flash", "openai", TodoEagerness::Auto)
-            .pre_request(&mut deepseek, &ctx)
+        let deepseek = TodoEagerHook::new("deepseek-v4-flash", "openai", TodoEagerness::Auto)
+            .prompt_note(&messages, &ctx)
             .await;
-        assert_eq!(deepseek.len(), 2, "new DeepSeek generation gets the nudge");
+        assert!(deepseek.is_some(), "new DeepSeek generation gets the nudge");
     }
 
     #[test]
@@ -1595,14 +1604,10 @@ mod tests {
             .await;
         assert_eq!(options.tool_choice, ToolChoice::Auto);
 
-        let mut reminder = messages.clone();
-        hook.pre_request(&mut reminder, &ctx).await;
-        assert_eq!(reminder.len(), 2, "a firm plan reminder is still injected");
-        assert!(reminder[1].text.contains("todowrite"));
-        assert!(
-            !reminder[1].text.contains("You MUST"),
-            "firm, not a hard mandate"
-        );
+        let note = hook.prompt_note(&messages, &ctx).await;
+        let note = note.expect("a firm plan reminder is still given");
+        assert!(note.contains("todowrite") && note.contains("strong signals"));
+        assert!(!note.contains("You MUST"), "firm, not a hard mandate");
     }
 
     #[test]
@@ -1669,14 +1674,9 @@ mod tests {
             .await;
         assert_eq!(options.tool_choice, ToolChoice::Auto);
 
-        let mut reminder = messages.clone();
-        hook.pre_request(&mut reminder, &ctx).await;
-        assert_eq!(
-            reminder.len(),
-            2,
-            "firm reminder fires despite read-only clause"
-        );
-        assert!(!reminder[1].text.contains("You MUST"));
+        let note = hook.prompt_note(&messages, &ctx).await;
+        let note = note.expect("firm reminder fires despite read-only clause");
+        assert!(note.contains("strong signals") && !note.contains("You MUST"));
     }
 
     #[tokio::test]

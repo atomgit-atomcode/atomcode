@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use atomcode_config::config::McpToolSearchMode;
 use atomcode_harness::events::{AgentRequest, ModelRequest, ModelResponse, RequestError};
-use atomcode_harness::seams::{LlmSvc, McpSvc, ToolsSvc};
+use atomcode_harness::seams::{LlmSvc, McpSvc, SystemPromptSvc, ToolsSvc};
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::tool::{Tool, ToolContext, ToolDef, ToolResult};
 use atomcode_plexus::{Context, Next, Waterfall};
@@ -40,7 +40,9 @@ impl Catalog {
 
 /// Built-ins used in few sessions, whose schemas are sent only once searched for.
 /// A tool the model must reach for unprompted (history recall, review, file work)
-/// does not belong here: a weak model does not search for what it cannot see.
+/// does not belong here: a weak model does not search for what it cannot see. Asked
+/// for a project-wide rename without `search_replace` in sight, one edited the files
+/// one by one.
 struct OnDemand {
     /// What the discovery tool says these are for.
     purpose: &'static str,
@@ -51,6 +53,9 @@ struct OnDemand {
     /// The tools are steps of one job (an update needs the revision a list
     /// returns), so naming one loads them all.
     together: bool,
+    /// What the prompt says about the tools holds before they are loaded too
+    /// (how to treat a credential), so it does not wait for the schema.
+    always_explained: bool,
 }
 
 const ON_DEMAND: &[OnDemand] = &[
@@ -59,6 +64,7 @@ const ON_DEMAND: &[OnDemand] = &[
         tools: &["atomgit_repo", "atomgit_issue", "atomgit_pr", "atomgit_api"],
         keywords: &[],
         together: false,
+        always_explained: true,
     },
     OnDemand {
         purpose: "scheduled tasks that run daily, weekly, hourly or at an interval",
@@ -80,18 +86,61 @@ const ON_DEMAND: &[OnDemand] = &[
             "每小时",
         ],
         together: true,
+        always_explained: false,
     },
     OnDemand {
         purpose: "debugger with breakpoints, stepping, stack and variables",
         tools: &["debug"],
         keywords: &["debugger", "breakpoint", "lldb", "调试", "断点", "单步"],
         together: false,
+        always_explained: false,
     },
     OnDemand {
         purpose: "importing and applying patch/diff files",
         tools: &["import_patch", "apply_patch"],
         keywords: &["diff", "补丁"],
         together: true,
+        always_explained: false,
+    },
+    OnDemand {
+        purpose: "a team of named child agents that keep working between turns",
+        tools: &["team"],
+        keywords: &[
+            // i18n-exempt: 模型搜工具时用的词，不给人看
+            "teammate", "delegate", "member", "agents", "团队", "成员", "协作", "分工",
+        ],
+        together: false,
+        always_explained: false,
+    },
+    OnDemand {
+        purpose: "the call graph: who calls a symbol, what it calls, what a file's change affects",
+        tools: &[
+            "trace_callers",
+            "trace_callees",
+            "trace_chain",
+            "blast_radius",
+            "file_dependencies",
+        ],
+        keywords: &[
+            "caller",
+            "callee",
+            "call graph",
+            "impact",
+            "depend",
+            "调用",
+            "影响", // i18n-exempt: 模型搜工具时用的词，不给人看
+            "依赖",
+        ],
+        together: true,
+        always_explained: false,
+    },
+    OnDemand {
+        purpose: "past sessions: list them, read one the user refers to",
+        tools: &["list_sessions", "session_reference"],
+        // i18n-exempt: 模型搜工具时用的词，不给人看
+        keywords: &["history", "conversation", "会话", "历史"],
+        together: false,
+        always_explained: false,
     },
 ];
 
@@ -476,13 +525,13 @@ impl Tool for SearchTool {
     }
     fn description(&self) -> &str {
         if let Catalog::Builtin = self.0 {
-            return "Find and load built-in tools whose schemas are left out of this request. They are installed: when a request needs one, search here first instead of saying it is unavailable or working around it. Search by keywords or exact tool name; empty query lists them. Full schemas load for the NEXT request. Search again if schemas are absent after compaction. Does not execute tools.";
+            return "Load built-in tools left out of this request; they are installed, so search here before calling one unavailable or working around it. Schemas arrive with the NEXT request. Search again after compaction.";
         }
         "Find and load MCP tools by keywords in server/tool names or descriptions. Search before using an external capability whose schema is absent. Empty query browses the catalog; offset pages results. Returns eight matches by default; limit can request up to 32. Full schemas load within the schema byte budget for the NEXT request, replacing the previous selection. Does not execute tools."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{
-            "query":{"type":"string","description":"Keywords or an exact tool name; empty string browses."},
+            "query":{"type":"string","description":"Keywords or an exact name; empty lists all"},
             "limit":{"type":"integer","minimum":1,"maximum":32,"default":8},
             "offset":{"type":"integer","minimum":0}
         },"required":["query"],"additionalProperties":false})
@@ -522,8 +571,17 @@ impl Tool for SearchTool {
             .service::<LlmSvc>()
             .map(|model| model.context_window())
             .unwrap_or(0);
+        let mut found = search_in(&tools.defs(), args, schema_budget(window), self.0);
+        if let Some(prompts) = ctx.service::<SystemPromptSvc>() {
+            let loaded: Vec<String> =
+                serde_json::from_value(found["loaded_tools"].clone()).unwrap_or_default();
+            let guidance = prompts.guidance_for(&loaded);
+            if !guidance.is_empty() {
+                found["guidance"] = guidance.into();
+            }
+        }
         ToolResult {
-            content: search_in(&tools.defs(), args, schema_budget(window), self.0).to_string(),
+            content: found.to_string(),
             ..Default::default()
         }
     }
@@ -620,6 +678,15 @@ impl atomcode_plexus::Plugin for BuiltinSearchPlugin {
             return Ok(());
         }
         atomcode_harness::plugins::tools::mount(ctx, vec![Arc::new(SearchTool(Catalog::Builtin))])?;
+        tools.send_on_demand(
+            Catalog::Builtin.search_name(),
+            ON_DEMAND
+                .iter()
+                .filter(|group| !group.always_explained)
+                .flat_map(|group| group.tools)
+                .map(|name| name.to_string()),
+        );
+        let _ = ctx.effect(move || tools.send_all());
         let _ = ctx.on_waterfall::<AgentRequest>(
             Arc::new(ProjectSchemas {
                 ctx: ctx.clone(),
@@ -1144,6 +1211,18 @@ mod tests {
         }
         for query in ["应用补丁", "patch"] {
             assert_eq!(found(query), ["apply_patch", "import_patch"], "{query}");
+        }
+        for query in ["组一个团队分工", "teammate", "team"] {
+            assert_eq!(found(query), ["team"], "{query}");
+        }
+        for query in ["谁调用了这个函数", "callers", "blast_radius"] {
+            assert_eq!(found(query).len(), 5, "{query}");
+        }
+        for query in ["历史会话", "session_reference"] {
+            assert!(
+                found(query).contains(&"session_reference".to_string()),
+                "{query}"
+            );
         }
     }
 

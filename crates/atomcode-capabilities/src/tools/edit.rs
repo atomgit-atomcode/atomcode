@@ -95,24 +95,20 @@ impl Tool for EditFileTool {
         "edit_file"
     }
     fn description(&self) -> &str {
-        "Replace an exact text fragment in a file. `old_string` must match EXACTLY \
-         (including whitespace and indentation) and, unless `replace_all` is true, must \
-         be UNIQUE in the file — include enough surrounding context to make it unique. \
-         On no-match or an ambiguous match the file is left UNCHANGED. Relative paths \
-         resolve against the working directory. Use the latest read_file output, omit \
-         its line-number prefixes, and choose a short unique fragment. Do not build \
-         old_string from memory or reuse text from before another edit. After a no-match, \
-         rebuild old_string from the returned CURRENT text or re-read the file; never \
-         repeat the same failed arguments."
+        "Replace an exact text fragment in a file. `old_string` must match exactly, \
+         whitespace included, and be unique unless `replace_all`. Copy a short unique \
+         fragment from the latest read_file output without its line numbers, never from \
+         memory. On no match nothing changes: rebuild it from the CURRENT text returned, and \
+         never repeat the same arguments."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": { "type": "string", "description": "Path to edit (absolute, or relative to the working directory)" },
-                "old_string": { "type": "string", "description": "Exact text to find. Must be unique unless replace_all is true." },
-                "new_string": { "type": "string", "description": "Replacement text." },
-                "replace_all": { "type": "boolean", "description": "Replace ALL occurrences (default false = require a unique match)." }
+                "file_path": { "type": "string" },
+                "old_string": { "type": "string" },
+                "new_string": { "type": "string" },
+                "replace_all": { "type": "boolean" }
             },
             "required": ["file_path", "old_string", "new_string"]
         })

@@ -1391,7 +1391,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             let mut header = SessionHeader::new(&id);
             header.created_at = u64::try_from(now).unwrap_or(0);
             header.cwd = Some(working_dir);
-            header.context = Some(session_context_hook.block(None));
+            header.context = Some(session_context_hook.prompt_block(None).0);
             if !stage_fresh {
                 manager
                     .create_event_session(&lease, &header, &meta)

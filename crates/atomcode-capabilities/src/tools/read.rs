@@ -113,22 +113,38 @@ fn continuation_footer(
     }
 }
 
-/// Render one 1-based numbered line for the model (`<n>\t<content>\n`), truncating a
-/// pathologically long line to `MAX_LINE_LEN` chars. Shared by the single-range and
-/// multi-range paths so both prefix line numbers and truncate identically.
-fn render_line(n: usize, line: &str) -> String {
-    render_line_with(n, line, false)
+/// A window says the number of its first line and of every line this divides. A
+/// number on each was an eighth of what a read sent to the model, and what a number
+/// is for, where to read on and what to cite, a count from the last one gives too.
+const NUMBER_EVERY: usize = 10;
+
+/// Render line `n` (1-based) of the window that starts at `start` for the model:
+/// `<n>\t<content>\n` where it is numbered (see [`NUMBER_EVERY`]), `<content>\n`
+/// elsewhere, truncating a pathologically long line to `MAX_LINE_LEN` chars. Shared by
+/// the single-range and multi-range paths so both number and truncate identically.
+fn render_line(start: usize, n: usize, line: &str) -> String {
+    render_line_with(start, n, line, false)
 }
 
 /// [`render_line`], with `truncated` forcing the marker even when the captured
 /// prefix is shorter than `MAX_LINE_LEN` — the streaming reader drops the rest of
 /// a giant line before it can count the full length.
-fn render_line_with(n: usize, line: &str, truncated: bool) -> String {
+fn render_line_with(start: usize, n: usize, line: &str, truncated: bool) -> String {
+    // Text that itself opens like a number would be read as one.
+    let looks_numbered = || {
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        rest.len() < line.len() && rest.starts_with('\t')
+    };
+    let number = if n == start || n.is_multiple_of(NUMBER_EVERY) || looks_numbered() {
+        format!("{n}\t")
+    } else {
+        String::new()
+    };
     if truncated || line.chars().count() > MAX_LINE_LEN {
         let head: String = line.chars().take(MAX_LINE_LEN).collect();
-        format!("{n}\t{head}... (line truncated to {MAX_LINE_LEN} chars)\n")
+        format!("{number}{head}... (line truncated to {MAX_LINE_LEN} chars)\n")
     } else {
-        format!("{n}\t{line}\n")
+        format!("{number}{line}\n")
     }
 }
 
@@ -231,7 +247,7 @@ fn render_multi_range(file_path: &str, text: &str, total: usize, ranges: &[Range
         let mut body = String::new();
         let mut last = start_idx;
         for (i, line) in lines.iter().enumerate().take(end_idx).skip(start_idx) {
-            let rendered = render_line(i + 1, line);
+            let rendered = render_line(start, i + 1, line);
             if body.len() + rendered.len() > room {
                 budget_hit = true;
                 break;
@@ -489,7 +505,7 @@ async fn stream_single_window(
             continue;
         }
 
-        let line = render_line_with(line_no, &text, truncated);
+        let line = render_line_with(start, line_no, &text, truncated);
         rendered_bytes = rendered_bytes.saturating_add(line.len());
         rendered.push(line);
     }
@@ -624,17 +640,11 @@ where
 macro_rules! read_file_description {
     ($documents:literal, $image_guidance:literal) => {
         concat!(
-            "Read a file — or any slice of one — from the filesystem. This is the way to read \
-             or slice files: prefer it over `bash cat`/`head`/`tail` or a `python`/`awk` script, \
-             which return partial content and bypass paging, caching, and history retention. \
-             Returns the contents prefixed with 1-based line numbers (`<n>\\t<content>`). By \
-             default returns up to 1500 lines; a ~50 KiB output budget may return fewer. When a result \
-             shows a continuation offset, continue from that offset instead of rereading line 1. \
-             Use `offset` (1-based start line) and `limit` (max lines) when a larger relevant \
-             window is needed; avoid many tiny overlapping reads. To grab several disjoint \
-             windows at once (e.g. multiple symbols listed in a skeleton), pass `ranges` instead \
-             of paginating or splitting the file yourself. If the path is a directory its entries \
-             are listed instead. Relative paths resolve against the working directory. ",
+            "Read a file, up to 1500 lines or about 50 KiB; continue from the offset it shows. \
+             The first line and every tenth carry their number (`<n>\\t<content>`), the others \
+             are the file's text as it is. Read a window with `offset`/`limit`, \
+             several in one call with `ranges`; avoid many small overlapping reads. A directory \
+             is listed. ",
             $documents,
             " ",
             $image_guidance
@@ -691,48 +701,41 @@ impl Tool for ReadFileTool {
                 } else {
                     read_file_description!(
                         $documents,
-                        "This tool cannot display image contents in the current text-only \
-                         mode; do not treat JPG, JPEG, PNG, GIF, or WebP files as readable text."
+                        "It cannot display images."
                     )
                 }
             };
         }
         if super::pdf::available() {
-            by_vision!(
-                "Word, Excel, PowerPoint and PDF files (.docx/.xlsx/.pptx/.pdf) are returned as \
-                 their extracted text, so no shell converter is needed for them."
-            )
+            by_vision!("Word, Excel, PowerPoint and PDF come back as text.")
         } else {
-            by_vision!(
-                "Word, Excel and PowerPoint files (.docx/.xlsx/.pptx) are returned as their \
-                 extracted text, so no shell converter is needed for them."
-            )
+            by_vision!("Word, Excel and PowerPoint come back as text.")
         }
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": { "type": "string", "description": "Path to read (absolute, or relative to the working directory)" },
+                "file_path": { "type": "string" },
                 "offset": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Start line, 1-based. Omit to start at line 1; after a partial result, use the next offset shown."
+                    "description": "Start line"
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "default": DEFAULT_READ_LIMIT,
-                    "description": "Maximum lines to read. Defaults to 1500; the ~50 KiB output byte budget may return fewer."
+                    "description": "Lines"
                 },
                 "ranges": {
                     "type": "array",
-                    "description": "Read several disjoint line windows in ONE call instead of paginating. Each item is {offset, limit}. Takes precedence over top-level offset/limit and over the large-file skeleton. Prefer this when you already know the ranges (e.g. from a skeleton's per-symbol offset/limit). All windows share one output budget.",
+                    "description": "Windows to read in ONE call; takes precedence over offset/limit",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "offset": { "type": "integer", "minimum": 1, "description": "Start line, 1-based" },
-                            "limit": { "type": "integer", "minimum": 1, "description": "Max lines for this window" }
+                            "offset": { "type": "integer", "minimum": 1 },
+                            "limit": { "type": "integer", "minimum": 1 }
                         },
                         "required": ["offset"]
                     }
@@ -1036,7 +1039,7 @@ impl Tool for ReadFileTool {
                 .skip(start_idx)
                 .take(requested_end_idx - start_idx)
                 .enumerate()
-                .map(|(i, line)| render_line(start + i, line)),
+                .map(|(i, line)| render_line(start, start + i, line)),
             start,
             page_limit,
             total,
@@ -1636,13 +1639,10 @@ mod tests {
         ];
         let out = render_multi_range("a.txt", &text, total, &ranges);
         assert!(out.contains("[Lines 2-3]"), "{out}");
-        assert!(out.contains("2\tl2") && out.contains("3\tl3"), "{out}");
-        assert!(
-            out.contains("[Lines 7-7]") && out.contains("7\tl7"),
-            "{out}"
-        );
+        assert!(out.contains("2\tl2\nl3\n"), "{out}");
+        assert!(out.contains("[Lines 7-7]\n7\tl7\n"), "{out}");
         // only the requested windows — unrequested lines are absent
-        assert!(!out.contains("1\tl1") && !out.contains("5\tl5"), "{out}");
+        assert!(!out.contains("l1") && !out.contains("l5"), "{out}");
         // rendered in request order
         assert!(out.find("[Lines 2-3]") < out.find("[Lines 7-7]"), "{out}");
     }
@@ -1761,8 +1761,35 @@ mod tests {
             .execute(r#"{"file_path":"a.txt"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error);
-        assert!(r.content.contains("1\tfirst"), "{}", r.content);
-        assert!(r.content.contains("3\tthird"), "{}", r.content);
+        assert_eq!(r.content, "1\tfirst\nsecond\nthird\n");
+    }
+
+    /// A number on every line is an eighth of a read. The first and every tenth have
+    /// one, and so has a line whose own text would pass for a numbered one.
+    #[tokio::test]
+    async fn the_first_line_of_a_window_and_every_tenth_are_numbered() {
+        let d = tempfile::tempdir().unwrap();
+        let mut lines: Vec<String> = (1..=32).map(|n| format!("text {n}")).collect();
+        lines[24] = "7\tseven".into();
+        std::fs::write(d.path().join("a.txt"), lines.join("\n") + "\n").unwrap();
+        let r = ReadFileTool::default()
+            .execute(
+                r#"{"file_path":"a.txt","offset":8,"limit":24}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        let numbered: Vec<&str> = r.content.lines().filter(|l| l.contains('\t')).collect();
+        assert_eq!(
+            numbered,
+            [
+                "8\ttext 8",
+                "10\ttext 10",
+                "20\ttext 20",
+                "25\t7\tseven",
+                "30\ttext 30"
+            ]
+        );
+        assert!(r.content.contains("\ntext 9\n"), "{}", r.content);
     }
 
     #[tokio::test]
@@ -1919,10 +1946,9 @@ mod tests {
                 &ctx(d.path()),
             )
             .await;
-        assert!(r.content.contains("2\tl2"), "{}", r.content);
-        assert!(r.content.contains("3\tl3"), "{}", r.content);
-        assert!(!r.content.contains("\tl1"), "{}", r.content);
-        assert!(!r.content.contains("\tl4"), "{}", r.content);
+        assert!(r.content.starts_with("2\tl2\nl3\n"), "{}", r.content);
+        assert!(!r.content.contains("l1"), "{}", r.content);
+        assert!(!r.content.contains("l4"), "{}", r.content);
         assert!(
             r.content.contains(
                 r#"[Showing lines 2-3 of 5. Continue with read_file({"file_path":"a.txt","limit":2,"offset":4})]"#
@@ -2315,9 +2341,8 @@ mod tests {
             )
             .await;
         assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("2\tl2"), "{}", r.content);
-        assert!(r.content.contains("3\tl3"), "{}", r.content);
-        assert!(!r.content.contains("\tl4"), "{}", r.content);
+        assert!(r.content.starts_with("2\tl2\nl3\n"), "{}", r.content);
+        assert!(!r.content.contains("l4"), "{}", r.content);
     }
 
     #[cfg(feature = "codeintel")]

@@ -34,14 +34,13 @@ impl Tool for FileDependenciesTool {
         "file_dependencies"
     }
     fn description(&self) -> &str {
-        "Show a file's dependencies: which files it USES (its symbols' callees) and which \
-         files USE it (callers), counted from calls. Relative paths resolve against the working directory."
+        "Show which files a file uses and which use it, by calls."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "file": { "type": "string", "description": "File path (absolute or relative to the working directory)" }
+                "file": { "type": "string" }
             },
             "required": ["file"]
         })

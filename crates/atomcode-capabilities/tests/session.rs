@@ -6,9 +6,7 @@
 
 use std::sync::Arc;
 
-use atomcode_capabilities::session::{
-    RecallTool, SessionManager, SnapshotHook, StatusReminderHook,
-};
+use atomcode_capabilities::session::{RecallTool, SessionManager, SnapshotHook};
 use atomcode_capabilities::ProductDirs;
 use atomcode_kernel::conformance;
 use atomcode_kernel::hook::LifecycleHooks;
@@ -30,11 +28,5 @@ async fn snapshot_hook_passes_lifecycle_conformance() {
     let mgr = Arc::new(SessionManager::with_root(dir.path()));
     let dirs = ProductDirs::new(dir.path().join("tree"), ".ours");
     let h: Arc<dyn LifecycleHooks> = Arc::new(SnapshotHook::new(mgr, "s1", "/proj", &dirs));
-    conformance::hooks::check(h).await.assert_conformant();
-}
-
-#[tokio::test]
-async fn status_reminder_hook_passes_lifecycle_conformance() {
-    let h: Arc<dyn LifecycleHooks> = Arc::new(StatusReminderHook::new());
     conformance::hooks::check(h).await.assert_conformant();
 }

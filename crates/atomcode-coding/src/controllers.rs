@@ -1910,10 +1910,11 @@ impl Tool for ScheduleWakeupTool {
         "schedule_wakeup"
     }
     fn description(&self) -> &str {
-        "Schedule when to resume work in a self-paced /loop. ONLY call inside a /loop.\n\nAfter this turn's work, if the task still needs another pass, call this to set the next wakeup; if the task is done or no longer needs to run, do NOT call it — the loop ends.\n\nThe runtime clamps delay_seconds to [60, 3600]."
+        "ONLY inside a /loop: set when to resume if the task needs another pass. Not calling \
+         it ends the loop."
     }
     fn parameters_schema(&self) -> serde_json::Value {
-        json!({"type":"object","properties":{"delay_seconds":{"type":"integer"},"reason":{"type":"string"},"prompt":{"type":"string"}},"required":["delay_seconds","reason","prompt"]})
+        json!({"type":"object","properties":{"delay_seconds":{"type":"integer","description":"60 to 3600"},"reason":{"type":"string"},"prompt":{"type":"string"}},"required":["delay_seconds","reason","prompt"]})
     }
     async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
         if !self.active.load(Ordering::Acquire) {

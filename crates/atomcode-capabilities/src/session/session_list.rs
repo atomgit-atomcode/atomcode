@@ -101,19 +101,16 @@ impl Tool for ListSessionsTool {
     }
 
     fn description(&self) -> &str {
-        "List THIS project's past conversation sessions — their titles, when they \
-         were last active, and size — so you can tell the user what exists or decide \
-         which one to pull from. This only ENUMERATES sessions; to read what was said \
-         in one, use `recall` with `session` set to its id. Read-only. Optional `query` \
-         filters by a case-insensitive substring of the session title."
+        "List this project's past sessions: title, last activity, size. To read one, use \
+         `recall` with its id."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "optional case-insensitive substring filter on the session title" },
-                "limit": { "type": "integer", "description": "max sessions to return (default 20)" }
+                "query": { "type": "string", "description": "Part of the title" },
+                "limit": { "type": "integer" }
             }
         })
     }

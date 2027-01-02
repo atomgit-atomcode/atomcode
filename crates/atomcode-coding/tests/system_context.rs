@@ -77,7 +77,13 @@ async fn session_context_block_reaches_the_provider() {
         identity < scope_guard && scope_guard < conflicting_claim,
         "identity and scope guard must frame conflicting project data:\n{sys}"
     );
-    assert!(sys.contains("GIT STATUS"), "git snapshot present");
+    // In the prompt it would differ after every commit, and the tool definitions
+    // that follow the prompt would be paid for again by each session.
+    assert!(!sys.contains("GIT STATUS"), "no snapshot in the prompt");
+    let notes = messages
+        .iter()
+        .filter(|m| atomcode_capabilities::session::is_vcs_note(&m.text));
+    assert_eq!(notes.count(), 1, "git snapshot present, once");
     // The persona's static parity sections ride along too.
     assert!(
         sys.contains("## GIT COMMITS:")

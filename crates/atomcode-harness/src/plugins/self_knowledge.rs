@@ -244,11 +244,9 @@ impl Tool for DescribeSelf {
 
     fn description(&self) -> &str {
         // What each aspect holds is said once, in the parameter.
-        "Report how this agent is actually assembled and how to work it: its session, \
-         services, tools, models and settings, and how to change or extend them, with the \
-         files and commands involved. It reports YOU, the running agent, not the project. \
-         Every answer is generated from the running system, so none of it can be out of \
-         date; it is read-only, and cheap when queried by a specific `aspect`."
+        "Report how YOU, the running agent, are assembled and how to change or extend you: \
+         session, tools, models, settings, and the files and commands involved. Generated \
+         from the running system."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -258,7 +256,8 @@ impl Tool for DescribeSelf {
                 "aspect": {
                     "type": "string",
                     "enum": ["overview", "session", "services", "tools", "models", "operations", "settings", "all"],
-                    "description": "overview (default) = compact session/services/tool-name overview with pointers to details; session = which session this is, and what the rows that keep it say about where and how; services = what is mounted; tools = the live catalog; models = what `task` and `team` may be delegated to, read live; operations = how to change things and add capabilities (model, memory, skills, MCP servers, plugins, layout); settings = the user-settings catalog including language. Use all only for a full report (excluding settings); prefer a specific aspect."
+                    "description": "overview (default); operations = how to change or add model, memory, skills, MCP \
+                     servers, plugins; settings = the settings catalog; all only for a full report"
                 }
             }
         })

@@ -348,6 +348,9 @@ pub struct ToolBox {
     /// back. Shared with whoever outlives this catalog, so a switch survives
     /// the tree being rebuilt (`ToolSwitches`).
     switches: Arc<ToolSwitches>,
+    /// Tools whose guidance is sent with their schema, once searched for, and
+    /// the tool that finds them. See [`send_on_demand`](Self::send_on_demand).
+    on_demand: RwLock<Option<(String, BTreeSet<String>)>>,
 }
 
 /// A tool its row registered: who offered it, and whether a switch is holding
@@ -682,6 +685,30 @@ impl ToolBox {
             .map(|m| m.tool.clone())
     }
 
+    /// Say which tools are left out of a request until `door` is asked for them.
+    /// They stay mounted and callable; only what the prompt says about them waits
+    /// ([`sends`](Self::sends)). Without the door in the catalog nothing waits: a
+    /// child given a smaller catalog has no way to ask.
+    pub fn send_on_demand(&self, door: &str, tools: impl IntoIterator<Item = String>) {
+        *self.on_demand.write().expect("toolbox poisoned") =
+            Some((door.to_string(), tools.into_iter().collect()));
+    }
+
+    /// Back to sending everything.
+    pub fn send_all(&self) {
+        *self.on_demand.write().expect("toolbox poisoned") = None;
+    }
+
+    /// Whether the prompt may speak of `name`: it is in the catalog, and its
+    /// schema does not wait to be asked for.
+    pub fn sends(&self, name: &str) -> bool {
+        let waits = match &*self.on_demand.read().expect("toolbox poisoned") {
+            Some((door, tools)) if tools.contains(name) => Some(door.clone()),
+            _ => None,
+        };
+        self.get(name).is_some() && waits.is_none_or(|door| self.get(&door).is_none())
+    }
+
     /// What the model is shown this round. Read fresh every request, so a
     /// plugin mounted mid-session is visible on the very next one.
     pub fn defs(&self) -> Vec<ToolDef> {
@@ -736,8 +763,12 @@ struct Fragment {
 /// back when the tool does.
 enum FragmentText {
     Fixed(String),
-    Live(Arc<dyn Fn() -> Option<String> + Send + Sync>),
+    Live(LiveFragment),
 }
+
+/// Renders a live fragment. The names are on-demand tools to speak of as well,
+/// as if their schemas were sent ([`ToolBox::send_on_demand`]).
+pub type LiveFragment = Arc<dyn Fn(&[String]) -> Option<String> + Send + Sync>;
 
 impl PromptRegistry {
     pub fn new() -> Self {
@@ -750,12 +781,7 @@ impl PromptRegistry {
 
     /// A fragment whose text is read at render time. Returning `None` withdraws
     /// it for that render without removing its registration.
-    pub fn contribute_live(
-        &self,
-        id: impl Into<String>,
-        rank: i32,
-        render: Arc<dyn Fn() -> Option<String> + Send + Sync>,
-    ) {
+    pub fn contribute_live(&self, id: impl Into<String>, rank: i32, render: LiveFragment) {
         self.insert(id.into(), rank, FragmentText::Live(render));
     }
 
@@ -790,7 +816,33 @@ impl PromptRegistry {
             .into_iter()
             .filter_map(|text| match text {
                 FragmentText::Fixed(text) => Some(text),
-                FragmentText::Live(render) => render(),
+                FragmentText::Live(render) => render(&[]),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// What the prompt would say beyond what it says now if the schemas of
+    /// `tools` were sent: the lines to hand over together with those schemas. The
+    /// prompt itself stays as it is, and with it the provider's cached prefix.
+    pub fn guidance_for(&self, tools: &[String]) -> String {
+        let live: Vec<LiveFragment> = self
+            .fragments
+            .read()
+            .expect("prompt registry poisoned")
+            .iter()
+            .filter_map(|f| match &f.text {
+                FragmentText::Live(render) => Some(render.clone()),
+                FragmentText::Fixed(_) => None,
+            })
+            .collect();
+        live.into_iter()
+            .filter_map(|render| {
+                let with = render(tools)?;
+                let now = render(&[]).unwrap_or_default();
+                let said: BTreeSet<&str> = now.lines().collect();
+                let new: Vec<&str> = with.lines().filter(|line| !said.contains(line)).collect();
+                (!new.is_empty()).then(|| new.join("\n"))
             })
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -812,7 +864,7 @@ impl PromptRegistry {
             });
         match text {
             Some(Ok(text)) => Some(text),
-            Some(Err(render)) => render(),
+            Some(Err(render)) => render(&[]),
             None => None,
         }
     }
@@ -1740,6 +1792,44 @@ mod prompt_fragment_tests {
         prompts.remove("project-instructions");
         assert!(prompts.fragment("project-instructions").is_none());
         assert_eq!(prompts.render(), "unrelated persona");
+    }
+
+    #[test]
+    fn guidance_for_an_on_demand_tool_is_only_what_the_prompt_does_not_say() {
+        let prompts = super::PromptRegistry::new();
+        prompts.contribute("persona", 0, "fixed");
+        prompts.contribute_live(
+            "rules",
+            1,
+            std::sync::Arc::new(|loaded| {
+                let mut text = "always".to_string();
+                if loaded.iter().any(|name| name == "team") {
+                    text.push_str("\nwith team");
+                }
+                Some(text)
+            }),
+        );
+        prompts.contribute_live(
+            "team",
+            2,
+            std::sync::Arc::new(|loaded| {
+                loaded
+                    .iter()
+                    .any(|name| name == "team")
+                    .then(|| "how to run a team".to_string())
+            }),
+        );
+        assert_eq!(prompts.render(), "fixed\n\nalways");
+        assert_eq!(
+            prompts.guidance_for(&["team".into()]),
+            "with team\n\nhow to run a team"
+        );
+        assert_eq!(prompts.guidance_for(&["debug".into()]), "");
+        assert_eq!(
+            prompts.render(),
+            "fixed\n\nalways",
+            "the prompt is unchanged"
+        );
     }
 }
 

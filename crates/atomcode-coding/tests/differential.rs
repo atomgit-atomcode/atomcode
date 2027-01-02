@@ -117,7 +117,7 @@ struct Script {
     /// The event stream and the snapshot both miss an EPHEMERAL request tail:
     /// it is appended to the request and never logged, so no event carries it
     /// and no snapshot shows it. Several coding behaviours are exactly that
-    /// shape (the skill-first nudge, the plan-mode reminder), which made them
+    /// shape (the plan-mode reminder, the todo list), which made them
     /// invisible to this rig until it started keeping the requests.
     seen: std::sync::Mutex<Vec<Vec<Message>>>,
 }
@@ -3175,12 +3175,8 @@ async fn a_refused_call_is_never_announced_as_started() {
 
 // ---- the skill-first nudge ----------------------------------------------
 //
-// A whole class this rig could not see until now: an EPHEMERAL request tail.
-// It is appended to the request and never logged, so no event carries it and no
-// snapshot shows it — `transcript` above asks for a snapshot and would report
-// "identical" for two engines that sent the model completely different things.
-//
-// The judge here is what the provider was handed. `Script::seen()`.
+// Logged right after the message that opens the conversation. The judge here is
+// what the provider was handed. `Script::seen()`.
 
 /// One skill, where both engines look for skills.
 fn seed_skill(dir: &std::path::Path) {
@@ -3257,8 +3253,8 @@ async fn project_check_is_request_local_even_with_an_attended_user() {
 async fn a_weak_model_is_told_to_check_the_skills_first_on_both_engines() {
     // DeepSeek and Qwen under-weight the soft `## SKILLS:` guidance and open by
     // exploring instead of loading a matching process skill, so the chain
-    // injects the directive at the request TAIL on the opening turn, where
-    // recency is highest.
+    // gives the directive right after the message that opens the conversation,
+    // where recency is highest.
     //
     // Both sides claim to be `deepseek-chat` — the chain through `cfg.model`,
     // the rows through `LlmProvider::model_name()` — because the behaviour is
@@ -3268,12 +3264,23 @@ async fn a_weak_model_is_told_to_check_the_skills_first_on_both_engines() {
     seed(&dir);
     seed_skill(&dir);
 
-    let rows_script = Script::text(&["ok"]).as_model("deepseek-chat");
+    let rows_script = Script::new(&[
+        Reply::call("c1", "read_file", r#"{"file_path":"a.rs"}"#),
+        Reply::Text("ok"),
+    ])
+    .as_model("deepseek-chat");
     let (handle, mut app) = on_harness_handle(rows_script.clone(), &dir).await;
     let _ = drive_answering(handle, say("tidy the imports in a.rs"), &[], None, allow()).await;
     app.stop();
 
     const DIRECTIVE: &str = "you MUST call `use_skill`";
+    // Given once and left where it was: a second request without it would have the
+    // first answer charged again as new input.
+    let requests = rows_script.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].starts_with(&requests[0]), "{requests:#?}");
+    let told = requests[1].iter().filter(|m| m.text.contains(DIRECTIVE));
+    assert_eq!(told.count(), 1);
     for (who, seen) in [("行式", rows_script.seen())] {
         assert!(
             seen.contains("tidy-imports"),
@@ -3818,18 +3825,21 @@ async fn the_delegation_guidance_comes_from_the_rows_that_own_the_tools() {
     let prompt = app
         .context()
         .service::<atomcode_harness::seams::SystemPromptSvc>()
-        .expect("system-prompt")
-        .render();
+        .expect("system-prompt");
+    let team = prompt.guidance_for(&["team".to_string()]);
+    let prompt = prompt.render();
 
     // Each row's own words about its own tool.
     assert!(
         prompt.contains("delegates a self-contained job"),
         "the `task` row must describe its own tool:\n{prompt}"
     );
+    // `team` is sent on demand, and so is what its row says about it.
     assert!(
-        prompt.contains("runs named child agents that stay around"),
-        "the `team` row must describe its own tool too:\n{prompt}"
+        team.contains("runs named child agents that stay around"),
+        "the `team` row must describe its own tool too:\n{team}"
     );
+    assert!(!prompt.contains("runs named child agents"), "{prompt}");
     // Including the judgment the parameter list cannot carry. It lived only in the persona, so
     // deleting the persona's copy would have dropped it silently — that is why it moved here
     // rather than being removed.
@@ -4041,21 +4051,39 @@ const KNOWN_TOOL_DIFFERENCES: &[(&str, &str)] = &[
     (
         "builtin_search",
         "tree-only: the door to built-ins whose schemas are sent on demand. In this \
-         catalog it stands for `import_patch` and `apply_patch`, which the retired \
-         engine never had (its golden has no input-artifact channel); no tool the \
-         chain offered is behind it.",
+         catalog it stands for `team`, and for `import_patch` and `apply_patch`, which \
+         the retired engine never had (its golden has no input-artifact channel).",
+    ),
+    (
+        "team",
+        "sent on demand, behind `builtin_search`: the largest schema there is, for a \
+         tool few sessions use. The chain sent it with every request.",
+    ),
+    (
+        "trace_callers",
+        "sent on demand, behind `builtin_search`, like `team`. The chain sent it with every request.",
+    ),
+    (
+        "trace_callees",
+        "sent on demand, behind `builtin_search`, like `team`. The chain sent it with every request.",
+    ),
+    (
+        "trace_chain",
+        "sent on demand, behind `builtin_search`, like `team`. The chain sent it with every request.",
+    ),
+    (
+        "blast_radius",
+        "sent on demand, behind `builtin_search`, like `team`. The chain sent it with every request.",
+    ),
+    (
+        "file_dependencies",
+        "sent on demand, behind `builtin_search`, like `team`. The chain sent it with every request.",
     ),
     (
         "todo_sources",
         "row-only feature added after the recorded chain retired: bounded reads of \
          original user guidance explicitly linked to todo batches. The original \
          messages remain in the native event log. Keep the historical golden unchanged.",
-    ),
-    (
-        "session_reference",
-        "coding-row-only feature added after the recorded chain retired: bounded \
-         queries over sources explicitly referenced by the current human request. \
-         It does not replace project recall. Keep the historical golden unchanged.",
     ),
     (
         "request_user_input",
@@ -4164,7 +4192,10 @@ async fn both_engines_offer_the_model_the_same_tools() {
 /// Names a prompt is ALLOWED to use even though the engine it is rendered on
 /// does not mount the tool. The escape hatch for a mention that is deliberate —
 /// and, like `KNOWN_TOOL_DIFFERENCES`, it has to stay real.
-const PROMPT_MAY_NAME_A_PHANTOM: &[(&str, &str)] = &[];
+const PROMPT_MAY_NAME_A_PHANTOM: &[(&str, &str)] = &[(
+    "team",
+    "installed, its schema sent on demand: `builtin_search` lists it by name and loads it.",
+)];
 
 /// Neither prompt may name a tool that only the OTHER engine mounts.
 ///

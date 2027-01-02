@@ -228,17 +228,14 @@ impl Tool for WebSearchTool {
         "web_search"
     }
     fn description(&self) -> &str {
-        "Search the web for information — returns titles, URLs, and snippets. Use to find \
-         documentation, look up APIs, research libraries, or find information not available \
-         locally; then call `web_fetch` on a result URL to read it. `max_results` caps the \
-         list (default 8)."
+        "Search the web: titles, URLs and snippets. Read a result with `web_fetch`."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "Search query" },
-                "max_results": { "type": "integer", "description": "Max results (default 8)" }
+                "query": { "type": "string" },
+                "max_results": { "type": "integer", "description": "Default 8" }
             },
             "required": ["query"]
         })

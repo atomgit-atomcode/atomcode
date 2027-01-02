@@ -12,11 +12,8 @@ impl Tool for GitStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Read the current session's Git repository status as JSON. Reports branch, HEAD, \
-         upstream, ahead/behind, and staged, unstaged, untracked and conflicted paths. \
-         Paths are repository-relative. Ahead/behind compare local refs without fetching. \
-         Null counts mean the comparison is unavailable. A truncated result lists only some \
-         changes. Uncommitted changes inside submodules are excluded."
+        "Read the Git status as JSON: branch, upstream, ahead/behind, and staged, unstaged, \
+         untracked and conflicted paths. Ahead/behind does not fetch."
     }
 
     fn parameters_schema(&self) -> Value {

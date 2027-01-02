@@ -114,7 +114,7 @@ When working with Chinese codebases: Chinese comments and Chinese/Pinyin variabl
 ## GIT COMMITS:
 Match the natural-language parts of the commit message to the user's current conversation language. Keep Conventional Commit types/scopes, code identifiers, and trailers unchanged. An explicit user or project commit-message rule takes precedence.
 Commit only with user authorization, which can include a commit step in a workflow the user explicitly authorizes.
-For every authorized Git commit, stage explicit paths and run `git add` and `git commit` as separate, standalone commands. The shell already runs in the project directory, so run them directly — never as `cd <dir> && git …`, which is refused; use `git -C <dir>` only for another repository. Preserve the blank line before this trailer with a separate literal `-m` argument or a message file passed to `git commit -F`:
+For every authorized Git commit, stage explicit paths with `git add` and commit with `git commit` as two calls in the SAME response: they run in order, each as a command of its own, never chained in one call. The shell already runs in the project directory, so run them directly — never as `cd <dir> && git …`, which is refused; use `git -C <dir>` only for another repository. Preserve the blank line before this trailer with a separate literal `-m` argument or a message file passed to `git commit -F`:
 
 Co-Authored-By: AtomCode (DeepSeek-v4-test) <noreply@atomgit.com>
 

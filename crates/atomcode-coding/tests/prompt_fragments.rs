@@ -115,11 +115,12 @@ async fn shell_preview_is_advertised_only_by_the_configured_shell_row() {
             .get("output_tail_lines")
             .is_some());
     }
-    for name in ["bash", "bash_start", "bash_poll"] {
-        let tool = tools.get(name).unwrap();
-        assert!(tool.description().contains("output_tail_lines"), "{name}");
-        assert!(tool.description().contains("echo"), "{name}");
+    let said = |name: &str| tools.get(name).unwrap().description().to_string();
+    for name in ["bash", "bash_poll"] {
+        assert!(said(name).contains("output_tail_lines"), "{name}");
     }
+    assert!(said("bash").contains("echo"));
+    assert!(said("bash_start").contains("without output filters"));
     assert!(tools.get("fetch_output").is_some());
     off(&mut app, "tool-output-artifact").await;
     let tools = app.context().service::<ToolsSvc>().unwrap();

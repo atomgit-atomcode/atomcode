@@ -170,23 +170,23 @@ async fn the_assembly_lifecycle() {
             .unwrap_or_else(|| panic!("no ask: {:?}", shape()));
         assert!(memory < ask, "memory is in front of the ask: {:?}", shape());
         assert!(first[memory].text.contains("prefers tabs"));
-        // The current date rides a per-turn `<system-reminder>` tail (`StatusReminderHook`),
-        // appended AFTER the cached prefix — on EVERY round, round 1 included. So round 1 ends
-        // with that reminder (a synthetic user-role tail), not the user turn itself.
-        let tail = first.last().unwrap();
-        assert_eq!(
-            tail.role,
-            Role::User,
-            "the date tail is a user-role message"
-        );
+        // The current date is a logged `<system-reminder>` that comes in with the message it
+        // first applies to, round 1 included, and is not repeated.
+        let dates: Vec<usize> = (0..first.len())
+            .filter(|i| {
+                first[*i].role == Role::User
+                    && atomcode_capabilities::reminder::is_system_reminder(&first[*i].text)
+                    && first[*i].text.contains("Current date")
+            })
+            .collect();
         assert!(
-            tail.text.contains("<system-reminder>") && tail.text.contains("Current date"),
-            "round 1 ends with the current-date reminder tail: {:?}",
+            matches!(dates[..], [date] if memory < date && date < ask),
+            "one date note, ahead of the ask: {:?}",
             shape()
         );
         // And the date is GONE from the persona: a wall-clock date at the FRONT of the request
         // re-prefills the whole cached prefix once per day (the `project_system_prompt_date`
-        // cache-poison bug), which moving it to the tail fixes.
+        // cache-poison bug), which a note in the conversation does not.
         let persona = first
             .iter()
             .find(|m| m.role == Role::System)

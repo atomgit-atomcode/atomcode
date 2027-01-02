@@ -5,8 +5,8 @@
 //! the static `SKILL/PROCESS FIRST` persona line (both proved insufficient on real
 //! hardware): it opens by exploring the codebase and pre-solutioning instead of
 //! loading a matching process skill. The `skill-first` row in
-//! [`crate::on_harness`] appends this with high recency — at the request TAIL, on
-//! the opening turn — gated to the firm-execution models and to a non-empty skill
+//! [`crate::on_harness`] logs this with high recency — right after the message that
+//! opens the conversation — gated to the firm-execution models and to a non-empty skill
 //! catalog (never nudge `use_skill` when nothing is installed).
 //!
 //! It DOES fire on round 1, unlike the status reminder: the reminder must preempt

@@ -458,15 +458,12 @@ impl TodoTool {
 // Only how to call it. When to plan and how to keep the list true is the `tool-todo`
 // row's system-prompt guidance: some models (observed: GLM) under-weight tool
 // descriptions, so that judgment lives where it is read, and is not said twice.
-const TODOWRITE_DESCRIPTION: &str = "Create and maintain a structured task list for the current coding session. \
-Call it in one of TWO ways:\n\
-• PLAN / RE-PLAN — send the FULL list: `{\"todos\":[{\"content\":\"…\",\"status\":\"pending|in_progress|completed\"}]}` \
-(REPLACES the previous list).\n\
-• UPDATE ONE ITEM (preferred after the initial plan — do NOT resend the whole list): \
-`{\"action\":\"update\",\"id\":N,\"status\":\"in_progress|completed|pending\"}` changes ONE task (`id` is its number in \
-the list, e.g. `#3`); `{\"action\":\"add\",\"content\":\"…\"}` appends a new pending task.\n\
-EXACTLY ONE task stays `in_progress` (enforced automatically). A plan made from detailed user guidance carries its source_seqs. Never copy a patch into a task title. \
-Send an update in the SAME response as the next substantive tool call; do not spend a whole model round on it.";
+const TODOWRITE_DESCRIPTION: &str =
+    "Keep the task list. Plan: send the full list in `todos`, which replaces the old \
+ one. Afterwards change ONE item: \
+ `{\"action\":\"update\",\"id\":N,\"status\":\"…\"}`, or \
+ `{\"action\":\"add\",\"content\":\"…\"}`. One task is in_progress at a time. Send \
+ an update in the same response as the next real tool call.";
 
 #[async_trait]
 impl Tool for TodoTool {
@@ -484,7 +481,6 @@ impl Tool for TodoTool {
             "properties": {
                 "todos": {
                     "type": "array",
-                    "description": "PLAN/RE-PLAN: the full task list. Omit when using action=add/update.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -494,11 +490,11 @@ impl Tool for TodoTool {
                         "required": ["content", "status"]
                     }
                 },
-                "action": { "type": "string", "enum": ["add", "update"], "description": "UPDATE ONE ITEM: `add` a task, or `update` one task's status." },
-                "id": { "type": "integer", "description": "For action=update: the 1-based task number." },
-                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "For action=update: the new status." },
-                "content": { "type": "string", "description": "For action=add: the new task description." },
-                "source_seqs": { "type":"array", "items":{"type":"integer"}, "maxItems":4, "description":"For a full plan made from detailed user guidance: the exact message sequences todo_sources list returned; never guess one. Incremental edits keep them." }
+                "action": { "type": "string", "enum": ["add", "update"] },
+                "id": { "type": "integer", "description": "Task number" },
+                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+                "content": { "type": "string" },
+                "source_seqs": { "type":"array", "items":{"type":"integer"}, "maxItems":4, "description":"With a plan made from detailed user guidance: the sequences todo_sources listed" }
             }
         })
     }
@@ -705,8 +701,7 @@ mod tests {
     fn description_asks_to_batch_the_update_with_the_next_call() {
         let tool = TodoTool::new();
         let description = tool.description();
-        assert!(description.contains("SAME response"));
-        assert!(description.contains("do not spend a whole model round"));
+        assert!(description.contains("in the same response as the next real tool call"));
     }
 
     #[tokio::test]
@@ -1609,11 +1604,12 @@ mod tests {
         let t = TodoTool::new();
         let d = t.description();
         assert!(
-            d.contains("PLAN") && d.contains("UPDATE ONE ITEM"),
+            d.contains("Plan:") && d.contains("change ONE item"),
             "covers both modes: {d}"
         );
         assert!(
-            d.contains("EXACTLY ONE task stays `in_progress`") && d.contains("source_seqs"),
+            d.contains("One task is in_progress at a time")
+                && t.parameters_schema().to_string().contains("todo_sources"),
             "states the call contract: {d}"
         );
     }

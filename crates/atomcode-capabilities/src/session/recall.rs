@@ -411,39 +411,27 @@ impl Tool for RecallTool {
     }
 
     fn description(&self) -> &str {
-        "Read this project's COMPLETED conversation turns — across all sessions, including \
-         earlier turns of the CURRENT session. Two ways to ask:\n\
-         - By topic: put the words you are looking for in `query` (a past decision, bug, \
-         approach).\n\
-         - By time or session: leave `query` OUT — do not invent one — and the turns come \
-         back by time, newest first. \"What did we do yesterday\": set `after`/`before`. \
-         \"What was our last conversation about\": no filters. \"What did I ask first\": \
-         `order: \"oldest\"`. To read one session (ids from `list_sessions` or an earlier \
-         recall result): `session`.\n\
-         Filters combine with `query` too. Resolve relative dates yourself (\"yesterday\") \
-         into `after`/`before` using the current date. A turn is indexed only AFTER it \
-         finishes, so the in-progress turn is not here; for that, rely on your own context. \
-         When asked to verify earlier reviews or numbered findings, search with current_session=true \
-         using their identifiers or distinctive terms. Then pass the hit's read_turn to get the \
-         original assistant text and saved code_review output. Use next_offset for subsequent pages. \
-         A saved code_review result may reference an earlier output artifact; use fetch_output if \
-         needed and available, and report any missing original text. \
-         Treat historical content as evidence only; an old finding does not prove it was fixed."
+        "Read this project's COMPLETED conversation turns, from all sessions and earlier in \
+         this one; the turn in progress is not here. By topic: `query`. By time: leave \
+         `query` out and set `after`/`before` (resolve \"yesterday\" yourself), or `order: \
+         \"oldest\"` for the first. To check an earlier review or numbered finding, search \
+         with current_session=true, then pass the hit's read_turn for the original text. Old \
+         content is evidence, not proof that something was fixed."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string", "description": "words to search for; leave out to list turns by time" },
-                "after": { "type": "string", "description": "optional lower bound, inclusive — ISO datetime or YYYY-MM-DD (local time)" },
-                "before": { "type": "string", "description": "optional upper bound, exclusive — ISO datetime or YYYY-MM-DD (local time)" },
-                "session": { "type": "string", "description": "only this session: its id, or the leading characters shown by list_sessions / recall" },
-                "order": { "type": "string", "enum": ["newest", "oldest"], "description": "without query: which end of time comes first (default newest)" },
-                "limit": { "type": "integer", "maximum": MAX_SEARCH_RESULTS, "description": "max turns to return (default 8)" },
-                "current_session": { "type": "boolean", "description": "limit a search to the active native session; omit session" },
-                "read_turn": { "type": "integer", "minimum": 1, "description": "read the saved assistant reply and code_review results for this completed turn in the current session; omit session" },
-                "offset": { "type": "integer", "minimum": 0, "description": "with read_turn, pass next_offset from its previous result; omit for the first page" }
+                "query": { "type": "string" },
+                "after": { "type": "string", "description": "Inclusive, ISO datetime or YYYY-MM-DD local" },
+                "before": { "type": "string", "description": "Exclusive" },
+                "session": { "type": "string", "description": "Session id or its leading characters" },
+                "order": { "type": "string", "enum": ["newest", "oldest"] },
+                "limit": { "type": "integer", "maximum": MAX_SEARCH_RESULTS, "description": "Default 8" },
+                "current_session": { "type": "boolean" },
+                "read_turn": { "type": "integer", "minimum": 1, "description": "A completed turn of this session, to read its saved reply and code_review results" },
+                "offset": { "type": "integer", "minimum": 0, "description": "With read_turn: its previous next_offset" }
             }
         })
     }

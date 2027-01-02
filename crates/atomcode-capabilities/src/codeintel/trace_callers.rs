@@ -39,16 +39,15 @@ impl Tool for TraceCallersTool {
         "trace_callers"
     }
     fn description(&self) -> &str {
-        "Trace all callers of a symbol (reverse call graph), BFS up to a depth. Shows the \
-         caller chain with depth + defining file. Example: {\"symbol\":\"process\",\"depth\":3}."
+        "Trace who calls a symbol, level by level."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "symbol": { "type": "string", "description": "Symbol to trace callers for; `Type::name` or `file.name` picks one of several" },
-                "depth": { "type": "integer", "description": "Max traversal depth (default 3, max 5)" },
-                "file": { "type": "string", "description": "Optional path suffix (e.g. \"src/db.rs\") that picks one of several same-named symbols. Required when a name is ambiguous." }
+                "symbol": { "type": "string" },
+                "depth": { "type": "integer", "description": "Default 3, max 5" },
+                "file": { "type": "string", "description": "Path suffix, required when several symbols share the name" }
             },
             "required": ["symbol"]
         })

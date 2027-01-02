@@ -81,17 +81,15 @@ impl Tool for WriteFileTool {
         "write_file"
     }
     fn description(&self) -> &str {
-        "Write content to a file: creates it (and any missing parent directories) or \
-         OVERWRITES it if it exists. Use this for new files or full rewrites; for small \
-         changes to an existing file prefer edit_file. Relative paths resolve against \
-         the working directory."
+        "Create a file, or OVERWRITE it, with its parent directories. For a small change use \
+         edit_file."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": { "type": "string", "description": "Path to write (absolute, or relative to the working directory)" },
-                "content": { "type": "string", "description": "The full content to write" }
+                "file_path": { "type": "string" },
+                "content": { "type": "string" }
             },
             "required": ["file_path", "content"]
         })

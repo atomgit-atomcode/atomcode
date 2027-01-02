@@ -63,14 +63,8 @@ use serde_json::Value;
 /// wrong result.
 pub const INTENT_ARG: &str = "intent";
 
-/// The property's own line, read where the model fills the field in.
-///
-/// Short on purpose: this text is repeated once per tool in every request, so a
-/// sentence here costs its length times the size of the catalog. The convention
-/// itself is stated once, in [`INTENT_GUIDE`].
-const INTENT_PROPERTY: &str = "Purpose of this call.";
-
-/// The convention, said once in the system prompt.
+/// The convention, said once in the system prompt. The property itself carries no
+/// description: it would be repeated once per tool in every request.
 const INTENT_GUIDE: &str = "Every tool call carries an `intent` argument: one short phrase \
      saying WHY you are making this call — the purpose, not the mechanics, in the language the \
      person is speaking. It is the call's title on their screen, often the only line of it they \
@@ -151,7 +145,7 @@ fn offer(parameters: &mut Value) {
     }
     properties.insert(
         INTENT_ARG.to_string(),
-        serde_json::json!({ "type": "string", "description": INTENT_PROPERTY }),
+        serde_json::json!({ "type": "string" }),
     );
 }
 

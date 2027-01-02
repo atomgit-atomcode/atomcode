@@ -223,6 +223,20 @@ pub trait LifecycleHooks: Send + Sync {
         Ok(())
     }
 
+    /// What to tell the model right after the message that opens a turn, which is the
+    /// last of `messages`. PERMANENT (stored): what [`pre_request`](Self::pre_request)
+    /// appends leaves the next request without it, and a provider that caches by prefix
+    /// then charges the whole first answer as new input.
+    async fn prompt_note(&self, _messages: &[Message], _ctx: &TurnCtx) -> Option<String> {
+        None
+    }
+
+    /// Whether [`prompt_note`](Self::prompt_note) may have something to say, asked
+    /// before the conversation is copied for it.
+    fn notes_prompts(&self) -> bool {
+        false
+    }
+
     /// Before a turn's first LLM call — fires ONCE per user message, not per round.
     /// Mutate the conversation. PERMANENT (stored).
     async fn turn_start(&self, _convo: &mut Conversation) {}
@@ -429,6 +443,18 @@ impl LifecycleHooks for HookChain {
             h.user_prompt_submit(text).await?;
         }
         Ok(())
+    }
+
+    async fn prompt_note(&self, messages: &[Message], ctx: &TurnCtx) -> Option<String> {
+        let mut notes = Vec::new();
+        for h in self.hooks.iter().filter(|h| h.notes_prompts()) {
+            notes.extend(h.prompt_note(messages, ctx).await);
+        }
+        (!notes.is_empty()).then(|| notes.join("\n"))
+    }
+
+    fn notes_prompts(&self) -> bool {
+        self.hooks.iter().any(|h| h.notes_prompts())
     }
 
     async fn turn_start(&self, convo: &mut Conversation) {

@@ -316,6 +316,13 @@ impl LlmProvider for RecordingProvider {
                 StreamEvent::ToolCall(ToolCall { id: format!("call-{n}"), name: "session_reference".into(),
                     arguments: serde_json::json!({"source": "0123456789abcdef/source", "query": "TubeSeq"}).to_string() })
             }
+            Some(m) if m.role == Role::User && m.text.starts_with("load ") => {
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("call-{n}"),
+                    name: "builtin_search".into(),
+                    arguments: serde_json::json!({ "query": &m.text[5..] }).to_string(),
+                })
+            }
             Some(m) if m.role == Role::User && m.text.starts_with("read ") => {
                 StreamEvent::ToolCall(ToolCall {
                     id: format!("call-{n}"),
@@ -1963,8 +1970,7 @@ async fn the_model_is_told_how_this_host_waits_for_background_work() {
             .iter()
             .find(|def| def.name == "bash_poll")
             .expect("the request must advertise bash_poll");
-        assert!(poll.description.contains("wait_ms=0 to return immediately"));
-        assert!(poll.description.contains("wait_until=output"));
+        assert!(poll.description.contains("call once with wait_ms=0"));
         if wakeups {
             // A model that needs the result next reads "end your response" as
             // giving up the task, and copies any long poll it is shown instead —
@@ -1988,6 +1994,23 @@ async fn the_model_is_told_how_this_host_waits_for_background_work() {
                 "{shown}"
             );
         }
+        // A build sent to the background here is only collected with one more
+        // request, so nothing the model reads may send it there.
+        let described = |name: &str| {
+            let def = defs.iter().find(|def| def.name == name).unwrap();
+            format!("{} {}", def.description, def.parameters)
+        };
+        for (text, sends_builds_away) in [
+            (shown.clone(), "Long builds/tests also use `bash_start`"),
+            (described("bash"), "Long work goes through `bash_start`"),
+            (described("bash_start"), "long builds and tests"),
+        ] {
+            assert_eq!(text.contains(sends_builds_away), wakeups, "{text}");
+        }
+        assert_eq!(
+            described("bash").contains("300 for a build or test"),
+            !wakeups
+        );
         runtime.handle.shutdown().await.unwrap();
         let _ = runtime.task.await;
     }
@@ -2051,7 +2074,8 @@ async fn a_model_still_polling_a_job_the_host_wakes_for_is_reminded_on_the_reque
 
 /// The model is told where it is working, and a resumed session keeps the git
 /// snapshot it started with — rewriting it would break the cached prefix of the
-/// whole resumed conversation.
+/// whole resumed conversation. The snapshot is a note in that conversation: in the
+/// prompt it would cost every new session the tool definitions behind it.
 async fn the_session_context_is_shown_and_its_git_snapshot_survives_a_resume() {
     let env = env();
     let project = env.project.path();
@@ -2072,7 +2096,17 @@ async fn the_session_context_is_shown_and_its_git_snapshot_survives_a_resume() {
     let shown = system_text(&recorder.last_request());
     assert!(shown.contains("=== SESSION CONTEXT ==="), "{shown}");
     assert!(shown.contains("Working directory:"), "");
-    assert!(shown.contains(&first_head), "{shown}");
+    assert!(!shown.contains(&first_head), "{shown}");
+    let snapshots = |request: &[Message]| -> Vec<String> {
+        request
+            .iter()
+            .map(|m| m.text.clone())
+            .filter(|text| atomcode_capabilities::session::is_vcs_note(text))
+            .collect()
+    };
+    let told = snapshots(&recorder.last_request());
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&first_head), "{told:?}");
     runtime.handle.shutdown().await.unwrap();
     let _ = runtime.task.await;
 
@@ -2091,10 +2125,11 @@ async fn the_session_context_is_shown_and_its_git_snapshot_survives_a_resume() {
         1,
         "one context block: {shown}"
     );
-    assert!(shown.contains(&first_head), "the frozen HEAD: {shown}");
-    assert!(
-        !shown.contains(&second_head),
-        "the git section was rewritten: {shown}"
+    assert!(!shown.contains(&second_head), "{shown}");
+    assert_eq!(
+        snapshots(&recorder.last_request()),
+        told,
+        "the snapshot was rewritten, or said again"
     );
     resumed.handle.shutdown().await.unwrap();
 }
@@ -5699,6 +5734,42 @@ async fn a_compacted_plan_still_asks_to_close_out_what_is_open() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// Advice given with a message stays in the conversation after it, so every request
+/// starts with the whole of the one before.
+///
+/// Negative control: append it in `TodoEagerHook::pre_request` instead, and the
+/// second request no longer starts with the first.
+async fn advice_given_with_a_message_is_not_taken_back() {
+    let env = env();
+    std::fs::write(env.project.path().join("a.txt"), "a\n").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    start.agent.todo.eager = atomcode_config::config::TodoEagerness::Preferred;
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    turn(&mut runtime, "read a.txt").await;
+    turn(&mut runtime, "hello").await;
+
+    let requests = recorder.requests.lock().unwrap().clone();
+    let asked: Vec<_> = requests
+        .iter()
+        .filter(|request| request.iter().any(|m| m.text == "read a.txt"))
+        .filter(|request| request[0].role == Role::System && request.len() > 2)
+        .collect();
+    assert!(asked.len() >= 3, "{requests:#?}");
+    for pair in asked.windows(2) {
+        assert!(pair[1].starts_with(pair[0]), "{pair:#?}");
+    }
+    let advice = |request: &[Message]| {
+        let told = request
+            .iter()
+            .filter(|m| m.synthetic && m.text.contains("benefits from a todo list"));
+        told.count()
+    };
+    assert_eq!(advice(asked[0]), 1, "{:#?}", asked[0]);
+    assert_eq!(advice(asked[asked.len() - 1]), 2, "one for each message");
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A compacted plan is still a plan: the eager policy does not force a new one.
 ///
 /// It checked for a list in the conversation alone, found none once the plan
@@ -6449,18 +6520,10 @@ async fn a_stopped_reply_is_kept_as_far_as_it_got() {
         );
 
         if keep {
-            // What is compared is the **conversation**, so the per-round
-            // injections come out of both sides.
-            //
-            // `StatusReminderHook` appends a `<system-reminder>` carrying the
-            // date to the *tail* of every request (its module says why: a date
-            // in the system prefix re-prefills the whole cached prefix once a
-            // day). A tail injection is never a prefix of a later request —
-            // here it sat where `answer 3` later does — so a request captured
-            // whole can only be compared to another one after both have had
-            // their injections taken out. Judging the raw payloads made this
-            // read as "resume lost the reply", which is not what happened and
-            // not what this is for.
+            // What is compared is the **conversation**: a reminder may be put at
+            // the end of one request only, where `answer 3` later sits, so the
+            // injections come out of both sides first. Judging the raw payloads
+            // made this read as "resume lost the reply".
             let conversation = |messages: Vec<Message>| -> Vec<Message> {
                 messages
                     .into_iter()
@@ -7911,6 +7974,86 @@ async fn toolbox_switch_updates_context_and_model_together() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// What the prompt says about a tool sent on demand comes with its schema, and the
+/// prompt the provider has cached stays as it was.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn guidance_for_an_on_demand_tool_arrives_with_its_schema() {
+    const TEAM: &str = "`team` runs named child agents";
+    const GRAPH: &str = "Before changing a shared function, use `trace_callers`";
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(production_start(env.project.path(), &recorder, |_| {}))
+        .await
+        .unwrap();
+    turn(&mut runtime, "load team").await;
+    turn(&mut runtime, "load blast_radius").await;
+    runtime.handle.shutdown().await.unwrap();
+
+    let requests = recorder.requests.lock().unwrap().clone();
+    let tools = recorder.tools.lock().unwrap().clone();
+    let system = |request: &[Message]| -> String {
+        request
+            .iter()
+            .filter(|m| m.role == Role::System && !m.synthetic)
+            .map(|m| m.text.as_str())
+            .collect()
+    };
+    let first = system(&requests[0]);
+    assert!(!first.contains(TEAM) && !first.contains(GRAPH), "{first}");
+    assert!(!tools[0].iter().any(|name| name == "team"));
+
+    let last = requests.last().unwrap();
+    assert_eq!(
+        system(last),
+        first,
+        "loading a tool must not change the prompt"
+    );
+    for said in [TEAM, GRAPH] {
+        let results = last
+            .iter()
+            .filter(|m| m.role == Role::Tool && m.text.contains(said))
+            .count();
+        assert_eq!(results, 1, "`{said}` arrives once, with the schema");
+    }
+    let last = tools.last().unwrap();
+    for loaded in ["team", "blast_radius", "trace_callers"] {
+        assert!(last.iter().any(|name| name == loaded), "{loaded}: {last:?}");
+    }
+}
+
+/// A run nobody attends has no tool to ask with, and is told to decide.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn a_run_nobody_attends_is_told_to_decide() {
+    const DECIDE: &str = "Nobody can answer during this run.";
+    for (attended, can_ask, told) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let env = env();
+        let recorder = Arc::new(Recorder::default());
+        let mut runtime =
+            CodingRuntime::start(production_start(env.project.path(), &recorder, |start| {
+                start.agent.interactive = attended;
+                start.prepare.request_user_input = can_ask;
+            }))
+            .await
+            .unwrap();
+        turn(&mut runtime, "hello").await;
+        runtime.handle.shutdown().await.unwrap();
+        let first = recorder.requests.lock().unwrap()[0].clone();
+        assert_eq!(
+            first
+                .iter()
+                .any(|m| m.role == Role::System && m.text.contains(DECIDE)),
+            told,
+            "attended {attended}, can ask {can_ask}"
+        );
+    }
+}
+
 /// The product's guidance for the tools the host mounts is in the system prompt,
 /// once each, whatever order the tree happens to mount things in.
 async fn the_prompt_teaches_each_product_tool_once() {
@@ -7932,7 +8075,6 @@ async fn the_prompt_teaches_each_product_tool_once() {
     for heading in [
         "## ASKING THE USER:",
         "`task` delegates a self-contained job",
-        "`team` runs named child agents",
         "## CODE REVIEW:",
     ] {
         assert_eq!(
@@ -8410,10 +8552,15 @@ async fn a_capability_switched_off_is_not_offered() {
     })
     .await;
 
+    // `team` is offered on demand: by name, in the description of the tool that loads it.
     let names = |tools: &[ToolDef]| {
+        let on_demand = tools
+            .iter()
+            .any(|tool| tool.name == "builtin_search" && tool.description.contains("(team)"));
         tools
             .iter()
             .map(|tool| tool.name.clone())
+            .chain(on_demand.then(|| "team".to_string()))
             .collect::<Vec<_>>()
     };
     let (on, off) = (names(&everything), names(&nothing));
@@ -8553,7 +8700,7 @@ async fn past_most_of_the_window_older_turns_are_summarized_and_the_summary_kept
     );
     let asked: Vec<_> = seen
         .iter()
-        .filter(|m| m.role == Role::User)
+        .filter(|m| m.role == Role::User && !m.synthetic)
         .map(|m| m.display_text())
         .collect();
     assert!(
@@ -9790,6 +9937,7 @@ mod criteria {
         an_update_after_a_compaction_is_what_the_next_round_sees,
         the_context_figure_follows_an_undo_a_compaction_and_a_resume,
         a_compacted_plan_still_asks_to_close_out_what_is_open,
+        advice_given_with_a_message_is_not_taken_back,
         a_compacted_plan_is_not_planned_again,
         a_meaningless_temperature_is_ignored_rather_than_breaking_a_model_switch,
         a_cancelled_turn_is_undone_by_default,

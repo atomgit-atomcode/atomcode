@@ -104,6 +104,9 @@ pub fn contribute_prompt(ctx: &Context, id: &str, rank: i32, text: &str) {
 
 /// A row owns its guidance. Only the row knows which parts depend on which
 /// tools; the registry never tries to infer that from words in the prompt.
+///
+/// A tool whose schema waits to be asked for is not spoken of until then
+/// ([`ToolBox::send_on_demand`]): its guidance arrives with the schema.
 pub fn contribute_catalog_prompt(
     ctx: &Context,
     id: &str,
@@ -117,12 +120,13 @@ pub fn contribute_catalog_prompt(
     prompts.contribute_live(
         id,
         rank,
-        Arc::new(move || {
+        Arc::new(move |loaded| {
             let catalog = watched.service::<ToolsSvc>();
             render(&|name| {
-                catalog
-                    .as_ref()
-                    .is_some_and(|tools| tools.get(name).is_some())
+                catalog.as_ref().is_some_and(|tools| {
+                    tools.sends(name)
+                        || (loaded.iter().any(|tool| tool == name) && tools.get(name).is_some())
+                })
             })
         }),
     );
@@ -147,6 +151,7 @@ pub(super) fn search_tools(has: &dyn Fn(&str) -> bool) -> Option<&'static str> {
 }
 
 pub(super) fn contribute_shell_prompt(ctx: &Context, id: &str, intro: String) {
+    let policy = shell_timeout_policy(ctx);
     contribute_catalog_prompt(ctx, id, 51, move |has| {
         let mut parts = Vec::new();
         if has("bash") {
@@ -154,10 +159,14 @@ pub(super) fn contribute_shell_prompt(ctx: &Context, id: &str, intro: String) {
         }
         if has("bash_start") && has("bash_poll") && has("bash_kill") {
             parts.push("Anything meant to keep running — a dev server, a watcher, `npm run dev` — goes through \
-                 `bash_start`: read its output with `bash_poll` and stop it with `bash_kill`. \
-                 Long builds/tests also use `bash_start`, waited for as the background \
+                 `bash_start`: read its output with `bash_poll` and stop it with `bash_kill`.");
+            parts.push(if policy.waits_in_place() {
+                "Builds and tests run in `bash`, which waits for them."
+            } else {
+                "Long builds/tests also use `bash_start`, waited for as the background \
                  completion policy says (unless the host says it resumes you, with `bash_poll` \
-                 until the job ends), instead of shell sleep or duplicate builds.");
+                 until the job ends), instead of shell sleep or duplicate builds."
+            });
         } else {
             if has("bash_start") {
                 parts.push("Use `bash_start` to start a background job.");
@@ -375,7 +384,8 @@ impl Plugin for BashToolPlugin {
                 Arc::new(bash),
                 Arc::new(
                     atomcode_capabilities::tools::bash::BashStartTool::new(sensitive)
-                        .with_output_preview_provider(provider),
+                        .with_output_preview_provider(provider)
+                        .with_timeout_policy(shell_timeout_policy(ctx)),
                 ),
                 poll,
                 Arc::new(atomcode_capabilities::tools::bash::BashKillTool),
@@ -555,6 +565,11 @@ pub(super) fn shell_timeout_policy(
                 && self.0.service::<ToolsSvc>().is_some_and(|tools| {
                     tools.get("bash_poll").is_some() && tools.get("bash_kill").is_some()
                 })
+        }
+        fn waits_in_place(&self) -> bool {
+            self.0
+                .service::<crate::seams::ShellTimeoutSvc>()
+                .is_some_and(|policy| policy.waits_in_place())
         }
     }
     Arc::new(Policy(ctx.clone()))

@@ -360,22 +360,14 @@ impl Tool for OpenFileTool {
         "open_file"
     }
     fn description(&self) -> &str {
-        "Open a local file, directory, or URL in the user's default GUI application — a browser \
-         for HTML/URLs, an image viewer for PNG/JPG, a PDF reader for PDF, or the OS file \
-         manager for directories. Supports http:// and https:// URLs (opens in the default \
-         browser). USE ONLY when the user asks to preview/open/view a file or directory, or \
-         when previewing is the obvious next step AND you have asked first — do NOT auto-open \
-         after every write_file/edit_file. Prefer this tool over shelling out to `open`, \
-         `xdg-open`, `start`, or `wslview`. Cross-platform dispatch is built in, and on \
-         HarmonyOS PC a URL goes to the device's own browser via `aa` — where a missing \
-         display no longer means refusal; headless / SSH / CI sessions refuse with a clear \
-         reason so you can give the user the path instead of pretending a window opened."
+        "Open a file, folder or URL in the user's own viewer or browser. ONLY when the user asks \
+         to, never after an edit on your own. Prefer it over `open`, `xdg-open` or `start`."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "file_path": { "type": "string", "description": "File or directory path to open, or an http:// / https:// URL. Absolute, or relative to the working directory. Must exist (for file paths)." }
+                "file_path": { "type": "string" }
             },
             "required": ["file_path"]
         })

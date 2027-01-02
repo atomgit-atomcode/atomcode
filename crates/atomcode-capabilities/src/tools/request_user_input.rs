@@ -539,16 +539,11 @@ impl Tool for RequestUserInputTool {
         // When to ask is the host's system-prompt guidance (`## ASKING THE USER`), shown
         // with this tool because some models under-weight tool descriptions; this says
         // only how to call it.
-        "Ask the user structured question(s) and wait for their answer before continuing. \
-         For ONE question, set `header`, `question`, and `options` (non-empty for a choice \
-         question); set `mode` to \"multiple\" when the user may pick several. For up to 4 \
-         related questions answered in ONE interaction, pass a `questions` array of those same \
-         objects instead. A free-text \"type your own answer\" row is always added \
-         automatically for single/multiple, so do NOT add your own \"Other\"/catch-all option. \
-         The host may return pending after a bounded wait. \
-         Pending is not an answer or authorization: continue only independent authorized work, \
-         do not repeat the question, and report the blocker if nothing can proceed. \
-         Late replies arrive as new user input."
+        "Ask the user and wait for the answer. One question: `header`, `question`, and \
+         `options` for a choice. Up to 4 related ones: a `questions` array of the same \
+         objects. A free-text row is always added, so add no \"Other\" option. The host may \
+         return pending: that is no answer or authorization, so go on only with independent \
+         authorized work, do not ask again, and report the blocker if nothing can proceed."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -556,12 +551,11 @@ impl Tool for RequestUserInputTool {
             "type": "object",
             "required": ["header", "question"],
             "properties": {
-                "header": {"type": "string", "description": "Very short label (a few words)."},
-                "question": {"type": "string", "description": "One clear sentence, ideally ending in '?'."},
-                "mode": {"type": "string", "enum": ["single", "multiple", "text"], "description": "Optional; if omitted, defaults to \"single\" when `options` is non-empty, else \"text\"."},
+                "header": {"type": "string", "description": "A few words"},
+                "question": {"type": "string"},
+                "mode": {"type": "string", "enum": ["single", "multiple", "text"], "description": "Default: single with options, else text"},
                 "options": {
                     "type": "array",
-                    "description": "Choices for single/multiple; omit for text.",
                     "items": {
                         "type": "object",
                         "required": ["label"],
@@ -589,7 +583,6 @@ impl Tool for RequestUserInputTool {
                 "options": question["properties"]["options"],
                 "questions": {
                     "type": "array",
-                    "description": "Up to 4 questions with the same fields as the top level. Provide EITHER the top-level fields OR this array.",
                     "maxItems": 4,
                     "items": item
                 }

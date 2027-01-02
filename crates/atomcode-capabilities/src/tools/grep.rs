@@ -18,6 +18,14 @@ use std::sync::Arc;
 const DEFAULT_MAX_RESULTS: usize = 50;
 const DEFAULT_CONTEXT: usize = 3;
 const MAX_CONTEXT: usize = 10;
+/// Past this many matches a search that asked for no context gets none. It is
+/// finding out where to look; the lines around every match were two thirds of
+/// what such a search sent, most of them in files nobody opened afterwards.
+const CONTEXT_MATCHES: usize = 30;
+/// Past this many bytes the context gives way, never a match. A broad search with a
+/// wide context was 20 to 35 KB, read again with every later request, to find the one
+/// or two places that were then opened.
+const CONTEXT_BYTES: usize = 8 * 1024;
 /// Hard upper cap on `max_results` — bounds the in-memory result buffer even if a
 /// caller sends an enormous value.
 const MAX_RESULTS_CAP: usize = 10_000;
@@ -85,27 +93,26 @@ impl Tool for GrepTool {
         "grep"
     }
     fn description(&self) -> &str {
-        "Search file contents by regular expression under a directory (gitignore-aware; \
-         build/cache dirs and .log files are skipped by default). For known paths prefer read_file directly; discovery filters do not prove absence. respect_gitignore=false includes ignored/build content; include_hidden and follow_symlinks are independent. Retry empty filtered searches within the same path; do not expand to parent directories or an entire disk without the user's request. Prefer this over `bash grep`/`rg`. \
-         Use it to LOCATE code, then read the exact window with `read_file` (offset/limit/\
-         ranges) rather than dumping whole files or slicing them with a shell/`python` \
-         script. Smart-case: case-insensitive unless the pattern contains an uppercase \
-         letter. Escape regex metachars, e.g. `console\\.log\\(`. A pattern matches within \
-         one line unless it contains `\\n` or `[\\s\\S]`. `glob` limits the search to some \
-         files, e.g. `*.ts`. Relative paths resolve against the working directory."
+        "Search file contents by regular expression, skipping ignored files, build directories \
+         and .log files. Use it to locate code, then read that window with `read_file`. \
+         Case-insensitive unless the pattern has an uppercase letter. A pattern matches within \
+         one line unless it contains `\\n` or `[\\s\\S]`. An empty result under these filters \
+         does not prove absence: retry within the same path, not in parent directories or the \
+         whole disk. Results are grouped by file: its path on a line of its own, then \
+         `line:text` for a match and `-text` for the context around it."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "respect_gitignore": { "type": "boolean", "description": "Honor ignore files and skip build directories; false includes ignored/build content, excluding VCS metadata and product internals" },
-                "include_hidden": { "type": "boolean", "description": "Include hidden files and directories" },
-                "follow_symlinks": { "type": "boolean", "description": "Follow directory links within filesystem permissions; loops are not traversed" },
-                "pattern": { "type": "string", "description": "Regex to search for" },
-                "path": { "type": "string", "description": "Directory or file to search (default: the working directory)" },
-                "glob": { "type": "string", "description": "Only search files matching this glob, e.g. \"*.{ts,tsx}\" or \"src/**/*.rs\"; start it with ! to leave them out instead. Separate several with commas" },
-                "max_results": { "type": "integer", "description": "Max matching lines to return (default 50)" },
-                "context": { "type": "integer", "description": "Lines of context around each match (default 3, max 10)" }
+                "respect_gitignore": { "type": "boolean", "description": "false also searches ignored and build content" },
+                "include_hidden": { "type": "boolean" },
+                "follow_symlinks": { "type": "boolean" },
+                "pattern": { "type": "string" },
+                "path": { "type": "string", "description": "Default: the working directory" },
+                "glob": { "type": "string", "description": "e.g. \"*.{ts,tsx}\"; start with ! to exclude; separate several with commas" },
+                "max_results": { "type": "integer", "description": "Default 50" },
+                "context": { "type": "integer", "description": "Lines around each match, max 10. Default 3, or 0 past 30 matches; narrowed when the result gets long" }
             },
             "required": ["pattern"]
         })
@@ -288,19 +295,35 @@ impl Tool for GrepTool {
                     result.scan.summary(),
                     options.filter_hint(&scope)
                 )),
-                Ok(result) => {
-                    let lines: Vec<String> = result
-                        .lines
-                        .iter()
-                        .map(|line| render_search_line(line, &base))
-                        .collect();
+                Ok(mut result) => {
+                    let bare = a.context.is_none() && result.matches > CONTEXT_MATCHES;
+                    if bare {
+                        result
+                            .lines
+                            .retain(|row| matches!(row, SearchLine::Match { .. }));
+                    }
                     // Cap on the real MATCH count — not total output rows, which also include
                     // context + `--` separators (that over-reported "capped" with any context).
                     let capped = result.matches >= max;
-                    let mut out = lines.join("\n");
+                    let mut out = render_search_lines(&result.lines, &base);
+                    let mut around = if bare { 0 } else { context };
+                    while out.len() > CONTEXT_BYTES && around > 0 {
+                        around -= 1;
+                        result.lines = narrow_context(&result.lines, around as u64);
+                        out = render_search_lines(&result.lines, &base);
+                    }
                     if capped {
                         out.push_str(&format!(
                             "\n\n[Results capped at {max} matches; there may be more]"
+                        ));
+                    }
+                    if bare {
+                        out.push_str("\n\n[Matching lines only; pass `context` to see around them]");
+                    } else if around < context {
+                        out.push_str(&format!(
+                            "\n\n[Every match is here, with {around} lines around each instead of \
+                             {context}: the result was too long. `read_file` the place you need, \
+                             or search for less at once.]"
                         ));
                     }
                     out.push_str(&format!("\n{notes}{}{passed_over}", result.scan.summary()));
@@ -356,22 +379,71 @@ fn home_spellings(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     std::iter::once(home).chain(canonical).collect()
 }
 
-/// `rel:num:content` for a match, `rel-num-content` for context, `--` between
-/// non-contiguous groups — exactly the rows the old in-tool sink emitted, now
-/// rendered from the world's raw lines.
-fn render_search_line(line: &SearchLine, base: &std::path::Path) -> String {
-    let rel = |path: &std::path::Path| {
-        crate::pathnorm::to_display(path.strip_prefix(base).unwrap_or(path))
-    };
-    match line {
-        SearchLine::Match { path, line, text } => {
-            format!("{}:{line}:{}", rel(path), render_line(text))
+/// The same rows with at most `context` lines on either side of a match.
+fn narrow_context(lines: &[SearchLine], context: u64) -> Vec<SearchLine> {
+    let mut matched: std::collections::HashMap<&std::path::Path, Vec<u64>> = Default::default();
+    for row in lines {
+        if let SearchLine::Match { path, line, .. } = row {
+            matched.entry(path).or_default().push(*line);
         }
-        SearchLine::Context { path, line, text } => {
-            format!("{}-{line}-{}", rel(path), render_line(text))
-        }
-        SearchLine::Break => "--".to_string(),
     }
+    let near = |path: &std::path::Path, line: u64| {
+        matched.get(path).is_some_and(|at| {
+            let after = at.partition_point(|m| *m < line);
+            at.get(after).is_some_and(|m| m - line <= context)
+                || (after > 0 && line - at[after - 1] <= context)
+        })
+    };
+    let mut kept = Vec::new();
+    let mut last: Option<(&std::path::Path, u64)> = None;
+    for row in lines {
+        let (path, line) = match row {
+            SearchLine::Match { path, line, .. } => (path.as_path(), *line),
+            SearchLine::Context { path, line, .. } if near(path, *line) => (path.as_path(), *line),
+            _ => continue,
+        };
+        if context > 0 && last.is_some_and(|(file, above)| file == path && above + 1 < line) {
+            kept.push(SearchLine::Break);
+        }
+        last = Some((path, line));
+        kept.push(row.clone());
+    }
+    kept
+}
+
+/// The rows under the file they are in, as `rg --heading` shows them: the path once,
+/// then `num:content` for a match and `-content` for context, `--` between groups
+/// apart in one file and an empty line between files. With the path on every row it
+/// was a third of what a search sent to the model. Context has no number of its own:
+/// it is counted from the match beside it.
+fn render_search_lines(lines: &[SearchLine], base: &std::path::Path) -> String {
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut file: Option<&std::path::Path> = None;
+    let mut apart = false;
+    for row in lines {
+        let (path, mark, text) = match row {
+            SearchLine::Match { path, line, text } => (path, format!("{line}:"), text),
+            SearchLine::Context { path, text, .. } => (path, "-".to_string(), text),
+            SearchLine::Break => {
+                apart = true;
+                continue;
+            }
+        };
+        if file != Some(path.as_path()) {
+            if file.is_some() {
+                rows.push(String::new());
+            }
+            rows.push(crate::pathnorm::to_display(
+                path.strip_prefix(base).unwrap_or(path),
+            ));
+            file = Some(path);
+        } else if apart {
+            rows.push("--".to_string());
+        }
+        apart = false;
+        rows.push(format!("{mark}{}", render_line(text)));
+    }
+    rows.join("\n")
 }
 
 /// Render a raw line (bytes from the searcher) for display: strip the trailing line
@@ -439,7 +511,12 @@ mod tests {
             .execute(r#"{"pattern":"TODO","path":"."}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("a.rs:2:"), "{}", r.content);
+        assert!(
+            r.content
+                .starts_with("a.rs\n-fn main() {\n2:    let TODO = 1;\n"),
+            "{}",
+            r.content
+        );
     }
 
     /// The real-world shape (a Windows user, 2026-08-05): a Gradle project whose `app/` has no
@@ -486,7 +563,7 @@ mod tests {
         let r = GrepTool::default()
             .execute(r#"{"pattern":"hello"}"#, &ctx(d.path()))
             .await;
-        assert!(r.content.contains("a.txt:1:"), "{}", r.content);
+        assert!(r.content.contains("a.txt\n1:"), "{}", r.content);
     }
 
     #[tokio::test]
@@ -509,7 +586,7 @@ mod tests {
             .execute(r#"{"pattern":"foo(bar"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("a.txt:1:"), "{}", r.content);
+        assert!(r.content.contains("a.txt\n1:"), "{}", r.content);
     }
 
     #[tokio::test]
@@ -529,24 +606,24 @@ mod tests {
             .execute(r#"{"pattern":"NEEDLE","context":1}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
-        // Match lines use `:`, context lines use `-`.
+        // Match lines have their number and `:`, context lines a `-` alone.
         assert!(
-            r.content.contains("f.txt:2:NEEDLE two"),
+            r.content.contains("\n2:NEEDLE two\n"),
             "match line: {}",
             r.content
         );
         assert!(
-            r.content.contains("f.txt-1-line 1"),
+            r.content.contains("f.txt\n-line 1\n"),
             "before-context: {}",
             r.content
         );
         assert!(
-            r.content.contains("f.txt-3-line 3"),
+            r.content.contains("\n-line 3\n"),
             "after-context: {}",
             r.content
         );
         assert!(
-            r.content.contains("f.txt:8:NEEDLE eight"),
+            r.content.contains("\n8:NEEDLE eight\n"),
             "second match: {}",
             r.content
         );
@@ -554,6 +631,27 @@ mod tests {
         assert!(
             r.content.contains("\n--\n"),
             "group separator: {}",
+            r.content
+        );
+    }
+
+    /// A search over several files says each path once: with it on every row, a third
+    /// of what the search sent to the model was the same few paths again.
+    #[tokio::test]
+    async fn a_files_path_is_said_once_above_its_rows() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rs"), "x\nHIT 1\nx\nx\nx\nHIT 2\n").unwrap();
+        std::fs::write(d.path().join("b.rs"), "HIT 3\n").unwrap();
+        let r = GrepTool::default()
+            .execute(r#"{"pattern":"HIT","context":1}"#, &ctx(d.path()))
+            .await;
+        let a = "a.rs\n-x\n2:HIT 1\n-x\n--\n-x\n6:HIT 2";
+        let b = "b.rs\n1:HIT 3";
+        // The walk decides which file comes first.
+        assert!(
+            r.content.starts_with(&format!("{a}\n\n{b}\n"))
+                || r.content.starts_with(&format!("{b}\n\n{a}\n")),
+            "{}",
             r.content
         );
     }
@@ -571,7 +669,7 @@ mod tests {
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(
-            r.content.contains("big.txt:250001:HAYSTACK_NEEDLE"),
+            r.content.contains("\n250001:HAYSTACK_NEEDLE"),
             "{}",
             r.content
         );
@@ -591,7 +689,7 @@ mod tests {
             .await;
         assert!(!r.is_error, "grep must not error/hang on a giant line");
         assert!(
-            r.content.contains("ok.txt:1:"),
+            r.content.contains("ok.txt\n1:"),
             "normal match found: {}",
             &r.content[..r.content.len().min(120)]
         );
@@ -619,7 +717,7 @@ mod tests {
             )
             .await;
         assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("many.txt:1:NEEDLE"));
+        assert!(result.content.contains("many.txt\n1:NEEDLE"));
         assert!(result.content.contains('…'));
         assert!(result.content.contains("Scan incomplete"));
         assert!(result.content.contains("result byte limit reached"));
@@ -663,6 +761,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn many_matches_come_without_context_unless_it_is_asked_for() {
+        let d = tempfile::tempdir().unwrap();
+        let file = |hits: usize| "before\nHIT\nafter\n".repeat(hits);
+        for (hits, args, shown) in [
+            (CONTEXT_MATCHES, json!({"pattern": "HIT"}), true),
+            (CONTEXT_MATCHES + 1, json!({"pattern": "HIT"}), false),
+            (
+                CONTEXT_MATCHES + 1,
+                json!({"pattern": "HIT", "context": 1}),
+                true,
+            ),
+        ] {
+            std::fs::write(d.path().join("f.txt"), file(hits)).unwrap();
+            let r = GrepTool::default()
+                .execute(&args.to_string(), &ctx(d.path()))
+                .await;
+            assert_eq!(r.content.matches(":HIT").count(), hits, "{}", r.content);
+            assert_eq!(r.content.contains("-before"), shown, "{}", r.content);
+            assert_eq!(
+                r.content.contains("Matching lines only"),
+                !shown,
+                "{}",
+                r.content
+            );
+        }
+    }
+
+    /// The context gives way to the size of the result; a match never does.
+    #[tokio::test]
+    async fn a_long_result_keeps_every_match_and_narrows_the_context() {
+        let d = tempfile::tempdir().unwrap();
+        let text: String = (1..=1000)
+            .map(|n| match n % 25 {
+                0 => format!("HIT {n}\n"),
+                _ => format!("line {n} {}\n", "x".repeat(30)),
+            })
+            .collect();
+        std::fs::write(d.path().join("long.txt"), text).unwrap();
+        let out = grep(d.path(), json!({"pattern": "HIT", "context": 10})).await;
+        let rows = |mark: &str| out.matches(mark).count();
+        assert_eq!(rows(":HIT "), 40, "{}", out);
+        let around = (0..10)
+            .find(|n| out.contains(&format!("with {n} lines around each instead of 10")))
+            .expect("says what it left out");
+        // The last match ends the file: nothing after it.
+        assert_eq!(rows("\n-line "), 79 * around, "{}", out);
+        // As wide as fits, and one line more on either side would not.
+        let row = "-line 500 ".len() + 31;
+        assert!(out.len() < CONTEXT_BYTES + 400, "{}", out);
+        assert!(out.len() + 79 * row > CONTEXT_BYTES, "{around}");
+        // Groups that no longer touch are told apart, and the lines left are the
+        // ones beside the match.
+        assert_eq!(rows("\n--\n"), 39, "{}", out);
+        assert!(out.contains("\n-line 24 "), "{}", out);
+        assert!(out.contains("\n-line 26 "), "{}", out);
+
+        let few = grep(d.path(), json!({"pattern": "HIT 500", "context": 10})).await;
+        assert!(few.contains("line 490 "), "{}", few);
+        assert!(!few.contains("instead of"), "{}", few);
+    }
+
+    #[tokio::test]
     async fn skips_binary_files() {
         let d = tempfile::tempdir().unwrap();
         // A NUL byte ⇒ binary ⇒ the searcher quits and reports nothing for it.
@@ -672,7 +832,7 @@ mod tests {
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(
-            r.content.contains("text.txt:1:"),
+            r.content.contains("text.txt\n1:"),
             "text match: {}",
             r.content
         );
@@ -692,7 +852,7 @@ mod tests {
         let r = GrepTool::default()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
-        assert!(r.content.contains("keep.rs:1:"), "{}", r.content);
+        assert!(r.content.contains("keep.rs\n1:"), "{}", r.content);
         assert!(
             !r.content.contains("junk.rs"),
             "target/ should be skipped: {}",
@@ -716,7 +876,7 @@ mod tests {
             GrepTool::default().execute(args, &context).await.content
         };
         let found = grep(r#"{"pattern":"NEEDLE"}"#).await;
-        assert!(found.contains("keep.rs:1:"), "{found}");
+        assert!(found.contains("keep.rs\n1:"), "{found}");
         assert!(found.contains(": src/log. To search one"), "{found}");
         let none = grep(r#"{"pattern":"absent"}"#).await;
         assert!(none.contains(": src/log. To search one"), "{none}");
@@ -743,8 +903,11 @@ mod tests {
         for pattern in ["NEEDLE", "needle", r"NEEDLE[\\s\\S]"] {
             let args = format!(r#"{{"pattern":"{pattern}","context":0}}"#);
             let r = GrepTool::default().execute(&args, &ctx(d.path())).await;
-            let row = |file: &str| r.content.lines().find_map(|l| l.strip_prefix(file));
-            let shown = row("a.json:1:").unwrap();
+            let row = |file: &str| {
+                let mut lines = r.content.lines().skip_while(|line| *line != file);
+                lines.nth(1).and_then(|line| line.strip_prefix("1:"))
+            };
+            let shown = row("a.json").unwrap();
             assert!(shown.contains("左中文NEEDLE右"), "{pattern}: {shown}");
             assert!(
                 shown.starts_with("…左") && shown.ends_with("右…"),
@@ -752,7 +915,7 @@ mod tests {
             );
             assert_eq!(shown.chars().count(), SHOWN_LINE_CHARS + 1);
             if pattern == "NEEDLE" {
-                assert_eq!(row("b.json:1:").unwrap().len(), 996);
+                assert_eq!(row("b.json").unwrap().len(), 996);
             }
         }
     }
@@ -780,7 +943,7 @@ mod tests {
         let r = GrepTool::default().execute(&args, &ctx(&home)).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(
-            r.content.contains("grep-walk-criterion.md:1:"),
+            r.content.contains("grep-walk-criterion.md\n1:"),
             "the walk must still search the rest of the home: {}",
             r.content
         );
@@ -818,22 +981,22 @@ mod tests {
         let r = GrepTool::default().execute(&args, &ctx(d.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(
-            !r.content.contains(".env:1:"),
+            !r.content.contains(".env\n1:"),
             "a secret .env must not be searched by a walk: {}",
             r.content
         );
         assert!(
-            !r.content.contains(".env.local:1:"),
+            !r.content.contains(".env.local\n1:"),
             "a secret variant must not be searched by a walk: {}",
             r.content
         );
         assert!(
-            !r.content.contains(".env'backup:1:"),
+            !r.content.contains(".env'backup\n1:"),
             "the legacy apostrophe boundary must stay protected: {}",
             r.content
         );
         assert!(
-            r.content.contains(".env.example:1:"),
+            r.content.contains(".env.example\n1:"),
             "a committed template must stay searchable: {}",
             r.content
         );
@@ -855,8 +1018,8 @@ mod tests {
         std::fs::write(d.path().join("unix.txt"), "let value;\n}\n").unwrap();
         for pattern in ["value;$", "^}$", r"value;\n}"] {
             let out = grep(d.path(), json!({"pattern": pattern, "context": 0})).await;
-            assert!(out.contains("win.txt:"), "{pattern}: {out}");
-            assert!(out.contains("unix.txt:"), "{pattern}: {out}");
+            assert!(out.contains("win.txt\n"), "{pattern}: {out}");
+            assert!(out.contains("unix.txt\n"), "{pattern}: {out}");
         }
     }
 
@@ -871,7 +1034,7 @@ mod tests {
         for pattern in [r"#\[test\]\nfn \w+", r"#\[test\][\s\S]{1,2}fn"] {
             let out = grep(d.path(), json!({"pattern": pattern, "context": 0})).await;
             assert!(
-                out.contains("a.rs:1:#[test]\na.rs:2:fn one"),
+                out.contains("a.rs\n1:#[test]\n2:fn one"),
                 "{pattern}: {out}"
             );
             assert!(!out.contains("fn two"), "{pattern}: {out}");
@@ -894,7 +1057,7 @@ mod tests {
             r"foo(.|[\r\n])*bar",
         ] {
             let out = grep(d.path(), json!({"pattern": pattern})).await;
-            for row in ["lf.ts:2:  bar)", "crlf.ts:2:  bar)"] {
+            for row in ["\nlf.ts\n1:foo(\n2:  bar)", "crlf.ts\n1:foo(\n2:  bar)"] {
                 assert!(out.contains(row), "{pattern}: {out}");
             }
         }
@@ -908,7 +1071,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "call(foo(\n").unwrap();
         let out = grep(d.path(), json!({"pattern": "foo("})).await;
-        assert!(out.contains("a.txt:1:"), "{out}");
+        assert!(out.contains("a.txt\n1:"), "{out}");
         assert!(out.contains("not a valid regular expression"), "{out}");
         let out = grep(d.path(), json!({"pattern": "(?=foo)"})).await;
         assert!(
@@ -945,9 +1108,11 @@ mod tests {
             std::fs::write(d.path().join(name), "needle\n").unwrap();
         }
         let files = |out: String| -> Vec<String> {
-            let mut files: Vec<_> = out
-                .lines()
-                .filter_map(|line| Some(line.split_once(":1:needle")?.0.to_string()))
+            let lines: Vec<_> = out.lines().collect();
+            let mut files: Vec<_> = lines
+                .windows(2)
+                .filter(|pair| pair[1] == "1:needle")
+                .map(|pair| pair[0].to_string())
                 .collect();
             files.sort();
             files
@@ -993,7 +1158,7 @@ mod tests {
         for pattern in ["初始化", "int n"] {
             let out = grep(d.path(), json!({"pattern": pattern, "context": 0})).await;
             for file in ["old.c", "new.c"] {
-                let row = format!("{file}:1:int n; // 初始化计数");
+                let row = format!("{file}\n1:int n; // 初始化计数");
                 assert!(out.contains(&row), "{pattern}: {out}");
             }
         }
@@ -1002,7 +1167,7 @@ mod tests {
         std::fs::write(d.path().join("say.c"), &gbk).unwrap();
         for pattern in ["printf.*msg", r"\w\w: %s"] {
             let out = grep(d.path(), json!({ "pattern": pattern })).await;
-            assert!(out.contains("say.c:1:printf(\"错误"), "{pattern}: {out}");
+            assert!(out.contains("say.c\n1:printf(\"错误"), "{pattern}: {out}");
         }
     }
 }

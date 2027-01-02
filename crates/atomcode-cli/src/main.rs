@@ -4119,6 +4119,11 @@ pub(crate) async fn spawn_native_cli_runtime(
     } else {
         prepare.plugin_skill_dirs = atomcode_daemon::gather_plugin_skill_dirs_for(&cfg.working_dir);
     }
+    // `-p` and a scheduled task answer every question with "no answer": a tool
+    // that can only cost a round. The prompt says to decide instead.
+    if front_end.is_none() {
+        prepare.request_user_input = false;
+    }
     prepare.subagents = atomcode_coding::SubagentPolicy::Enabled;
     if tool_access == ToolAccess::ReadOnly {
         prepare = prepare.into_read_only();

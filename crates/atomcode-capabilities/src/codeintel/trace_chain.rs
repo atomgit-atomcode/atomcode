@@ -38,16 +38,15 @@ impl Tool for TraceChainTool {
         "trace_chain"
     }
     fn description(&self) -> &str {
-        "Find the shortest call chain between two symbols (BFS, max 10 hops). \
-         Example: {\"from\":\"main\",\"to\":\"db_query\"}."
+        "Find the shortest call chain between two symbols."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "from": { "type": "string", "description": "Source symbol name" },
-                "to": { "type": "string", "description": "Target symbol name" },
-                "file": { "type": "string", "description": "Optional path suffix (e.g. \"src/db.rs\") that picks one of several same-named symbols, at either end. Required when a name is ambiguous." }
+                "from": { "type": "string" },
+                "to": { "type": "string" },
+                "file": { "type": "string", "description": "Path suffix, required when several symbols share the name" }
             },
             "required": ["from", "to"]
         })

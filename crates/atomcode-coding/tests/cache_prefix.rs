@@ -3,7 +3,7 @@
 //! The kernel proves the wire prefix is byte-stable / append-only with NoopHooks
 //! (`atomcode-kernel/tests/cache_prefix.rs`). This test re-proves it through the
 //! REAL assembly — every coding hook (MemoryHook rewriting the leading-system run,
-//! Snapshot/Transcript, CurrentDate's tail projection, VerifyCadence, Telemetry)
+//! Snapshot/Transcript, the date note, VerifyCadence, Telemetry)
 //! plus the full toolset — which is exactly where the project's historical cache
 //! breaks lived: the system/persona rebuilt per round, skill/tool reorder, or memory
 //! re-injected each turn.
@@ -18,7 +18,7 @@ use atomcode_kernel::event::{AgentCommand, AgentEvent};
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::stream::StreamEvent;
 use atomcode_kernel::testkit::RecordingProvider;
-use atomcode_kernel::tool::ToolDef;
+use atomcode_kernel::tool::{ToolCall, ToolDef};
 use support::mount_parts;
 
 #[ctor::ctor]
@@ -87,19 +87,6 @@ fn leading_system(messages: &[Message]) -> &[Message] {
     &messages[..n]
 }
 
-/// Strip the `StatusReminderHook` tail: its `pre_request` appends exactly one trailing
-/// `user` `<system-reminder>…Current date: …` message — ephemeral (not stored, not part of
-/// the cached prefix), and its date changes day to day. Everything before it is the
-/// byte-stable prefix, so the append-only check compares histories WITHOUT it.
-fn without_date_tail(messages: &[Message]) -> &[Message] {
-    match messages.last() {
-        Some(m) if m.role == Role::User && m.text.contains("Current date:") => {
-            &messages[..messages.len() - 1]
-        }
-        _ => messages,
-    }
-}
-
 fn text_turn(t: &str) -> Vec<StreamEvent> {
     vec![
         StreamEvent::TextDelta(t.into()),
@@ -163,8 +150,17 @@ async fn full_assembly_wire_prefix_is_cacheable_across_turns() {
     };
     let parts = prepare(&cfg, opts.clone()).await.unwrap();
 
-    // Two text-only turns → one recorded provider call each.
+    // A turn that uses a tool, then a text-only one: rounds within a turn and turns
+    // both have to extend the request before them.
     let provider = Arc::new(RecordingProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(ToolCall {
+                id: "c1".into(),
+                name: "list_directory".into(),
+                arguments: "{}".into(),
+            }),
+            StreamEvent::Done { truncated: false },
+        ],
         text_turn("answer one"),
         text_turn("answer two"),
     ]));
@@ -177,8 +173,8 @@ async fn full_assembly_wire_prefix_is_cacheable_across_turns() {
 
     let calls = calls.lock().unwrap();
     assert!(
-        calls.len() >= 2,
-        "expected >=2 recorded calls, got {}",
+        calls.len() >= 3,
+        "expected >=3 recorded calls, got {}",
         calls.len()
     );
 
@@ -213,16 +209,29 @@ async fn full_assembly_wire_prefix_is_cacheable_across_turns() {
         );
     }
 
-    // (3) append-only: each call's stored history is a STRICT byte prefix of the next — no head
-    //     mutation, no mid-session rewrite. The ephemeral per-round date tail (`StatusReminderHook`)
-    //     is stripped first: it rides AFTER the prefix and its date changes day to day, so it is
-    //     not part of the cacheable prefix this invariant is about.
+    // (3) append-only: each request is a STRICT byte prefix of the next, the date note
+    //     included. An endpoint also caches the answer it has just written, right after the
+    //     request that asked for it, so anything put at the end of one request and taken out of
+    //     the next one costs that whole answer again at the full price.
     for w in calls.windows(2) {
-        let prev = history_repr(without_date_tail(&w[0].0));
-        let next = history_repr(without_date_tail(&w[1].0));
+        let prev = history_repr(&w[0].0);
+        let next = history_repr(&w[1].0);
         assert!(
             is_strict_prefix(&prev, &next),
-            "history must be append-only (strict byte prefix).\n  prev = {prev:?}\n  next = {next:?}"
+            "requests must be append-only (strict byte prefix).\n  prev = {prev:?}\n  next = {next:?}"
+        );
+    }
+    let dates = |messages: &[Message]| {
+        messages
+            .iter()
+            .filter(|m| m.text.contains("Current date:"))
+            .count()
+    };
+    for (i, (messages, ..)) in calls.iter().enumerate() {
+        assert_eq!(
+            dates(messages),
+            1,
+            "one date note on call {i}, not one per round"
         );
     }
 }
@@ -294,4 +303,24 @@ async fn tool_block_and_system_are_deterministic_across_independent_assemblies()
         system_a, system_b,
         "leading system run must be byte-identical across assemblies"
     );
+
+    // Another project shares all of it but its own context, which comes last.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("AGENTS.md"), "use spaces\n").unwrap();
+    let (tools_c, system_c) = first_call(&self::cfg(other.path()), opts()).await;
+    assert_eq!(tools_a, tools_c);
+    let split = |system: &str| {
+        // The first thing that names the directory.
+        let at = system
+            .find("Files you read and write live in")
+            .expect("world");
+        (system[..at].to_string(), system[at..].to_string())
+    };
+    let ((shared_a, _), (shared_c, own_c)) = (split(&system_a), split(&system_c));
+    assert_eq!(
+        shared_a, shared_c,
+        "the shared part must not vary by project"
+    );
+    assert!(own_c.contains("use spaces"), "{own_c}");
+    assert!(shared_c.contains("bash_start") && !own_c.contains("bash_start"));
 }
