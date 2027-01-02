@@ -1,16 +1,20 @@
 //! Product approval for broad staging and the actual index a commit would use.
 //! Read-only inspection belongs to capabilities; this row owns no Git state.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use atomcode_capabilities::tools::bash::failed_exit;
 use atomcode_capabilities::tools::git_index;
 use atomcode_capabilities::tools::git_index::ReviewRefusal;
-use atomcode_harness::events::{Authorization, ToolExec, ToolsExecute};
+use atomcode_capabilities::world::ShellDialect;
+use atomcode_harness::events::{
+    Authorization, ToolBatch, ToolExec, ToolsExecute, ToolsExecuteBatch,
+};
 use atomcode_harness::seams::{
     ApprovalSvc, Decision, FsSvc, SessionSvc, ShellSvc, ToolDriverSvc, ToolsSvc, NEVER_GRANT,
 };
-use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
+use atomcode_kernel::tool::{RiskLevel, Tool, ToolCall, ToolContext, ToolResult};
 use atomcode_plexus::{BeforeWaterfall, Context, Next, Plugin, Waterfall};
 use serde_json::Value;
 
@@ -59,21 +63,94 @@ impl Tool for ReviewTool {
 struct GitIndexGate {
     ctx: Context,
     written: Mutex<HashMap<String, git_index::WrittenFiles>>,
+    responses: Mutex<HashMap<String, Response>>,
+}
+
+/// The calls of the response being carried out, and which of them are known to have
+/// worked. The model sends `git add` and `git commit` together, before it can see how
+/// the first one went.
+#[derive(Default)]
+struct Response {
+    calls: Vec<ToolCall>,
+    worked: HashSet<String>,
 }
 
 impl GitIndexGate {
+    fn session(&self) -> Option<String> {
+        atomcode_harness::agent::scoped(&self.ctx)
+            .service::<SessionSvc>()
+            .map(|session| session.id().to_owned())
+    }
+
     fn writes(&self) -> git_index::WrittenFiles {
-        let Some(session) = atomcode_harness::agent::scoped(&self.ctx).service::<SessionSvc>()
-        else {
+        let Some(session) = self.session() else {
             return Default::default();
         };
         self.written
             .lock()
             .expect("write evidence poisoned")
-            .entry(session.id().to_owned())
+            .entry(session)
             .or_default()
             .clone()
     }
+
+    fn with_response<T>(&self, read: impl FnOnce(&mut Response) -> T) -> T {
+        let session = self.session().unwrap_or_default();
+        let mut responses = self.responses.lock().expect("responses poisoned");
+        read(responses.entry(session).or_default())
+    }
+
+    /// Whether a call ahead of `commit` in its response was to stage something and is
+    /// not known to have done so: it failed, was refused or declined, or runs in the
+    /// background. What the index holds then is not what this commit was written for.
+    fn staging_is_unproven(&self, commit: &str, dialect: ShellDialect) -> bool {
+        self.with_response(|response| {
+            let ahead = response.calls.iter().position(|call| call.id == commit);
+            response.calls[..ahead.unwrap_or(0)].iter().any(|call| {
+                !response.worked.contains(&call.id)
+                    && shell_command(call).is_some_and(|command| {
+                        // A command this review cannot read was refused by it.
+                        !matches!(
+                            git_index::classify_for_review(&command, dialect_of(call, dialect)),
+                            Ok(None)
+                                | Ok(Some(git_index::Plan {
+                                    operation: git_index::Operation::Commit,
+                                    ..
+                                }))
+                        )
+                    })
+            })
+        })
+    }
+}
+
+fn dialect_of(call: &ToolCall, shell: ShellDialect) -> ShellDialect {
+    if atomcode_capabilities::tools::powershell::is_powershell_tool(&call.name) {
+        ShellDialect::PowerShell
+    } else {
+        shell
+    }
+}
+
+/// The command of a call that runs one.
+fn shell_command(call: &ToolCall) -> Option<String> {
+    if !matches!(call.name.as_str(), "bash" | "bash_start")
+        && !atomcode_capabilities::tools::powershell::is_powershell_tool(&call.name)
+    {
+        return None;
+    }
+    let arguments = serde_json::from_str::<Value>(&call.arguments).ok()?;
+    Some(arguments.get("command")?.as_str()?.to_owned())
+}
+
+/// Whether a result shows that its command worked. `is_error` is about the tool, so a
+/// command that failed is told by its exit code. Behind a filter that code is the
+/// filter's, and then only the silence of a `git add` that worked will do.
+fn command_worked(call: &ToolCall, result: &ToolResult) -> bool {
+    !result.is_error
+        && failed_exit(&result.content).is_none()
+        && (result.content.starts_with("(no output)")
+            || shell_command(call).is_none_or(|command| !command.contains('|')))
 }
 
 /// The native tools that write files and say what they wrote.
@@ -111,10 +188,35 @@ impl Waterfall<ToolsExecute> for GitIndexGate {
             .service::<ToolsSvc>()
             .and_then(|tools| tools.get(&exec.call.name))
             .is_some_and(|tool| tool.read_only_hint());
-        match self.ctx.service::<FsSvc>().filter(|_| !read_only) {
+        let result = match self.ctx.service::<FsSvc>().filter(|_| !read_only) {
             Some(world) => writes.follow(&*world, next.run(exec)).await,
             None => next.run(exec).await,
+        };
+        if command_worked(&exec.call, &result) {
+            self.with_response(|response| response.worked.insert(exec.call.id.clone()));
         }
+        result
+    }
+}
+
+#[async_trait]
+impl Waterfall<ToolsExecuteBatch> for GitIndexGate {
+    fn keeps_result(&self) -> bool {
+        true
+    }
+
+    async fn handle(
+        &self,
+        batch: &mut ToolBatch,
+        next: Next<'_, ToolsExecuteBatch>,
+    ) -> Vec<ToolResult> {
+        self.with_response(|response| {
+            *response = Response {
+                calls: batch.calls.clone(),
+                worked: HashSet::new(),
+            }
+        });
+        next.run(batch).await
     }
 }
 
@@ -123,24 +225,12 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
     async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         let powershell =
             atomcode_capabilities::tools::powershell::is_powershell_tool(&exec.call.name);
-        if !matches!(exec.call.name.as_str(), "bash" | "bash_start") && !powershell {
-            return None;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(&exec.call.arguments) else {
-            return None;
-        };
-        let Some(command) = value.get("command").and_then(Value::as_str) else {
-            return None;
-        };
+        let command = shell_command(&exec.call)?;
         let world = self.ctx.service::<ShellSvc>();
-        let dialect = if powershell {
-            atomcode_capabilities::world::ShellDialect::PowerShell
-        } else {
-            world
-                .as_ref()
-                .map(|shell| shell.dialect())
-                .unwrap_or(atomcode_capabilities::world::ShellDialect::Bash)
-        };
+        let native = world
+            .as_ref()
+            .map_or(ShellDialect::Bash, |shell| shell.dialect());
+        let dialect = dialect_of(&exec.call, native);
         let refuse = |reason: &str| {
             Some(ToolResult {
                 call_id: exec.call.id.clone(),
@@ -149,11 +239,16 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
                 images: vec![],
             })
         };
-        let plan = match git_index::classify_for_review(command, dialect) {
+        let plan = match git_index::classify_for_review(&command, dialect) {
             Ok(None) => return None,
             Ok(Some(plan)) => plan,
             Err(reason) => return refuse(&format!("{}: {}", exec.call.name, review_hint(reason))),
         };
+        if matches!(plan.operation, git_index::Operation::Commit)
+            && self.staging_is_unproven(&exec.call.id, native)
+        {
+            return refuse("nothing was committed: a git add before this in the same response is not known to have worked, so the index may not hold what this commit is for. Look at its result, stage again, then commit.");
+        }
         let Some(mut shell) = world else {
             return refuse("Git index inspection is unavailable; no command was executed.");
         };
@@ -236,7 +331,9 @@ impl Plugin for GitIndexPlugin {
         let gate = Arc::new(GitIndexGate {
             ctx: ctx.clone(),
             written: Mutex::default(),
+            responses: Mutex::default(),
         });
+        let _ = ctx.on_waterfall::<ToolsExecuteBatch>(gate.clone(), true);
         let _ = ctx.on_before_waterfall::<ToolsExecute>(gate.clone(), true);
         let _ = ctx.on_waterfall::<ToolsExecute>(gate.clone(), false);
         let _ = ctx.on_emit::<atomcode_harness::events::AgentRemoved>(
@@ -244,6 +341,10 @@ impl Plugin for GitIndexPlugin {
                 gate.written
                     .lock()
                     .expect("write evidence poisoned")
+                    .remove(&agent.session);
+                gate.responses
+                    .lock()
+                    .expect("responses poisoned")
                     .remove(&agent.session);
             },
         );
@@ -452,6 +553,129 @@ mod tests {
             assert!(policy.seen.lock().unwrap()[0].contains("user.txt"));
         }
     }
+    #[cfg(unix)]
+    fn real_bash() -> atomcode_capabilities::tools::BashTool {
+        use atomcode_capabilities::tools::sensitive_path::SensitivePaths;
+        atomcode_capabilities::tools::BashTool::new(SensitivePaths::new(
+            Path::new("/nonexistent/.atomcode"),
+            ".atomcode",
+        ))
+    }
+
+    /// What `git add` and `git commit` of one response leave behind, run by the real
+    /// shell in a repository that already has `old.txt` staged.
+    #[cfg(unix)]
+    async fn stage_then_commit(stage: &str, deny: bool, apart: bool) -> (String, usize) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "user.name", "test"]);
+        git(&root, &["config", "user.email", "test@example.test"]);
+        std::fs::write(root.join("old.txt"), "old").unwrap();
+        git(&root, &["add", "--", "old.txt"]);
+        std::fs::write(root.join("new.txt"), "new").unwrap();
+        let app = App::new(
+            PluginRegistry::new(),
+            ConfigTree::from_layers(Vec::new()).unwrap(),
+        );
+        let ctx = app.context();
+        let tools = Arc::new(ToolBox::default());
+        tools.register(Arc::new(real_bash())).unwrap();
+        let _ = ctx.provide::<ToolsSvc>(tools).unwrap();
+        let shell = Arc::new(atomcode_capabilities::world::LocalShell);
+        let _ = ctx.provide::<ShellSvc>(shell).unwrap();
+        let policy = Arc::new(Policy {
+            seen: Mutex::default(),
+            change: None,
+            deny,
+        });
+        let _ = ctx.provide::<ApprovalSvc>(policy).unwrap();
+        GitIndexPlugin.apply(&ctx, &Value::Null).await.unwrap();
+        let call = |id: &str, command: &str| ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+        };
+        let calls = vec![call("stage", stage), call("commit", "git commit -q -m fix")];
+        let mut said = String::new();
+        for calls in calls.chunks(if apart { 1 } else { 2 }) {
+            let mut batch = ToolBatch {
+                calls: calls.to_vec(),
+                turn: 1,
+                step: 1,
+                working_dir: root.clone(),
+                cancel: Default::default(),
+            };
+            let results = ctx
+                .waterfall::<ToolsExecuteBatch, _>(&mut batch, |batch| {
+                    let ctx = ctx.clone();
+                    Box::pin(async move {
+                        let mut results = Vec::new();
+                        for call in batch.calls.clone() {
+                            let mut exec = ToolExec {
+                                call,
+                                turn: batch.turn,
+                                round: batch.step,
+                                authorization: Authorization::No,
+                                working_dir: batch.working_dir.clone(),
+                            };
+                            let run = ctx.waterfall::<ToolsExecute, _>(&mut exec, |exec| {
+                                Box::pin(async move {
+                                    let tool_ctx = ToolContext {
+                                        working_dir: exec.working_dir.clone(),
+                                        cancel: Default::default(),
+                                        progress: atomcode_kernel::tool::ProgressSink::noop(),
+                                        requester: None,
+                                    };
+                                    let tool = real_bash();
+                                    tool.execute(&exec.call.arguments, &tool_ctx).await
+                                })
+                            });
+                            results.push(run.await);
+                        }
+                        results
+                    })
+                })
+                .await;
+            said = results.last().unwrap().content.clone();
+        }
+        let committed = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["ls-tree", "--name-only", "HEAD"])
+            .output()
+            .unwrap();
+        let files = String::from_utf8_lossy(&committed.stdout).lines().count();
+        (said, files)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_commit_goes_ahead_only_behind_staging_that_worked() {
+        for stage in [
+            "git add new.txt",
+            "git add new.txt && git diff --cached --stat",
+            "git add new.txt 2>&1 | tail -3",
+        ] {
+            let (said, files) = stage_then_commit(stage, false, false).await;
+            assert_eq!(files, 2, "{stage}: {said}");
+        }
+        for (stage, deny) in [
+            ("git add missing.txt", false),
+            // The filter's exit code is 0, whatever happened ahead of it.
+            ("git add missing.txt 2>&1 | tail -3", false),
+            // Refused by this review, and declined by the person.
+            ("git add new.txt; npm test", false),
+            ("git add -A", true),
+        ] {
+            let (said, files) = stage_then_commit(stage, deny, false).await;
+            assert!(said.contains("nothing was committed"), "{stage}: {said}");
+            assert_eq!(files, 0, "{stage}: what was staged before was committed");
+        }
+        // Sent after the failure was seen, it is the model's own decision again.
+        let (said, files) = stage_then_commit("git add missing.txt", false, true).await;
+        assert_eq!(files, 1, "{said}");
+    }
+
     #[tokio::test]
     async fn native_file_tools_surface_mixed_hunks_in_the_commit_approval() {
         use atomcode_capabilities::tools::{EditFileTool, WriteFileTool};
