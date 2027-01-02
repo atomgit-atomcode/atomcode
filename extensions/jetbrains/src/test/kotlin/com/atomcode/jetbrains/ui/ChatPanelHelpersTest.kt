@@ -24,6 +24,22 @@ class ChatPanelHelpersTest {
     }
 
     @Test
+    fun `providerTypeField stands on the type the provider has`() {
+        for (type in listOf("openai", "claude", "ollama", "anthropic", "responses", "deepseek-messages")) {
+            assertEquals(type, providerTypeField(type).selectedItem)
+        }
+        assertEquals("openai", providerTypeField("").selectedItem)
+    }
+
+    @Test
+    fun `providerTypeField offers each protocol under one name`() {
+        fun offered(current: String) = providerTypeField(current).run { List(itemCount) { getItemAt(it) } }
+        assertEquals(listOf("openai", "claude", "ollama"), offered("openai"))
+        assertEquals(listOf("openai", "anthropic", "ollama"), offered("anthropic"))
+        assertEquals(listOf("openai", "claude", "ollama", "responses"), offered("responses"))
+    }
+
+    @Test
     fun `decodeHistoryUserMessage preserves a plain prompt`() {
         assertEquals(
             HistoryUserMessage("How does this work?", emptyList()),

@@ -671,7 +671,7 @@ class AtomCodeChatPanel(
 
     private fun showCreateProviderDialog() {
         val name = JTextField("default")
-        val type = JComboBox(arrayOf("openai", "claude", "ollama"))
+        val type = providerTypeField("openai")
         val model = JTextField("gpt-4o-mini")
         val apiKey = JPasswordField()
         val baseUrl = JTextField()
@@ -711,7 +711,7 @@ class AtomCodeChatPanel(
     private fun showEditProviderDialog() {
         val selected = selectedProvider() ?: return
         val name = JTextField(selected.name)
-        val type = JComboBox(arrayOf("openai", "claude", "ollama")).apply { selectedItem = selected.type.ifBlank { "openai" } }
+        val type = providerTypeField(selected.type)
         val model = JTextField(selected.model)
         val apiKey = JPasswordField()
         val clearApiKey = JCheckBox("Clear API key", false)
@@ -2281,6 +2281,20 @@ private val INTERNAL_HISTORY_USER_PREFIXES = listOf(
 
 private val HISTORY_CONTEXT_FILE_PATTERN =
     Regex("(?m)^File: (.+?)(?: \\(lines \\d+-\\d+\\))?\\r?\\n```")
+
+/**
+ * The Type field of the provider dialogs, standing on [current].
+ *
+ * The daemon also reports types that are not offered here, such as `responses`, and
+ * calls Claude `anthropic`. A box ignores a selection that is not in its list and stays
+ * on the first item, so saving any other field would turn the provider into an OpenAI one.
+ */
+internal fun providerTypeField(current: String): JComboBox<String> {
+    val stored = current.ifBlank { "openai" }
+    val claude = if (stored == "anthropic") stored else "claude"
+    val types = listOf("openai", claude, "ollama", stored).distinct()
+    return JComboBox(types.toTypedArray()).apply { selectedItem = stored }
+}
 
 /// A tool call's arguments as far as an approval dialog has room for them: both ends,
 /// and how much is missing between them. Cut after the start alone, the end of a long
